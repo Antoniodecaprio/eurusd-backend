@@ -85,7 +85,6 @@ def walk_forward_outcome_validation(
             prior_probs = {name: float(prior_events.count(name) / len(prior_events)) for name in ("buy", "sell", "hold")}
         else:
             prior_probs = {"buy": 1/3, "sell": 1/3, "hold": 1/3}
-        baseline_rows.append({"origin": dates[origin - 1].isoformat(), "actual": actual, "probabilities": prior_probs})
         try:
             fit = fit_ou(train)
             predicted = outcome_probabilities(
@@ -94,7 +93,9 @@ def walk_forward_outcome_validation(
                 target_pips=target_pips, adverse_pips=adverse_pips,
                 simulations=simulations, seed=seed + j,
             )["probabilities"]
-            rows.append({"origin": dates[origin - 1].isoformat(), "actual": actual, "probabilities": predicted})
+            row = {"origin": dates[origin - 1].isoformat(), "actual": actual, "probabilities": predicted}
+            rows.append(row)
+            baseline_rows.append({"origin": row["origin"], "actual": actual, "probabilities": prior_probs})
         except ForecastModelError as exc:
             key = str(exc).split(":")[0]
             rejects[key] = rejects.get(key, 0) + 1

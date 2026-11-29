@@ -97,6 +97,13 @@ def forecast_outcomes(
             "selected_model": fit["model"],
             "model_selection_reason": fit.get("selection_reason"),
             "ou_rejection_reason": fit.get("ou_rejection_reason"),
+            "ou_candidate": ({
+                "model": fit["ou_candidate"]["model"],
+                "admissible": fit["ou_candidate"]["admissible"],
+                "status": fit["ou_candidate"]["fit_status"],
+                "rejection_reason": fit["ou_candidate"]["rejection_reason"],
+                "diagnostics": fit["ou_candidate"]["diagnostics"],
+            } if fit.get("ou_candidate") else None),
             "reference_basis": "latest_completed_close",
             "data": {
                 "source": metadata.get("source"),

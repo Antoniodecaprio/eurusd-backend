@@ -73,6 +73,7 @@ def walk_forward_outcome_validation(
         future = close[origin:origin + horizon_bars]
         up, down = ref + target_pips * pip, ref - adverse_pips * pip
         actual = _actual_event(future, ref, up, down)
+        # Only fully matured prior outcome windows are allowed into baseline.
         # Baseline: empirical outcome frequencies from historical barrier events only.
         prior_events = []
         for past_origin in range(max(1, min_train - horizon_bars), origin - horizon_bars + 1, horizon_bars):

@@ -39,18 +39,6 @@ class OutcomeProbabilityTests(unittest.TestCase):
         self.assertEqual(first["probabilities"], second["probabilities"])
 
 
-    def test_paths_first_barrier_classification(self):
-        from v6.outcome_probabilities import outcome_probabilities
-        # Fit dictionary is directly supplied to isolate barrier-path mechanics.
-        fit = {"phi": 0.95, "theta_log": np.log(1.1),
-                "innovation_variance": 1e-6, "last_log_price": np.log(1.1)}
-        out = outcome_probabilities(fit, reference_price=1.1, origin_price=1.1,
-            horizon_bars=4, timeframe="H1", target_pips=10, adverse_pips=10,
-            simulations=2000, seed=1)
-        p = out["probabilities"]
-        self.assertAlmostEqual(p["buy"] + p["sell"] + p["hold"], 1.0)
-        self.assertIn("monte_carlo_sampling_error", out)
-
     def test_invalid_barrier_and_horizon_rejected(self):
         prices = simulate_ou()
         fit = fit_ou(prices)

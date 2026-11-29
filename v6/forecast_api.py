@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
@@ -62,10 +63,10 @@ def probabilistic_forecast(
 @router.get("/v6/outcome-probabilities")
 def forecast_outcomes(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
-    horizon_bars: int = Query(24, ge=1, le=500),
+    horizon_bars: int = Query(24, ge=1, le=240),
     target_pips: float = Query(10.0, gt=0, le=500),
     adverse_pips: float = Query(10.0, gt=0, le=500),
-    simulations: int = Query(20000, ge=1000, le=100000),
+    simulations: int = Query(20000, ge=1000, le=25000),
 ):
     """Return model-conditional BUY/SELL/HOLD first-passage probabilities."""
     tf = timeframe.strip().upper()
@@ -77,8 +78,11 @@ def forecast_outcomes(
         if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
             raise ForecastModelError("timestamps_must_be_unique_datetime_index")
         prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
-        fit = fit_ou(prices)
-        reference = float(prices[-1])
+        valid_prices = prices[np.isfinite(prices) & (prices > 0)]
+        if len(valid_prices) < 120:
+            raise ForecastModelError("insufficient_valid_completed_closes")
+        fit = fit_ou(valid_prices)
+        reference = float(valid_prices[-1])
         result = outcome_probabilities(
             fit, reference_price=reference, horizon_bars=horizon_bars,
             timeframe=tf, target_pips=target_pips, adverse_pips=adverse_pips,

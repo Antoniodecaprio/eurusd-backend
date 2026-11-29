@@ -66,6 +66,8 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
         "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
         "mae_pips": float(np.mean(np.abs(price_errors_pips))),
         "rmse_pips": float(np.sqrt(np.mean(price_errors_pips ** 2))),
+        "standardized_abs_error_q50": float(np.quantile([r["standardized_abs_error"] for r in records], 0.50)),
+        "standardized_abs_error_q90": float(np.quantile([r["standardized_abs_error"] for r in records], 0.90)),
     }
     for level in ("50", "90"):
         covered = np.array([r[f"covered_{level}"] for r in records], dtype=float)
@@ -164,7 +166,8 @@ def walk_forward_validation(
                     row = {"actual": actual, "median": mean,
                            "actual_price": exp(actual), "median_price": exp(mean),
                            "event": float(actual > train[-1]),
-                           "probability_above": probability}
+                           "probability_above": probability,
+                           "standardized_abs_error": abs(actual - mean) / sqrt(variance)}
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                         lo, hi = mean - z * sd, mean + z * sd
                         row[f"covered_{level}"] = float(lo <= actual <= hi)
@@ -180,7 +183,7 @@ def walk_forward_validation(
             "origins_attempted": len(origins),
             "models": {name: _metrics(rows) for name, rows in records.items()},
             "ou_rejections": ou_rejections,
-            "selection_note": "No winner is selected automatically; compare out-of-sample scores, coverage and sharpness.",
+            "selection_note": "Out-of-sample model scores and interval calibration diagnostics; live selection requires adequate origins and coverage guardrails.",
         }
 
     return {
@@ -196,7 +199,7 @@ def walk_forward_validation(
         "limitations": [
             "Forecast origins are stepped by horizon to reduce overlapping targets.",
             "Results depend on the selected historical period and research-feed data quality.",
-            "Coverage and scores are sample estimates; no confidence intervals or formal model-selection test are included.",
+            "Coverage and scores are sample estimates; overlapping market regimes and serial dependence limit inference.",
             "The OU acceptance gate may reject some origins; rejection counts are reported rather than imputed.",
             "A lower score alone is insufficient: interval coverage and width must be considered together.",
         ],

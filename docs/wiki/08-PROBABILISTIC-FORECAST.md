@@ -2,67 +2,45 @@
 
 ## Purpose
 
-Phase 2 adds a conditional distribution forecast to the v6 research API. It is not a trading terminal and emits no BUY/SELL/HOLD labels, orders, stops, targets, or execution instructions.
+Phase 2 adds a conditional distribution forecast and model-conditional outcome probabilities to the v6 research API. It remains a forecasting application: these probabilities describe defined hypothetical outcomes and are not broker instructions or guaranteed trade success rates.
 
-## Model
+## Price distribution model
 
 For log price x, the fitted one-step model is:
 
 `x[t+1] = a + phi * x[t] + epsilon[t]`
 
-where epsilon is treated as Gaussian with estimated innovation variance. When the fitted persistence coefficient is admissible, the corresponding equilibrium is:
+where epsilon is treated as Gaussian with estimated innovation variance. When fitted persistence is admissible, equilibrium is `mu = a / (1 - phi)`. The h-step log-price mean is `mu + phi^h * (x[t] - mu)`; variance is `sigma_epsilon^2 * (1 - phi^(2h)) / (1 - phi^2)`.
 
-`mu = a / (1 - phi)`
+The forecast endpoint returns the conditional median, central 50%/90% intervals and probabilities above/below the reference price.
 
-and the conditional h-step log-price distribution has:
+## BUY / SELL / HOLD outcome probabilities
 
-- Mean: `mu + phi^h * (x[t] - mu)`
-- Variance: `sigma_epsilon^2 * (1 - phi^(2h)) / (1 - phi^2)`
+`GET /v6/outcome-probabilities` estimates three mutually exclusive first-passage events using Monte Carlo paths from the fitted discrete OU model.
 
-The displayed median is the exponentiated conditional log mean. Central 50% and 90% intervals are calculated from the Gaussian quantiles. Probabilities above/below a reference price are calculated from the same conditional distribution.
+- **BUY success:** the upper favourable price barrier is touched before the lower adverse barrier within the selected horizon.
+- **SELL success:** the lower favourable price barrier is touched before the upper adverse barrier within the selected horizon.
+- **HOLD success:** neither barrier is touched before the horizon expires.
 
-## Model acceptance and rejection
+The endpoint exposes `timeframe`, `horizon_bars`, `target_pips`, `adverse_pips` and `simulations`. EUR/USD pip size is 0.0001. The three path counts partition the simulated sample and probabilities sum to one. The response includes exact barrier prices, horizon and event definitions.
 
-The first implementation rejects insufficient, flat, non-identifiable, explosive, negative-persistence, and weakly mean-reverting fits. The OLS standard error guard is deliberately conservative but is **not** a formal unit-root test. A model rejection is a valid outcome; the API returns HTTP 422 with `status=model_not_supported` and no fabricated forecast.
+These are **model-conditional first-passage probabilities**, not empirically calibrated success rates. They inherit the OU Gaussian and constant-parameter assumptions. Spread, commission, slippage, financing and broker execution are not included. A HOLD outcome means neither barrier was touched; it is not automatically a profitable or optimal decision. The current endpoint uses equal configurable favourable/adverse pip barriers as a transparent research definition, not as universal trading parameters.
 
-## Data
+Before presenting these values as reliable success rates, walk-forward evaluation must replay the same barrier events on unseen candles, include realistic transaction costs, report calibration and proper scoring metrics by horizon, and compare against simple baselines. Monte Carlo precision does not remove model uncertainty.
 
-The endpoint uses completed candles returned by the existing v6 market-data adapter. It reports the feed, timeframe, candle count, last completed candle and quality metadata. A live BiQuote tick is not silently inserted into historical model estimation.
+## Model acceptance and data
 
-## Limitations
+The initial OU fit rejects insufficient, flat, non-identifiable, explosive, negative-persistence and weakly mean-reverting fits. The OLS standard-error guard is not a formal unit-root test. Endpoints use completed candles from the v6 market-data adapter; a live BiQuote tick is not silently inserted into historical estimation.
 
-- Gaussian innovations and constant parameters are approximations.
-- Structural breaks and macroeconomic regimes can invalidate fitted parameters.
-- OLS standard errors are not a formal stationarity or cointegration test.
-- Forecast probabilities are conditional model probabilities, not calibrated real-world frequencies until walk-forward validation demonstrates calibration.
+## Walk-forward validation
+
+`GET /v6/forecast-validation` compares random-walk, drift and OU distributions chronologically. Each origin uses only observations before its target. It reports median error, interval coverage/width, Brier score and log loss. OU rejection counts are retained. No automatic model winner is selected.
+
+## Limitations and release gates
+
+- Gaussian innovations and constant parameters are approximations; structural breaks and macro regimes can invalidate them.
+- Forecast probabilities require empirical walk-forward calibration.
+- Current validation still lacks confidence intervals, block-bootstrap significance, reliability bins, regime slices and a final untouched holdout.
+- Outcome probabilities still need dedicated walk-forward barrier-event scoring and transaction-cost sensitivity analysis.
 - Research-feed candles are not executable broker quotes.
-- No profitability claim is made.
-
-## Walk-forward validation (Phase 2B)
-
-`GET /v6/forecast-validation` compares three forecast distributions using completed candles:
-
-- **Random walk:** zero conditional drift; variance scales with horizon using the training-window return variance.
-- **Drift:** training-window mean log return extrapolated over the horizon; variance uses demeaned training returns.
-- **OU:** the Phase 2 AR(1)/OU fit, only at origins where its acceptance gates pass. Rejections are counted and reported; they are not silently converted into forecasts.
-
-The evaluation is chronological and expanding-window. At each origin, parameters are estimated only from observations strictly before the target; the future close is used only for scoring. Origins are stepped by the forecast horizon to reduce target overlap. Defaults are 1, 4 and 24 bars for H1; other timeframe defaults are listed in the API schema. The API caps the number of origins.
-
-Per-model, per-horizon output includes forecast count, median MAE/RMSE in log-price and EUR/USD pips, empirical 50%/90% interval coverage, mean interval width in log-price and pips, Brier score and log loss for the event that the future close is above the forecast-origin close, and mean predicted versus observed event frequency. A forecast exactly equal to the origin close is counted as **not above**. OU rejection reasons and attempted-origin denominators are retained.
-
-### Interpretation
-
-- Lower MAE/RMSE is better for the conditional median.
-- Coverage should be judged against nominal 50%/90%; coverage alone is not sufficient.
-- Narrower intervals are useful only when coverage remains appropriate.
-- Lower Brier/log loss is better for the above-origin event.
-- Compare models on the same timeframe, horizon and sample period. OU can have fewer evaluated forecasts than the baselines.
-- No model is automatically selected. The endpoint is a research diagnostic, not evidence of profitability or a guarantee of future calibration.
-
-### Known limitations of this first validation layer
-
-The first pass reports aggregate metrics, not confidence intervals, block-bootstrap significance, reliability-bin tables or explicit trend/range/volatility regime slices. These are deliberate follow-on work; do not imply they have been completed. The historical sample and provider quality constrain every result. The OU standard-error acceptance gate remains a guardrail, not a formal unit-root test.
-
-## Next validation gate
-
-The next gate is to add calibration bins, uncertainty bands for metric differences, and regime-conditional diagnostics. Do not promote the model solely because it produces plausible-looking fan charts.
+- No profitability claim is made and no trade execution is enabled.

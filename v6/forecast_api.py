@@ -97,6 +97,20 @@ def forecast_outcomes(
             "selected_model": fit["model"],
             "model_selection_reason": fit.get("selection_reason"),
             "ou_rejection_reason": fit.get("ou_rejection_reason"),
+            "ou_candidate": ({
+                "model": fit["ou_candidate"].get("model", "discrete_ou_ar1"),
+                "available": fit["ou_candidate"].get("available", True),
+                "selected": fit["ou_candidate"].get("selected", fit["model"] == "discrete_ou_ar1"),
+                "admissible": fit["ou_candidate"].get("admissible", False),
+                "status": fit["ou_candidate"].get("fit_status", "not_estimable"),
+                "rejection_reason": fit["ou_candidate"].get("rejection_reason"),
+                "diagnostics": fit["ou_candidate"].get("diagnostics"),
+            } if fit.get("ou_candidate") else {
+                "model": "discrete_ou_ar1", "available": False, "selected": False,
+                "admissible": False, "status": "not_estimable",
+                "rejection_reason": "OU candidate record was not produced",
+                "diagnostics": None,
+            }),
             "reference_basis": "latest_completed_close",
             "data": {
                 "source": metadata.get("source"),

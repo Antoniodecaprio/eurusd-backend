@@ -14,6 +14,44 @@ def _cdf(z: float) -> float:
     return 0.5 * (1.0 + erf(z / sqrt(2.0)))
 
 
+def _wilson_interval(successes: int, total: int, z: float = 1.96) -> list[float] | None:
+    """Wilson interval; descriptive only because forecast outcomes may be dependent."""
+    if total <= 0:
+        return None
+    p = successes / total
+    denom = 1.0 + z * z / total
+    center = (p + z * z / (2 * total)) / denom
+    radius = z * sqrt((p * (1 - p) + z * z / (4 * total)) / total) / denom
+    return [float(max(0.0, center - radius)), float(min(1.0, center + radius))]
+
+
+def _reliability_bins(records: list[dict[str, float]], bins: int = 10) -> list[dict[str, Any]]:
+    """Equal-width reliability bins for P(close > origin); empty bins omitted."""
+    if not records:
+        return []
+    probabilities = np.clip(np.array([r["probability_above"] for r in records], dtype=float), 0.0, 1.0)
+    outcomes = np.array([r["event"] for r in records], dtype=float)
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    result = []
+    for i in range(bins):
+        mask = (probabilities >= edges[i]) & (probabilities < edges[i + 1])
+        if i == bins - 1:
+            mask |= probabilities == 1.0
+        count = int(mask.sum())
+        if count == 0:
+            continue
+        observed = float(outcomes[mask].mean())
+        result.append({
+            "bin_lower": float(edges[i]),
+            "bin_upper": float(edges[i + 1]),
+            "n": count,
+            "mean_predicted_probability": float(probabilities[mask].mean()),
+            "observed_frequency": observed,
+            "observed_frequency_wilson_95_ci": _wilson_interval(int(outcomes[mask].sum()), count),
+        })
+    return result
+
+
 def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     if not records:
         return {"status": "insufficient_evaluable_forecasts", "n": 0}
@@ -44,6 +82,7 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     ))
     result["observed_probability_above_origin"] = float(outcomes.mean())
     result["mean_forecast_probability_above_origin"] = float(probabilities.mean())
+    result["probability_above_origin_reliability_bins"] = _reliability_bins(records)
     return result
 
 

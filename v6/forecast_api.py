@@ -1,0 +1,184 @@
+"""Forecast API routes for the v6 research service."""
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+from fastapi import APIRouter, HTTPException, Query
+
+from .market_data import fetch_timeframe
+from .probabilistic_forecast import ForecastModelError, build_forecast, fit_ou
+from .outcome_probabilities import outcome_probabilities
+from .walk_forward import walk_forward_validation
+from .outcome_backtest import walk_forward_outcome_validation
+
+logger = logging.getLogger("eurusd_v6.forecast")
+router = APIRouter()
+
+
+def _parse_horizons(horizons: Optional[str]):
+    if not horizons:
+        return None
+    try:
+        selected = [int(part.strip()) for part in horizons.split(",") if part.strip()]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="horizons must be comma-separated integers") from exc
+    if not selected or any(h < 1 or h > 500 for h in selected):
+        raise HTTPException(status_code=400, detail="horizons must contain integers from 1 to 500")
+    return selected
+
+
+@router.get("/v6/forecast")
+def probabilistic_forecast(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizons: Optional[str] = Query(None, description="Comma-separated forecast bars; defaults vary by timeframe"),
+):
+    """Return a conditional OU distribution from validated completed research candles."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=120)
+        result = build_forecast(candles, tf, horizons=_parse_horizons(horizons))
+        result["data"] = {
+            "source": metadata.get("source"),
+            "timeframe": tf,
+            "candle_count": metadata.get("quality", {}).get("candle_count"),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+            "limitations": metadata.get("limitations", []),
+        }
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "model_not_supported", "reason": str(exc),
+            "forecast_available": False, "trading_enabled": False,
+        }) from exc
+    except Exception as exc:
+        logger.exception("Probabilistic forecast failed")
+        raise HTTPException(status_code=502, detail=f"Forecast data failure: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/outcome-probabilities")
+def forecast_outcomes(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(24, ge=1, le=240),
+    target_pips: float = Query(10.0, gt=0, le=500),
+    adverse_pips: float = Query(10.0, gt=0, le=500),
+    simulations: int = Query(20000, ge=1000, le=25000),
+):
+    """Return model-conditional BUY/SELL/HOLD first-passage probabilities."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=120)
+        frame = candles.copy().sort_index()
+        if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+            raise ForecastModelError("timestamps_must_be_unique_datetime_index")
+        prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+        valid_mask = np.isfinite(prices) & (prices > 0)
+        valid_prices = prices[valid_mask]
+        if len(valid_prices) < 120:
+            raise ForecastModelError("insufficient_valid_completed_closes")
+        fit = fit_ou(valid_prices)
+        reference = float(valid_prices[-1])
+        origin = float(valid_prices[-1])
+        result = outcome_probabilities(
+            fit, reference_price=reference, origin_price=origin, horizon_bars=horizon_bars,
+            timeframe=tf, target_pips=target_pips, adverse_pips=adverse_pips,
+            simulations=simulations,
+        )
+        result.update({
+            "symbol": "EUR/USD",
+            "model": "discrete_ou_ar1",
+            "reference_basis": "latest_completed_close",
+            "data": {
+                "source": metadata.get("source"),
+                "candle_count": metadata.get("quality", {}).get("candle_count"),
+                "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+                "quality": metadata.get("quality"),
+            },
+            "trading_enabled": False,
+        })
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "model_not_supported", "reason": str(exc),
+            "forecast_available": False, "trading_enabled": False,
+        }) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Outcome probability forecast failed")
+        raise HTTPException(status_code=502, detail=f"Outcome forecast failure: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/forecast-validation")
+def forecast_validation(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizons: Optional[str] = Query(None, description="Comma-separated forecast bars; defaults vary by timeframe"),
+    max_origins: int = Query(250, ge=20, le=500),
+):
+    """Compare random-walk, drift and OU distributions on unseen candles."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=400)
+        result = walk_forward_validation(
+            candles, tf, horizons=_parse_horizons(horizons), min_train=300,
+            max_origins=max_origins,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "candle_count": metadata.get("quality", {}).get("candle_count"),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+        }
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "validation_unavailable", "reason": str(exc), "trading_enabled": False
+        }) from exc
+    except Exception as exc:
+        logger.exception("Walk-forward validation failed")
+        raise HTTPException(status_code=502, detail=f"Validation data failure: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/outcome-validation")
+def outcome_validation(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(24, ge=1, le=240),
+    target_pips: float = Query(10.0, gt=0, le=500),
+    adverse_pips: float = Query(10.0, gt=0, le=500),
+    max_origins: int = Query(100, ge=20, le=250),
+    simulations: int = Query(3000, ge=1000, le=10000),
+):
+    """Walk-forward score BUY/SELL/HOLD barrier outcomes against unseen candles."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=400)
+        result = walk_forward_outcome_validation(
+            candles, tf, horizon_bars=horizon_bars, target_pips=target_pips,
+            adverse_pips=adverse_pips, max_origins=max_origins, simulations=simulations,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "candle_count": metadata.get("quality", {}).get("candle_count"),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+        }
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "outcome_validation_unavailable", "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except Exception as exc:
+        logger.exception("Outcome walk-forward validation failed")
+        raise HTTPException(status_code=502, detail=f"Outcome validation data failure: {type(exc).__name__}") from exc

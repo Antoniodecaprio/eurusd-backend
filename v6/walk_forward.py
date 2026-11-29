@@ -123,12 +123,14 @@ def walk_forward_validation(
                     mean, variance, probability = _distribution(model, train, horizon)
                     sd = sqrt(variance)
                     row = {"actual": actual, "median": mean,
+                           "actual_price": exp(actual), "median_price": exp(mean),
                            "event": float(actual > train[-1]),
                            "probability_above": probability}
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                         lo, hi = mean - z * sd, mean + z * sd
                         row[f"covered_{level}"] = float(lo <= actual <= hi)
-                        row[f"width_{level}"] = hi - lo\n                        row[f"width_{level}_pips"] = (exp(hi) - exp(lo)) * 10000.0
+                        row[f"width_{level}"] = hi - lo
+                        row[f"width_{level}_pips"] = (exp(hi) - exp(lo)) * 10000.0
                     records[model].append(row)
                 except ForecastModelError as exc:
                     if model == "ou":

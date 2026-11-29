@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 import pandas as pd
+
+
+OUTCOME_CLASSES = ("buy", "sell", "hold")
 from .probabilistic_forecast import ForecastModelError, fit_ou
 from .outcome_probabilities import outcome_probabilities
 

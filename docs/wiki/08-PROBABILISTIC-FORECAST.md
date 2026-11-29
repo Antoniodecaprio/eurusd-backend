@@ -44,3 +44,14 @@ The initial OU fit rejects insufficient, flat, non-identifiable, explosive, nega
 - Outcome probabilities still need dedicated walk-forward barrier-event scoring and transaction-cost sensitivity analysis.
 - Research-feed candles are not executable broker quotes.
 - No profitability claim is made and no trade execution is enabled.
+
+
+## BUY/SELL/HOLD walk-forward outcome validation
+
+`GET /v6/outcome-validation` evaluates the first-passage event probabilities chronologically. At each origin, the OU fit uses only closes before the forecast horizon. It scores future close-only barrier labels and includes an expanding historical outcome-frequency baseline, which is estimated only from event windows fully observed before that origin. If fewer than 20 historical labels are available, the baseline uses uniform probabilities.
+
+
+The output reports multiclass Brier score, multiclass log loss, observed class frequencies, average predicted class probabilities, and reliability bins for each outcome class. Lower Brier and log loss are better; compare the OU forecasts against the historical-frequency baseline on the same origins. The baseline is a simple reference, not a trade strategy.
+
+
+The outcome label uses **close-only first touches**. If a candle's high and low cross both barriers, OHLC data cannot establish which barrier was hit first, so this version avoids intrabar ambiguity by only using closes. This can undercount actual touches. The test set remains historical walk-forward data, not an independent untouched holdout. Outcomes may be serially dependent; no block-bootstrap intervals are included yet. Barrier thresholds are symmetric fixed pips, and costs are not modeled.

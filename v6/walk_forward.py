@@ -1,0 +1,158 @@
+"""Leakage-safe walk-forward comparison of EUR/USD distribution baselines."""
+from __future__ import annotations
+
+from math import erf, exp, log, sqrt
+from typing import Any, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .probabilistic_forecast import ForecastModelError, fit_ou
+
+
+def _cdf(z: float) -> float:
+    return 0.5 * (1.0 + erf(z / sqrt(2.0)))
+
+
+def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
+    if not records:
+        return {"status": "insufficient_evaluable_forecasts", "n": 0}
+    actual = np.array([r["actual"] for r in records])
+    median = np.array([r["median"] for r in records])
+    errors = median - actual
+    result: dict[str, Any] = {
+        "status": "evaluated",
+        "n": int(len(records)),
+        "mae_log": float(np.mean(np.abs(errors))),
+        "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
+    }
+    for level in ("50", "90"):
+        covered = np.array([r[f"covered_{level}"] for r in records], dtype=float)
+        widths = np.array([r[f"width_{level}"] for r in records])
+        result[f"coverage_{level}"] = float(covered.mean())
+        result[f"mean_width_{level}_log"] = float(widths.mean())
+    outcomes = np.array([r["event"] for r in records], dtype=float)
+    probabilities = np.clip(np.array([r["probability_above"] for r in records]), 1e-9, 1 - 1e-9)
+    result["brier_score_above_origin"] = float(np.mean((probabilities - outcomes) ** 2))
+    result["log_loss_above_origin"] = float(-np.mean(
+        outcomes * np.log(probabilities) + (1 - outcomes) * np.log(1 - probabilities)
+    ))
+    result["observed_probability_above_origin"] = float(outcomes.mean())
+    result["mean_forecast_probability_above_origin"] = float(probabilities.mean())
+    return result
+
+
+def _distribution(model: str, train: np.ndarray, horizon: int) -> tuple[float, float, float]:
+    """Return log median, log variance and P(future > origin) using training only."""
+    returns = np.diff(train)
+    if model == "ou":
+        fitted = fit_ou(np.exp(train))
+        phi, mu = fitted["phi"], fitted["theta_log"]
+        variance = fitted["innovation_variance"] * (1 - phi ** (2 * horizon)) / (1 - phi ** 2)
+        mean = mu + phi ** horizon * (train[-1] - mu)
+    elif model == "random_walk":
+        mean = float(train[-1])
+        one_step_var = float(np.var(returns, ddof=1))
+        variance = one_step_var * horizon
+    elif model == "drift":
+        drift = float(np.mean(returns))
+        mean = float(train[-1] + horizon * drift)
+        one_step_var = float(np.var(returns - drift, ddof=1))
+        variance = one_step_var * horizon
+    else:
+        raise ValueError(f"Unknown model: {model}")
+    if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-14:
+        raise ForecastModelError("invalid_forecast_distribution")
+    sd = sqrt(variance)
+    probability = _cdf((mean - train[-1]) / sd)
+    return mean, variance, probability
+
+
+def walk_forward_validation(
+    candles: pd.DataFrame,
+    timeframe: str,
+    *,
+    horizons: Sequence[int] | None = None,
+    min_train: int = 300,
+    max_origins: int = 400,
+) -> dict[str, Any]:
+    """Expanding-window validation. Every forecast uses only candles before its origin.
+
+    Origins are stepped by the forecast horizon to reduce overlap between target
+    observations. Metrics are descriptive and not a claim of statistical
+    significance; a later phase should add block-bootstrap uncertainty bands.
+    """
+    tf = timeframe.upper()
+    defaults = {"M15": [1, 4, 16], "H1": [1, 4, 24], "H4": [1, 2, 6], "D1": [1, 5, 10]}
+    if tf not in defaults:
+        raise ValueError("timeframe must be M15, H1, H4 or D1")
+    if candles is None or candles.empty or "close" not in candles:
+        raise ForecastModelError("no_completed_candles")
+    frame = candles.sort_index()
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+        raise ForecastModelError("timestamps_must_be_unique_datetime_index")
+    prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(prices) & (prices > 0)
+    prices = prices[valid]
+    timestamps = frame.index[valid]
+    if len(prices) <= min_train + 10:
+        raise ForecastModelError("insufficient_history_for_walk_forward")
+    logs = np.log(prices)
+    selected = sorted(set(int(h) for h in (horizons or defaults[tf])))
+    if not selected or any(h < 1 or h > 500 for h in selected):
+        raise ForecastModelError("invalid_horizons")
+
+    output = {}
+    for horizon in selected:
+        origins = list(range(min_train, len(logs) - horizon + 1, horizon))
+        if len(origins) > max_origins:
+            stride = int(np.ceil(len(origins) / max_origins))
+            origins = origins[::stride]
+        records = {name: [] for name in ("random_walk", "drift", "ou")}
+        ou_rejections: dict[str, int] = {}
+        for origin in origins:
+            train = logs[:origin]
+            actual = float(logs[origin + horizon - 1])
+            for model in records:
+                try:
+                    mean, variance, probability = _distribution(model, train, horizon)
+                    sd = sqrt(variance)
+                    row = {"actual": actual, "median": mean,
+                           "event": float(actual > train[-1]),
+                           "probability_above": probability}
+                    for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
+                        lo, hi = mean - z * sd, mean + z * sd
+                        row[f"covered_{level}"] = float(lo <= actual <= hi)
+                        row[f"width_{level}"] = hi - lo
+                    records[model].append(row)
+                except ForecastModelError as exc:
+                    if model == "ou":
+                        key = str(exc).split(":")[0]
+                        ou_rejections[key] = ou_rejections.get(key, 0) + 1
+        output[str(horizon)] = {
+            "horizon_bars": horizon,
+            "origins_attempted": len(origins),
+            "models": {name: _metrics(rows) for name, rows in records.items()},
+            "ou_rejections": ou_rejections,
+            "selection_note": "No winner is selected automatically; compare out-of-sample scores, coverage and sharpness.",
+        }
+
+    return {
+        "symbol": "EUR/USD",
+        "timeframe": tf,
+        "validation_method": "expanding_window_walk_forward",
+        "training_window": "expanding; each origin uses observations strictly before its forecast target",
+        "minimum_training_observations": min_train,
+        "horizons": output,
+        "data_points": int(len(logs)),
+        "first_timestamp": timestamps[0].isoformat(),
+        "last_timestamp": timestamps[-1].isoformat(),
+        "limitations": [
+            "Forecast origins are stepped by horizon to reduce overlapping targets.",
+            "Results depend on the selected historical period and research-feed data quality.",
+            "Coverage and scores are sample estimates; no confidence intervals or formal model-selection test are included.",
+            "The OU acceptance gate may reject some origins; rejection counts are reported rather than imputed.",
+            "A lower score alone is insufficient: interval coverage and width must be considered together.",
+        ],
+        "trading_enabled": False,
+    }

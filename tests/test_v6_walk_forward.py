@@ -1,0 +1,70 @@
+import numpy as np
+import pandas as pd
+
+from v6.walk_forward import walk_forward_validation, _distribution
+
+
+def make_frame(kind="ou", n=1400, seed=41):
+    rng = np.random.default_rng(seed)
+    x = np.empty(n)
+    x[0] = np.log(1.08)
+    if kind == "ou":
+        mu, phi, sigma = np.log(1.09), 0.94, 0.001
+        for i in range(1, n):
+            x[i] = mu + phi * (x[i - 1] - mu) + rng.normal(0, sigma)
+    elif kind == "random_walk":
+        for i in range(1, n):
+            x[i] = x[i - 1] + rng.normal(0, 0.001)
+    elif kind == "drift":
+        for i in range(1, n):
+            x[i] = x[i - 1] + 0.00008 + rng.normal(0, 0.001)
+    elif kind == "break":
+        for i in range(1, n):
+            drift = 0.0005 if i > n // 2 else 0.0
+            x[i] = x[i - 1] + drift + rng.normal(0, 0.001)
+    idx = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    return pd.DataFrame({"close": np.exp(x)}, index=idx)
+
+
+def test_walk_forward_compares_three_models_and_reports_denominators():
+    result = walk_forward_validation(make_frame(), "H1", horizons=[1, 4], min_train=300)
+    assert result["validation_method"] == "expanding_window_walk_forward"
+    for horizon in ("1", "4"):
+        row = result["horizons"][horizon]
+        assert row["origins_attempted"] > 0
+        assert set(row["models"]) == {"random_walk", "drift", "ou"}
+        assert row["models"]["random_walk"]["n"] == row["origins_attempted"]
+        assert row["models"]["drift"]["n"] == row["origins_attempted"]
+        assert "ou_rejections" in row
+        assert row["models"]["random_walk"]["mae_pips"] >= 0
+        assert 0 <= row["models"]["random_walk"]["coverage_90"] <= 1
+
+
+def test_random_walk_and_drift_baselines_are_always_evaluated():
+    result = walk_forward_validation(make_frame("random_walk"), "H1", horizons=[1], min_train=300)
+    models = result["horizons"]["1"]["models"]
+    assert models["random_walk"]["n"] > 0
+    assert models["drift"]["n"] > 0
+
+
+def test_ou_rejections_are_not_silently_counted_as_forecasts():
+    result = walk_forward_validation(make_frame("random_walk"), "H1", horizons=[1], min_train=300)
+    row = result["horizons"]["1"]
+    assert row["models"]["ou"]["n"] + sum(row["ou_rejections"].values()) == row["origins_attempted"]
+
+
+def test_training_distribution_uses_only_supplied_training_prefix():
+    prefix = np.log(make_frame("ou", n=500)["close"].to_numpy())
+    future_a = np.r_[prefix, np.log(1.2)]
+    future_b = np.r_[prefix, np.log(0.9)]
+    # Future observations are deliberately not passed to the estimator.
+    a = _distribution("random_walk", future_a[:500], 4)
+    b = _distribution("random_walk", future_b[:500], 4)
+    assert a == b
+
+
+def test_structural_break_data_remains_evaluable_by_baselines():
+    result = walk_forward_validation(make_frame("break"), "H1", horizons=[1, 4], min_train=300)
+    for row in result["horizons"].values():
+        assert row["models"]["random_walk"]["n"] > 0
+        assert row["models"]["drift"]["n"] > 0

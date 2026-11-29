@@ -12,6 +12,7 @@ from .market_data import fetch_timeframe
 from .probabilistic_forecast import ForecastModelError, build_forecast, fit_ou
 from .outcome_probabilities import outcome_probabilities
 from .walk_forward import walk_forward_validation
+from .outcome_backtest import walk_forward_outcome_validation
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
@@ -145,3 +146,39 @@ def forecast_validation(
     except Exception as exc:
         logger.exception("Walk-forward validation failed")
         raise HTTPException(status_code=502, detail=f"Validation data failure: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/outcome-validation")
+def outcome_validation(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(24, ge=1, le=240),
+    target_pips: float = Query(10.0, gt=0, le=500),
+    adverse_pips: float = Query(10.0, gt=0, le=500),
+    max_origins: int = Query(100, ge=20, le=250),
+    simulations: int = Query(3000, ge=1000, le=10000),
+):
+    """Walk-forward score BUY/SELL/HOLD barrier outcomes against unseen candles."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=400)
+        result = walk_forward_outcome_validation(
+            candles, tf, horizon_bars=horizon_bars, target_pips=target_pips,
+            adverse_pips=adverse_pips, max_origins=max_origins, simulations=simulations,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "candle_count": metadata.get("quality", {}).get("candle_count"),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+        }
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "outcome_validation_unavailable", "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except Exception as exc:
+        logger.exception("Outcome walk-forward validation failed")
+        raise HTTPException(status_code=502, detail=f"Outcome validation data failure: {type(exc).__name__}") from exc

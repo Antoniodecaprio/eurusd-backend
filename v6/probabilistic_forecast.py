@@ -93,7 +93,9 @@ def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str,
 
 def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
                           horizons: Sequence[int] | None = None,
-                          reference_price: float | None = None) -> dict[str, Any]:
+                          reference_price: float | None = None,
+                          uncertainty_scale: float = 1.0,
+                          calibration: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return median and central 50/90% intervals plus event probabilities."""
     tf = timeframe.upper()
     if tf not in BAR_MINUTES:
@@ -115,7 +117,7 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
     for h in steps:
         mean = equilibrium + (phi ** h) * (last - equilibrium)
         var_h = variance * (1.0 - phi ** (2 * h)) / (1.0 - phi ** 2)
-        sd = sqrt(max(var_h, 0.0))
+        sd = sqrt(max(var_h, 0.0)) * uncertainty_scale
         q25, q75 = 0.6744897501960817, 1.6448536269514722
         median = exp(mean)
         lower50, upper50 = exp(mean - q25 * sd), exp(mean + q25 * sd)
@@ -167,7 +169,10 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
 
 def build_forecast(candles: pd.DataFrame, timeframe: str, *,
                    horizons: Sequence[int] | None = None,
-                   reference_price: float | None = None) -> dict[str, Any]:
+                   reference_price: float | None = None,
+                   selected_model: str | None = None,
+                   uncertainty_scale: float = 1.0,
+                   calibration: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a distribution from a chronologically ordered completed-close series."""
     if candles is None or candles.empty or "close" not in candles:
         raise ForecastModelError("no_completed_candles")
@@ -178,6 +183,18 @@ def build_forecast(candles: pd.DataFrame, timeframe: str, *,
     if frame.index.has_duplicates:
         raise ForecastModelError("duplicate_candle_timestamps")
     prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
-    fit = fit_ou(prices)
+    if selected_model in (None, "ou"):
+        fit = fit_ou(prices)
+    else:
+        returns = np.diff(np.log(prices))
+        drift = float(np.mean(returns)) if selected_model == "drift" else 0.0
+        variance = float(np.var(returns - drift, ddof=1))
+        if selected_model not in {"random_walk", "drift"} or not isfinite(variance) or variance <= 1e-14:
+            raise ForecastModelError("selected_model_not_supported")
+        fit = {"model": selected_model, "drift_per_bar": drift,
+               "innovation_variance": variance, "last_log_price": float(np.log(prices[-1])),
+               "diagnostics": {"observations": int(len(prices)), "estimated_drift_log_per_bar": drift},
+               "fit_status": "walk_forward_selected", "selection_reason": "Selected by walk-forward evidence."}
     return forecast_distribution(fit, timeframe=timeframe, horizons=horizons,
-                                  reference_price=reference_price)
+                                  reference_price=reference_price,
+                                  uncertainty_scale=uncertainty_scale, calibration=calibration)

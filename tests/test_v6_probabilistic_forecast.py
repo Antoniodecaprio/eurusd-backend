@@ -64,6 +64,38 @@ class ProbabilisticForecastTests(unittest.TestCase):
         self.assertEqual(len(result["ou_candidate"]["forecasts"]), 3)
         self.assertIn("half_life_bars", result["ou_candidate"]["diagnostics"])
 
+    def test_selected_ou_is_also_retained_as_candidate_record(self):
+        rng = np.random.default_rng(21)
+        x = np.empty(1800)
+        x[0] = np.log(1.08)
+        for i in range(1, len(x)):
+            x[i] = np.log(1.08) + 0.80 * (x[i-1] - np.log(1.08)) + rng.normal(0, 0.0005)
+        fit = fit_adaptive(np.exp(x))
+        self.assertEqual(fit["model"], "discrete_ou_ar1")
+        self.assertTrue(fit["ou_candidate"]["available"])
+        self.assertTrue(fit["ou_candidate"]["selected"])
+        result = forecast_distribution(fit, timeframe="H1", horizons=[1, 4])
+        self.assertTrue(result["ou_candidate"]["available"])
+        self.assertTrue(result["ou_candidate"]["selected"])
+        self.assertEqual(len(result["ou_candidate"]["forecasts"]), 2)
+
+    def test_not_estimable_ou_is_explicit_when_baseline_can_run(self):
+        rng = np.random.default_rng(22)
+        log_prices = np.log(1.08) + np.cumsum(rng.normal(0, 0.001, 1800))
+        prices = np.exp(log_prices)
+        fit = fit_adaptive(prices)
+        fit["ou_candidate"] = {
+            "model": "discrete_ou_ar1", "available": False, "selected": False,
+            "admissible": False, "fit_status": "not_estimable",
+            "rejection_reason": "synthetic_test_non_identifiable",
+            "diagnostics": None, "forecasts": [],
+        }
+        result = forecast_distribution(fit, timeframe="H1", horizons=[1])
+        self.assertFalse(result["ou_candidate"]["available"])
+        self.assertEqual(result["ou_candidate"]["status"], "not_estimable")
+        self.assertEqual(result["ou_candidate"]["rejection_reason"], "synthetic_test_non_identifiable")
+        self.assertEqual(result["ou_candidate"]["forecasts"], [])
+
     def test_flat_and_short_series_fail_closed(self):
         with self.assertRaises(ForecastModelError):
             fit_ou(np.ones(300) * 1.08)

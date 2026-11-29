@@ -22,7 +22,7 @@ def _score(rows: list[dict[str, Any]]) -> dict[str, Any]:
         return {"status": "insufficient_evaluable_origins", "n": 0}
     names = ["buy", "sell", "hold"]
     actual = np.array([names.index(r["actual"]) for r in rows])
-    p = np.array([[r["probabilities"][n] for n in names] for r in rows]
+    p = np.array([[r["probabilities"][n] for n in names] for r in rows], dtype=float)
     onehot = np.eye(3)[actual]
     eps = 1e-12
     return {

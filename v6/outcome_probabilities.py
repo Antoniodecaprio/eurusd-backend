@@ -63,6 +63,7 @@ def outcome_probabilities(
     active = np.ones(simulations, dtype=bool)
     buy = np.zeros(simulations, dtype=bool)
     sell = np.zeros(simulations, dtype=bool)
+    # First passage is measured from the forecast origin, not the latest future step.
     sigma = float(np.sqrt(innovation_variance))
 
     for _ in range(horizon_bars):

@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from v6.market_data import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
+from v6.forecast_api import router as forecast_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -24,6 +25,8 @@ app = FastAPI(
         "forecast signals and trade execution are not enabled in this milestone."
     ),
 )
+
+app.include_router(forecast_router)
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(

@@ -20,17 +20,22 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     actual = np.array([r["actual"] for r in records])
     median = np.array([r["median"] for r in records])
     errors = median - actual
+    price_errors_pips = np.array([r["median_price"] - r["actual_price"] for r in records]) * 10000.0
     result: dict[str, Any] = {
         "status": "evaluated",
         "n": int(len(records)),
         "mae_log": float(np.mean(np.abs(errors))),
         "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
+        "mae_pips": float(np.mean(np.abs(price_errors_pips))),
+        "rmse_pips": float(np.sqrt(np.mean(price_errors_pips ** 2))),
     }
     for level in ("50", "90"):
         covered = np.array([r[f"covered_{level}"] for r in records], dtype=float)
         widths = np.array([r[f"width_{level}"] for r in records])
+        widths_pips = np.array([r[f"width_{level}_pips"] for r in records])
         result[f"coverage_{level}"] = float(covered.mean())
         result[f"mean_width_{level}_log"] = float(widths.mean())
+        result[f"mean_width_{level}_pips"] = float(widths_pips.mean())
     outcomes = np.array([r["event"] for r in records], dtype=float)
     probabilities = np.clip(np.array([r["probability_above"] for r in records]), 1e-9, 1 - 1e-9)
     result["brier_score_above_origin"] = float(np.mean((probabilities - outcomes) ** 2))
@@ -123,7 +128,7 @@ def walk_forward_validation(
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                         lo, hi = mean - z * sd, mean + z * sd
                         row[f"covered_{level}"] = float(lo <= actual <= hi)
-                        row[f"width_{level}"] = hi - lo
+                        row[f"width_{level}"] = hi - lo\n                        row[f"width_{level}_pips"] = (exp(hi) - exp(lo)) * 10000.0
                     records[model].append(row)
                 except ForecastModelError as exc:
                     if model == "ou":

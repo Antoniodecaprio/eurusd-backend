@@ -119,23 +119,33 @@ def fit_baseline(prices: Sequence[float], *, allow_drift: bool = True) -> dict[s
 
 
 def fit_adaptive(prices: Sequence[float]) -> dict[str, Any]:
-    """Prefer supported OU; otherwise retain RW/drift forecast instead of failing."""
+    """Select only admissible OU; always retain an explicit OU research record."""
     try:
-        fit = fit_ou(prices)
-        fit["selection_reason"] = "OU passed the conservative mean-reversion admissibility gates."
-        return fit
-    except ForecastModelError as ou_error:
-        baseline = fit_baseline(prices)
         candidate = fit_ou_candidate(prices)
-        baseline["selection_reason"] = (
-            "OU candidate was estimated and reported but did not pass the conservative "
-            "admissibility gate (" + str(ou_error) + "); selected " + baseline["model"] +
-            " baseline. Drift is admitted only when its estimate is significant and "
-            "directionally consistent across sample halves."
-        )
-        baseline["ou_rejection_reason"] = str(ou_error)
-        baseline["ou_candidate"] = candidate
-        return baseline
+        if candidate["admissible"]:
+            candidate["selection_reason"] = "OU passed the conservative mean-reversion admissibility gates."
+            candidate["ou_candidate"] = {**candidate, "available": True, "selected": True}
+            return candidate
+        candidate_record = {**candidate, "available": True, "selected": False}
+        rejection_reason = candidate["rejection_reason"]
+    except ForecastModelError as exc:
+        rejection_reason = str(exc)
+        candidate_record = {
+            "model": MODEL, "available": False, "selected": False,
+            "admissible": False, "fit_status": "not_estimable",
+            "rejection_reason": rejection_reason, "diagnostics": None,
+            "forecasts": [],
+        }
+
+    baseline = fit_baseline(prices)
+    baseline["selection_reason"] = (
+        "OU candidate was not selected (" + rejection_reason + "); selected "
+        + baseline["model"] + " baseline. Drift is admitted only when its estimate "
+        "is significant and directionally consistent across sample halves."
+    )
+    baseline["ou_rejection_reason"] = rejection_reason
+    baseline["ou_candidate"] = candidate_record
+    return baseline
 
 
 def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
@@ -176,12 +186,24 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
                    "status": fit["fit_status"], **fit["diagnostics"]}
     ou_candidate = fit.get("ou_candidate")
     ou_candidate_rows = []
-    if ou_candidate and 0 < ou_candidate["phi"] < 1 and ou_candidate["theta_log"] is not None:
+    if (ou_candidate and ou_candidate.get("available", True)
+            and ou_candidate.get("phi") is not None
+            and 0 < ou_candidate["phi"] < 1
+            and ou_candidate.get("theta_log") is not None
+            and isfinite(ou_candidate["theta_log"])
+            and abs(ou_candidate["theta_log"]) < 20
+            and isfinite(ou_candidate.get("innovation_variance", float("nan")))
+            and ou_candidate["innovation_variance"] > 0):
         phi, theta = ou_candidate["phi"], ou_candidate["theta_log"]
+        denominator = 1 - phi**2
         for h in steps:
             candidate_mean = theta + phi**h * (last - theta)
-            candidate_var = ou_candidate["innovation_variance"] * (1 - phi**(2*h)) / (1 - phi**2)
-            candidate_sd = sqrt(max(candidate_var, 0.0))
+            candidate_var = ou_candidate["innovation_variance"] * (-np.expm1(2*h*log(phi))) / denominator
+            if not isfinite(candidate_mean) or not isfinite(candidate_var) or candidate_var < 0:
+                continue
+            candidate_sd = sqrt(candidate_var)
+            if abs(candidate_mean) + Z90*candidate_sd >= 700:
+                continue
             ou_candidate_rows.append({
                 "horizon_bars": h, "horizon_minutes": h * BAR_MINUTES[tf],
                 "median": exp(candidate_mean),
@@ -201,15 +223,26 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
         "reference_basis": "latest_completed_close_unless_explicitly_supplied",
         "fit": fit_summary, "forecasts": rows,
         "ou_candidate": ({
-            "model": MODEL, "admissible": ou_candidate["admissible"],
-            "status": ou_candidate["fit_status"],
-            "rejection_reason": ou_candidate["rejection_reason"],
-            "diagnostics": ou_candidate["diagnostics"],
+            "model": MODEL,
+            "available": ou_candidate.get("available", True),
+            "selected": ou_candidate.get("selected", model == MODEL),
+            "admissible": ou_candidate.get("admissible", False),
+            "status": ou_candidate.get("fit_status", "not_estimable"),
+            "rejection_reason": ou_candidate.get("rejection_reason"),
+            "diagnostics": ou_candidate.get("diagnostics"),
             "forecasts": ou_candidate_rows,
-            "forecast_note": ("Conditional OU candidate distribution; compare out-of-sample performance before selecting it."
-                              if ou_candidate_rows else
-                              "OU parameters are reported, but a stationary OU distribution cannot be formed because fitted phi is outside (0,1) or equilibrium is unstable.")
-        } if ou_candidate else None),
+            "forecast_note": (
+                "Conditional OU distribution; selection still requires the admissibility gate and out-of-sample validation."
+                if ou_candidate_rows else
+                "OU was not estimable, or a stationary finite OU distribution could not be formed from the fitted parameters."
+            )
+        } if ou_candidate else {
+            "model": MODEL, "available": False, "selected": False,
+            "admissible": False, "status": "not_estimable",
+            "rejection_reason": "OU candidate record was not produced",
+            "diagnostics": None, "forecasts": [],
+            "forecast_note": "No OU candidate estimate is available."
+        }),
         "uncertainty_note": "Intervals are conditional on the selected constant-parameter Gaussian model; model and regime uncertainty are additional.",
         "limitations": [
             "OU candidate estimates and conditional distributions are reported when estimable even if the admissibility gate fails; candidate forecasts are not selected forecasts.",

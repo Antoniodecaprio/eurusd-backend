@@ -24,7 +24,7 @@ def outcome_probabilities(
     seed: int = 1729,
     origin_price: float | None = None,
 ) -> dict[str, Any]:
-    """Estimate first-passage probabilities by simulating fitted OU paths.
+    """Estimate first-passage probabilities using the selected Gaussian model.
 
     BUY/SELL barriers are measured from the forecast-origin reference price.
     HOLD is the residual event: neither barrier is reached before horizon.
@@ -51,12 +51,19 @@ def outcome_probabilities(
     if lower <= 0:
         raise ValueError("adverse barrier is outside valid EUR/USD prices")
 
-    phi = float(fit["phi"])
-    theta = float(fit["theta_log"])
+    model = fit.get("model", "discrete_ou_ar1")
     innovation_variance = float(fit["innovation_variance"])
     current = float(fit["last_log_price"])
-    if not (0.0 < phi < 1.0) or innovation_variance <= 0:
-        raise ValueError("invalid fitted OU parameters")
+    if innovation_variance <= 0:
+        raise ValueError("invalid fitted innovation variance")
+    if model == "discrete_ou_ar1":
+        phi, theta = float(fit["phi"]), float(fit["theta_log"])
+        if not 0.0 < phi < 1.0:
+            raise ValueError("invalid fitted OU parameters")
+    elif model in {"random_walk", "drift"}:
+        drift = float(fit.get("drift_per_bar", 0.0))
+    else:
+        raise ValueError("unsupported forecast model")
 
     rng = np.random.default_rng(seed)
     state = np.full(simulations, current, dtype=float)
@@ -70,9 +77,10 @@ def outcome_probabilities(
         if not active.any():
             break
         count = int(active.sum())
-        state[active] = theta + phi * (state[active] - theta) + rng.normal(
-            0.0, sigma, size=count
-        )
+        if model == "discrete_ou_ar1":
+            state[active] = theta + phi * (state[active] - theta) + rng.normal(0.0, sigma, size=count)
+        else:
+            state[active] += drift + rng.normal(0.0, sigma, size=count)
         price = np.exp(state[active])
         buy_hit = price >= upper
         sell_hit = price <= lower
@@ -105,7 +113,8 @@ def outcome_probabilities(
             "horizon_bars": int(horizon_bars),
             "timeframe": timeframe.upper(),
         },
-        "method": "Monte Carlo first-passage simulation of fitted Gaussian discrete OU process",
+        "model": model,
+        "method": f"Monte Carlo first-passage simulation of fitted Gaussian {model} process",
         "simulations": int(simulations),
         "calibration_status": "model_conditional_not_yet_empirically_calibrated",
         "monte_carlo_sampling_error": {
@@ -114,7 +123,7 @@ def outcome_probabilities(
             "note": "Sampling error only; excludes parameter, model, data and regime uncertainty.",
         },
         "limitations": [
-            "Barrier probabilities inherit the fitted model's Gaussian and constant-parameter assumptions.",
+            "Barrier probabilities inherit the selected model's Gaussian and constant-parameter assumptions.",
             "Bid/ask spread, commission, slippage and broker execution are not included.",
             "HOLD means neither barrier was touched; it does not mean a trade is profitable or that no price movement occurred.",
             "Walk-forward outcome calibration is required before interpreting these as reliable success rates.",

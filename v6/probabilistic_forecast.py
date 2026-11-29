@@ -1,8 +1,10 @@
-"""Probabilistic EUR/USD forecast engine.
+"""Adaptive probabilistic EUR/USD forecast engine.
 
-Fits a discrete-time AR(1) representation of an OU process to completed
-log-price observations. Mean reversion is reported only when the fitted
-coefficient is statistically and numerically admissible. No trade signals.
+OU is used only when its conservative mean-reversion gate passes. Otherwise
+use a random-walk baseline; a drift model is admitted only when its estimated
+drift is statistically distinguishable from zero and directionally stable
+across the two halves of the estimation sample. These are conditional models,
+not guarantees or trading instructions.
 """
 from __future__ import annotations
 
@@ -13,11 +15,11 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-
 MODEL = "discrete_ou_ar1"
 DEFAULT_HORIZONS = {"M15": [1, 4, 16, 32, 96], "H1": [1, 4, 8, 24, 72],
                     "H4": [1, 2, 6, 12, 30], "D1": [1, 5, 10, 20, 60]}
 BAR_MINUTES = {"M15": 15, "H1": 60, "H4": 240, "D1": 1440}
+Z50, Z90 = 0.6744897501960817, 1.6448536269514722
 
 
 class ForecastModelError(ValueError):
@@ -39,136 +41,150 @@ def _validate_prices(prices: Sequence[float], minimum: int = 120) -> np.ndarray:
 
 
 def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str, Any]:
-    """OLS estimate x[t+1]=a+phi*x[t]+e[t], with conservative OU gates."""
+    """OLS AR(1) estimate with conservative OU admissibility gates."""
     x = _validate_prices(prices, min_observations)
-    previous, following = x[:-1], x[1:]
-    design = np.column_stack((np.ones(len(previous)), previous))
-    beta, _, rank, _ = np.linalg.lstsq(design, following, rcond=None)
+    prev, nxt = x[:-1], x[1:]
+    design = np.column_stack((np.ones(len(prev)), prev))
+    beta, _, rank, _ = np.linalg.lstsq(design, nxt, rcond=None)
     if rank < 2:
         raise ForecastModelError("model_not_identifiable")
-    intercept, phi = float(beta[0]), float(beta[1])
-    residuals = following - design @ beta
-    n, k = len(residuals), 2
-    dof = n - k
+    intercept, phi = map(float, beta)
+    residuals = nxt - design @ beta
+    dof = len(residuals) - 2
     if dof <= 0:
         raise ForecastModelError("insufficient_degrees_of_freedom")
-    sigma2 = float(np.dot(residuals, residuals) / dof)
-    if not isfinite(sigma2) or sigma2 <= 1e-14:
+    variance = float(residuals @ residuals / dof)
+    if not isfinite(variance) or variance <= 1e-14:
         raise ForecastModelError("innovation_variance_invalid")
-
-    # Conventional OLS standard error; used as a guardrail, not a formal
-    # unit-root test. The model explicitly labels this limitation.
-    covariance = sigma2 * np.linalg.pinv(design.T @ design)
-    phi_se = sqrt(max(float(covariance[1, 1]), 0.0))
+    cov = variance * np.linalg.pinv(design.T @ design)
+    phi_se = sqrt(max(float(cov[1, 1]), 0.0))
     theta = intercept / (1.0 - phi) if abs(1.0 - phi) > 1e-10 else None
     diagnostics = {
-        "observations": int(len(x)),
-        "phi": phi,
-        "phi_standard_error": phi_se,
-        "innovation_sigma_log_per_bar": sqrt(sigma2),
-        "r_squared": float(1.0 - np.sum(residuals ** 2) /
-                            max(np.sum((following - following.mean()) ** 2), 1e-15)),
+        "observations": int(len(x)), "phi": phi, "phi_standard_error": phi_se,
+        "innovation_sigma_log_per_bar": sqrt(variance),
+        "r_squared": float(1 - np.sum(residuals**2) /
+                           max(np.sum((nxt - nxt.mean())**2), 1e-15)),
         "equilibrium_price": float(exp(theta)) if theta is not None and -20 < theta < 20 else None,
         "half_life_bars": float(log(0.5) / log(phi)) if 0 < phi < 1 else None,
     }
-    # Reject unstable, explosive, negative, and weakly identified dynamics.
-    if not 0.0 < phi < 1.0:
+    if not 0 < phi < 1:
         raise ForecastModelError("mean_reversion_not_supported: fitted phi is outside (0,1)")
-    if phi_se <= 0 or (1.0 - phi) < 1.96 * phi_se:
+    if phi_se <= 0 or (1 - phi) < 1.96 * phi_se:
         raise ForecastModelError("mean_reversion_not_established: phi is not separated from one")
     if theta is None or not isfinite(theta) or abs(theta) > 20:
         raise ForecastModelError("equilibrium_estimate_unstable")
+    return {"model": MODEL, "intercept": intercept, "phi": phi, "theta_log": theta,
+            "innovation_variance": variance, "last_log_price": float(x[-1]),
+            "diagnostics": diagnostics, "fit_status": "supported_with_caveats"}
 
+
+def fit_baseline(prices: Sequence[float], *, allow_drift: bool = True) -> dict[str, Any]:
+    """Fit RW baseline, admitting drift only with conservative evidence."""
+    x = _validate_prices(prices)
+    returns = np.diff(x)
+    drift = float(np.mean(returns))
+    variance = float(np.var(returns, ddof=1))
+    if not isfinite(variance) or variance <= 1e-14:
+        raise ForecastModelError("innovation_variance_invalid")
+    half = len(returns) // 2
+    first = float(np.mean(returns[:half]))
+    second = float(np.mean(returns[half:]))
+    se = sqrt(variance / len(returns))
+    z = drift / se if se > 0 else 0.0
+    # Conservative evidence gate: non-zero mean at ~95% and same direction
+    # in both halves. Otherwise zero-drift random walk is the safer baseline.
+    use_drift = bool(allow_drift and abs(z) >= 1.96 and first * second > 0)
     return {
-        "model": MODEL,
-        "intercept": intercept,
-        "phi": phi,
-        "theta_log": theta,
-        "innovation_variance": sigma2,
+        "model": "drift" if use_drift else "random_walk",
+        "drift_per_bar": drift if use_drift else 0.0,
+        "innovation_variance": variance,
         "last_log_price": float(x[-1]),
-        "diagnostics": diagnostics,
-        "fit_status": "supported_with_caveats",
+        "diagnostics": {"observations": int(len(x)), "estimated_drift_log_per_bar": drift,
+                        "drift_z_score": z, "first_half_drift": first,
+                        "second_half_drift": second, "drift_admitted": use_drift},
+        "fit_status": "drift_supported_with_caveats" if use_drift else "random_walk_baseline",
     }
+
+
+def fit_adaptive(prices: Sequence[float]) -> dict[str, Any]:
+    """Prefer supported OU; otherwise retain RW/drift forecast instead of failing."""
+    try:
+        fit = fit_ou(prices)
+        fit["selection_reason"] = "OU passed the conservative mean-reversion admissibility gates."
+        return fit
+    except ForecastModelError as ou_error:
+        baseline = fit_baseline(prices)
+        baseline["selection_reason"] = (
+            "OU rejected (" + str(ou_error) + "); selected " + baseline["model"] +
+            " baseline. Drift is admitted only when its estimate is significant and "
+            "directionally consistent across sample halves."
+        )
+        baseline["ou_rejection_reason"] = str(ou_error)
+        return baseline
 
 
 def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
                           horizons: Sequence[int] | None = None,
                           reference_price: float | None = None) -> dict[str, Any]:
-    """Return median and central 50/90% intervals plus event probabilities."""
     tf = timeframe.upper()
     if tf not in BAR_MINUTES:
         raise ForecastModelError(f"unsupported_timeframe: {timeframe}")
     steps = list(horizons or DEFAULT_HORIZONS[tf])
     if not steps or any(int(h) != h or h < 1 or h > 1000 for h in steps):
         raise ForecastModelError("invalid_horizons")
-    steps = sorted(set(int(h) for h in steps))
-    phi, theta = fit["phi"], fit["theta_log"]
-    variance = fit["innovation_variance"]
-    last = fit["last_log_price"]
-    equilibrium = fit["theta_log"]
+    steps = sorted(set(map(int, steps)))
+    model, last = fit["model"], float(fit["last_log_price"])
     reference = float(reference_price) if reference_price is not None else exp(last)
     if not isfinite(reference) or reference <= 0:
         raise ForecastModelError("invalid_reference_price")
-    ref_log = log(reference)
-
     rows = []
     for h in steps:
-        mean = equilibrium + (phi ** h) * (last - equilibrium)
-        var_h = variance * (1.0 - phi ** (2 * h)) / (1.0 - phi ** 2)
+        if model == MODEL:
+            phi, theta = fit["phi"], fit["theta_log"]
+            mean = theta + phi**h * (last - theta)
+            var_h = fit["innovation_variance"] * (1 - phi**(2*h)) / (1 - phi**2)
+        else:
+            mean = last + float(fit["drift_per_bar"]) * h
+            var_h = float(fit["innovation_variance"]) * h
         sd = sqrt(max(var_h, 0.0))
-        q25, q75 = 0.6744897501960817, 1.6448536269514722
         median = exp(mean)
-        lower50, upper50 = exp(mean - q25 * sd), exp(mean + q25 * sd)
-        lower90, upper90 = exp(mean - q75 * sd), exp(mean + q75 * sd)
-        p_above = _normal_cdf((mean - ref_log) / sd) if sd > 0 else float(mean > ref_log)
-        p_below = 1.0 - p_above
         rows.append({
-            "horizon_bars": h,
-            "horizon_minutes": h * BAR_MINUTES[tf],
+            "horizon_bars": h, "horizon_minutes": h * BAR_MINUTES[tf],
             "median": median,
-            "interval_50": {"lower": lower50, "upper": upper50},
-            "interval_90": {"lower": lower90, "upper": upper90},
-            "probability_above_reference": p_above,
-            "probability_below_reference": p_below,
-            "reference_price": reference,
-            "forecast_log_mean": mean,
-            "forecast_log_sigma": sd,
+            "interval_50": {"lower": exp(mean-Z50*sd), "upper": exp(mean+Z50*sd)},
+            "interval_90": {"lower": exp(mean-Z90*sd), "upper": exp(mean+Z90*sd)},
+            "probability_above_reference": _normal_cdf((mean-log(reference))/sd) if sd > 0 else float(mean > log(reference)),
+            "probability_below_reference": _normal_cdf((log(reference)-mean)/sd) if sd > 0 else float(mean < log(reference)),
+            "reference_price": reference, "forecast_log_mean": mean, "forecast_log_sigma": sd,
         })
-
+    fit_summary = {"observations": fit["diagnostics"]["observations"],
+                   "status": fit["fit_status"], **fit["diagnostics"]}
+    if model == MODEL:
+        fit_summary.update({"phi": fit["phi"], "equilibrium_price": exp(fit["theta_log"]),
+                            "half_life_bars": fit["diagnostics"]["half_life_bars"]})
     return {
-        "symbol": "EUR/USD",
-        "timeframe": tf,
-        "model": MODEL,
-        "status": "forecast_available",
+        "symbol": "EUR/USD", "timeframe": tf, "model": model,
+        "selected_model": model, "model_selection_reason": fit.get("selection_reason"),
+        "ou_rejection_reason": fit.get("ou_rejection_reason"),
+        "status": "forecast_available", "forecast_available": True,
         "reference_price": reference,
         "reference_basis": "latest_completed_close_unless_explicitly_supplied",
-        "fit": {
-            "phi": phi,
-            "equilibrium_price": exp(equilibrium),
-            "innovation_sigma_log_per_bar": sqrt(variance),
-            "half_life_bars": fit["diagnostics"]["half_life_bars"],
-            "observations": fit["diagnostics"]["observations"],
-            "r_squared": fit["diagnostics"]["r_squared"],
-            "status": fit["fit_status"],
-        },
-        "forecasts": rows,
-        "uncertainty_note": "Intervals are conditional on a constant-parameter Gaussian AR(1)/OU approximation.",
+        "fit": fit_summary, "forecasts": rows,
+        "uncertainty_note": "Intervals are conditional on the selected constant-parameter Gaussian model; model and regime uncertainty are additional.",
         "limitations": [
-            "OU mean reversion is a model assumption tested against fitted persistence, not a market law.",
-            "OLS standard errors are guardrails, not a formal unit-root or structural-break test.",
-            "Parameters can change across volatility and macroeconomic regimes.",
+            "OU is used only when its conservative fitted-persistence gate passes.",
+            "Random walk is the fallback; drift requires significant and directionally stable sample evidence.",
+            "Gaussian constant-parameter assumptions can fail during news shocks and structural regime changes.",
             "Research-feed candles are not executable broker prices.",
-            "Probabilities are model-conditional and require walk-forward calibration before being treated as reliable.",
+            "Probabilities are model-conditional, not empirically calibrated success rates.",
         ],
-        "trading_enabled": False,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "trading_enabled": False, "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
 
 
 def build_forecast(candles: pd.DataFrame, timeframe: str, *,
                    horizons: Sequence[int] | None = None,
                    reference_price: float | None = None) -> dict[str, Any]:
-    """Build a distribution from a chronologically ordered completed-close series."""
     if candles is None or candles.empty or "close" not in candles:
         raise ForecastModelError("no_completed_candles")
     frame = candles.copy()
@@ -178,6 +194,6 @@ def build_forecast(candles: pd.DataFrame, timeframe: str, *,
     if frame.index.has_duplicates:
         raise ForecastModelError("duplicate_candle_timestamps")
     prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
-    fit = fit_ou(prices)
+    fit = fit_adaptive(prices)
     return forecast_distribution(fit, timeframe=timeframe, horizons=horizons,
                                   reference_price=reference_price)

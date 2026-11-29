@@ -9,7 +9,7 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
 from .market_data import fetch_timeframe
-from .probabilistic_forecast import ForecastModelError, build_forecast, fit_ou
+from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adaptive
 from .outcome_probabilities import outcome_probabilities
 from .walk_forward import walk_forward_validation
 from .outcome_backtest import walk_forward_outcome_validation
@@ -35,7 +35,7 @@ def probabilistic_forecast(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
     horizons: Optional[str] = Query(None, description="Comma-separated forecast bars; defaults vary by timeframe"),
 ):
-    """Return a conditional OU distribution from validated completed research candles."""
+    """Return an adaptive OU, drift or random-walk distribution."""
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
@@ -69,7 +69,7 @@ def forecast_outcomes(
     adverse_pips: float = Query(10.0, gt=0, le=500),
     simulations: int = Query(20000, ge=1000, le=25000),
 ):
-    """Return model-conditional BUY/SELL/HOLD first-passage probabilities."""
+    """Return selected-model-conditional BUY/SELL/HOLD first-passage probabilities."""
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
@@ -83,7 +83,7 @@ def forecast_outcomes(
         valid_prices = prices[valid_mask]
         if len(valid_prices) < 120:
             raise ForecastModelError("insufficient_valid_completed_closes")
-        fit = fit_ou(valid_prices)
+        fit = fit_adaptive(valid_prices)
         reference = float(valid_prices[-1])
         origin = float(valid_prices[-1])
         result = outcome_probabilities(
@@ -93,7 +93,10 @@ def forecast_outcomes(
         )
         result.update({
             "symbol": "EUR/USD",
-            "model": "discrete_ou_ar1",
+            "model": fit["model"],
+            "selected_model": fit["model"],
+            "model_selection_reason": fit.get("selection_reason"),
+            "ou_rejection_reason": fit.get("ou_rejection_reason"),
             "reference_basis": "latest_completed_close",
             "data": {
                 "source": metadata.get("source"),

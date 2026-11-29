@@ -28,6 +28,8 @@ app = FastAPI(
 
 app.include_router(forecast_router)
 
+app.include_router(forecast_router)
+
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(
     CORSMiddleware,

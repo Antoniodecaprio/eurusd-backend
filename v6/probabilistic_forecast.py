@@ -40,8 +40,8 @@ def _validate_prices(prices: Sequence[float], minimum: int = 120) -> np.ndarray:
     return np.log(values)
 
 
-def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str, Any]:
-    """OLS AR(1) estimate with conservative OU admissibility gates."""
+def fit_ou_candidate(prices: Sequence[float], *, min_observations: int = 120) -> dict[str, Any]:
+    """Estimate AR(1)/OU parameters and report admissibility without discarding the candidate."""
     x = _validate_prices(prices, min_observations)
     prev, nxt = x[:-1], x[1:]
     design = np.column_stack((np.ones(len(prev)), prev))
@@ -67,15 +67,27 @@ def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str,
         "equilibrium_price": float(exp(theta)) if theta is not None and -20 < theta < 20 else None,
         "half_life_bars": float(log(0.5) / log(phi)) if 0 < phi < 1 else None,
     }
+    reasons = []
     if not 0 < phi < 1:
-        raise ForecastModelError("mean_reversion_not_supported: fitted phi is outside (0,1)")
+        reasons.append("fitted_phi_outside_stationary_mean_reversion_range")
     if phi_se <= 0 or (1 - phi) < 1.96 * phi_se:
-        raise ForecastModelError("mean_reversion_not_established: phi is not separated from one")
+        reasons.append("mean_reversion_not_established_phi_not_separated_from_one")
     if theta is None or not isfinite(theta) or abs(theta) > 20:
-        raise ForecastModelError("equilibrium_estimate_unstable")
+        reasons.append("equilibrium_estimate_unstable")
+    supported = not reasons
     return {"model": MODEL, "intercept": intercept, "phi": phi, "theta_log": theta,
             "innovation_variance": variance, "last_log_price": float(x[-1]),
-            "diagnostics": diagnostics, "fit_status": "supported_with_caveats"}
+            "diagnostics": diagnostics, "admissible": supported,
+            "rejection_reason": ";".join(reasons) if reasons else None,
+            "fit_status": "supported_with_caveats" if supported else "candidate_only_not_admissible"}
+
+
+def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str, Any]:
+    """Return an OU fit only when conservative admissibility gates pass."""
+    candidate = fit_ou_candidate(prices, min_observations=min_observations)
+    if not candidate["admissible"]:
+        raise ForecastModelError(candidate["rejection_reason"])
+    return candidate
 
 
 def fit_baseline(prices: Sequence[float], *, allow_drift: bool = True) -> dict[str, Any]:
@@ -114,12 +126,15 @@ def fit_adaptive(prices: Sequence[float]) -> dict[str, Any]:
         return fit
     except ForecastModelError as ou_error:
         baseline = fit_baseline(prices)
+        candidate = fit_ou_candidate(prices)
         baseline["selection_reason"] = (
-            "OU rejected (" + str(ou_error) + "); selected " + baseline["model"] +
+            "OU candidate was estimated and reported but did not pass the conservative "
+            "admissibility gate (" + str(ou_error) + "); selected " + baseline["model"] +
             " baseline. Drift is admitted only when its estimate is significant and "
             "directionally consistent across sample halves."
         )
         baseline["ou_rejection_reason"] = str(ou_error)
+        baseline["ou_candidate"] = candidate
         return baseline
 
 
@@ -159,6 +174,21 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
         })
     fit_summary = {"observations": fit["diagnostics"]["observations"],
                    "status": fit["fit_status"], **fit["diagnostics"]}
+    ou_candidate = fit.get("ou_candidate")
+    ou_candidate_rows = []
+    if ou_candidate and 0 < ou_candidate["phi"] < 1 and ou_candidate["theta_log"] is not None:
+        phi, theta = ou_candidate["phi"], ou_candidate["theta_log"]
+        for h in steps:
+            candidate_mean = theta + phi**h * (last - theta)
+            candidate_var = ou_candidate["innovation_variance"] * (1 - phi**(2*h)) / (1 - phi**2)
+            candidate_sd = sqrt(max(candidate_var, 0.0))
+            ou_candidate_rows.append({
+                "horizon_bars": h, "horizon_minutes": h * BAR_MINUTES[tf],
+                "median": exp(candidate_mean),
+                "interval_50": {"lower": exp(candidate_mean-Z50*candidate_sd), "upper": exp(candidate_mean+Z50*candidate_sd)},
+                "interval_90": {"lower": exp(candidate_mean-Z90*candidate_sd), "upper": exp(candidate_mean+Z90*candidate_sd)},
+                "forecast_log_mean": candidate_mean, "forecast_log_sigma": candidate_sd,
+            })
     if model == MODEL:
         fit_summary.update({"phi": fit["phi"], "equilibrium_price": exp(fit["theta_log"]),
                             "half_life_bars": fit["diagnostics"]["half_life_bars"]})
@@ -170,9 +200,19 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
         "reference_price": reference,
         "reference_basis": "latest_completed_close_unless_explicitly_supplied",
         "fit": fit_summary, "forecasts": rows,
+        "ou_candidate": ({
+            "model": MODEL, "admissible": ou_candidate["admissible"],
+            "status": ou_candidate["fit_status"],
+            "rejection_reason": ou_candidate["rejection_reason"],
+            "diagnostics": ou_candidate["diagnostics"],
+            "forecasts": ou_candidate_rows,
+            "forecast_note": ("Conditional OU candidate distribution; compare out-of-sample performance before selecting it."
+                              if ou_candidate_rows else
+                              "OU parameters are reported, but a stationary OU distribution cannot be formed because fitted phi is outside (0,1) or equilibrium is unstable.")
+        } if ou_candidate else None),
         "uncertainty_note": "Intervals are conditional on the selected constant-parameter Gaussian model; model and regime uncertainty are additional.",
         "limitations": [
-            "OU is used only when its conservative fitted-persistence gate passes.",
+            "OU candidate estimates and conditional distributions are reported when estimable even if the admissibility gate fails; candidate forecasts are not selected forecasts.",
             "Random walk is the fallback; drift requires significant and directionally stable sample evidence.",
             "Gaussian constant-parameter assumptions can fail during news shocks and structural regime changes.",
             "Research-feed candles are not executable broker prices.",

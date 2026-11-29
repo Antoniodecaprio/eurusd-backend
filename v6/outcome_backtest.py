@@ -66,13 +66,25 @@ def walk_forward_outcome_validation(
     origins = list(range(min_train, len(close) - horizon_bars, step))
     if len(origins) > max_origins:
         origins = origins[::int(np.ceil(len(origins) / max_origins))]
-    rows, rejects = [], {}
+    rows, baseline_rows, rejects = [], [], {}
     for j, origin in enumerate(origins):
         train = close[:origin]
         ref = float(close[origin - 1])
         future = close[origin:origin + horizon_bars]
         up, down = ref + target_pips * pip, ref - adverse_pips * pip
         actual = _actual_event(future, ref, up, down)
+        # Baseline: empirical outcome frequencies from historical barrier events only.
+        prior_events = []
+        for past_origin in range(max(1, min_train - horizon_bars), origin - horizon_bars + 1, horizon_bars):
+            past_ref = float(close[past_origin - 1])
+            past_future = close[past_origin:past_origin + horizon_bars]
+            prior_events.append(_actual_event(past_future, past_ref,
+                past_ref + target_pips * pip, past_ref - adverse_pips * pip))
+        if len(prior_events) >= 20:
+            prior_probs = {name: float(prior_events.count(name) / len(prior_events)) for name in ("buy", "sell", "hold")}
+        else:
+            prior_probs = {"buy": 1/3, "sell": 1/3, "hold": 1/3}
+        baseline_rows.append({"origin": dates[origin - 1].isoformat(), "actual": actual, "probabilities": prior_probs})
         try:
             fit = fit_ou(train)
             predicted = outcome_probabilities(
@@ -93,6 +105,8 @@ def walk_forward_outcome_validation(
             "target_pips": target_pips, "adverse_pips": adverse_pips, "horizon_bars": horizon_bars},
         "origins_attempted": len(origins), "model_rejections": rejects,
         "scoring": {k:v for k,v in scored.items() if k != "rows"},
+        "historical_frequency_baseline": {k:v for k,v in _score(baseline_rows).items() if k != "rows"},
+        "baseline_description": "Expanding historical first-touch event-frequency baseline, using only outcomes fully observed before each origin; uniform probabilities used until 20 prior events exist.",
         "scored_forecasts": rows,
         "limitations": ["Close-only first-touch labels; intrabar high/low touch order is unresolved.", "Fixed barriers are research definitions and ignore costs/spread.", "Model probabilities remain Gaussian OU-conditional.", "Origin outcomes can still be serially dependent; intervals and significance tests are not provided."],
         "trading_enabled": False,

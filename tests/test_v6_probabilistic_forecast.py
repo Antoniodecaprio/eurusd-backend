@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from v6.probabilistic_forecast import (
-    ForecastModelError, fit_ou, forecast_distribution, build_forecast,
+    ForecastModelError, fit_ou, fit_ou_candidate, fit_adaptive, forecast_distribution, build_forecast,
 )
 
 
@@ -44,6 +44,25 @@ class ProbabilisticForecastTests(unittest.TestCase):
         log_prices = np.log(1.08) + np.cumsum(rng.normal(0, 0.001, 1800))
         with self.assertRaises(ForecastModelError):
             fit_ou(np.exp(log_prices))
+
+
+    def test_rejected_ou_candidate_is_still_reported_with_diagnostics_and_distribution(self):
+        rng = np.random.default_rng(8)
+        log_prices = np.log(1.08) + np.cumsum(rng.normal(0, 0.001, 1800))
+        prices = np.exp(log_prices)
+        candidate = fit_ou_candidate(prices)
+        self.assertFalse(candidate["admissible"])
+        self.assertIn("phi", candidate["diagnostics"])
+        self.assertIn("phi_standard_error", candidate["diagnostics"])
+        self.assertIn("innovation_sigma_log_per_bar", candidate["diagnostics"])
+        self.assertIn("rejection_reason", candidate)
+        adaptive = fit_adaptive(prices)
+        self.assertEqual(adaptive["model"], "random_walk")
+        self.assertIn("ou_candidate", adaptive)
+        result = forecast_distribution(adaptive, timeframe="H1", horizons=[1, 4, 24])
+        self.assertFalse(result["ou_candidate"]["admissible"])
+        self.assertEqual(len(result["ou_candidate"]["forecasts"]), 3)
+        self.assertIn("half_life_bars", result["ou_candidate"]["diagnostics"])
 
     def test_flat_and_short_series_fail_closed(self):
         with self.assertRaises(ForecastModelError):

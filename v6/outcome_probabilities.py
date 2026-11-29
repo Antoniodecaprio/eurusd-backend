@@ -22,6 +22,7 @@ def outcome_probabilities(
     adverse_pips: float = 10.0,
     simulations: int = 20000,
     seed: int = 1729,
+    origin_price: float | None = None,
 ) -> dict[str, Any]:
     """Estimate first-passage probabilities by simulating fitted OU paths.
 
@@ -42,8 +43,11 @@ def outcome_probabilities(
         raise ValueError("simulations must be between 1000 and 100000")
 
     pip = 0.0001  # EUR/USD conventional pip
-    upper = reference_price + target_pips * pip
-    lower = reference_price - adverse_pips * pip
+    origin_price = reference_price if origin_price is None else float(origin_price)
+    if not np.isfinite(origin_price) or origin_price <= 0:
+        raise ValueError("origin_price must be finite and positive")
+    upper = origin_price + target_pips * pip
+    lower = origin_price - adverse_pips * pip
     if lower <= 0:
         raise ValueError("adverse barrier is outside valid EUR/USD prices")
 
@@ -92,7 +96,7 @@ def outcome_probabilities(
             "buy_success": "upper favourable barrier touched before lower adverse barrier within horizon",
             "sell_success": "lower favourable barrier touched before upper adverse barrier within horizon",
             "hold_success": "neither barrier touched within horizon",
-            "reference_price": float(reference_price),
+            "reference_price": float(origin_price),
             "buy_target_price": float(upper),
             "sell_target_price": float(lower),
             "target_pips": float(target_pips),
@@ -103,6 +107,11 @@ def outcome_probabilities(
         "method": "Monte Carlo first-passage simulation of fitted Gaussian discrete OU process",
         "simulations": int(simulations),
         "calibration_status": "model_conditional_not_yet_empirically_calibrated",
+        "monte_carlo_sampling_error": {
+            "method": "binomial_standard_error_for_each_event_probability",
+            "standard_error": {name: float(np.sqrt(p * (1.0 - p) / simulations)) for name, p in probabilities.items()},
+            "note": "Sampling error only; excludes parameter, model, data and regime uncertainty.",
+        },
         "limitations": [
             "Barrier probabilities inherit the fitted model's Gaussian and constant-parameter assumptions.",
             "Bid/ask spread, commission, slippage and broker execution are not included.",

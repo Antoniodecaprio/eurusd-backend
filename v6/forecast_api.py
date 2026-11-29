@@ -78,13 +78,15 @@ def forecast_outcomes(
         if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
             raise ForecastModelError("timestamps_must_be_unique_datetime_index")
         prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
-        valid_prices = prices[np.isfinite(prices) & (prices > 0)]
+        valid_mask = np.isfinite(prices) & (prices > 0)
+        valid_prices = prices[valid_mask]
         if len(valid_prices) < 120:
             raise ForecastModelError("insufficient_valid_completed_closes")
         fit = fit_ou(valid_prices)
         reference = float(valid_prices[-1])
+        origin = float(valid_prices[-1])
         result = outcome_probabilities(
-            fit, reference_price=reference, horizon_bars=horizon_bars,
+            fit, reference_price=reference, origin_price=origin, horizon_bars=horizon_bars,
             timeframe=tf, target_pips=target_pips, adverse_pips=adverse_pips,
             simulations=simulations,
         )

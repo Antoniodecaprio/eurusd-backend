@@ -198,7 +198,15 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
             p = float(np.clip(p, 1e-6, 1-1e-6))
             brier = (p-y)**2
             logloss = -(y*np.log(p)+(1-y)*np.log(1-p))
-            common[name] = (brier, logloss, age)
+            try:
+                log_predictive = float(item["log_predictive_score"])
+            except (KeyError, TypeError, ValueError):
+                common = {}
+                break
+            if not np.isfinite(log_predictive):
+                common = {}
+                break
+            common[name] = (brier, logloss, log_predictive, age)
         if len(common) == len(model_names):
             for name, score in common.items():
                 evidence[name].append(score)
@@ -209,14 +217,14 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
     if method.upper() == "BMA":
         # Equal model priors; posterior proportional to cumulative prequential
         # Bernoulli likelihood from matured outcomes.
-        logp = {n:sum(-r[1] for r in evidence[n]) for n in eligible}
+        logp = {n:sum(r[2] for r in evidence[n]) for n in eligible}
         peak = max(logp.values())
         raw = {n:float(np.exp(max(-700.0,v-peak))) for n,v in logp.items()}
     elif method.upper() == "AFC":
         raw = {}
         for n in eligible:
             rows = evidence[n]
-            decay = np.asarray([np.exp(-np.log(2.0)*r[2]/AFC_HALF_LIFE_DAYS) for r in rows])
+            decay = np.asarray([np.exp(-np.log(2.0)*r[3]/AFC_HALF_LIFE_DAYS) for r in rows])
             scores = np.asarray([r[0] for r in rows])
             mean_brier = float(np.sum(decay*scores)/max(float(decay.sum()),1e-12))
             raw[n] = float(np.exp(-mean_brier/AFC_BRIER_TEMPERATURE))

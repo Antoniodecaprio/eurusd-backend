@@ -204,7 +204,8 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
         start_summaries.append({
             "start": start_id, "log_likelihood": float(final_ll),
             "converged": converged, "state_occupancy": occupancy.tolist(),
-            "separated_states": bool(separated), "mean_separation_sigma": float(mean_separation),\n            "variance_ratio": float(variance_ratio), "admissible": bool(healthy),
+            "separated_states": bool(separated), "mean_separation_sigma": float(mean_separation),
+            "variance_ratio": float(variance_ratio), "admissible": bool(healthy),
             "iterations": iterations,
         })
         if healthy and (best is None or final_ll > best["log_likelihood"]):

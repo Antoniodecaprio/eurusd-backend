@@ -339,6 +339,7 @@ def walk_forward_msm_validation(
                 "actual_log": actual_log,
                 "median_log": spot_log,
                 "probability_up": _cdf(0.0),
+                "event_up": event_up,
             }
             for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                 lo, hi = spot_log - z * rw_sd, spot_log + z * rw_sd
@@ -360,6 +361,7 @@ def walk_forward_msm_validation(
                     "actual_log": actual_log,
                     "median_log": median_log,
                     "probability_up": float(forecast["probability_up"]),
+                    "event_up": event_up,
                 }
                 for level, interval in (("50", interval_50), ("90", interval_90)):
                     lo, hi = log(float(interval["lower"])), log(float(interval["upper"]))

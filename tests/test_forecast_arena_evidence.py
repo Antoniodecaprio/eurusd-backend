@@ -22,8 +22,8 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
                 "outcome": {
                     "status": "scored",
                     "models": {
-                        "GOOD": {"status": "scored", "probability_up": 0.9, "actual_up": 1},
-                        "WEAK": {"status": "scored", "probability_up": 0.1, "actual_up": 1},
+                        "GOOD": {"status": "scored", "probability_up": 0.9, "actual_up": 1, "log_predictive_score": -0.2},
+                        "WEAK": {"status": "scored", "probability_up": 0.1, "actual_up": 1, "log_predictive_score": -2.0},
                     },
                 },
             })

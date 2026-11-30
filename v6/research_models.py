@@ -249,8 +249,33 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     if not np.isfinite(forecast_variance) or forecast_variance <= 0:
         raise ValueError("msm_predictive_variance_invalid")
 
-    return _distribution(
-        float(x[-1] + expected_cumulative), forecast_variance, exp(float(x[-1])),
+    # The predictive law is a Gaussian mixture over future regime paths,
+    # not generally one Gaussian. Simulate that mixture to obtain quantiles
+    # and directional probabilities without imposing a normal shape.
+    simulation_count = 20000
+    simulation_rng = np.random.default_rng(random_seed + 1)
+    simulated_states = simulation_rng.choice(2, size=simulation_count, p=filtered)
+    simulated_cumulative = np.zeros(simulation_count, dtype=float)
+    for _step in range(int(horizon_bars)):
+        next_states = np.empty(simulation_count, dtype=int)
+        for state in range(2):
+            mask = simulated_states == state
+            count = int(mask.sum())
+            if count:
+                next_states[mask] = simulation_rng.choice(
+                    2, size=count, p=transition[state]
+                )
+        simulated_cumulative += simulation_rng.normal(
+            means[next_states], np.sqrt(variances[next_states])
+        )
+        simulated_states = next_states
+
+    if not np.all(np.isfinite(simulated_cumulative)):
+        raise ValueError("msm_predictive_simulation_nonfinite")
+    quantiles = np.quantile(simulated_cumulative, [0.05, 0.25, 0.50, 0.75, 0.95])
+    spot = exp(float(x[-1]))
+    result = _distribution(
+        float(x[-1] + expected_cumulative), forecast_variance, spot,
         diagnostics={
             "states": [
                 {"mean_return_log_per_bar": float(means[i]),
@@ -279,6 +304,27 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             ],
         },
     )
+
+    result.update({
+        "median": float(exp(float(quantiles[2]) + float(x[-1]))),
+        "interval_50": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[1]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[3]))),
+        },
+        "interval_90": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[0]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[4]))),
+        },
+        "probability_up": float(np.mean(simulated_cumulative > 0.0)),
+        "probability_down": float(np.mean(simulated_cumulative < 0.0)),
+    })
+    result["diagnostics"].update({
+        "predictive_distribution": "20k_path_monte_carlo_gaussian_markov_mixture",
+        "simulation_paths": simulation_count,
+        "simulation_seed": random_seed + 1,
+        "moment_matched_gaussian_is_not_used_for_reported_quantiles_or_directional_probability": True,
+    })
+    return result
 
 def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
     """Two-regime SETAR on returns, with lagged return as threshold variable."""

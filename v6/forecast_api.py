@@ -199,3 +199,55 @@ def outcome_validation(
     except Exception as exc:
         logger.exception("Outcome walk-forward validation failed")
         raise HTTPException(status_code=502, detail=f"Outcome validation data failure: {type(exc).__name__}") from exc
+
+
+@router.post("/v6/arena/run")
+def arena_run():
+    """Issue and persist a frozen 72-hour model competition forecast."""
+    from .forecast_arena import run_forecast_cycle
+    try:
+        candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        return run_forecast_cycle(candles, metadata, "H1")
+    except Exception as exc:
+        logger.exception("Forecast Arena cycle failed")
+        raise HTTPException(status_code=502, detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}") from exc
+
+
+@router.post("/v6/arena/settle")
+def arena_settle():
+    """Score every matured 72-hour forecast against completed H1 candles."""
+    from .forecast_arena import settle_matured
+    try:
+        candles, _metadata = fetch_timeframe("H1", minimum_candles=120)
+        return settle_matured(candles)
+    except Exception as exc:
+        logger.exception("Forecast Arena settlement failed")
+        raise HTTPException(status_code=502, detail=f"Forecast settlement failed: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/arena/history")
+def arena_history_endpoint(
+    days: int = Query(28, ge=1, le=365),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    """Return immutable six-hour forecast vintages and their matured outcomes."""
+    from .forecast_arena import arena_history
+    try:
+        return arena_history(days, limit)
+    except Exception as exc:
+        logger.exception("Forecast Arena history failed")
+        raise HTTPException(status_code=502, detail=f"Forecast history failed: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/arena/leaderboard")
+def arena_leaderboard_endpoint(
+    days: int = Query(28, ge=1, le=365),
+    limit: int = Query(1000, ge=1, le=5000),
+):
+    """Compare matured standalone and supplementary model results."""
+    from .forecast_arena import arena_leaderboard
+    try:
+        return arena_leaderboard(days, limit)
+    except Exception as exc:
+        logger.exception("Forecast Arena leaderboard failed")
+        raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc

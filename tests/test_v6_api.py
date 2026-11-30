@@ -60,6 +60,17 @@ class V6ApiTests(unittest.TestCase):
         self.assertNotIn("candles", data["timeframes"]["M15"])
         self.assertFalse(data["trading_enabled"])
 
+
+    def test_arena_mutation_endpoints_require_secret(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
+            self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
+            self.assertEqual(self.client.post("/v6/arena/settle").status_code, 401)
+            headers = {"X-Arena-Cron-Secret": "wrong"}
+            self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
+            headers = {"X-Arena-Cron-Secret": "test-secret"}
+            self.assertNotEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
+
     def test_root_identifies_staging(self):
         data = self.client.get("/").json()
         self.assertEqual(data["version"], "6.0.0-dev")

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .probabilistic_forecast import ForecastModelError, fit_ou
+from .research_models import fit_msm
 
 
 def _cdf(z: float) -> float:

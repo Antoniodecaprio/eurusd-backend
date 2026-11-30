@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from v6.forecast_arena import (
-    ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights,
+    ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
     _combine_distributions,
 )
 
@@ -60,6 +60,23 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
     def test_afc_uses_matured_brier_evidence(self):
         weights = _historical_weights(self.records(), ["GOOD", "WEAK"], "AFC", as_of=self.as_of)
         self.assertGreater(weights["GOOD"], weights["WEAK"])
+
+
+    def test_leaderboard_uses_effective_non_overlapping_sample_size(self):
+        rows = []
+        for i in range(36):
+            issued = self.as_of - timedelta(hours=(36-i)*6)
+            rows.append({
+                "issued_at": issued.isoformat(),
+                "outcome": {"models": {"MODEL": {
+                    "status": "scored", "actual_price": 1.1,
+                    "median": 1.101, "probability_up": 0.6, "actual_up": 1,
+                }}},
+            })
+        metrics = _metrics(rows, "MODEL")
+        self.assertEqual(metrics["raw_matured_n"], 36)
+        self.assertLess(metrics["n"], 30)
+        self.assertEqual(metrics["status"], "provisional")
 
     def test_supabase_is_mandatory_and_no_local_fallback_exists(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}, clear=False):

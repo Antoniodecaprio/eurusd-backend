@@ -133,13 +133,17 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
 
     q10, q90 = np.quantile(returns, [0.10, 0.90])
     for start_id in range(int(n_starts)):
+        # FX regimes often differ mainly in volatility, not mean return.
+        # Initialise variance-separated states instead of forcing artificial
+        # mean separation, while allowing alternative mean/variance starts.
+        means = np.array([float(np.mean(returns)), float(np.mean(returns))], dtype=float)
         if start_id == 0:
-            means = np.array([q10, q90], dtype=float)
+            variance_factors = np.array([0.45, 2.20], dtype=float)
         else:
-            means = np.quantile(returns, rng.uniform(0.05, 0.45, size=2))
-            if means[0] > means[1]:
-                means = means[::-1]
-        variances = np.array([global_var, global_var], dtype=float)
+            low = float(rng.uniform(0.20, 0.85))
+            high = float(rng.uniform(1.25, 3.50))
+            variance_factors = np.array([low, high], dtype=float)
+        variances = np.clip(global_var * variance_factors, variance_floor * 2.0, variance_ceiling * 0.8)
         transition = np.array([[0.94, 0.06], [0.06, 0.94]], dtype=float)
         initial = np.array([0.5, 0.5], dtype=float)
         previous_ll = -np.inf
@@ -184,17 +188,23 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
 
         final_ll, alpha, gamma, _ = expectation(means, variances, transition, initial)
         occupancy = gamma.mean(axis=0)
-        separated = abs(float(means[1]-means[0])) >= 0.10*sqrt(global_var)
+        mean_separation = abs(float(means[1]-means[0])) / max(sqrt(global_var), 1e-12)
+        variance_ratio = float(max(variances) / max(min(variances), variance_floor))
+        # Admit either a meaningful conditional-mean split or a volatility
+        # split. Reject effectively identical states, not valid volatility-only
+        # regimes common in FX returns.
+        separated = mean_separation >= 0.10 or variance_ratio >= 1.50
         healthy = (
             converged and np.all(occupancy >= 0.02)
             and np.all(variances > variance_floor*1.001)
             and np.all(variances < variance_ceiling*0.999)
             and separated and np.all(np.isfinite(transition))
+            and np.all(transition >= 0.0)
         )
         start_summaries.append({
             "start": start_id, "log_likelihood": float(final_ll),
             "converged": converged, "state_occupancy": occupancy.tolist(),
-            "separated_states": bool(separated), "admissible": bool(healthy),
+            "separated_states": bool(separated), "mean_separation_sigma": float(mean_separation),\n            "variance_ratio": float(variance_ratio), "admissible": bool(healthy),
             "iterations": iterations,
         })
         if healthy and (best is None or final_ll > best["log_likelihood"]):

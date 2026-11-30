@@ -11,8 +11,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import sqlite3
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -27,7 +25,9 @@ MODEL_IDS = [
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
 H1_HORIZON_BARS = 72
-DB_PATH = os.getenv("ARENA_SQLITE_PATH", "/tmp/eurusd_forecast_arena.sqlite3")
+MIN_WEIGHT_OBSERVATIONS = 12
+AFC_HALF_LIFE_DAYS = 10.0
+AFC_BRIER_TEMPERATURE = 0.02
 
 
 def _now() -> datetime:
@@ -42,133 +42,61 @@ def _json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), allow_nan=False, default=str)
 
 
-def _supabase_config() -> tuple[str, str] | None:
+def _supabase_config() -> tuple[str, str]:
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-    key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or
-           os.getenv("SUPABASE_KEY", "")).strip()
-    return (url, key) if url and key else None
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not url or not key:
+        raise RuntimeError("arena_supabase_configuration_required")
+    return url, key
 
 
 class ArenaStore:
+    """Supabase-only store; there is deliberately no local fallback."""
     def __init__(self) -> None:
         self.remote = _supabase_config()
-        if not self.remote:
-            Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(DB_PATH) as conn:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS arena_forecasts (
-                      id TEXT PRIMARY KEY,
-                      issued_at TEXT NOT NULL,
-                      target_at TEXT NOT NULL,
-                      timeframe TEXT NOT NULL,
-                      spot REAL NOT NULL,
-                      source TEXT,
-                      payload TEXT NOT NULL,
-                      outcome TEXT,
-                      scored_at TEXT
-                    )
-                """)
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_arena_target ON arena_forecasts(target_at)")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_arena_issued ON arena_forecasts(issued_at)")
-                conn.commit()
 
     @property
     def storage_mode(self) -> str:
-        return "supabase_rest" if self.remote else "local_sqlite_ephemeral_unless_persistent_disk_attached"
+        return "supabase"
 
     def insert(self, record: dict[str, Any]) -> None:
-        if self.remote:
-            import requests
-            url, key = self.remote
-            response = requests.post(
-                f"{url}/rest/v1/arena_forecasts",
-                headers={"apikey": key, "Authorization": f"Bearer {key}",
-                         "Content-Type": "application/json", "Prefer": "return=minimal"},
-                json=record, timeout=20,
-            )
-            response.raise_for_status()
-            return
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT INTO arena_forecasts(id,issued_at,target_at,timeframe,spot,source,payload,outcome,scored_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (record["id"], record["issued_at"], record["target_at"],
-                 record["timeframe"], record["spot"], record.get("source"),
-                 _json(record["payload"]), None, None),
-            )
-            conn.commit()
+        import requests
+        url, key = self.remote
+        response = requests.post(f"{url}/rest/v1/arena_forecasts",
+            headers={"apikey": key, "Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json", "Prefer": "return=minimal"},
+            json=record, timeout=20)
+        response.raise_for_status()
 
     def pending(self, now: datetime) -> list[dict[str, Any]]:
-        if self.remote:
-            import requests
-            url, key = self.remote
-            response = requests.get(
-                f"{url}/rest/v1/arena_forecasts",
-                params={"select": "*", "outcome": "is.null",
-                        "target_at": f"lte.{_iso(now)}", "order": "target_at.asc", "limit": "500"},
-                headers={"apikey": key, "Authorization": f"Bearer {key}"},
-                timeout=20,
-            )
-            response.raise_for_status()
-            return response.json()
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT * FROM arena_forecasts WHERE outcome IS NULL AND target_at <= ? ORDER BY target_at",
-                (_iso(now),),
-            ).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            item["payload"] = json.loads(item["payload"])
-            result.append(item)
-        return result
+        import requests
+        url, key = self.remote
+        response = requests.get(f"{url}/rest/v1/arena_forecasts",
+            params={"select":"*", "outcome":"is.null", "target_at":f"lte.{_iso(now)}",
+                    "order":"target_at.asc", "limit":"500"},
+            headers={"apikey":key, "Authorization":f"Bearer {key}"}, timeout=20)
+        response.raise_for_status()
+        return response.json()
 
     def update_outcome(self, record_id: str, outcome: dict[str, Any]) -> None:
-        if self.remote:
-            import requests
-            url, key = self.remote
-            response = requests.patch(
-                f"{url}/rest/v1/arena_forecasts",
-                params={"id": f"eq.{record_id}"},
-                headers={"apikey": key, "Authorization": f"Bearer {key}",
-                         "Content-Type": "application/json", "Prefer": "return=minimal"},
-                json={"outcome": outcome, "scored_at": _iso(_now())}, timeout=20,
-            )
-            response.raise_for_status()
-            return
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "UPDATE arena_forecasts SET outcome=?, scored_at=? WHERE id=?",
-                (_json(outcome), _iso(_now()), record_id),
-            )
-            conn.commit()
+        import requests
+        url, key = self.remote
+        response = requests.patch(f"{url}/rest/v1/arena_forecasts",
+            params={"id":f"eq.{record_id}"},
+            headers={"apikey":key, "Authorization":f"Bearer {key}",
+                     "Content-Type":"application/json", "Prefer":"return=minimal"},
+            json={"outcome":outcome, "scored_at":_iso(_now())}, timeout=20)
+        response.raise_for_status()
 
     def history(self, since: datetime, limit: int = 500) -> list[dict[str, Any]]:
-        if self.remote:
-            import requests
-            url, key = self.remote
-            response = requests.get(
-                f"{url}/rest/v1/arena_forecasts",
-                params={"select": "*", "issued_at": f"gte.{_iso(since)}",
-                        "order": "issued_at.desc", "limit": str(limit)},
-                headers={"apikey": key, "Authorization": f"Bearer {key}"},
-                timeout=20,
-            )
-            response.raise_for_status()
-            return response.json()
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT * FROM arena_forecasts WHERE issued_at >= ? ORDER BY issued_at DESC LIMIT ?",
-                (_iso(since), limit),
-            ).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            item["payload"] = json.loads(item["payload"])
-            item["outcome"] = json.loads(item["outcome"]) if item["outcome"] else None
-            result.append(item)
-        return result
+        import requests
+        url, key = self.remote
+        response = requests.get(f"{url}/rest/v1/arena_forecasts",
+            params={"select":"*", "issued_at":f"gte.{_iso(since)}",
+                    "order":"issued_at.desc", "limit":str(limit)},
+            headers={"apikey":key, "Authorization":f"Bearer {key}"}, timeout=20)
+        response.raise_for_status()
+        return response.json()
 
 
 def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
@@ -223,44 +151,64 @@ def _distribution_from_ou_candidate(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
-                        method: str) -> dict[str, float]:
-    """Estimate combination weights using only previously matured outcomes."""
-    scores: dict[str, list[tuple[float, float]]] = {name: [] for name in model_names}
-    now = _now()
+                        method: str, as_of: datetime | None = None) -> dict[str, float]:
+    """Use matured prequential outcomes only; shrink estimates until evidence grows."""
+    if not model_names:
+        return {}
+    cutoff = as_of or _now()
+    evidence = {name: [] for name in model_names}
     for record in records:
-        outcome = record.get("outcome")
-        if not outcome:
-            continue
         try:
-            age_days = max(0.0, (now - pd_timestamp(record["issued_at"])).total_seconds() / 86400.0)
+            issued = pd_timestamp(record["issued_at"])
         except Exception:
-            age_days = 28.0
+            continue
+        if issued >= cutoff:
+            continue
+        outcome = record.get("outcome")
+        if not isinstance(outcome, dict) or outcome.get("status") != "scored":
+            continue
+        age = max(0.0, (cutoff-issued).total_seconds()/86400.0)
         for name in model_names:
             item = (outcome.get("models") or {}).get(name) or {}
             if item.get("status") != "scored":
                 continue
-            p = float(np.clip(item.get("probability_up", 0.5), 1e-9, 1-1e-9))
-            y = int(item.get("actual_up", 0))
-            brier = (p-y) ** 2
+            try:
+                p, y = float(item["probability_up"]), int(item["actual_up"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not np.isfinite(p) or not 0 <= p <= 1 or y not in (0,1):
+                continue
+            p = float(np.clip(p, 1e-6, 1-1e-6))
+            brier = (p-y)**2
             logloss = -(y*np.log(p)+(1-y)*np.log(1-p))
-            scores[name].append((brier, logloss, age_days))
-    raw = {}
-    for name, values in scores.items():
-        if not values:
-            raw[name] = 1.0
-            continue
-        if method == "BMA":
-            # Approximate posterior model probabilities from cumulative
-            # prequential Bernoulli log evidence; temperature avoids collapse.
-            raw[name] = float(np.exp(-min(50.0, np.mean([v[1] for v in values]) * 4.0)))
-        else:
-            # AFC exponentially discounts older matured forecasts.
-            weighted = np.asarray([np.exp(-v[2] / 10.0) for v in values])
-            brier = np.asarray([v[0] for v in values])
-            recent_brier = float(np.sum(weighted*brier) / max(weighted.sum(), 1e-12))
-            raw[name] = float(np.exp(-recent_brier * 12.0))
+            evidence[name].append((brier, logloss, age))
+    uniform = {n:1.0/len(model_names) for n in model_names}
+    eligible = [n for n in model_names if len(evidence[n]) >= MIN_WEIGHT_OBSERVATIONS]
+    if not eligible:
+        return uniform
+    if method.upper() == "BMA":
+        # Equal model priors; posterior proportional to cumulative prequential
+        # Bernoulli likelihood from matured outcomes.
+        logp = {n:sum(-r[1] for r in evidence[n]) for n in eligible}
+        peak = max(logp.values())
+        raw = {n:float(np.exp(max(-700.0,v-peak))) for n,v in logp.items()}
+    elif method.upper() == "AFC":
+        raw = {}
+        for n in eligible:
+            rows = evidence[n]
+            decay = np.asarray([np.exp(-np.log(2.0)*r[2]/AFC_HALF_LIFE_DAYS) for r in rows])
+            scores = np.asarray([r[0] for r in rows])
+            mean_brier = float(np.sum(decay*scores)/max(float(decay.sum()),1e-12))
+            raw[n] = float(np.exp(-mean_brier/AFC_BRIER_TEMPERATURE))
+    else:
+        raise ValueError("unknown_combination_method")
     total = sum(raw.values())
-    return {name: value / total for name, value in raw.items()} if total else {name: 1/len(model_names) for name in model_names}
+    learned = {n:raw[n]/total for n in eligible}
+    shrink = min(1.0,min(len(evidence[n]) for n in eligible)/(2.0*MIN_WEIGHT_OBSERVATIONS))
+    result = {n:(1-shrink)*uniform[n]+shrink*learned.get(n,0.0) for n in model_names}
+    result = {n:max(0.02/len(model_names),v) for n,v in result.items()}
+    total = sum(result.values())
+    return {n:v/total for n,v in result.items()}
 
 
 def _combine_distributions(distributions: dict[str, dict[str, Any]],
@@ -374,17 +322,17 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     component_names = list(bma_inputs)
     if bma_inputs:
         try:
-            bma_weights = _historical_weights(prior_records, component_names, "BMA")
+            bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=issued)
             supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
-            supplementary["BMA"]["diagnostics"]["method"] = "prequential_bayesian_predictive_weighting_with_equal_priors_before_history"
-            supplementary["BMA"]["diagnostics"]["weight_evidence"] = "matured_prior_forecasts_only"
+            supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
+            supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
-            afc_weights = _historical_weights(prior_records, component_names, "AFC")
+            afc_weights = _historical_weights(prior_records, component_names, "AFC", as_of=issued)
             supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
-            supplementary["AFC"]["diagnostics"]["method"] = "exponentially_weighted_recent_brier_performance"
-            supplementary["AFC"]["diagnostics"]["weight_evidence"] = "matured_prior_forecasts_only"
+            supplementary["AFC"]["diagnostics"]["method"] = "exponentially_time_weighted_brier_skill"
+            supplementary["AFC"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS,"half_life_days":AFC_HALF_LIFE_DAYS})
         except Exception as exc:
             supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
     else:

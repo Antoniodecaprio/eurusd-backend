@@ -226,33 +226,94 @@ def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
 
 
 def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
-    """ARIMA(1,1,1) on log prices; failures remain visible as unavailable."""
+    """Select a compact ARIMA specification by AICc; score it later out of sample.
+
+    This is a transparent within-class specification search, not a claim that
+    information-criterion selection guarantees the best forecasting model.
+    """
     x = _valid_log_prices(prices)
     sample = x[-1800:]
     try:
         from statsmodels.tsa.arima.model import ARIMA
-        fitted = ARIMA(
-            sample, order=(1, 1, 1), trend="n",
-            enforce_stationarity=False, enforce_invertibility=False,
-        ).fit(method_kwargs={"maxiter": 100})
+        from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+
+        candidates = []
+        failures = 0
+        # Small, bounded search: stationary ARMA and first-difference ARIMA
+        # candidates. Keep the search deterministic and affordable per cycle.
+        for d in (0, 1):
+            for p in range(4):
+                for q in range(4):
+                    if p == 0 and d == 0 and q == 0:
+                        # A constant-only log-price model is not a useful FX benchmark.
+                        continue
+                    trend = "c" if d == 0 else "n"
+                    try:
+                        fitted_candidate = ARIMA(
+                            sample, order=(p, d, q), trend=trend,
+                            enforce_stationarity=True, enforce_invertibility=True,
+                        ).fit(method_kwargs={"maxiter": 80})
+                        n = int(fitted_candidate.nobs)
+                        k = int(len(fitted_candidate.params))
+                        aic = float(fitted_candidate.aic)
+                        if not np.isfinite(aic) or n <= k + 1:
+                            failures += 1
+                            continue
+                        aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
+                        converged = bool(getattr(fitted_candidate, "mle_retvals", {}).get("converged", True))
+                        if not converged:
+                            failures += 1
+                            continue
+                        candidates.append((float(aicc), (p, d, q), fitted_candidate))
+                    except Exception:
+                        failures += 1
+        if not candidates:
+            raise ValueError("arima_no_converged_candidate")
+        candidates.sort(key=lambda item: item[0])
+        aicc, order, fitted = candidates[0]
         prediction = fitted.get_forecast(steps=int(horizon_bars))
         mean = float(np.asarray(prediction.predicted_mean)[-1])
         variances = np.asarray(prediction.var_pred_mean, dtype=float)
         variance = float(variances[-1])
         if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-14:
             raise ValueError("arima_nonfinite_forecast")
+
+        residuals = np.asarray(fitted.resid, dtype=float)
+        residuals = residuals[np.isfinite(residuals)]
+        diagnostic_lag = min(24, max(1, len(residuals) // 5))
+        try:
+            lb = acorr_ljungbox(residuals, lags=[diagnostic_lag], return_df=True)
+            ljung_box_p = float(lb["lb_pvalue"].iloc[-1])
+        except Exception:
+            ljung_box_p = None
+        try:
+            arch_p = float(het_arch(residuals, nlags=min(12, max(1, len(residuals)//10)))[1])
+        except Exception:
+            arch_p = None
+
         return _distribution(
             mean, variance, exp(float(x[-1])),
             diagnostics={
-                "order": [1, 1, 1],
+                "order": list(order),
+                "selection_criterion": "AICc",
+                "selected_aicc": float(aicc),
+                "candidate_orders_searched": 31,
+                "converged_candidates": len(candidates),
+                "failed_or_nonconverged_candidates": failures,
                 "training_observations": int(len(sample)),
-                "aic": float(fitted.aic) if isfinite(float(fitted.aic)) else None,
-                "converged": bool(getattr(fitted, "mle_retvals", {}).get("converged", True)),
-                "warning": "ARIMA normal intervals are conditional on the fitted model and parameters.",
+                "ljung_box_p_value": ljung_box_p,
+                "arch_lm_p_value": arch_p,
+                "residual_diagnostics_warning": (
+                    "Low diagnostic p-values indicate remaining serial correlation or conditional heteroskedasticity; "
+                    "they are warnings, not automatic proof that another model forecasts better."
+                ),
+                "validation_requirement": "Compare this selected specification against random walk and alternatives using identical rolling-origin forecasts.",
+                "converged": True,
+                "warning": "ARIMA normal intervals are conditional on the fitted model and parameters; parameter and model-selection uncertainty are not included.",
             },
         )
     except Exception as exc:
-        raise ValueError(f"arima_fit_failed:{type(exc).__name__}") from exc
+        raise ValueError(f"arima_fit_failed:{type(exc).__name__}:{str(exc)[:120]}") from exc
 
 
 _FRED_CACHE: dict[str, Any] = {}

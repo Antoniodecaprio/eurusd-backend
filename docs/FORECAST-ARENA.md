@@ -49,8 +49,10 @@ forecasts first, then issues a new frozen forecast every six hours (UTC).
 Mutation endpoints reject missing or incorrect secrets. Keep this secret out
 of source code, logs, FlutterFlow and client-side applications.
 
-The workflow supports manual dispatch. Do not enable the schedule until a
-manual cycle has written and read a record from Supabase successfully.
+The workflow supports manual dispatch. Scheduled runs are gated by the repository
+Actions variable `V6_ARENA_SCHEDULE_ENABLED`; leave it unset or false until a
+manual cycle has written and read a record from Supabase successfully. After
+validation, set it to the string `true` to activate the six-hour schedule.
 
 ## API
 

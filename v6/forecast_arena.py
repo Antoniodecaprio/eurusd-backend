@@ -59,8 +59,7 @@ class ArenaStore:
         import requests
         url, key = self.remote
         response = requests.post(f"{url}/rest/v1/arena_forecasts",
-            headers={"apikey": key, "Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json", "Prefer": "return=representation"},
+            headers={"apikey": key, "Content-Type": "application/json", "Prefer": "return=representation"},
             json=record, timeout=20)
         response.raise_for_status()
         inserted = response.json()
@@ -73,7 +72,7 @@ class ArenaStore:
         response = requests.get(f"{url}/rest/v1/arena_forecasts",
             params={"select":"*", "outcome":"is.null", "target_at":f"lte.{_iso(now)}",
                     "order":"target_at.asc", "limit":"500"},
-            headers={"apikey":key, "Authorization":f"Bearer {key}"}, timeout=20)
+            headers={"apikey":key, }, timeout=20)
         response.raise_for_status()
         return response.json()
 
@@ -82,8 +81,7 @@ class ArenaStore:
         url, key = self.remote
         response = requests.patch(f"{url}/rest/v1/arena_forecasts",
             params={"id":f"eq.{record_id}", "outcome":"is.null"},
-            headers={"apikey":key, "Authorization":f"Bearer {key}",
-                     "Content-Type":"application/json", "Prefer":"return=representation"},
+            headers={"apikey":key, "Content-Type":"application/json", "Prefer":"return=representation"},
             json={"outcome":outcome, "scored_at":_iso(_now())}, timeout=20)
         response.raise_for_status()
         updated = response.json()
@@ -96,7 +94,7 @@ class ArenaStore:
         response = requests.get(f"{url}/rest/v1/arena_forecasts",
             params={"select":"*", "issued_at":f"gte.{_iso(since)}",
                     "order":"issued_at.desc", "limit":str(limit)},
-            headers={"apikey":key, "Authorization":f"Bearer {key}"}, timeout=20)
+            headers={"apikey":key, }, timeout=20)
         response.raise_for_status()
         return response.json()
 

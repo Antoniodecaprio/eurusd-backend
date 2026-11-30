@@ -242,8 +242,8 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
         # Small, bounded search: stationary ARMA and first-difference ARIMA
         # candidates. Keep the search deterministic and affordable per cycle.
         for d in (0, 1):
-            for p in range(4):
-                for q in range(4):
+            for p in range(3):
+                for q in range(3):
                     if p == 0 and d == 0 and q == 0:
                         # A constant-only log-price model is not a useful FX benchmark.
                         continue
@@ -297,7 +297,7 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
                 "order": list(order),
                 "selection_criterion": "AICc",
                 "selected_aicc": float(aicc),
-                "candidate_orders_searched": 31,
+                "candidate_orders_searched": 17,
                 "converged_candidates": len(candidates),
                 "failed_or_nonconverged_candidates": failures,
                 "training_observations": int(len(sample)),

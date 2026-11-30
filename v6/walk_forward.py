@@ -202,3 +202,234 @@ def walk_forward_validation(
         ],
         "trading_enabled": False,
     }
+
+
+def _msm_validation_metrics(records: list[dict[str, float]]) -> dict[str, Any]:
+    """Score one model on common forecast origins; all prices are EUR/USD."""
+    if not records:
+        return {"status": "insufficient_evaluable_forecasts", "n": 0}
+    actual = np.asarray([r["actual_log"] for r in records], dtype=float)
+    predicted = np.asarray([r["median_log"] for r in records], dtype=float)
+    errors = predicted - actual
+    actual_price = np.exp(actual)
+    predicted_price = np.exp(predicted)
+    price_errors_pips = (predicted_price - actual_price) * 10000.0
+    event = np.asarray([r["event_up"] for r in records], dtype=float)
+    probability = np.clip(
+        np.asarray([r["probability_up"] for r in records], dtype=float),
+        1e-8, 1.0 - 1e-8,
+    )
+    directional = np.abs(probability - 0.5) >= 0.05
+    result: dict[str, Any] = {
+        "status": "evaluated",
+        "n": int(len(records)),
+        "mae_log": float(np.mean(np.abs(errors))),
+        "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
+        "mae_pips": float(np.mean(np.abs(price_errors_pips))),
+        "rmse_pips": float(np.sqrt(np.mean(price_errors_pips ** 2))),
+        "bias_pips": float(np.mean(price_errors_pips)),
+        "brier_score_up": float(np.mean((probability - event) ** 2)),
+        "log_loss_up": float(-np.mean(
+            event * np.log(probability) + (1.0 - event) * np.log(1.0 - probability)
+        )),
+        "observed_up_frequency": float(event.mean()),
+        "mean_predicted_up_probability": float(probability.mean()),
+        "directional_signal_threshold": "P(up) >= 0.55 or <= 0.45; otherwise neutral",
+        "directional_signal_coverage": float(directional.mean()),
+        "directional_accuracy_when_decisive": (
+            float(np.mean((probability[directional] >= 0.5) == event[directional]))
+            if np.any(directional) else None
+        ),
+    }
+    for level in ("50", "90"):
+        covered = np.asarray([r[f"covered_{level}"] for r in records], dtype=float)
+        widths = np.asarray([r[f"width_{level}_pips"] for r in records], dtype=float)
+        result[f"coverage_{level}"] = float(covered.mean())
+        result[f"mean_interval_width_{level}_pips"] = float(widths.mean())
+
+    # Reliability table: equal-width probability bins, with counts exposed.
+    bins = []
+    edges = np.linspace(0.0, 1.0, 6)
+    for i in range(5):
+        mask = (probability >= edges[i]) & (
+            (probability < edges[i + 1]) if i < 4 else (probability <= edges[i + 1])
+        )
+        if np.any(mask):
+            bins.append({
+                "lower": float(edges[i]), "upper": float(edges[i + 1]),
+                "n": int(mask.sum()),
+                "mean_probability": float(probability[mask].mean()),
+                "observed_frequency": float(event[mask].mean()),
+            })
+    result["calibration_bins"] = bins
+    result["expected_calibration_error"] = float(sum(
+        (item["n"] / len(records))
+        * abs(item["mean_probability"] - item["observed_frequency"])
+        for item in bins
+    ))
+    return result
+
+
+def walk_forward_msm_validation(
+    candles: pd.DataFrame,
+    timeframe: str = "H1",
+    *,
+    horizons: Sequence[int] | None = None,
+    min_train: int = 500,
+    max_origins: int = 40,
+    n_starts: int = 8,
+    random_seed: int = 2026,
+) -> dict[str, Any]:
+    """Leakage-safe expanding-window MSM vs random-walk validation.
+
+    Forecast origins are horizon-spaced, so target observations do not overlap.
+    Both models are scored on exactly the same successful MSM origins. The
+    random-walk forecast is a zero-drift log-price martingale with variance
+    estimated solely from the training prefix. No future observation is used
+    for fitting, model selection, or probability calculation.
+    """
+    tf = str(timeframe).upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise ValueError("timeframe must be M15, H1, H4 or D1")
+    if candles is None or candles.empty or "close" not in candles:
+        raise ValueError("no_completed_candles")
+    frame = candles.sort_index()
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+        raise ValueError("timestamps_must_be_unique_datetime_index")
+    prices_all = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(prices_all) & (prices_all > 0)
+    prices = prices_all[valid]
+    timestamps = frame.index[valid]
+    if min_train < 181 or len(prices) <= min_train + 2:
+        raise ValueError("insufficient_history_for_msm_walk_forward")
+    if max_origins < 1 or n_starts < 2 or n_starts > 20:
+        raise ValueError("invalid_validation_limits")
+    selected = sorted(set(int(h) for h in (horizons or [72])))
+    if not selected or any(h < 1 or h > 500 for h in selected):
+        raise ValueError("invalid_horizons")
+
+    logs = np.log(prices)
+    horizon_results: dict[str, Any] = {}
+    for horizon in selected:
+        origins = list(range(min_train, len(logs) - horizon + 1, horizon))
+        if len(origins) > max_origins:
+            stride = int(np.ceil(len(origins) / max_origins))
+            origins = origins[::stride]
+        msm_records: list[dict[str, float]] = []
+        rw_records: list[dict[str, float]] = []
+        rejections: dict[str, int] = {}
+        origin_rows: list[dict[str, Any]] = []
+
+        for origin_number, origin in enumerate(origins):
+            train_logs = logs[:origin]
+            train_prices = prices[:origin]
+            actual_log = float(logs[origin + horizon - 1])
+            spot_log = float(train_logs[-1])
+            event_up = float(actual_log > spot_log)
+            train_returns = np.diff(train_logs)
+            rw_variance = float(np.var(train_returns, ddof=1) * horizon)
+            if not np.isfinite(rw_variance) or rw_variance <= 1e-14:
+                rejections["random_walk_invalid_variance"] = rejections.get(
+                    "random_walk_invalid_variance", 0
+                ) + 1
+                continue
+            rw_sd = sqrt(rw_variance)
+            rw_record = {
+                "actual_log": actual_log,
+                "median_log": spot_log,
+                "probability_up": _cdf(0.0),
+            }
+            for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
+                lo, hi = spot_log - z * rw_sd, spot_log + z * rw_sd
+                rw_record[f"covered_{level}"] = float(lo <= actual_log <= hi)
+                rw_record[f"width_{level}_pips"] = (exp(hi) - exp(lo)) * 10000.0
+
+            try:
+                forecast = fit_msm(
+                    train_prices, horizon, n_starts=n_starts,
+                    random_seed=random_seed + origin_number,
+                )
+                diag = forecast.get("diagnostics", {})
+                if forecast.get("status") != "available" or not diag.get("converged"):
+                    raise ValueError("msm_fit_not_converged")
+                median_log = log(float(forecast["median"]))
+                interval_50 = forecast["interval_50"]
+                interval_90 = forecast["interval_90"]
+                msm_record = {
+                    "actual_log": actual_log,
+                    "median_log": median_log,
+                    "probability_up": float(forecast["probability_up"]),
+                }
+                for level, interval in (("50", interval_50), ("90", interval_90)):
+                    lo, hi = log(float(interval["lower"])), log(float(interval["upper"]))
+                    msm_record[f"covered_{level}"] = float(lo <= actual_log <= hi)
+                    msm_record[f"width_{level}_pips"] = (
+                        float(interval["upper"]) - float(interval["lower"])
+                    ) * 10000.0
+                msm_records.append(msm_record)
+                rw_records.append(rw_record)
+                origin_rows.append({
+                    "origin": timestamps[origin].isoformat(),
+                    "target": timestamps[origin + horizon - 1].isoformat(),
+                    "actual_direction": "up" if event_up else "down_or_flat",
+                    "msm_probability_up": msm_record["probability_up"],
+                    "msm_median": float(forecast["median"]),
+                    "random_walk_median": float(exp(spot_log)),
+                    "msm_state_occupancy": diag.get("states"),
+                })
+            except Exception as exc:
+                reason = str(exc).split(":")[0][:100] or type(exc).__name__
+                rejections[reason] = rejections.get(reason, 0) + 1
+
+        # Assess temporal stability without allowing the later segment to
+        # influence earlier fits. Segments are based on chronological origins.
+        segment_metrics = {}
+        if origin_rows:
+            segment_size = max(1, int(np.ceil(len(origin_rows) / 3)))
+            for segment_id in range(3):
+                start = segment_id * segment_size
+                stop = min(len(origin_rows), (segment_id + 1) * segment_size)
+                if start >= stop:
+                    continue
+                segment_metrics[f"chronological_segment_{segment_id + 1}"] = {
+                    "origins": int(stop - start),
+                    "msm": _msm_validation_metrics(msm_records[start:stop]),
+                    "random_walk": _msm_validation_metrics(rw_records[start:stop]),
+                }
+
+        horizon_results[str(horizon)] = {
+            "horizon_bars": horizon,
+            "origins_attempted": len(origins),
+            "common_successful_origins": len(msm_records),
+            "msm_rejections": rejections,
+            "msm": _msm_validation_metrics(msm_records),
+            "random_walk_same_origins": _msm_validation_metrics(rw_records),
+            "chronological_stability": segment_metrics,
+            "origin_audit": origin_rows,
+            "interpretation": (
+                "Compare errors, Brier/log loss, directional accuracy, interval "
+                "coverage and width together. A lower error score alone is not "
+                "proof of superiority."
+            ),
+        }
+
+    return {
+        "symbol": "EUR/USD",
+        "timeframe": tf,
+        "validation_method": "expanding_window_horizon_spaced_rolling_origin",
+        "training_window": "expanding; each fit sees only observations strictly before its origin",
+        "minimum_training_observations": min_train,
+        "horizons": horizon_results,
+        "data_points": int(len(logs)),
+        "first_timestamp": timestamps[0].isoformat(),
+        "last_timestamp": timestamps[-1].isoformat(),
+        "limitations": [
+            "A random-walk log-price baseline is used; it is not an oracle benchmark.",
+            "Forecast origins are horizon-spaced to reduce overlapping target outcomes.",
+            "Chronological segment metrics are stability diagnostics, not independent samples.",
+            "The normal random-walk intervals and MSM simulated mixture intervals have different distributional assumptions.",
+            "Small samples cannot establish reliable calibration or statistical superiority.",
+            "Results depend on the supplied candle source, spread conventions, gaps and historical period.",
+        ],
+        "trading_enabled": False,
+    }

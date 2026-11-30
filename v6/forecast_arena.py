@@ -269,24 +269,41 @@ def _combine_distributions(distributions: dict[str, dict[str, Any]],
 
 
 def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
-    usable = []
+    # De-overlap the 72-hour target windows before reporting effective sample size.
+    ordered = []
     for record in rows:
-        outcome = record.get("outcome")
-        if not outcome or model_key not in outcome.get("models", {}):
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
             continue
-        score = outcome["models"][model_key]
-        if score.get("status") == "scored":
-            usable.append(score)
-    if not usable:
-        return {"status": "insufficient_matured_forecasts", "n": 0}
-    actual = np.asarray([r["actual_price"] for r in usable], dtype=float)
-    predicted = np.asarray([r["median"] for r in usable], dtype=float)
-    p_up = np.clip(np.asarray([r["probability_up"] for r in usable], dtype=float), 1e-9, 1-1e-9)
-    up = np.asarray([r["actual_up"] for r in usable], dtype=float)
+        ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+    independent = []
+    last_issued = None
+    raw_matured = 0
+    for issued, record in ordered:
+        outcome = record.get("outcome")
+        score = ((outcome or {}).get("models") or {}).get(model_key) or {}
+        if score.get("status") != "scored":
+            continue
+        raw_matured += 1
+        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append(score)
+            last_issued = issued
+    if not independent:
+        return {"status": "insufficient_matured_forecasts", "n": 0,
+                "raw_matured_n": raw_matured, "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window"}
+    actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
+    predicted = np.asarray([r["median"] for r in independent], dtype=float)
+    p_up = np.clip(np.asarray([r["probability_up"] for r in independent], dtype=float), 1e-9, 1-1e-9)
+    up = np.asarray([r["actual_up"] for r in independent], dtype=float)
     errors_pips = (predicted - actual) * 10000.0
+    n = len(independent)
     return {
-        "status": "provisional" if len(usable) < 30 else "evaluated",
-        "n": len(usable),
+        "status": "provisional" if n < 30 else "evaluated",
+        "n": n,
+        "raw_matured_n": raw_matured,
+        "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
         "directional_accuracy": float(np.mean((p_up >= 0.5) == (up == 1))),
         "mae_pips": float(np.mean(np.abs(errors_pips))),
         "rmse_pips": float(np.sqrt(np.mean(errors_pips ** 2))),

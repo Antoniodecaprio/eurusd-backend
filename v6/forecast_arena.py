@@ -179,20 +179,29 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
         if not isinstance(outcome, dict) or outcome.get("status") != "scored":
             continue
         age = max(0.0, (cutoff-issued).total_seconds()/86400.0)
+        # Compare models on identical forecast origins. Otherwise a model with
+        # fewer scored vintages could be rewarded simply for having less evidence.
+        common = {}
         for name in model_names:
             item = (outcome.get("models") or {}).get(name) or {}
             if item.get("status") != "scored":
-                continue
+                common = {}
+                break
             try:
                 p, y = float(item["probability_up"]), int(item["actual_up"])
             except (KeyError, TypeError, ValueError):
-                continue
+                common = {}
+                break
             if not np.isfinite(p) or not 0 <= p <= 1 or y not in (0,1):
-                continue
+                common = {}
+                break
             p = float(np.clip(p, 1e-6, 1-1e-6))
             brier = (p-y)**2
             logloss = -(y*np.log(p)+(1-y)*np.log(1-p))
-            evidence[name].append((brier, logloss, age))
+            common[name] = (brier, logloss, age)
+        if len(common) == len(model_names):
+            for name, score in common.items():
+                evidence[name].append(score)
     uniform = {n:1.0/len(model_names) for n in model_names}
     eligible = [n for n in model_names if len(evidence[n]) >= MIN_WEIGHT_OBSERVATIONS]
     if not eligible:

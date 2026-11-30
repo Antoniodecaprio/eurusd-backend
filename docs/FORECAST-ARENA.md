@@ -7,7 +7,7 @@ and macro fair-value candidates. BMA and AFC are supplementary predictive
 mixtures; neither executes trades.
 
 BMA uses equal prior model probabilities and updates posterior model weights
-from cumulative prequential Bernoulli log predictive scores. AFC uses
+from cumulative prequential continuous log predictive density scores. AFC uses
 exponentially time-decayed Brier performance with a 10-day half-life. Both
 learn only from matured outcomes issued before the current forecast.
 

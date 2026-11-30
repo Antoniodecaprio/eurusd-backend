@@ -11,11 +11,14 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
-    def test_status_disables_execution_and_forecasts_until_ready(self):
+    def test_status_enables_research_forecasts_but_disables_execution(self):
         data = self.client.get("/v6/status").json()
         self.assertFalse(data["mt5_execution_enabled"])
         self.assertFalse(data["live_trading_enabled"])
-        self.assertFalse(data["forecast_models_enabled"])
+        self.assertTrue(data["forecast_models_enabled"])
+        self.assertTrue(data["forecast_arena_enabled"])
+        self.assertEqual(data["forecast_arena_horizon_hours"], 72)
+        self.assertEqual(data["forecast_arena_refresh_hours"], 6)
         self.assertEqual(data["demo_risk_limit_pct"], 0.5)
 
 

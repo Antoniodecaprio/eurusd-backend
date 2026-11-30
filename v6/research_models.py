@@ -343,8 +343,9 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
     one_bar_var = max(float(np.var(returns[-1000:], ddof=1)), 1e-10)
     variance = one_bar_var * int(horizon_bars)
     return _distribution(
-        float(x[-1] + correction), variance, spot, status=status,
+        float(x[-1] + correction), variance, spot, status="available",
         diagnostics={
+            "error_correction_status": status,
             "fair_value_price": fair_value,
             "fair_value_gap_pips": float((fair_value - spot) * 10000.0),
             "us_cpi_latest": float(monthly["us_cpi"].iloc[-1]),

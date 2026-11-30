@@ -168,7 +168,7 @@ def main() -> int:
         "- MSM remains a research candidate; no automatic model promotion or live trading is enabled.",
         "", "Full forecast-origin audit and all metrics are in the JSON artifact.",
     ]
-    markdown = "\\n".join(lines) + "\\n"
+    markdown = "\n".join(lines) + "\n"
     Path("msm_historical_validation.md").write_text(markdown, encoding="utf-8")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

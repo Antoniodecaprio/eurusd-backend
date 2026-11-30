@@ -62,109 +62,223 @@ def _ols(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return beta, residuals
 
 
-def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 60) -> dict[str, Any]:
-    """Two-state Gaussian hidden-Markov regime model fitted by Baum-Welch.
+def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
+            n_starts: int = 8, random_seed: int = 2026) -> dict[str, Any]:
+    """Fit a two-state Gaussian Markov-switching return model robustly.
 
-    States represent distinct return/volatility regimes. The filtered state
-    probabilities are propagated through the transition matrix to form the
-    multi-step predictive distribution.
+    Uses deterministic multi-start EM, explicit convergence/collapse checks,
+    and Markov-additive moment recursion so forecast variance includes
+    serial dependence induced by persistent regimes.
     """
     x = _valid_log_prices(prices)
-    returns = np.diff(x)
-    returns = returns[-2500:]
+    returns = np.diff(x)[-2500:]
     if len(returns) < 150:
         raise ValueError("msm_insufficient_returns")
+    if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
+        raise ValueError("msm_invalid_horizon")
+    if int(n_starts) < 2 or int(n_starts) > 20:
+        raise ValueError("msm_invalid_start_count")
 
-    q25, q75 = np.quantile(returns, [0.25, 0.75])
-    means = np.array([q25, q75], dtype=float)
-    global_var = max(float(np.var(returns)), 1e-10)
-    variances = np.array([global_var, global_var * 2.0], dtype=float)
-    transition = np.array([[0.96, 0.04], [0.04, 0.96]], dtype=float)
-    initial = np.array([0.5, 0.5], dtype=float)
-    last_ll = -np.inf
+    global_var = max(float(np.var(returns)), 1e-12)
+    variance_floor = max(global_var * 1e-4, 1e-12)
+    variance_ceiling = max(global_var * 100.0, variance_floor * 10.0)
+    rng = np.random.default_rng(random_seed)
+    best = None
+    start_summaries = []
 
-    for _ in range(max_iter):
-        emission = np.empty((len(returns), 2), dtype=float)
+    def expectation(means, variances, transition, initial):
+        n = len(returns)
+        log_emission = np.empty((n, 2), dtype=float)
         for state in range(2):
-            var = max(float(variances[state]), 1e-10)
-            emission[:, state] = np.exp(
-                -0.5 * (np.log(2 * pi * var) + (returns - means[state]) ** 2 / var)
+            var = max(float(variances[state]), variance_floor)
+            log_emission[:, state] = -0.5 * (
+                np.log(2.0 * pi * var) + (returns - means[state]) ** 2 / var
             )
-        emission = np.maximum(emission, 1e-300)
 
-        alpha = np.zeros_like(emission)
-        scales = np.zeros(len(returns), dtype=float)
-        alpha[0] = initial * emission[0]
-        scales[0] = max(alpha[0].sum(), 1e-300)
-        alpha[0] /= scales[0]
-        for t in range(1, len(returns)):
-            alpha[t] = (alpha[t - 1] @ transition) * emission[t]
-            scales[t] = max(alpha[t].sum(), 1e-300)
-            alpha[t] /= scales[t]
+        # Scaled forward recursion in log space prevents emission underflow.
+        alpha = np.zeros((n, 2), dtype=float)
+        scales = np.zeros(n, dtype=float)
+        raw = np.log(np.maximum(initial, 1e-300)) + log_emission[0]
+        shift = float(np.max(raw))
+        scales[0] = shift + log(float(np.exp(raw - shift).sum()))
+        alpha[0] = np.exp(raw - scales[0])
+        log_transition = np.log(np.maximum(transition, 1e-300))
+        for t in range(1, n):
+            raw = np.empty(2, dtype=float)
+            for j in range(2):
+                terms = np.log(np.maximum(alpha[t-1], 1e-300)) + log_transition[:, j]
+                m = float(np.max(terms))
+                raw[j] = m + log(float(np.exp(terms-m).sum())) + log_emission[t, j]
+            shift = float(np.max(raw))
+            scales[t] = shift + log(float(np.exp(raw-shift).sum()))
+            alpha[t] = np.exp(raw-scales[t])
 
-        beta = np.ones_like(emission)
-        for t in range(len(returns) - 2, -1, -1):
-            beta[t] = transition @ (emission[t + 1] * beta[t + 1])
-            beta[t] /= max(scales[t + 1], 1e-300)
+        beta = np.ones((n, 2), dtype=float)
+        for t in range(n-2, -1, -1):
+            for i in range(2):
+                terms = log_transition[i] + log_emission[t+1] + np.log(
+                    np.maximum(beta[t+1], 1e-300)
+                )
+                m = float(np.max(terms))
+                beta[t, i] = exp(m + log(float(np.exp(terms-m).sum())) - scales[t+1])
 
         gamma = alpha * beta
         gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
         xi_sum = np.zeros((2, 2), dtype=float)
-        for t in range(len(returns) - 1):
+        for t in range(n-1):
             xi = (alpha[t, :, None] * transition *
-                  (emission[t + 1] * beta[t + 1])[None, :])
-            total = max(float(xi.sum()), 1e-300)
-            xi_sum += xi / total
+                  (np.exp(log_emission[t+1]) * beta[t+1])[None, :])
+            xi_sum += xi / max(float(xi.sum()), 1e-300)
+        return float(scales.sum()), alpha, gamma, xi_sum
 
-        initial = np.maximum(gamma[0], 1e-8)
-        initial /= initial.sum()
-        transition = xi_sum / np.maximum(xi_sum.sum(axis=1, keepdims=True), 1e-8)
-        for state in range(2):
-            weights = gamma[:, state]
-            mass = max(float(weights.sum()), 1e-8)
-            means[state] = float(np.sum(weights * returns) / mass)
-            variances[state] = max(
-                float(np.sum(weights * (returns - means[state]) ** 2) / mass), 1e-10
+    q10, q90 = np.quantile(returns, [0.10, 0.90])
+    for start_id in range(int(n_starts)):
+        if start_id == 0:
+            means = np.array([q10, q90], dtype=float)
+        else:
+            means = np.quantile(returns, rng.uniform(0.05, 0.45, size=2))
+            if means[0] > means[1]:
+                means = means[::-1]
+        variances = np.array([global_var, global_var], dtype=float)
+        transition = np.array([[0.94, 0.06], [0.06, 0.94]], dtype=float)
+        initial = np.array([0.5, 0.5], dtype=float)
+        previous_ll = -np.inf
+        converged = False
+        iterations = 0
+
+        for iteration in range(int(max_iter)):
+            ll, alpha, gamma, xi_sum = expectation(
+                means, variances, transition, initial
             )
-        ll = float(np.log(scales).sum())
-        if abs(ll - last_ll) < 1e-7:
-            break
-        last_ll = ll
+            iterations = iteration + 1
+            new_initial = np.maximum(gamma[0], 1e-8)
+            new_initial /= new_initial.sum()
+            new_transition = xi_sum + 0.5  # weak symmetric Dirichlet smoothing
+            new_transition /= new_transition.sum(axis=1, keepdims=True)
 
-    # Stable state labels: state 0 has lower conditional mean return.
+            new_means = means.copy()
+            new_variances = variances.copy()
+            for state in range(2):
+                weights = gamma[:, state]
+                mass = float(weights.sum())
+                if mass < 10.0:
+                    break
+                new_means[state] = float(np.sum(weights * returns) / mass)
+                raw_var = float(np.sum(weights * (returns-new_means[state])**2) / mass)
+                new_variances[state] = float(np.clip(raw_var, variance_floor, variance_ceiling))
+            else:
+                delta = max(
+                    float(np.max(np.abs(new_means-means))) / max(sqrt(global_var), 1e-12),
+                    float(np.max(np.abs(new_variances-variances))) / max(global_var, 1e-12),
+                    float(np.max(np.abs(new_transition-transition))),
+                )
+                means, variances = new_means, new_variances
+                transition, initial = new_transition, new_initial
+                if np.isfinite(previous_ll) and abs(ll-previous_ll) <= 1e-8*(1+abs(ll)) and delta < 1e-5:
+                    converged = True
+                    break
+                previous_ll = ll
+                continue
+            # A collapsed state invalidates this initialization.
+            break
+
+        final_ll, alpha, gamma, _ = expectation(means, variances, transition, initial)
+        occupancy = gamma.mean(axis=0)
+        separated = abs(float(means[1]-means[0])) >= 0.10*sqrt(global_var)
+        healthy = (
+            converged and np.all(occupancy >= 0.02)
+            and np.all(variances > variance_floor*1.001)
+            and np.all(variances < variance_ceiling*0.999)
+            and separated and np.all(np.isfinite(transition))
+        )
+        start_summaries.append({
+            "start": start_id, "log_likelihood": float(final_ll),
+            "converged": converged, "state_occupancy": occupancy.tolist(),
+            "separated_states": bool(separated), "admissible": bool(healthy),
+            "iterations": iterations,
+        })
+        if healthy and (best is None or final_ll > best["log_likelihood"]):
+            best = {
+                "log_likelihood": float(final_ll), "means": means.copy(),
+                "variances": variances.copy(), "transition": transition.copy(),
+                "initial": initial.copy(), "alpha": alpha.copy(),
+                "occupancy": occupancy.copy(), "iterations": iterations,
+            }
+
+    if best is None:
+        raise ValueError("msm_no_stable_converged_two_state_solution")
+
+    means = best["means"]
+    variances = best["variances"]
+    transition = best["transition"]
     order = np.argsort(means)
     means = means[order]
     variances = variances[order]
     transition = transition[np.ix_(order, order)]
-    filtered = alpha[-1, order]
+    filtered = best["alpha"][-1, order]
     filtered /= filtered.sum()
 
-    state_prob = filtered.copy()
-    expected_return = 0.0
-    forecast_variance = 0.0
-    for _ in range(int(horizon_bars)):
-        state_prob = state_prob @ transition
-        step_mean = float(state_prob @ means)
-        step_second = float(state_prob @ (variances + means ** 2))
-        expected_return += step_mean
-        forecast_variance += max(step_second - step_mean ** 2, 1e-12)
+    # Exact first two moments of cumulative future return under the fitted
+    # Markov-additive Gaussian model. This includes covariance from regime
+    # persistence, which a sum of independent per-step variances omits.
+    state_probability = filtered.copy()
+    state_first = np.zeros(2, dtype=float)
+    state_second = np.zeros(2, dtype=float)
+    for _step in range(int(horizon_bars)):
+        next_probability = np.zeros(2, dtype=float)
+        next_first = np.zeros(2, dtype=float)
+        next_second = np.zeros(2, dtype=float)
+        for i in range(2):
+            for j in range(2):
+                weight = state_probability[i] * transition[i, j]
+                mu, var = float(means[j]), float(variances[j])
+                next_probability[j] += weight
+                next_first[j] += transition[i, j] * (
+                    state_first[i] + state_probability[i] * mu
+                )
+                next_second[j] += transition[i, j] * (
+                    state_second[i] + 2.0*mu*state_first[i]
+                    + state_probability[i]*(mu*mu+var)
+                )
+        state_probability, state_first, state_second = (
+            next_probability, next_first, next_second
+        )
+
+    expected_cumulative = float(state_first.sum())
+    forecast_variance = float(state_second.sum() - expected_cumulative**2)
+    if not np.isfinite(forecast_variance) or forecast_variance <= 0:
+        raise ValueError("msm_predictive_variance_invalid")
 
     return _distribution(
-        float(x[-1] + expected_return), forecast_variance, exp(float(x[-1])),
+        float(x[-1] + expected_cumulative), forecast_variance, exp(float(x[-1])),
         diagnostics={
             "states": [
                 {"mean_return_log_per_bar": float(means[i]),
                  "volatility_log_per_bar": float(sqrt(variances[i])),
-                 "filtered_probability": float(filtered[i])}
+                 "filtered_probability": float(filtered[i]),
+                 "long_run_occupancy": float(best["occupancy"][order[i]])}
                 for i in range(2)
             ],
             "transition_matrix": transition.tolist(),
-            "log_likelihood": last_ll,
-            "iterations": _ + 1,
-            "interpretation": "two-state Gaussian Markov regime model",
+            "expected_regime_duration_bars": [
+                float(1.0/max(1.0-transition[i, i], 1e-12)) for i in range(2)
+            ],
+            "log_likelihood": best["log_likelihood"],
+            "iterations": best["iterations"],
+            "converged": True,
+            "successful_initializations": sum(1 for item in start_summaries if item["admissible"]),
+            "attempted_initializations": int(n_starts),
+            "initialization_diagnostics": start_summaries,
+            "predictive_variance_method": "markov_additive_state_conditional_first_second_moment_recursion_includes_regime_persistence_covariance",
+            "interpretation": "two-state Gaussian Markov regime model; states are statistical regimes, not causal market labels",
+            "limitations": [
+                "Two states are a hypothesis; model order must be compared out of sample.",
+                "Gaussian emissions may understate heavy tails and jump risk.",
+                "Filtered probabilities are model-conditional and may be unstable near regime transitions.",
+                "A converged fit is not evidence of predictive superiority; rolling-origin scoring is required.",
+            ],
         },
     )
-
 
 def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
     """Two-regime SETAR on returns, with lagged return as threshold variable."""

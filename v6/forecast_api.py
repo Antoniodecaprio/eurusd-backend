@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import secrets
 from typing import Optional
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 
 from .market_data import fetch_timeframe
 from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adaptive
@@ -16,6 +18,14 @@ from .outcome_backtest import walk_forward_outcome_validation
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
+
+
+def _require_arena_job_secret(value: Optional[str]) -> None:
+    expected = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="arena_job_secret_not_configured")
+    if not value or not secrets.compare_digest(value, expected):
+        raise HTTPException(status_code=401, detail="unauthorized_arena_job")
 
 
 def _parse_horizons(horizons: Optional[str]):
@@ -202,8 +212,9 @@ def outcome_validation(
 
 
 @router.post("/v6/arena/run")
-def arena_run():
+def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
     """Issue and persist a frozen 72-hour model competition forecast."""
+    _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import run_forecast_cycle
     try:
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
@@ -214,8 +225,9 @@ def arena_run():
 
 
 @router.post("/v6/arena/settle")
-def arena_settle():
+def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
     """Score every matured 72-hour forecast against completed H1 candles."""
+    _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import settle_matured
     try:
         candles, _metadata = fetch_timeframe("H1", minimum_candles=120)

@@ -1,0 +1,44 @@
+name: Forecast Arena six-hour cycle
+
+on:
+  schedule:
+    # Four runs per day; UTC. Offset avoids the exact hour boundary.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: forecast-arena-cycle
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  arena-cycle:
+    if: ${{ vars.V6_ARENA_SCHEDULE_ENABLED == 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate required secrets
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$ARENA_BASE_URL" || (echo "Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$ARENA_SECRET" || (echo "Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+      - name: Settle matured forecasts
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${ARENA_BASE_URL%/}/v6/arena/settle" \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET"
+      - name: Issue next frozen forecast
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${ARENA_BASE_URL%/}/v6/arena/run" \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET"

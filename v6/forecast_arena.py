@@ -64,9 +64,12 @@ class ArenaStore:
         url, key = self.remote
         response = requests.post(f"{url}/rest/v1/arena_forecasts",
             headers={"apikey": key, "Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json", "Prefer": "return=minimal"},
+                     "Content-Type": "application/json", "Prefer": "return=representation"},
             json=record, timeout=20)
         response.raise_for_status()
+        inserted = response.json()
+        if not isinstance(inserted, list) or len(inserted) != 1 or inserted[0].get("id") != record["id"]:
+            raise RuntimeError("arena_supabase_insert_not_confirmed")
 
     def pending(self, now: datetime) -> list[dict[str, Any]]:
         import requests
@@ -82,11 +85,14 @@ class ArenaStore:
         import requests
         url, key = self.remote
         response = requests.patch(f"{url}/rest/v1/arena_forecasts",
-            params={"id":f"eq.{record_id}"},
+            params={"id":f"eq.{record_id}", "outcome":"is.null"},
             headers={"apikey":key, "Authorization":f"Bearer {key}",
-                     "Content-Type":"application/json", "Prefer":"return=minimal"},
+                     "Content-Type":"application/json", "Prefer":"return=representation"},
             json={"outcome":outcome, "scored_at":_iso(_now())}, timeout=20)
         response.raise_for_status()
+        updated = response.json()
+        if not isinstance(updated, list) or len(updated) != 1:
+            raise RuntimeError("arena_supabase_settlement_not_confirmed_or_already_settled")
 
     def history(self, since: datetime, limit: int = 500) -> list[dict[str, Any]]:
         import requests

@@ -69,7 +69,9 @@ class V6ApiTests(unittest.TestCase):
             headers = {"X-Arena-Cron-Secret": "wrong"}
             self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
             headers = {"X-Arena-Cron-Secret": "test-secret"}
-            self.assertNotEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
+            with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {})), \
+                 patch("v6.forecast_arena.run_forecast_cycle", return_value={"status": "recorded"}):
+                self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 200)
 
     def test_root_identifies_staging(self):
         data = self.client.get("/").json()

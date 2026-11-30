@@ -179,9 +179,11 @@ def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
     if row is None:
         raise ValueError("existing_forecast_72h_missing")
     spot = float(result["reference_price"])
+    sigma = float(row.get("forecast_log_sigma", 0.0))
     return {
         "status": "available",
         "median": float(row["median"]),
+        "variance_log_price": sigma ** 2,
         "interval_50": row["interval_50"],
         "interval_90": row["interval_90"],
         "probability_up": float(row["probability_above_reference"]),
@@ -189,10 +191,76 @@ def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
         "reference_price": spot,
         "diagnostics": {
             "selected_model": result.get("model"),
-            "ou_candidate": result.get("ou_candidate"),
-            "selection_reason": result.get("selection_reason"),
+            "selection_reason": result.get("model_selection_reason"),
         },
     }
+
+
+def _distribution_from_ou_candidate(result: dict[str, Any]) -> dict[str, Any]:
+    candidate = result.get("ou_candidate") or {}
+    rows = candidate.get("forecasts") or []
+    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS), None)
+    if row is None:
+        return {"status": "unavailable", "reason": candidate.get("rejection_reason") or "OU candidate forecast unavailable",
+                "diagnostics": candidate.get("diagnostics")}
+    spot = float(result["reference_price"])
+    sigma = float(row["forecast_log_sigma"])
+    mean = float(row["forecast_log_mean"])
+    from math import erf
+    cdf = lambda z: 0.5 * (1.0 + erf(z / (2.0 ** 0.5)))
+    probability_up = cdf((mean - np.log(spot)) / max(sigma, 1e-12))
+    return {
+        "status": "available", "median": float(row["median"]),
+        "variance_log_price": sigma ** 2,
+        "interval_50": row["interval_50"], "interval_90": row["interval_90"],
+        "probability_up": probability_up, "probability_down": 1.0 - probability_up,
+        "reference_price": spot,
+        "diagnostics": {"admissible": candidate.get("admissible"),
+                        "selected": candidate.get("selected"),
+                        "rejection_reason": candidate.get("rejection_reason"),
+                        "parameters": candidate.get("diagnostics")},
+    }
+
+
+def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
+                        method: str) -> dict[str, float]:
+    """Estimate combination weights using only previously matured outcomes."""
+    scores: dict[str, list[tuple[float, float]]] = {name: [] for name in model_names}
+    now = _now()
+    for record in records:
+        outcome = record.get("outcome")
+        if not outcome:
+            continue
+        try:
+            age_days = max(0.0, (now - pd_timestamp(record["issued_at"])).total_seconds() / 86400.0)
+        except Exception:
+            age_days = 28.0
+        for name in model_names:
+            item = (outcome.get("models") or {}).get(name) or {}
+            if item.get("status") != "scored":
+                continue
+            p = float(np.clip(item.get("probability_up", 0.5), 1e-9, 1-1e-9))
+            y = int(item.get("actual_up", 0))
+            brier = (p-y) ** 2
+            logloss = -(y*np.log(p)+(1-y)*np.log(1-p))
+            scores[name].append((brier, logloss, age_days))
+    raw = {}
+    for name, values in scores.items():
+        if not values:
+            raw[name] = 1.0
+            continue
+        if method == "BMA":
+            # Approximate posterior model probabilities from cumulative
+            # prequential Bernoulli log evidence; temperature avoids collapse.
+            raw[name] = float(np.exp(-min(50.0, np.mean([v[1] for v in values]) * 4.0)))
+        else:
+            # AFC exponentially discounts older matured forecasts.
+            weighted = np.asarray([np.exp(-v[2] / 10.0) for v in values])
+            brier = np.asarray([v[0] for v in values])
+            recent_brier = float(np.sum(weighted*brier) / max(weighted.sum(), 1e-12))
+            raw[name] = float(np.exp(-recent_brier * 12.0))
+    total = sum(raw.values())
+    return {name: value / total for name, value in raw.items()} if total else {name: 1/len(model_names) for name in model_names}
 
 
 def _combine_distributions(distributions: dict[str, dict[str, Any]],
@@ -277,7 +345,8 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
 
     incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
     standalone: dict[str, dict[str, Any]] = {
-        "OU_OR_ADAPTIVE": _distribution_from_existing(incumbent)
+        "SELECTED_BASELINE": _distribution_from_existing(incumbent),
+        "OU_CANDIDATE": _distribution_from_ou_candidate(incumbent),
     }
     standalone.update(run_new_models(prices, H1_HORIZON_BARS, tf))
 
@@ -301,18 +370,21 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                 bma_inputs[name] = value
 
     supplementary: dict[str, dict[str, Any]] = {}
-    equal_weights = {name: 1.0 for name in bma_inputs}
+    prior_records = ArenaStore().history(_now() - timedelta(days=28), 1000)
+    component_names = list(bma_inputs)
     if bma_inputs:
         try:
-            supplementary["BMA"] = _combine_distributions(bma_inputs, equal_weights, spot)
-            supplementary["BMA"]["diagnostics"]["method"] = "equal_prior_weighted_predictive_mixture_moment_match"
-            supplementary["BMA"]["diagnostics"]["not_yet_performance_weighted"] = True
+            bma_weights = _historical_weights(prior_records, component_names, "BMA")
+            supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
+            supplementary["BMA"]["diagnostics"]["method"] = "prequential_bayesian_predictive_weighting_with_equal_priors_before_history"
+            supplementary["BMA"]["diagnostics"]["weight_evidence"] = "matured_prior_forecasts_only"
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
-            supplementary["AFC"] = _combine_distributions(bma_inputs, equal_weights, spot)
-            supplementary["AFC"]["diagnostics"]["method"] = "equal_weight_initialization_until_matured_scores"
-            supplementary["AFC"]["diagnostics"]["not_yet_adaptive"] = True
+            afc_weights = _historical_weights(prior_records, component_names, "AFC")
+            supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
+            supplementary["AFC"]["diagnostics"]["method"] = "exponentially_weighted_recent_brier_performance"
+            supplementary["AFC"]["diagnostics"]["weight_evidence"] = "matured_prior_forecasts_only"
         except Exception as exc:
             supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
     else:
@@ -388,6 +460,13 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 "absolute_error_pips": abs(float(forecast["median"]) - actual) * 10000.0,
                 "signed_error_pips": (float(forecast["median"]) - actual) * 10000.0,
                 "brier_score": (p_up - int(actual > float(record["spot"]))) ** 2,
+                "log_predictive_score": float(
+                    -0.5 * (
+                        np.log(2.0 * np.pi * max(float(forecast.get("variance_log_price", 1e-8)), 1e-12))
+                        + (np.log(actual) - np.log(float(forecast["median"]))) ** 2
+                        / max(float(forecast.get("variance_log_price", 1e-8)), 1e-12)
+                    )
+                ),
             }
         outcome = {
             "status": "scored",

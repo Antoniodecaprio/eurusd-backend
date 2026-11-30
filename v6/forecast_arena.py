@@ -215,8 +215,8 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
     if not eligible:
         return uniform
     if method.upper() == "BMA":
-        # Equal model priors; posterior proportional to cumulative prequential
-        # Bernoulli likelihood from matured outcomes.
+        # Equal model priors; posterior proportional to cumulative continuous
+        # log predictive density from matured forecast distributions.
         logp = {n:sum(r[2] for r in evidence[n]) for n in eligible}
         peak = max(logp.values())
         raw = {n:float(np.exp(max(-700.0,v-peak))) for n,v in logp.items()}

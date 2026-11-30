@@ -3,20 +3,19 @@
 Each run freezes all standalone model forecasts and separately records
 supplementary BMA/AFC combinations. Records are scored only after their
 72-hour target matures. The 28-day leaderboard uses matured records issued
-within the preceding 28 days. SQLite is a development fallback; Supabase
-REST is recommended for hosted durable storage.
+within the preceding 28 days. Supabase is the sole storage backend; missing configuration or database
+failures stop the operation.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import json
 import os
 from typing import Any
 from uuid import uuid4
 
 import numpy as np
 
-from .probabilistic_forecast import build_forecast, fit_adaptive
+from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
@@ -37,9 +36,6 @@ def _now() -> datetime:
 def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
-
-def _json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), allow_nan=False, default=str)
 
 
 def _supabase_config() -> tuple[str, str]:

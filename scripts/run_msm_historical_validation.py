@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 import sys
 
+# Ensure the repository root is importable when this file is run as a script.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import pandas as pd
 import yfinance as yf
 

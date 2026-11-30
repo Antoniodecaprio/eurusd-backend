@@ -25,7 +25,7 @@ MODEL_IDS = [
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
 H1_HORIZON_BARS = 72
-MIN_WEIGHT_OBSERVATIONS = 12
+MIN_WEIGHT_OBSERVATIONS = 8
 AFC_HALF_LIFE_DAYS = 10.0
 AFC_BRIER_TEMPERATURE = 0.02
 
@@ -157,13 +157,24 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
         return {}
     cutoff = as_of or _now()
     evidence = {name: [] for name in model_names}
+    # Overlapping six-hour vintages share the same 72-hour outcome window.
+    # Keep at most one vintage per non-overlapping horizon to avoid pseudo-replication.
+    ordered = []
     for record in records:
         try:
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue
-        if issued >= cutoff:
-            continue
+        if issued < cutoff:
+            ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+    independent = []
+    last_issued = None
+    for issued, record in ordered:
+        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append((issued, record))
+            last_issued = issued
+    for issued, record in independent:
         outcome = record.get("outcome")
         if not isinstance(outcome, dict) or outcome.get("status") != "scored":
             continue
@@ -318,14 +329,14 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                 bma_inputs[name] = value
 
     supplementary: dict[str, dict[str, Any]] = {}
-    prior_records = ArenaStore().history(_now() - timedelta(days=28), 1000)
+    prior_records = ArenaStore().history(_now() - timedelta(days=180), 5000)
     component_names = list(bma_inputs)
     if bma_inputs:
         try:
             bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=issued)
             supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
             supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
-            supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
+            supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_independent_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
@@ -465,8 +476,8 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
         "leaderboard": leaderboard,
         "ranking": [{"rank": i + 1, "model": name, **metrics}
                     for i, (name, metrics) in enumerate(ranked)],
-        "champion_status": "provisional_until_at_least_30_matured_forecasts",
-        "selection_rule": "Brier score primary; MAE and calibration/coverage as safeguards. No champion where sample is insufficient.",
+        "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",
+        "selection_rule": "Brier score primary; MAE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-hour matured outcomes before declaring a champion.",
         "records_in_window": len(records),
         "storage_mode": store.storage_mode,
     }

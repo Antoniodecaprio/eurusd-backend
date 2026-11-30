@@ -83,6 +83,29 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "arena_supabase_configuration_required"):
                 ArenaStore()
 
+
+    def test_supabase_insert_must_confirm_persisted_row(self):
+        from unittest.mock import Mock
+        store = object.__new__(ArenaStore)
+        store.remote = ("https://example.supabase.co", "server-secret")
+        record = {"id": "cycle-id", "issued_at": self.as_of.isoformat()}
+        response = Mock()
+        response.json.return_value = [{"id": "cycle-id"}]
+        with patch("requests.post", return_value=response) as post:
+            store.insert(record)
+        response.raise_for_status.assert_called_once()
+        self.assertIn("return=representation", post.call_args.kwargs["headers"]["Prefer"])
+
+    def test_supabase_insert_rejects_unconfirmed_write(self):
+        from unittest.mock import Mock
+        store = object.__new__(ArenaStore)
+        store.remote = ("https://example.supabase.co", "server-secret")
+        response = Mock()
+        response.json.return_value = []
+        with patch("requests.post", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "arena_supabase_insert_not_confirmed"):
+                store.insert({"id": "missing-row"})
+
     def test_combination_renormalises_only_available_components(self):
         distributions = {
             "A": {"status": "available", "median": 1.1, "variance_log_price": 0.01},

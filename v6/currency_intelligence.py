@@ -680,6 +680,7 @@ def fit_currency_derived_forecast(
         # All candidate models are compared on the same complete validation
         # origins. A model cannot gain weight by being evaluated on easier rows.
         common = np.ones(len(actual), dtype=bool) if len(actual) >= 3 else np.zeros(len(actual), dtype=bool)
+        common_actual = actual[common]
         for name, values in validation_predictions.items():
             pred_all = np.asarray(values, dtype=float)
             valid = np.isfinite(pred_all) & np.isfinite(actual)
@@ -706,6 +707,7 @@ def fit_currency_derived_forecast(
                 "random_walk_baseline_rmse": model_baseline_rmse,
                 "rmse_log_return": rmse, "mae_log_return": mae,
                 "directional_accuracy": float(np.mean((pred >= 0) == (evaluated_actual >= 0))),
+                "validation_origins": [origin for origin, keep in zip(validation_origins, valid) if keep],
                 "skill_vs_random_walk": float(skill),
             }
 

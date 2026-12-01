@@ -195,21 +195,38 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
                 index="TIME_PERIOD", columns="CURRENCY", values="OBS_VALUE",
                 aggfunc="last",
             ).sort_index()
-            selected = [name for name in ("GBP", "JPY", "CHF", "CAD") if name in wide]
-            if len(selected) >= 3:
-                daily_log_returns = np.log(wide[selected]).diff()
-                eur_reference = daily_log_returns.median(axis=1)
-                # One-day conservative publication lag; the same-day official
-                # reference rate is never exposed to an earlier intraday bar.
-                eur_reference.index = pd.DatetimeIndex(
-                    pd.to_datetime(eur_reference.index, utc=True)
-                    + pd.Timedelta(days=1)
+            eur_components = [name for name in ("GBP", "JPY", "CHF", "CAD", "AUD") if name in wide]
+            usd_components = [name for name in ("JPY", "CHF", "CAD", "GBP", "AUD") if name in wide]
+            if "USD" in wide and len(eur_components) >= 3 and len(usd_components) >= 3:
+                log_levels = np.log(wide)
+                changes = log_levels.diff()
+                eur_strength = changes[eur_components].median(axis=1)
+                usd_cross_changes = pd.DataFrame({
+                    name: changes[name] - changes["USD"]
+                    for name in usd_components
+                }, index=changes.index)
+                usd_strength = usd_cross_changes.median(axis=1)
+                eur_breadth = (changes[eur_components] > 0).mean(axis=1)
+                usd_breadth = (usd_cross_changes > 0).mean(axis=1)
+                daily = pd.DataFrame({
+                    "ecb_eur_strength_return": eur_strength,
+                    "ecb_usd_strength_return": usd_strength,
+                    "ecb_relative_strength_return": eur_strength - usd_strength,
+                    "ecb_eur_breadth": eur_breadth,
+                    "ecb_usd_breadth": usd_breadth,
+                })
+                daily.index = pd.DatetimeIndex(
+                    pd.to_datetime(daily.index, utc=True) + pd.Timedelta(days=1)
                 )
-                pieces["ecb_eur_reference_return"] = eur_reference
+                for column in daily:
+                    pieces[column] = daily[column]
                 sources["ecb"] = {
-                    "status": "available", "series": selected,
-                    "observations": int(len(eur_reference)),
+                    "status": "available",
+                    "eur_crosses": eur_components,
+                    "usd_crosses": usd_components,
+                    "observations": int(len(daily)),
                     "availability_rule": "published_date_plus_one_utc_day",
+                    "source_type": "ECB_daily_reference_rates",
                 }
     except Exception as exc:
         sources["ecb"] = {"status": "unavailable", "reason": type(exc).__name__}
@@ -363,18 +380,34 @@ def build_currency_features(
 
     eur_available = [pair for pair in EUR_PAIRS if pair in pair_returns]
     usd_available = [pair for pair in USD_PAIRS if pair in pair_returns]
-    if len(eur_available) < 2 or len(usd_available) < 3:
-        raise CurrencyIntelligenceError(
-            f"currency_basket_coverage_too_low:eur={len(eur_available)}_usd={len(usd_available)}"
-        )
-
-    eur_matrix = pair_returns[eur_available]
-    usd_matrix = pair_returns[usd_available]
-    eur_return, eur_dispersion, eur_breadth = _robust_cross_section(eur_matrix, 2)
-    usd_return, usd_dispersion, usd_breadth = _robust_cross_section(usd_matrix, 3)
-    relative_return = eur_return - usd_return
-
     features = pd.DataFrame(index=index)
+    features = _merge_slow_context(features, reference_context, index)
+    eur_intraday = usd_intraday = pd.Series(np.nan, index=index)
+    eur_dispersion = usd_dispersion = pd.Series(np.nan, index=index)
+    eur_intraday_breadth = usd_intraday_breadth = pd.Series(np.nan, index=index)
+    if len(eur_available) >= 2:
+        eur_intraday, eur_dispersion, eur_intraday_breadth = _robust_cross_section(
+            pair_returns[eur_available], 2
+        )
+    if len(usd_available) >= 3:
+        usd_intraday, usd_dispersion, usd_intraday_breadth = _robust_cross_section(
+            pair_returns[usd_available], 3
+        )
+    eur_official = features.get("ecb_eur_strength_return", pd.Series(np.nan, index=index))
+    usd_official = features.get("ecb_usd_strength_return", pd.Series(np.nan, index=index))
+    eur_return = eur_intraday.combine_first(eur_official)
+    usd_return = usd_intraday.combine_first(usd_official)
+    relative_return = eur_return - usd_return
+    if relative_return.notna().sum() < 400:
+        raise CurrencyIntelligenceError("insufficient_aligned_currency_strength_history")
+    eur_breadth_official = features.get("ecb_eur_breadth", pd.Series(np.nan, index=index))
+    usd_breadth_official = features.get("ecb_usd_breadth", pd.Series(np.nan, index=index))
+    eur_breadth = eur_intraday_breadth.combine_first(eur_breadth_official)
+    usd_breadth = usd_intraday_breadth.combine_first(usd_breadth_official)
+    eur_dispersion = eur_dispersion.fillna(0.0)
+    usd_dispersion = usd_dispersion.fillna(0.0)
+    features["eur_pair_coverage"] = pair_returns[eur_available].notna().sum(axis=1) if eur_available else 0
+    features["usd_pair_coverage"] = pair_returns[usd_available].notna().sum(axis=1) if usd_available else 0
     features["eur_strength_return"] = eur_return
     features["usd_strength_return"] = usd_return
     features["relative_strength_return"] = relative_return
@@ -419,9 +452,7 @@ def build_currency_features(
             window, min_periods=window
         ).std(ddof=1) * sqrt(window)
 
-    features = _merge_slow_context(features, reference_context, index)
-    # Slow official references may begin later than the intraday history.
-    # Their absence is explicit and neutral; cross-pair features are never filled.
+    # Preserve official slow context and its age; it is never treated as intraday data.
     for column in list(features.columns):
         if column.startswith("ecb_") or column.startswith("fred_"):
             features[column] = features[column].fillna(0.0)
@@ -449,6 +480,7 @@ def build_currency_features(
     metadata = {
         "eur_pairs_used": eur_available,
         "usd_pairs_used": usd_available,
+        "official_daily_context_fallback": bool(reference_context is not None and not reference_context.empty),
         "pair_count": len(eur_available) + len(usd_available),
         "latest": latest_summary,
         "features": list(features.columns),

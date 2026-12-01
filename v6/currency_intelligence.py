@@ -434,26 +434,35 @@ def build_currency_features(
     features["usd_dispersion"] = usd_dispersion
 
     bars_per_day = {"M15": 96, "H1": 24, "H4": 6, "D1": 1}.get(timeframe.upper(), 24)
+    intraday_valid = (
+        (features["eur_pair_coverage"] >= 2)
+        & (features["usd_pair_coverage"] >= 3)
+    )
     for window in (1, 3, 6, 12, 24, 48, 72):
+        valid_window = (
+            intraday_valid.rolling(window, min_periods=window).sum() >= window
+        )
         for currency, series in (
             ("eur", eur_return), ("usd", usd_return), ("relative", relative_return)
         ):
-            intraday_momentum = series.rolling(window, min_periods=window).sum()
+            intraday_momentum = series.rolling(window, min_periods=window).sum().where(valid_window)
             days = min(20, max(1, int(np.ceil(window / bars_per_day))))
             official_column = f"ecb_{currency}_momentum_{days}d"
             official_momentum = features.get(official_column, pd.Series(np.nan, index=index))
             features[f"{currency}_momentum_{window}"] = intraday_momentum.combine_first(official_momentum)
     for window in (24, 72):
-        rolling_mean = relative_return.rolling(window, min_periods=window).mean()
+        valid_window = (
+            intraday_valid.rolling(window, min_periods=window).sum() >= window
+        )
         rolling_std = relative_return.rolling(window, min_periods=window).std(ddof=1)
         features[f"relative_zscore_{window}"] = (
             relative_return.rolling(window, min_periods=window).sum()
             / (rolling_std * sqrt(window)).replace(0, np.nan)
-        )
+        ).where(valid_window)
         features[f"relative_slope_{window}"] = _slope(
             features["relative_strength_index"], window
         )
-        features[f"relative_volatility_{window}"] = rolling_std * sqrt(window)
+        features[f"relative_volatility_{window}"] = (rolling_std * sqrt(window)).where(valid_window)
 
     log_price = np.log(close)
     price_return = log_price.diff()

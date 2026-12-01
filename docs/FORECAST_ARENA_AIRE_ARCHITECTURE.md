@@ -37,7 +37,7 @@ The integrated capture path records the H1 candle vintage used by each six-hour 
 
 ## Focus Engine
 
-The first focus policy is deterministic and inspectable. It flags stale/invalid/incomplete data and material changes in realised volatility. Its output is an attention recommendation, not a trading signal, model weight, forecast gate or automatic model-selection instruction. Later policies may be learned from evidence, but must remain versioned, testable and reversible.
+The first focus policy is deterministic and inspectable. It flags stale/invalid/incomplete data and material changes in realised volatility. Its output is an attention recommendation, not a trading signal, model weight, forecast gate or automatic model-selection instruction. When data is ready and fresh but realised volatility is materially elevated, the current bounded policy requests expanded ARIMA order-stability diagnostics. Poor data quality never triggers heavier forecasting compute; it raises a data-integrity warning instead. Later policies may be learned from evidence, but must remain versioned, testable and reversible.
 
 ## AIRE reflection and controlled enhancement
 

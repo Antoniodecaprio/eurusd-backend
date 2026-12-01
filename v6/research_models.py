@@ -537,7 +537,8 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             warnings.append("conditional_heteroskedasticity_detected")
         if residual_excess_kurtosis is not None and residual_excess_kurtosis > 3.0:
             warnings.append("heavy_tailed_residuals")
-        if order_stability_rate is not None and order_stability_rate < 0.5:
+        if (stability["order_stability_rate"] is not None
+                and stability["order_stability_rate"] < 0.5):
             warnings.append("selected_order_unstable_across_training_windows")
 
         return _distribution(

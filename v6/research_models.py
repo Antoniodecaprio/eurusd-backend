@@ -667,7 +667,7 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
     returns = np.diff(x)
     one_bar_var = max(float(np.var(returns[-1000:], ddof=1)), 1e-10)
     variance = one_bar_var * int(horizon_bars)
-    return _distribution(
+    result = _distribution(
         float(x[-1] + correction), variance, spot, status="available",
         diagnostics={
             "error_correction_status": status,
@@ -689,6 +689,17 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
             ],
         },
     )
+    # Carry raw macro series only to the Arena persistence boundary. The
+    # Arena removes this private payload before storing public forecast output.
+    result["_source_observations"] = {
+        "FRED:CPIAUCSL": [{"observed_at": stamp.isoformat(), "value": float(value)}
+                           for stamp, value in us_cpi.items()],
+        "FRED:CP0000EZ19M086NEST": [{"observed_at": stamp.isoformat(), "value": float(value)}
+                                    for stamp, value in eu_cpi.items()],
+        "FRED:DEXUSEU": [{"observed_at": stamp.isoformat(), "value": float(value)}
+                         for stamp, value in fx.items()],
+    }
+    return result
 
 
 BASE_MODEL_RUNNERS = {

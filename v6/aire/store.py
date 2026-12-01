@@ -65,26 +65,23 @@ class AIREStore:
             "select": "model_id,status,started_at,completed_at,duration_ms,error_type,error_message",
             "order": "completed_at.desc", "limit": str(max(1, min(limit, 2000))),
         })
-        latest, consecutive_failures = {}, {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
-            name = row["model_id"]
-            if name not in latest:
-                latest[name] = row
-                consecutive_failures[name] = 0
-            if row.get("status") == "failed" and latest[name] == row:
-                consecutive_failures[name] = 1
-            elif name in latest and latest[name] != row and consecutive_failures[name] == 1:
-                continue
-            elif name in latest and latest[name] != row and row.get("status") == "failed":
-                consecutive_failures[name] += 1
-            elif name in latest and latest[name] != row and row.get("status") == "succeeded":
-                # Stop counting once the most recent failure streak is broken.
-                consecutive_failures[name] = max(0, consecutive_failures[name])
-        return {"status": "available", "model_count": len(latest),
-                "models": [{"model_id": name, "latest": latest[name],
-                            "consecutive_failures": consecutive_failures[name],
-                            "health": ("failed" if latest[name]["status"] == "failed" else "healthy")}
-                           for name in sorted(latest)]}
+            grouped.setdefault(row["model_id"], []).append(row)
+        models = []
+        for name, history in sorted(grouped.items()):
+            latest = history[0]
+            failures = 0
+            for row in history:
+                if row.get("status") != "failed":
+                    break
+                failures += 1
+            models.append({
+                "model_id": name, "latest": latest,
+                "consecutive_failures": failures,
+                "health": "failed" if failures >= 3 else ("degraded" if failures else "healthy"),
+            })
+        return {"status": "available", "model_count": len(models), "models": models}
 
     def save_reflection(self, report: dict[str, Any]) -> None:
         self._request("POST", "aire_reflection_reports", payload=report,

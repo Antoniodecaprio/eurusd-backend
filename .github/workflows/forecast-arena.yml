@@ -4,6 +4,8 @@ on:
   schedule:
     # Four runs per day; UTC. Offset avoids the exact hour boundary.
     - cron: "17 */6 * * *"
+    # Daily reflection, after the UTC day boundary.
+    - cron: "43 4 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -41,4 +43,13 @@ jobs:
         run: |
           curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
             -X POST "${ARENA_BASE_URL%/}/v6/arena/run" \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET"
+      - name: Generate daily AIRE reflection
+        if: ${{ github.event.schedule == '43 4 * * *' }}
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${ARENA_BASE_URL%/}/v6/aire/reflect" \
             -H "X-Arena-Cron-Secret: $ARENA_SECRET"

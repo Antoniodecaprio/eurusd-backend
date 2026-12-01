@@ -9,6 +9,7 @@ from math import erf, exp, isfinite, log, pi, sqrt
 import os
 from typing import Any
 from time import perf_counter
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -702,6 +703,7 @@ def run_new_models(prices: Any, horizon_bars: int,
     """Run each requested candidate independently; one failure never blocks peers."""
     results: dict[str, dict[str, Any]] = {}
     for model_id, runner in BASE_MODEL_RUNNERS.items():
+        started_at = datetime.now(timezone.utc)
         started = perf_counter()
         try:
             result = runner(prices, horizon_bars)
@@ -711,11 +713,17 @@ def run_new_models(prices: Any, horizon_bars: int,
                 "reason": str(exc)[:240],
                 "diagnostics": {},
             }
+        completed_at = datetime.now(timezone.utc)
         if not isinstance(result.get("diagnostics"), dict):
             result["diagnostics"] = {}
-        result["diagnostics"]["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+        result["diagnostics"].update({
+            "aire_runtime_ms": round((perf_counter() - started) * 1000.0, 3),
+            "aire_started_at_utc": started_at.isoformat(),
+            "aire_completed_at_utc": completed_at.isoformat(),
+        })
         results[model_id] = result
 
+    macro_started_at = datetime.now(timezone.utc)
     started = perf_counter()
     try:
         macro_result = fit_macro_fair_value(prices, horizon_bars, timeframe=timeframe)
@@ -725,8 +733,13 @@ def run_new_models(prices: Any, horizon_bars: int,
             "reason": str(exc)[:240],
             "diagnostics": {},
         }
+    macro_completed_at = datetime.now(timezone.utc)
     if not isinstance(macro_result.get("diagnostics"), dict):
         macro_result["diagnostics"] = {}
-    macro_result["diagnostics"]["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+    macro_result["diagnostics"].update({
+        "aire_runtime_ms": round((perf_counter() - started) * 1000.0, 3),
+        "aire_started_at_utc": macro_started_at.isoformat(),
+        "aire_completed_at_utc": macro_completed_at.isoformat(),
+    })
     results["MACRO_FAIR_VALUE"] = macro_result
     return results

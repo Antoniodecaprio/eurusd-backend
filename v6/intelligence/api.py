@@ -12,7 +12,8 @@ router = APIRouter()
 def intelligence_memory(limit: int = Query(20, ge=1, le=100)):
     try:
         store = IntelligenceStore()
-        return {"status": "available", "snapshots": store.recent_snapshots(limit)}
+        return {"status": "available", "snapshots": store.recent_snapshots(limit),
+                "auxiliary_source_series": store.recent_source_series(limit)}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"intelligence_memory_unavailable:{type(exc).__name__}") from exc
 

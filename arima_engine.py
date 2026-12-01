@@ -69,7 +69,7 @@ def _fit_one(series: pd.Series, order: tuple[int, int, int]):
         enforce_invertibility=False,
         concentrate_scale=False,
     )
-    return model.fit(method_kwargs={"warn_convergence": False})
+    return model.fit()
 
 
 def _candidate_orders(max_p: int, max_q: int) -> list[tuple[int, int, int]]:

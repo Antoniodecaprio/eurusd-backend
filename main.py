@@ -1373,7 +1373,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         raw_signal = "HOLD"
         # Events elsewhere in the forecast horizon raise awareness; only the
         # +/-2h event window blocks an entry now.
-        if validation_pass and feed_consistency and macro_available and market_regime != "Unknown" and calendar_available and not blocking_window_active and expected_move > SPREAD_PIPS:
+        live_spread_price = (
+            float(biquote_quote.get("spread_pips", 0.0) or 0.0) / 10000.0
+            if biquote_quote.get("available") else SPREAD_PIPS
+        )
+        if (validation_pass and feed_consistency and market_regime != "Unknown"
+                and calendar_available and not blocking_window_active
+                and expected_move > max(SPREAD_PIPS, 3.0 * live_spread_price)):
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
 

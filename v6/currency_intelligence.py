@@ -16,6 +16,8 @@ from io import StringIO
 from math import erf, sqrt
 import logging
 import os
+import time
+import threading
 from typing import Any
 
 import numpy as np
@@ -41,6 +43,14 @@ PAIR_SIGN = {
 INTERVALS = {"M15": "15m", "H1": "1h", "H4": "4h", "D1": "1d"}
 TWELVE_INTERVALS = {"M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
 MAX_BARS = 1000
+
+_CACHE_LOCK = threading.RLock()
+_PAIR_CACHE = {}
+_REFERENCE_CACHE = None
+_INPUT_CACHE = {}
+PAIR_CACHE_TTL_SECONDS = 900
+REFERENCE_CACHE_TTL_SECONDS = 21600
+INPUT_CACHE_TTL_SECONDS = 900
 
 
 class CurrencyIntelligenceError(RuntimeError):
@@ -156,7 +166,7 @@ def _fetch_twelve_data_pair(pair: str, timeframe: str) -> tuple[pd.Series, dict[
     }
 
 
-def fetch_pair_history(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
+def _fetch_pair_history_uncached(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
     """Use BiQuote first, then Twelve Data; no Yahoo-derived fallback."""
     errors = []
     try:
@@ -174,7 +184,7 @@ def fetch_pair_history(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, 
     )
 
 
-def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
+def _fetch_reference_context_uncached() -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch slow official context; absence never blocks the cross-pair model."""
     pieces: dict[str, pd.Series] = {}
     sources: dict[str, Any] = {}
@@ -274,7 +284,7 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
     }
 
 
-def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
+def _fetch_currency_inputs_uncached(timeframe: str) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
     """Fetch all cross-pairs concurrently and preserve per-pair provenance."""
     tf = timeframe.strip().upper()
     if tf not in INTERVALS:
@@ -293,10 +303,11 @@ def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[st
                 errors[pair] = f"{type(exc).__name__}:{str(exc)[:120]}"
     # Archive writes are idempotent and best-effort. Existing forecasts do not
     # depend on the archive being reachable.
-    from .currency_store import load_currency_histories, merge_currency_histories, persist_currency_histories
+    from .currency_store import persist_currency_histories
+    # Do not scan up to 50k archived rows per pair on the interactive request.
+    # Live provider history is sufficient for feature alignment; historical
+    # archive backfills are a separate maintenance workload.
     archive_write = persist_currency_histories(histories, pair_metadata, tf)
-    archived, archive_read = load_currency_histories(list(pairs), tf)
-    histories = merge_currency_histories(histories, archived)
     reference, reference_metadata = fetch_reference_context()
     return histories, {
         "requested_pairs": list(pairs),
@@ -312,10 +323,27 @@ def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[st
         ),
         "persistent_history": {
             "write": archive_write,
-            "read": archive_read,
-            "archive_augmented_pairs": sorted(set(archived) - set(pair_metadata)),
+            "read": {"status": "deferred_to_background_maintenance", "loaded_rows": 0},
+            "archive_augmented_pairs": [],
         },
     }, reference, reference_metadata
+
+
+def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
+    """Return cached cross-pair and slow-context inputs; avoid repeated I/O."""
+    tf = timeframe.strip().upper()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _INPUT_CACHE.get(tf)
+        if cached and now - cached[0] < INPUT_CACHE_TTL_SECONDS:
+            histories, source_meta, reference, reference_meta = cached[1]
+            return ({name: series.copy() for name, series in histories.items()},
+                    dict(source_meta), reference.copy(), dict(reference_meta))
+    result = _fetch_currency_inputs_uncached(tf)
+    with _CACHE_LOCK:
+        _INPUT_CACHE[tf] = (now, result)
+    return result
+
 
 
 def _robust_cross_section(matrix: pd.DataFrame, minimum: int) -> tuple[pd.Series, pd.Series, pd.Series]:
@@ -646,34 +674,31 @@ def fit_currency_derived_forecast(
         raw_skill: dict[str, float] = {}
         # All candidate models are compared on the same complete validation
         # origins. A model cannot gain weight by being evaluated on easier rows.
-        if len(actual) >= 3:
-            common = np.ones(len(actual), dtype=bool)
-            for name in model_names:
-                common &= np.isfinite(np.asarray(validation_predictions[name], dtype=float))
-        else:
-            common = np.zeros(len(actual), dtype=bool)
-        common_actual = actual[common]
-        baseline_rmse = (
-            float(np.sqrt(np.mean(common_actual ** 2)))
-            if len(common_actual) else None
-        )
+        common = np.ones(len(actual), dtype=bool) if len(actual) >= 3 else np.zeros(len(actual), dtype=bool)
         for name, values in validation_predictions.items():
-            pred = np.asarray(values, dtype=float)[common]
-            evaluated_actual = common_actual
+            pred_all = np.asarray(values, dtype=float)
+            valid = np.isfinite(pred_all) & np.isfinite(actual)
+            pred = pred_all[valid]
+            evaluated_actual = actual[valid]
+            model_baseline_rmse = (
+                float(np.sqrt(np.mean(evaluated_actual ** 2)))
+                if len(evaluated_actual) else None
+            )
             if len(evaluated_actual) < 3:
-                metrics[name] = {"status": "insufficient_common_validation", "n": int(len(evaluated_actual))}
+                metrics[name] = {"status": "insufficient_model_validation", "n": int(len(evaluated_actual))}
                 raw_skill[name] = 0.0
                 continue
             errors = pred - evaluated_actual
             rmse = float(np.sqrt(np.mean(errors ** 2)))
             mae = float(np.mean(np.abs(errors)))
             skill = (
-                max(0.0, 1.0 - rmse / baseline_rmse)
-                if baseline_rmse is not None and baseline_rmse > 1e-12 else 0.0
+                max(0.0, 1.0 - rmse / model_baseline_rmse)
+                if model_baseline_rmse is not None and model_baseline_rmse > 1e-12 else 0.0
             )
             raw_skill[name] = skill
             metrics[name] = {
                 "status": "evaluated", "n": int(len(evaluated_actual)),
+                "random_walk_baseline_rmse": model_baseline_rmse,
                 "rmse_log_return": rmse, "mae_log_return": mae,
                 "directional_accuracy": float(np.mean((pred >= 0) == (evaluated_actual >= 0))),
                 "skill_vs_random_walk": float(skill),

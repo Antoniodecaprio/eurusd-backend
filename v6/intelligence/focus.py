@@ -17,6 +17,7 @@ class FocusDecision:
     generated_at: str
     focus_score: float
     priority: str
+    compute_profile: str
     attention_areas: tuple[dict[str, Any], ...]
     metrics: dict[str, Any]
     governance: dict[str, bool]
@@ -61,6 +62,7 @@ def build_focus_decision(frame: pd.DataFrame, snapshot_id: str, quality: dict[st
     score = min(1.0, score)
     priority = ("critical" if (not ready or stale) else
                 "high" if score >= 0.4 else "normal")
+    compute_profile = "expanded_diagnostics" if ready and not stale and vol_ratio >= 1.75 else "standard"
     metrics = {"recent_24_bar_realised_volatility": recent_vol,
                "baseline_168_bar_realised_volatility": baseline_vol,
                "volatility_ratio": vol_ratio, "data_ready": ready,
@@ -69,7 +71,7 @@ def build_focus_decision(frame: pd.DataFrame, snapshot_id: str, quality: dict[st
     stamp = generated_at or pd.Timestamp.now(tz="UTC").isoformat()
     identity = {"snapshot_id": snapshot_id, "generated_at": stamp, "metrics": metrics, "areas": areas}
     decision_id = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return FocusDecision(decision_id, snapshot_id, stamp, score, priority, tuple(areas), metrics,
+    return FocusDecision(decision_id, snapshot_id, stamp, score, priority, compute_profile, tuple(areas), metrics,
                          {"can_change_forecast_weights": False, "can_block_standalone_models": False,
                           "can_execute_trades": False})
 

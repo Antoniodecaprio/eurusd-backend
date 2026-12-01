@@ -289,7 +289,7 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
         timestamp_raw = (
             quote.get("timestamp") or quote.get("time") or
             quote.get("datetime") or quote.get("updated_at") or
-            quote.get("ts")
+            quote.get("updatedAt") or quote.get("ts")
         )
         if timestamp_raw is None:
             raise ValueError("BiQuote quote timestamp is missing")
@@ -302,6 +302,11 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
         age_seconds = (pd.Timestamp.now(tz="UTC") - quote_time).total_seconds()
         if not np.isfinite(age_seconds) or age_seconds < -5 or age_seconds > max_age_seconds:
             raise ValueError("BiQuote quote is stale or has a future timestamp")
+
+        market_state = str(quote.get("marketState", quote.get("market_state", "unknown"))).lower()
+        provider_stale = bool(quote.get("stale", False))
+        if market_state != "open" or provider_stale:
+            raise ValueError("BiQuote provider reports market closed or quote stale")
 
         spread_pips = (ask - bid) * 10000.0
         if spread_pips > max_spread_pips:
@@ -316,6 +321,7 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
             "spread_pips": round(spread_pips, 2),
             "timestamp_utc": quote_time.isoformat(),
             "age_seconds": round(age_seconds, 1),
+            "market_state": market_state,
             "source": "BiQuote",
             "source_verified_as_execution_broker": False,
             "execution_warning": "Indicative quote only. Confirm Bid/Ask in your MT5 demo broker before placing an order."
@@ -1033,22 +1039,28 @@ def get_short_term_forecast(req: ShortTermRequest):
                 calibrated_validation_brier = float(
                     brier_score_loss(oof_y_true[split_at:], holdout_calibrated)
                 )
+                raw_holdout_brier = float(
+                    brier_score_loss(oof_y_true[split_at:], oof_y_pred[split_at:])
+                )
                 calibrated_validation_log_loss = float(
                     log_loss(oof_y_true[split_at:], np.clip(holdout_calibrated, 1e-6, 1-1e-6))
                 )
                 calibrated_validation_sample_count = int(len(holdout_calibrated))
 
-                # Refit the final calibration map on all historical OOF predictions
-                # solely for transforming the current live model probability.
-                live_calibrator = LogisticRegression(solver="lbfgs", random_state=42)
-                live_calibrator.fit(
-                    np.asarray(oof_y_pred).reshape(-1, 1),
-                    oof_y_true.astype(int)
-                )
-                p_up_pure = float(live_calibrator.predict_proba(
-                    np.asarray([[p_up_raw]])
-                )[0, 1])
-                calibration_status = "platt_scaled_oof_chronological"
+                # Apply calibration only when it improves Brier score on the
+                # untouched chronological calibration holdout.
+                if calibrated_validation_brier < raw_holdout_brier:
+                    live_calibrator = LogisticRegression(solver="lbfgs", random_state=42)
+                    live_calibrator.fit(
+                        np.asarray(oof_y_pred).reshape(-1, 1),
+                        oof_y_true.astype(int)
+                    )
+                    p_up_pure = float(live_calibrator.predict_proba(
+                        np.asarray([[p_up_raw]])
+                    )[0, 1])
+                    calibration_status = "platt_scaled_oof_holdout_brier_improved"
+                else:
+                    calibration_status = "raw_retained_calibration_not_better"
             except Exception as calibration_error:
                 logger.warning("Probability calibration skipped: %s", calibration_error)
                 p_up_pure = p_up_raw

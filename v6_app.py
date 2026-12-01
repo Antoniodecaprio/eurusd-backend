@@ -75,7 +75,7 @@ def status():
         "forecast_arena_horizon_hours": 72,
         "forecast_arena_refresh_hours": 6,
         "forecast_arena_review_days": 28,
-        "forecast_arena_models": ["OU_CANDIDATE", "SELECTED_BASELINE", "MSM", "TAR_SETAR", "ARIMA", "MACRO_FAIR_VALUE", "BMA", "AFC"],
+        "forecast_arena_models": [spec.model_id for spec in MODEL_SPECS],
         "calendar_verified": False,
         "mt5_execution_enabled": False,
         "live_trading_enabled": False,

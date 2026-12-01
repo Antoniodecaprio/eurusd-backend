@@ -4,7 +4,7 @@ import pandas as pd
 
 from v6.intelligence.data_fabric import build_data_snapshot
 from v6.intelligence.focus import build_focus_decision
-from v6.intelligence.data_fabric import build_source_series_snapshot
+from v6.intelligence.data_fabric import build_source_series_snapshot, build_provider_data_snapshots
 from v6.forecast_arena import MODEL_IDS
 
 
@@ -36,6 +36,23 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertEqual(first.snapshot_id, second.snapshot_id)
         self.assertEqual(first.observation_count, 200)
         self.assertEqual(first.independence_status, "provider_declared")
+
+    def test_provider_comparison_preserves_both_independent_source_snapshots(self):
+        row = {"candle_open_utc": "2026-12-01T00:00:00+00:00",
+               "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805}
+        evidence = {
+            "symbol": "EUR/USD", "timeframe": "H1",
+            "retrieved_at_utc": "2026-12-01T01:00:00+00:00",
+            "providers": {
+                "Twelve Data": {"quality": {"ready": True}},
+                "Yahoo Finance": {"quality": {"ready": True}},
+            },
+            "_source_snapshots": {"Twelve Data": [row], "Yahoo Finance": [row]},
+        }
+        snapshots = build_provider_data_snapshots(evidence)
+        self.assertEqual(set(snapshots), {"Twelve Data", "Yahoo Finance"})
+        self.assertNotEqual(snapshots["Twelve Data"].provider_family,
+                            snapshots["Yahoo Finance"].provider_family)
 
     def test_biquote_without_lineage_is_not_declared_independent(self):
         snap = build_data_snapshot(self.frame, {"source": "BiQuote"})

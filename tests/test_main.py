@@ -1,0 +1,83 @@
+import numpy as np
+import pandas as pd
+
+import main
+
+
+def synthetic_ohlc(n=120):
+    idx = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    base = 1.10 + 0.003 * np.sin(np.arange(n) / 4.0) + np.arange(n) * 0.00001
+    return pd.DataFrame({
+        "Open": base - 0.0002,
+        "High": base + 0.0008,
+        "Low": base - 0.0008,
+        "Close": base,
+    }, index=idx)
+
+
+def test_flutter_adapter_preserves_unavailable_values():
+    payload = main.adapt_for_flutter({"target_price": None, "stop_loss": float("nan"), "last_rsi": 52.0})
+    assert payload["target_price"] is None
+    assert payload["target_price_available"] is False
+    assert payload["stop_loss"] is None
+    assert payload["stop_loss_available"] is False
+    assert payload["last_rsi"] == 52.0
+    assert payload["last_rsi_available"] is True
+
+
+def test_rsi_is_bounded_and_flat_series_is_neutral():
+    flat = pd.Series(np.full(40, 1.1))
+    rsi = main.calculate_wilder_rsi(flat, period=14)
+    assert np.isfinite(rsi.iloc[-1])
+    assert rsi.iloc[-1] == 50.0
+    rising = pd.Series(np.linspace(1.0, 1.1, 60))
+    rsi_up = main.calculate_wilder_rsi(rising, period=14)
+    assert 0.0 <= rsi_up.iloc[-1] <= 100.0
+    assert rsi_up.iloc[-1] == 100.0
+
+
+def test_atr_and_adx_return_finite_latest_values_on_valid_ohlc():
+    frame = synthetic_ohlc()
+    atr = main.calculate_true_wilder_atr(frame, window=14)
+    adx, plus_di, minus_di, rising = main.calculate_true_wilder_adx(frame, window=14)
+    assert np.isfinite(atr.iloc[-1]) and atr.iloc[-1] > 0
+    assert np.isfinite(adx.iloc[-1])
+    assert np.isfinite(plus_di.iloc[-1])
+    assert np.isfinite(minus_di.iloc[-1])
+    assert isinstance(bool(rising.iloc[-1]), bool)
+
+
+def test_entry_level_builder_returns_ordered_positive_candidates():
+    frame = synthetic_ohlc()
+    result = main.build_forecast_entry_levels(
+        frame, atr=0.001, direction="BUY", current_price=float(frame["Close"].iloc[-1]),
+        spread_pips=1.0
+    )
+    assert result["entry_level_method"] == "confirmed_H1_pivots_plus_ATR"
+    assert result["pullback_buy_price"] > 0
+    assert result["breakout_buy_price"] > 0
+    assert result["pullback_sell_price"] > 0
+    assert result["breakout_sell_price"] > 0
+    assert result["entry_buffer_pips"] > 0
+    assert result["support_reference"] < result["resistance_reference"]
+
+
+def test_entry_level_builder_fails_closed_on_insufficient_history():
+    result = main.build_forecast_entry_levels(
+        synthetic_ohlc(20), atr=0.001, direction="BUY", current_price=1.1, spread_pips=1.0
+    )
+    assert result["buy_price"] is None
+    assert result["sell_price"] is None
+    assert result["setup_type"] == "NONE"
+
+
+def test_calendar_response_has_explicit_risk_and_block_fields():
+    result = main.get_static_calendar(3)
+    assert result["risk"] in {"LOW", "HIGH"}
+    assert isinstance(result["blocking_window_active"], bool)
+    assert isinstance(result["events_in_horizon"], list)
+
+
+def test_forecast_horizon_request_validation():
+    assert main.ShortTermRequest(forecast_days=1).forecast_days == 1
+    assert main.ShortTermRequest(forecast_days=7).forecast_days == 7

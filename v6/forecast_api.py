@@ -239,8 +239,9 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 else:
                     status = "succeeded" if model.get("status") == "available" else "failed"
                     runtime_ms = float((model.get("diagnostics") or {}).get("aire_runtime_ms", 0.0))
-                started_at = issued
-                completed_at = issued + timedelta(milliseconds=max(0.0, runtime_ms))
+                diagnostics = (model or {}).get("diagnostics") or {}
+                started_at = datetime.fromisoformat(diagnostics.get("aire_started_at_utc", issued.isoformat()))
+                completed_at = datetime.fromisoformat(diagnostics.get("aire_completed_at_utc", (issued + timedelta(milliseconds=max(0.0, runtime_ms))).isoformat()))
                 run_rows.append({
                     "model_id": model_id, "status": status,
                     "started_at": started_at.isoformat(),

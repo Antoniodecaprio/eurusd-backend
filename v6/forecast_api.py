@@ -73,6 +73,35 @@ def probabilistic_forecast(
         raise HTTPException(status_code=502, detail=f"Forecast data failure: {type(exc).__name__}") from exc
 
 
+@router.get("/v6/research/currency-forecast")
+def currency_derived_forecast(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(72, ge=1, le=240),
+):
+    """Run the standalone currency-strength-derived EUR/USD research forecast."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=900)
+        from .currency_intelligence import fit_currency_derived_forecast
+        result = fit_currency_derived_forecast(
+            candles, horizon_bars=horizon_bars, timeframe=tf
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "timeframe": tf,
+            "candle_count": metadata.get("quality", {}).get("candle_count"),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+        }
+        result["trading_enabled"] = False
+        return result
+    except Exception as exc:
+        logger.exception("Currency-derived research forecast failed")
+        raise HTTPException(status_code=502, detail=f"Currency research failure: {type(exc).__name__}") from exc
+
+
 @router.get("/v6/research/arima-rolling-backtest")
 def arima_rolling_backtest(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),

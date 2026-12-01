@@ -18,6 +18,19 @@ def intelligence_memory(limit: int = Query(20, ge=1, le=100)):
         raise HTTPException(status_code=503, detail=f"intelligence_memory_unavailable:{type(exc).__name__}") from exc
 
 
+@router.get("/v6/intelligence/memory/{snapshot_id}")
+def intelligence_snapshot(snapshot_id: str):
+    try:
+        snapshot = IntelligenceStore().get_snapshot(snapshot_id)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="intelligence_snapshot_not_found")
+        return {"status": "available", "snapshot": snapshot}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"intelligence_snapshot_unavailable:{type(exc).__name__}") from exc
+
+
 @router.get("/v6/intelligence/focus")
 def intelligence_focus(limit: int = Query(20, ge=1, le=100)):
     try:

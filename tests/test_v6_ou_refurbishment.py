@@ -2,7 +2,12 @@ import unittest
 
 import numpy as np
 
-from v6.ou_refurbishment import (\n    diagnose_ou_stability, fit_robust_ou, fit_rolling_equilibrium_ou,\n    volatility_diagnostics,\n)
+from v6.ou_refurbishment import (
+    diagnose_ou_stability,
+    fit_robust_ou,
+    fit_rolling_equilibrium_ou,
+    volatility_diagnostics,
+)
 
 
 def simulate_ou(n=1400, phi=0.88, seed=91, shock=False):

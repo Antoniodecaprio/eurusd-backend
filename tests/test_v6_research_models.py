@@ -1,7 +1,9 @@
 import unittest
 import numpy as np
 
-from v6.research_models import (\n    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,\n)
+from v6.research_models import (
+    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
+)
 
 
 def synthetic_prices(n=900, seed=7):

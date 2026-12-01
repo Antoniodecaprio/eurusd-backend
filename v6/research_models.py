@@ -711,7 +711,9 @@ def run_new_models(prices: Any, horizon_bars: int,
                 "reason": str(exc)[:240],
                 "diagnostics": {},
             }
-        result.setdefault("diagnostics", {})["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+        if not isinstance(result.get("diagnostics"), dict):
+            result["diagnostics"] = {}
+        result["diagnostics"]["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
         results[model_id] = result
 
     started = perf_counter()
@@ -723,6 +725,8 @@ def run_new_models(prices: Any, horizon_bars: int,
             "reason": str(exc)[:240],
             "diagnostics": {},
         }
-    macro_result.setdefault("diagnostics", {})["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+    if not isinstance(macro_result.get("diagnostics"), dict):
+        macro_result["diagnostics"] = {}
+    macro_result["diagnostics"]["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
     results["MACRO_FAIR_VALUE"] = macro_result
     return results

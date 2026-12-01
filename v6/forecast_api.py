@@ -217,11 +217,29 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
     """Issue and persist a frozen 72-hour model competition forecast."""
     _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import run_forecast_cycle
+    from uuid import uuid4
+    lease_store = None
+    lease_owner = str(uuid4())
+    lease_acquired = False
     try:
+        # Atomic database lease prevents duplicate cycles when AIRE storage is
+        # configured. If AIRE is unavailable, the Arena remains operational;
+        # GitHub Actions concurrency is the fallback protection.
+        try:
+            from .aire.store import AIREStore
+            candidate_store = AIREStore()
+            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=1800):
+                return {"status": "skipped", "reason": "arena_cycle_lease_already_held"}
+            lease_store = candidate_store
+            lease_acquired = True
+        except Exception as lease_exc:
+            logger.warning("AIRE cycle lease unavailable; continuing under Arena scheduler concurrency: %s",
+                           type(lease_exc).__name__)
+
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
         result = run_forecast_cycle(candles, metadata, "H1")
-        # AIRE telemetry is deliberately best-effort: a telemetry failure must
-        # never invalidate a forecast vintage already persisted by the Arena.
+        # AIRE telemetry is best-effort: a telemetry failure must never
+        # invalidate a forecast vintage already persisted by the Arena.
         try:
             from .aire.store import AIREStore
             forecast_payload = result.get("forecast", {})
@@ -261,6 +279,12 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
     except Exception as exc:
         logger.exception("Forecast Arena cycle failed")
         raise HTTPException(status_code=502, detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}") from exc
+    finally:
+        if lease_acquired and lease_store is not None:
+            try:
+                lease_store.release_lease("arena-forecast-cycle", lease_owner)
+            except Exception:
+                logger.exception("AIRE forecast-cycle lease release failed")
 
 
 @router.post("/v6/arena/settle")

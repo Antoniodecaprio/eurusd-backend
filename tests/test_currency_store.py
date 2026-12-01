@@ -42,6 +42,7 @@ class CurrencyStoreTests(unittest.TestCase):
             "SUPABASE_SERVICE_ROLE_KEY": "test-key",
         }):
             histories, meta = load_currency_histories(["EURGBP"], "H1")
+        self.assertEqual(meta["pair_read_errors"], {})
         self.assertEqual(len(histories["EURGBP"]), 2)
         self.assertEqual(meta["loaded_rows"], 2)
 

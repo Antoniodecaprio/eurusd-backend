@@ -244,22 +244,10 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
         try:
             from .intelligence.data_fabric import build_data_snapshot, snapshot_payload
             from .intelligence.focus import build_focus_decision, focus_payload
-            from .intelligence.store import IntelligenceStore
             snapshot = build_data_snapshot(candles, metadata, symbol="EUR/USD", timeframe="H1")
             focus = build_focus_decision(candles, snapshot.snapshot_id, metadata.get("quality") or {})
-            memory = IntelligenceStore()
-            snapshot_saved = memory.save_snapshot(snapshot_payload(snapshot))
-            focus_saved = memory.save_focus_decision(focus_payload(focus))
-            provider_comparison_status = {"status": "deferred_until_forecast_persisted", "snapshot_ids": []}
-            intelligence_status = {
-                "snapshot": "persisted" if snapshot_saved else "already_present_or_not_confirmed",
-                "focus": "persisted" if focus_saved else "already_present_or_not_confirmed",
-                "snapshot_id": snapshot.snapshot_id,
-                "focus_decision_id": focus.decision_id,
-                "focus_priority": focus.priority,
-                "focus_profile": focus.compute_profile,
-                "focus_score": focus.focus_score,
-            }
+            # Focus is computed locally and applied even if persistent memory is
+            # temporarily unavailable. Persistence is a separate best-effort step.
             metadata["intelligence"] = {
                 "snapshot_id": snapshot.snapshot_id,
                 "focus_decision_id": focus.decision_id,
@@ -268,10 +256,30 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 "focus_areas": [area.get("area") for area in focus.attention_areas],
                 "provider_family": snapshot.provider_family,
                 "source_independence_status": snapshot.independence_status,
-                "provider_comparison": provider_comparison_status,
+                "provider_comparison": {"status": "deferred_until_forecast_persisted", "snapshot_ids": []},
             }
+            intelligence_status.update({
+                "snapshot_id": snapshot.snapshot_id,
+                "focus_decision_id": focus.decision_id,
+                "focus_priority": focus.priority,
+                "focus_profile": focus.compute_profile,
+                "focus_score": focus.focus_score,
+            })
+            try:
+                from .intelligence.store import IntelligenceStore
+                memory = IntelligenceStore()
+                snapshot_saved = memory.save_snapshot(snapshot_payload(snapshot))
+                focus_saved = memory.save_focus_decision(focus_payload(focus))
+                intelligence_status["snapshot"] = "persisted" if snapshot_saved else "already_present_or_not_confirmed"
+                intelligence_status["focus"] = "persisted" if focus_saved else "already_present_or_not_confirmed"
+            except Exception as memory_exc:
+                logger.exception("V6 intelligence memory persistence unavailable")
+                intelligence_status.update({
+                    "snapshot": "unavailable", "focus": "unavailable",
+                    "persistence_error": type(memory_exc).__name__,
+                })
         except Exception as intelligence_exc:
-            logger.exception("V6 intelligence memory/focus capture unavailable")
+            logger.exception("V6 intelligence focus computation unavailable")
             intelligence_status["error"] = type(intelligence_exc).__name__
         result = run_forecast_cycle(candles, metadata, "H1")
         # Supplementary provider comparison is captured after the immutable

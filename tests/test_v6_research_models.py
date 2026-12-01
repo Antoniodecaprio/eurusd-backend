@@ -64,9 +64,7 @@ class ResearchModelTests(unittest.TestCase):
                     "diagnostics": {}}
         currency = {"status": "unavailable", "reason": "test_feed_down", "diagnostics": {}}
         macro = {"status": "unavailable", "diagnostics": {}}
-        with patch("v6.research_models.BASE_MODEL_RUNNERS", {"ARIMA": quick_model}), \\
-             patch("v6.research_models.fit_macro_fair_value", return_value=macro), \\
-             patch("v6.currency_intelligence.fit_currency_derived_forecast", return_value=currency):
+        with patch("v6.research_models.BASE_MODEL_RUNNERS", {"ARIMA": quick_model}), patch("v6.research_models.fit_macro_fair_value", return_value=macro), patch("v6.currency_intelligence.fit_currency_derived_forecast", return_value=currency):
             results = run_new_models(
                 synthetic_prices(), 72, currency_candles=__import__("pandas").DataFrame(
                     {"close": synthetic_prices(900)},

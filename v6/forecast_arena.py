@@ -524,6 +524,9 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
         payload = record.get("payload") or {}
         keys.update((payload.get("standalone_models") or {}).keys())
         keys.update((payload.get("supplementary_models") or {}).keys())
+    # Historical legacy OU/adaptive and selected-baseline labels are excluded
+    # from the six-system Arena leaderboard going forward.
+    keys.intersection_update(MODEL_IDS)
     leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
     ranked = sorted(
         leaderboard.items(),

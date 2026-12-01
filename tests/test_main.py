@@ -3,9 +3,20 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import main
+
+client = TestClient(main.app)
+
+
+def test_root_endpoint_and_request_validation():
+    root = client.get('/')
+    assert root.status_code == 200
+    assert root.json()['status'].startswith('API is running')
+    invalid = client.post('/short_term_forecast', json={'forecast_days': 0})
+    assert invalid.status_code == 422
 
 
 def synthetic_ohlc(n=120):

@@ -1,7 +1,7 @@
 """AIRE reflection and operations over settled Forecast Arena evidence."""
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import uuid5, NAMESPACE_URL
 from typing import Any
 from .contracts import serialise_contract
 from .reflection import build_reflection_report
@@ -30,6 +30,7 @@ def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime |
                 settled.append(record)
         report = build_reflection_report(settled, window_start=start, window_end=current)
         payload = serialise_contract(report)
+        payload["report_id"] = str(uuid5(NAMESPACE_URL, f"aire-daily-reflection:{current.date().isoformat()}"))
         payload.update({"findings": list(report.findings), "proposals": list(report.proposals),
                         "limitations": list(report.limitations)})
         store.save_reflection(payload)

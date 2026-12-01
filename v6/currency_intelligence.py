@@ -428,8 +428,6 @@ def build_currency_features(
     features["relative_strength_index"] = features.get(
         "ecb_relative_strength_index", relative_return.fillna(0.0).cumsum()
     )
-    features["eur_pair_coverage"] = eur_matrix.notna().sum(axis=1)
-    features["usd_pair_coverage"] = usd_matrix.notna().sum(axis=1)
     features["eur_breadth"] = eur_breadth
     features["usd_breadth"] = usd_breadth
     features["eur_dispersion"] = eur_dispersion

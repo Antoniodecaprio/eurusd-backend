@@ -256,7 +256,25 @@ def provider_evidence(
     if requested not in {"M15", "H1"}:
         raise HTTPException(status_code=400, detail="Use M15 or H1")
     try:
-        return fetch_provider_evidence(requested)
+        result = fetch_provider_evidence(requested)
+        # Full source observations are an internal persistence payload, not a
+        # mobile API response. Preserve both feeds independently in V6 memory.
+        try:
+            from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
+            from v6.intelligence.store import IntelligenceStore
+            source_snapshots = build_provider_data_snapshots(result)
+            result["_intelligence_snapshot_ids"] = []
+            memory = IntelligenceStore()
+            for snapshot in source_snapshots.values():
+                memory.save_snapshot(snapshot_payload(snapshot))
+                result["_intelligence_snapshot_ids"].append(snapshot.snapshot_id)
+            result["intelligence_memory_status"] = "persisted" if source_snapshots else "no_provider_observations"
+        except Exception as memory_exc:
+            logger.exception("Provider evidence memory persistence unavailable")
+            result["intelligence_memory_status"] = "unavailable"
+            result["intelligence_memory_error"] = type(memory_exc).__name__
+        result.pop("_source_snapshots", None)
+        return result
     except Exception as exc:
         logger.exception("Unexpected provider evidence failure")
         raise HTTPException(

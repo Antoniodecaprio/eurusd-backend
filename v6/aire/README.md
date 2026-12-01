@@ -22,7 +22,7 @@ The legacy adaptive/OU forecast can remain a UI comparison but is not a member o
 
 ## Stacked intelligence integration
 
-V6 now includes a provenance-aware market snapshot builder, persistent snapshot/focus storage, a deterministic focus policy and read-only APIs for recent memory and focus decisions. Each six-hour Arena cycle attempts to store its exact H1 input snapshot and corresponding focus decision before issuing the frozen forecast. If this auxiliary persistence fails, the failure is surfaced in the cycle response and the independent Arena continues.
+V6 now includes a provenance-aware market snapshot builder, persistent snapshot/focus storage, a deterministic focus policy and read-only APIs for recent memory and focus decisions. When the market data is valid and fresh but volatility is materially elevated, the focus policy requests bounded expanded ARIMA stability diagnostics; data-integrity failures do not trigger additional model compute. Each six-hour Arena cycle attempts to store its exact H1 input snapshot and corresponding focus decision before issuing the frozen forecast. If this auxiliary persistence fails, the failure is surfaced in the cycle response and the independent Arena continues.
 
 ## AIRE responsibilities
 

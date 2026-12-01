@@ -229,8 +229,11 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
             issued_raw = forecast_payload.get("issued_at")
             issued = datetime.fromisoformat(issued_raw.replace("Z", "+00:00"))
             run_rows = []
-            for model_id in ("ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE"):
-                model = (forecast_payload.get("standalone_models") or {}).get(model_id)
+            for model_id in ("ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"):
+                if model_id in ("BMA", "AFC"):
+                    model = (forecast_payload.get("supplementary_models") or {}).get(model_id)
+                else:
+                    model = (forecast_payload.get("standalone_models") or {}).get(model_id)
                 if model is None:
                     status, runtime_ms = "not_implemented", 0.0
                 else:

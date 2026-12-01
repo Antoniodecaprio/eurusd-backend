@@ -83,9 +83,9 @@ class AIREOperationsTests(unittest.TestCase):
         fake_intelligence.recent_focus.return_value = [
             {"priority": "high", "attention_areas": [{"area": "volatility_regime"}]}
         ]
-        with patch("v6.aire.service.AIREStore", return_value=fake_store), \\
-             patch("v6.intelligence.store.IntelligenceStore", return_value=fake_intelligence):
-            result = run_daily_reflection([], now=self.now)
+        with patch("v6.aire.service.AIREStore", return_value=fake_store):
+            with patch("v6.intelligence.store.IntelligenceStore", return_value=fake_intelligence):
+                result = run_daily_reflection([], now=self.now)
         finding = next(x for x in result["report"]["findings"] if x["kind"] == "intelligence_stack_health")
         self.assertEqual(finding["market_snapshot_count"], 2)
         self.assertEqual(finding["macro_source_series_snapshot_count"], 1)

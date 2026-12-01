@@ -26,7 +26,7 @@ logger = logging.getLogger("eurusd_v6.currency_intelligence")
 
 BIQUOTE_BASE = "https://biquote.io/api"
 TWELVE_DATA_URL = "https://api.twelvedata.com/time_series"
-ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.GBP+JPY+CHF+CAD.EUR.SP00.A"
+ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD+GBP+JPY+CHF+CAD+AUD.EUR.SP00.A"
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 
 # EUR is the base currency in EUR crosses. USD is the base currency in the
@@ -215,6 +215,10 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
                     "ecb_eur_breadth": eur_breadth,
                     "ecb_usd_breadth": usd_breadth,
                 })
+                for days in range(1, 21):
+                    daily[f"ecb_eur_momentum_{days}d"] = eur_strength.rolling(days, min_periods=days).sum()
+                    daily[f"ecb_usd_momentum_{days}d"] = usd_strength.rolling(days, min_periods=days).sum()
+                    daily[f"ecb_relative_momentum_{days}d"] = (eur_strength - usd_strength).rolling(days, min_periods=days).sum()
                 daily.index = pd.DatetimeIndex(
                     pd.to_datetime(daily.index, utc=True) + pd.Timedelta(days=1)
                 )
@@ -353,6 +357,7 @@ def build_currency_features(
     candles: pd.DataFrame,
     histories: dict[str, pd.Series],
     reference_context: pd.DataFrame | None = None,
+    timeframe: str = "H1",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Create timestamp-exact currency strength features; never forward-fill crosses."""
     if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
@@ -421,13 +426,16 @@ def build_currency_features(
     features["eur_dispersion"] = eur_dispersion
     features["usd_dispersion"] = usd_dispersion
 
+    bars_per_day = {"M15": 96, "H1": 24, "H4": 6, "D1": 1}.get(timeframe.upper(), 24)
     for window in (1, 3, 6, 12, 24, 48, 72):
         for currency, series in (
             ("eur", eur_return), ("usd", usd_return), ("relative", relative_return)
         ):
-            features[f"{currency}_momentum_{window}"] = (
-                series.rolling(window, min_periods=window).sum()
-            )
+            intraday_momentum = series.rolling(window, min_periods=window).sum()
+            days = min(20, max(1, int(np.ceil(window / bars_per_day))))
+            official_column = f"ecb_{currency}_momentum_{days}d"
+            official_momentum = features.get(official_column, pd.Series(np.nan, index=index))
+            features[f"{currency}_momentum_{window}"] = intraday_momentum.combine_first(official_momentum)
     for window in (24, 72):
         rolling_mean = relative_return.rolling(window, min_periods=window).mean()
         rolling_std = relative_return.rolling(window, min_periods=window).std(ddof=1)
@@ -532,7 +540,7 @@ def fit_currency_derived_forecast(
                 "diagnostics": {}}
     try:
         histories, source_meta, reference, reference_meta = fetch_currency_inputs(tf)
-        features, feature_meta = build_currency_features(candles, histories, reference)
+        features, feature_meta = build_currency_features(candles, histories, reference, timeframe=tf)
         close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
         close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
         close = close.where(np.isfinite(close) & (close > 0))
@@ -598,14 +606,27 @@ def fit_currency_derived_forecast(
         baseline_rmse = float(np.sqrt(np.mean(actual ** 2))) if len(actual) else None
         metrics: dict[str, Any] = {}
         raw_skill: dict[str, float] = {}
+        # All candidate models are compared on the same complete validation
+        # origins. A model cannot gain weight by being evaluated on easier rows.
+        if len(actual) >= 3:
+            common = np.ones(len(actual), dtype=bool)
+            for name in model_names:
+                common &= np.isfinite(np.asarray(validation_predictions[name], dtype=float))
+        else:
+            common = np.zeros(len(actual), dtype=bool)
+        common_actual = actual[common]
+        baseline_rmse = (
+            float(np.sqrt(np.mean(common_actual ** 2)))
+            if len(common_actual) else None
+        )
         for name, values in validation_predictions.items():
-            pred = np.asarray(values, dtype=float)
-            valid = np.isfinite(pred) & np.isfinite(actual)
-            if int(valid.sum()) < 3:
-                metrics[name] = {"status": "insufficient_validation", "n": int(valid.sum())}
+            pred = np.asarray(values, dtype=float)[common]
+            evaluated_actual = common_actual
+            if len(evaluated_actual) < 3:
+                metrics[name] = {"status": "insufficient_common_validation", "n": int(len(evaluated_actual))}
                 raw_skill[name] = 0.0
                 continue
-            errors = pred[valid] - actual[valid]
+            errors = pred - evaluated_actual
             rmse = float(np.sqrt(np.mean(errors ** 2)))
             mae = float(np.mean(np.abs(errors)))
             skill = (
@@ -614,9 +635,9 @@ def fit_currency_derived_forecast(
             )
             raw_skill[name] = skill
             metrics[name] = {
-                "status": "evaluated", "n": int(valid.sum()),
+                "status": "evaluated", "n": int(len(evaluated_actual)),
                 "rmse_log_return": rmse, "mae_log_return": mae,
-                "directional_accuracy": float(np.mean((pred[valid] >= 0) == (actual[valid] >= 0))),
+                "directional_accuracy": float(np.mean((pred >= 0) == (evaluated_actual >= 0))),
                 "skill_vs_random_walk": float(skill),
             }
 
@@ -647,6 +668,8 @@ def fit_currency_derived_forecast(
         # conservative historical target-volatility estimate.
         residuals = []
         for i, actual_value in enumerate(actual):
+            if not common[i]:
+                continue
             point = []
             for name in model_names:
                 values = validation_predictions[name]

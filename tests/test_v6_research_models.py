@@ -6,7 +6,7 @@ import numpy as np
 
 from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
-    _arima_heavy_tail_distribution, run_new_models,
+    _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
 )
 
 
@@ -125,6 +125,27 @@ class ResearchModelTests(unittest.TestCase):
         self.assertAlmostEqual(
             result["probability_up"] + result["probability_down"], 1.0, places=10
         )
+
+    def test_arima_rolling_backtest_uses_non_overlapping_origins_and_baseline(self):
+        prices = synthetic_prices(n=1000)
+        def fake_arima(train, horizon):
+            spot = float(train[-1])
+            return {
+                "status": "available",
+                "median": spot * 1.001,
+                "interval_90": {"lower": spot * 0.99, "upper": spot * 1.01},
+                "diagnostics": {"garch_challenger": {"status": "unavailable"}},
+            }
+        with patch("v6.research_models.fit_arima", side_effect=fake_arima):
+            result = backtest_arima_rolling_origin(
+                prices, horizon_bars=24, max_origins=3, min_train=600
+            )
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["successful_origins"], 3)
+        self.assertTrue(result["origins_non_overlapping"])
+        self.assertIn("mae", result["arima"])
+        self.assertIn("mae", result["random_walk_baseline"])
+        self.assertEqual(result["arima"]["interval_90_coverage"], 1.0)
 
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()

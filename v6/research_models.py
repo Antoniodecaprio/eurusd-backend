@@ -1,0 +1,741 @@
+"""Research model candidates for the EUR/USD Forecast Arena.
+
+These models produce conditional distributions, not trading instructions.
+All fits use only observations available at the forecast origin.
+"""
+from __future__ import annotations
+
+from math import erf, exp, isfinite, log, pi, sqrt
+import os
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+
+
+def _cdf(z: float) -> float:
+    return 0.5 * (1.0 + erf(float(z) / sqrt(2.0)))
+
+
+def _distribution(mean_log: float, variance_log: float, spot: float,
+                  *, status: str = "available",
+                  diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
+    variance_log = max(float(variance_log), 1e-14)
+    sd = sqrt(variance_log)
+    reference_log = log(float(spot))
+    median = exp(float(mean_log))
+    return {
+        "status": status,
+        "mean_log_price": float(mean_log),
+        "variance_log_price": float(variance_log),
+        "median": median,
+        "interval_50": {
+            "lower": exp(float(mean_log) - 0.6744897501960817 * sd),
+            "upper": exp(float(mean_log) + 0.6744897501960817 * sd),
+        },
+        "interval_90": {
+            "lower": exp(float(mean_log) - 1.6448536269514722 * sd),
+            "upper": exp(float(mean_log) + 1.6448536269514722 * sd),
+        },
+        "probability_up": _cdf((float(mean_log) - reference_log) / sd),
+        "probability_down": _cdf((reference_log - float(mean_log)) / sd),
+        "reference_price": float(spot),
+        "diagnostics": diagnostics or {},
+    }
+
+
+def _valid_log_prices(prices: Any, minimum: int = 180) -> np.ndarray:
+    values = np.asarray(prices, dtype=float)
+    values = values[np.isfinite(values) & (values > 0)]
+    if len(values) < minimum:
+        raise ValueError(f"insufficient_history: need {minimum}, got {len(values)}")
+    return np.log(values)
+
+
+def _ols(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    design = np.column_stack([np.ones(len(x)), x])
+    beta, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
+    if rank < design.shape[1]:
+        raise ValueError("regression_not_identifiable")
+    residuals = y - design @ beta
+    return beta, residuals
+
+
+def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
+            n_starts: int = 8, random_seed: int = 2026) -> dict[str, Any]:
+    """Fit a two-state Gaussian Markov-switching return model robustly.
+
+    Uses deterministic multi-start EM, explicit convergence/collapse checks,
+    and Markov-additive moment recursion so forecast variance includes
+    serial dependence induced by persistent regimes.
+    """
+    x = _valid_log_prices(prices)
+    returns = np.diff(x)[-2500:]
+    if len(returns) < 150:
+        raise ValueError("msm_insufficient_returns")
+    if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
+        raise ValueError("msm_invalid_horizon")
+    if int(n_starts) < 2 or int(n_starts) > 20:
+        raise ValueError("msm_invalid_start_count")
+
+    global_var = max(float(np.var(returns)), 1e-12)
+    variance_floor = max(global_var * 1e-4, 1e-12)
+    variance_ceiling = max(global_var * 100.0, variance_floor * 10.0)
+    rng = np.random.default_rng(random_seed)
+    best = None
+    start_summaries = []
+
+    def expectation(means, variances, transition, initial):
+        n = len(returns)
+        log_emission = np.empty((n, 2), dtype=float)
+        for state in range(2):
+            var = max(float(variances[state]), variance_floor)
+            log_emission[:, state] = -0.5 * (
+                np.log(2.0 * pi * var) + (returns - means[state]) ** 2 / var
+            )
+
+        # Scaled forward recursion in log space prevents emission underflow.
+        alpha = np.zeros((n, 2), dtype=float)
+        scales = np.zeros(n, dtype=float)
+        raw = np.log(np.maximum(initial, 1e-300)) + log_emission[0]
+        shift = float(np.max(raw))
+        scales[0] = shift + log(float(np.exp(raw - shift).sum()))
+        alpha[0] = np.exp(raw - scales[0])
+        log_transition = np.log(np.maximum(transition, 1e-300))
+        for t in range(1, n):
+            raw = np.empty(2, dtype=float)
+            for j in range(2):
+                terms = np.log(np.maximum(alpha[t-1], 1e-300)) + log_transition[:, j]
+                m = float(np.max(terms))
+                raw[j] = m + log(float(np.exp(terms-m).sum())) + log_emission[t, j]
+            shift = float(np.max(raw))
+            scales[t] = shift + log(float(np.exp(raw-shift).sum()))
+            alpha[t] = np.exp(raw-scales[t])
+
+        beta = np.ones((n, 2), dtype=float)
+        for t in range(n-2, -1, -1):
+            for i in range(2):
+                terms = log_transition[i] + log_emission[t+1] + np.log(
+                    np.maximum(beta[t+1], 1e-300)
+                )
+                m = float(np.max(terms))
+                beta[t, i] = exp(m + log(float(np.exp(terms-m).sum())) - scales[t+1])
+
+        gamma = alpha * beta
+        gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
+        xi_sum = np.zeros((2, 2), dtype=float)
+        for t in range(n-1):
+            xi = (alpha[t, :, None] * transition *
+                  (np.exp(log_emission[t+1]) * beta[t+1])[None, :])
+            xi_sum += xi / max(float(xi.sum()), 1e-300)
+        return float(scales.sum()), alpha, gamma, xi_sum
+
+    q10, q90 = np.quantile(returns, [0.10, 0.90])
+    for start_id in range(int(n_starts)):
+        # FX regimes often differ mainly in volatility, not mean return.
+        # Initialise variance-separated states instead of forcing artificial
+        # mean separation, while allowing alternative mean/variance starts.
+        means = np.array([float(np.mean(returns)), float(np.mean(returns))], dtype=float)
+        if start_id == 0:
+            variance_factors = np.array([0.45, 2.20], dtype=float)
+        else:
+            low = float(rng.uniform(0.20, 0.85))
+            high = float(rng.uniform(1.25, 3.50))
+            variance_factors = np.array([low, high], dtype=float)
+        variances = np.clip(global_var * variance_factors, variance_floor * 2.0, variance_ceiling * 0.8)
+        transition = np.array([[0.94, 0.06], [0.06, 0.94]], dtype=float)
+        initial = np.array([0.5, 0.5], dtype=float)
+        previous_ll = -np.inf
+        converged = False
+        iterations = 0
+
+        for iteration in range(int(max_iter)):
+            ll, alpha, gamma, xi_sum = expectation(
+                means, variances, transition, initial
+            )
+            iterations = iteration + 1
+            new_initial = np.maximum(gamma[0], 1e-8)
+            new_initial /= new_initial.sum()
+            new_transition = xi_sum + 0.5  # weak symmetric Dirichlet smoothing
+            new_transition /= new_transition.sum(axis=1, keepdims=True)
+
+            new_means = means.copy()
+            new_variances = variances.copy()
+            for state in range(2):
+                weights = gamma[:, state]
+                mass = float(weights.sum())
+                if mass < 10.0:
+                    break
+                new_means[state] = float(np.sum(weights * returns) / mass)
+                raw_var = float(np.sum(weights * (returns-new_means[state])**2) / mass)
+                new_variances[state] = float(np.clip(raw_var, variance_floor, variance_ceiling))
+            else:
+                delta = max(
+                    float(np.max(np.abs(new_means-means))) / max(sqrt(global_var), 1e-12),
+                    float(np.max(np.abs(new_variances-variances))) / max(global_var, 1e-12),
+                    float(np.max(np.abs(new_transition-transition))),
+                )
+                means, variances = new_means, new_variances
+                transition, initial = new_transition, new_initial
+                if np.isfinite(previous_ll) and abs(ll-previous_ll) <= 1e-8*(1+abs(ll)) and delta < 1e-5:
+                    converged = True
+                    break
+                previous_ll = ll
+                continue
+            # A collapsed state invalidates this initialization.
+            break
+
+        final_ll, alpha, gamma, _ = expectation(means, variances, transition, initial)
+        occupancy = gamma.mean(axis=0)
+        mean_separation = abs(float(means[1]-means[0])) / max(sqrt(global_var), 1e-12)
+        variance_ratio = float(max(variances) / max(min(variances), variance_floor))
+        # Admit either a meaningful conditional-mean split or a volatility
+        # split. Reject effectively identical states, not valid volatility-only
+        # regimes common in FX returns.
+        separated = mean_separation >= 0.10 or variance_ratio >= 1.50
+        healthy = (
+            converged and np.all(occupancy >= 0.02)
+            and np.all(variances > variance_floor*1.001)
+            and np.all(variances < variance_ceiling*0.999)
+            and separated and np.all(np.isfinite(transition))
+            and np.all(transition >= 0.0)
+        )
+        start_summaries.append({
+            "start": start_id, "log_likelihood": float(final_ll),
+            "converged": converged, "state_occupancy": occupancy.tolist(),
+            "separated_states": bool(separated), "mean_separation_sigma": float(mean_separation),
+            "variance_ratio": float(variance_ratio), "admissible": bool(healthy),
+            "iterations": iterations,
+        })
+        if healthy and (best is None or final_ll > best["log_likelihood"]):
+            best = {
+                "log_likelihood": float(final_ll), "means": means.copy(),
+                "variances": variances.copy(), "transition": transition.copy(),
+                "initial": initial.copy(), "alpha": alpha.copy(),
+                "occupancy": occupancy.copy(), "iterations": iterations,
+            }
+
+    if best is None:
+        raise ValueError("msm_no_stable_converged_two_state_solution")
+
+    means = best["means"]
+    variances = best["variances"]
+    transition = best["transition"]
+    order = np.argsort(means)
+    means = means[order]
+    variances = variances[order]
+    transition = transition[np.ix_(order, order)]
+    filtered = best["alpha"][-1, order]
+    filtered /= filtered.sum()
+
+    # Exact first two moments of cumulative future return under the fitted
+    # Markov-additive Gaussian model. This includes covariance from regime
+    # persistence, which a sum of independent per-step variances omits.
+    state_probability = filtered.copy()
+    state_first = np.zeros(2, dtype=float)
+    state_second = np.zeros(2, dtype=float)
+    for _step in range(int(horizon_bars)):
+        next_probability = np.zeros(2, dtype=float)
+        next_first = np.zeros(2, dtype=float)
+        next_second = np.zeros(2, dtype=float)
+        for i in range(2):
+            for j in range(2):
+                weight = state_probability[i] * transition[i, j]
+                mu, var = float(means[j]), float(variances[j])
+                next_probability[j] += weight
+                next_first[j] += transition[i, j] * (
+                    state_first[i] + state_probability[i] * mu
+                )
+                next_second[j] += transition[i, j] * (
+                    state_second[i] + 2.0*mu*state_first[i]
+                    + state_probability[i]*(mu*mu+var)
+                )
+        state_probability, state_first, state_second = (
+            next_probability, next_first, next_second
+        )
+
+    expected_cumulative = float(state_first.sum())
+    forecast_variance = float(state_second.sum() - expected_cumulative**2)
+    if not np.isfinite(forecast_variance) or forecast_variance <= 0:
+        raise ValueError("msm_predictive_variance_invalid")
+
+    # The predictive law is a Gaussian mixture over future regime paths,
+    # not generally one Gaussian. Simulate that mixture to obtain quantiles
+    # and directional probabilities without imposing a normal shape.
+    simulation_count = 20000
+    simulation_rng = np.random.default_rng(random_seed + 1)
+    simulated_states = simulation_rng.choice(2, size=simulation_count, p=filtered)
+    simulated_cumulative = np.zeros(simulation_count, dtype=float)
+    for _step in range(int(horizon_bars)):
+        next_states = np.empty(simulation_count, dtype=int)
+        for state in range(2):
+            mask = simulated_states == state
+            count = int(mask.sum())
+            if count:
+                next_states[mask] = simulation_rng.choice(
+                    2, size=count, p=transition[state]
+                )
+        simulated_cumulative += simulation_rng.normal(
+            means[next_states], np.sqrt(variances[next_states])
+        )
+        simulated_states = next_states
+
+    if not np.all(np.isfinite(simulated_cumulative)):
+        raise ValueError("msm_predictive_simulation_nonfinite")
+    quantiles = np.quantile(simulated_cumulative, [0.05, 0.25, 0.50, 0.75, 0.95])
+    spot = exp(float(x[-1]))
+    result = _distribution(
+        float(x[-1] + expected_cumulative), forecast_variance, spot,
+        diagnostics={
+            "states": [
+                {"mean_return_log_per_bar": float(means[i]),
+                 "volatility_log_per_bar": float(sqrt(variances[i])),
+                 "filtered_probability": float(filtered[i]),
+                 "long_run_occupancy": float(best["occupancy"][order[i]])}
+                for i in range(2)
+            ],
+            "transition_matrix": transition.tolist(),
+            "expected_regime_duration_bars": [
+                float(1.0/max(1.0-transition[i, i], 1e-12)) for i in range(2)
+            ],
+            "log_likelihood": best["log_likelihood"],
+            "iterations": best["iterations"],
+            "converged": True,
+            "successful_initializations": sum(1 for item in start_summaries if item["admissible"]),
+            "attempted_initializations": int(n_starts),
+            "initialization_diagnostics": start_summaries,
+            "predictive_variance_method": "markov_additive_state_conditional_first_second_moment_recursion_includes_regime_persistence_covariance",
+            "interpretation": "two-state Gaussian Markov regime model; states are statistical regimes, not causal market labels",
+            "limitations": [
+                "Two states are a hypothesis; model order must be compared out of sample.",
+                "Gaussian emissions may understate heavy tails and jump risk.",
+                "Filtered probabilities are model-conditional and may be unstable near regime transitions.",
+                "A converged fit is not evidence of predictive superiority; rolling-origin scoring is required.",
+            ],
+        },
+    )
+
+    result.update({
+        "median": float(exp(float(quantiles[2]) + float(x[-1]))),
+        "interval_50": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[1]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[3]))),
+        },
+        "interval_90": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[0]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[4]))),
+        },
+        "probability_up": float(np.mean(simulated_cumulative > 0.0)),
+        "probability_down": float(np.mean(simulated_cumulative < 0.0)),
+    })
+    result["diagnostics"].update({
+        "predictive_distribution": "20k_path_monte_carlo_gaussian_markov_mixture",
+        "simulation_paths": simulation_count,
+        "simulation_seed": random_seed + 1,
+        "moment_matched_gaussian_is_not_used_for_reported_quantiles_or_directional_probability": True,
+    })
+    return result
+
+def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
+    """Two-regime SETAR on returns, with lagged return as threshold variable."""
+    x = _valid_log_prices(prices)
+    returns = np.diff(x)[-3000:]
+    lagged, target = returns[:-1], returns[1:]
+    if len(target) < 150:
+        raise ValueError("tar_insufficient_returns")
+
+    best = None
+    # Search a modest set of interior thresholds; each regime must have support.
+    for threshold in np.quantile(lagged, np.linspace(0.25, 0.75, 11)):
+        masks = [lagged <= threshold, lagged > threshold]
+        if min(int(mask.sum()) for mask in masks) < 35:
+            continue
+        fits = []
+        total_sse = 0.0
+        for mask in masks:
+            beta, residuals = _ols(lagged[mask], target[mask])
+            sse = float(residuals @ residuals)
+            fits.append((beta, residuals, sse))
+            total_sse += sse
+        if best is None or total_sse < best[0]:
+            best = (total_sse, float(threshold), fits)
+
+    if best is None:
+        raise ValueError("tar_no_threshold_with_sufficient_regime_samples")
+
+    _, threshold, fits = best
+    current_return = float(returns[-1])
+    expected_cumulative = 0.0
+    variance = 0.0
+    regime_trace = []
+    for _ in range(int(horizon_bars)):
+        regime = 0 if current_return <= threshold else 1
+        beta, residuals, _sse = fits[regime]
+        next_return = float(beta[0] + beta[1] * current_return)
+        regime_variance = max(float(np.var(residuals, ddof=2)), 1e-10)
+        expected_cumulative += next_return
+        variance += regime_variance
+        regime_trace.append(regime)
+        current_return = next_return
+
+    return _distribution(
+        float(x[-1] + expected_cumulative), variance, exp(float(x[-1])),
+        diagnostics={
+            "threshold_lagged_return": threshold,
+            "regime_coefficients": [
+                {"intercept": float(item[0][0]), "lag_coefficient": float(item[0][1]),
+                 "residual_sigma": float(sqrt(max(np.var(item[1], ddof=2), 1e-10))),
+                 "observations": int(len(item[1]))}
+                for item in fits
+            ],
+            "forecast_regime_path": regime_trace[:24],
+            "regime_path_truncated": len(regime_trace) > 24,
+            "threshold_search": "minimum in-sample SSE over 11 interior empirical quantiles",
+        },
+    )
+
+
+def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, int]) -> dict[str, Any]:
+    """Expensive, opt-in order-stability study; never runs in routine forecasts."""
+    sample = _valid_log_prices(prices)[-1800:]
+    from statsmodels.tsa.arima.model import ARIMA
+
+    stability_orders = []
+    stability_failures = 0
+    attempted_fits = 0
+    converged_fits = 0
+    for fraction in (0.65, 0.80):
+        sub = sample[-max(180, int(len(sample) * fraction)):]
+        sub_best = None
+        window_attempts = 0
+        window_converged = 0
+        for d in (0, 1):
+            for p in range(3):
+                for q in range(3):
+                    if p == 0 and d == 0 and q == 0:
+                        continue
+                    attempted_fits += 1
+                    window_attempts += 1
+                    try:
+                        subfit = ARIMA(
+                            sub, order=(p, d, q),
+                            trend=("c" if d == 0 else "n"),
+                            enforce_stationarity=True,
+                            enforce_invertibility=True,
+                        ).fit(method_kwargs={"maxiter": 60})
+                        n_sub, k_sub = int(subfit.nobs), int(len(subfit.params))
+                        aic_sub = float(subfit.aic)
+                        if (not np.isfinite(aic_sub) or n_sub <= k_sub + 1
+                                or not bool(getattr(subfit, "mle_retvals", {}).get("converged", True))):
+                            stability_failures += 1
+                            continue
+                        converged_fits += 1
+                        window_converged += 1
+                        aicc_sub = aic_sub + (2.0*k_sub*(k_sub+1))/(n_sub-k_sub-1)
+                        if sub_best is None or aicc_sub < sub_best[0]:
+                            sub_best = (aicc_sub, (p, d, q))
+                    except Exception:
+                        stability_failures += 1
+        stability_orders.append({
+            "training_fraction": fraction,
+            "selected_order": list(sub_best[1]) if sub_best else None,
+            "selected_aicc": float(sub_best[0]) if sub_best else None,
+            "attempted_fits": window_attempts,
+            "converged_fits": window_converged,
+            "selection_available": sub_best is not None,
+        })
+    available = [tuple(item["selected_order"]) for item in stability_orders if item["selected_order"]]
+    complete = len(available) == 2 and len(stability_orders) == 2
+    rate = (
+        float(sum(item == tuple(selected_order) for item in available) / 2)
+        if complete else None
+    )
+    return {
+        "order_stability_windows": stability_orders,
+        "order_stability_rate": rate,
+        "order_stability_status": "complete" if complete else "inconclusive_insufficient_valid_windows",
+        "order_stability_valid_windows": len(available),
+        "order_stability_required_windows": 2,
+        "order_stability_failures": stability_failures,
+        "diagnostic_fits": attempted_fits,
+        "converged_diagnostic_fits": converged_fits,
+        "note": "Research diagnostic only; order stability is reported only when both training windows select a valid order.",
+    }
+
+
+def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = False) -> dict[str, Any]:
+    """Select a compact ARIMA specification by AICc; score it later out of sample.
+
+    This is a transparent within-class specification search, not a claim that
+    information-criterion selection guarantees the best forecasting model.
+    """
+    x = _valid_log_prices(prices)
+    sample = x[-1800:]
+    try:
+        from statsmodels.tsa.arima.model import ARIMA
+        from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+
+        candidates = []
+        failures = 0
+        # Small, bounded search: stationary ARMA and first-difference ARIMA
+        # candidates. Keep the search deterministic and affordable per cycle.
+        for d in (0, 1):
+            for p in range(3):
+                for q in range(3):
+                    if p == 0 and d == 0 and q == 0:
+                        # A constant-only log-price model is not a useful FX benchmark.
+                        continue
+                    trend = "c" if d == 0 else "n"
+                    try:
+                        fitted_candidate = ARIMA(
+                            sample, order=(p, d, q), trend=trend,
+                            enforce_stationarity=True, enforce_invertibility=True,
+                        ).fit(method_kwargs={"maxiter": 80})
+                        n = int(fitted_candidate.nobs)
+                        k = int(len(fitted_candidate.params))
+                        aic = float(fitted_candidate.aic)
+                        if not np.isfinite(aic) or n <= k + 1:
+                            failures += 1
+                            continue
+                        aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
+                        converged = bool(getattr(fitted_candidate, "mle_retvals", {}).get("converged", True))
+                        if not converged:
+                            failures += 1
+                            continue
+                        candidates.append((float(aicc), (p, d, q), fitted_candidate))
+                    except Exception:
+                        failures += 1
+        if not candidates:
+            raise ValueError("arima_no_converged_candidate")
+        candidates.sort(key=lambda item: item[0])
+        aicc, order, fitted = candidates[0]
+        prediction = fitted.get_forecast(steps=int(horizon_bars))
+        mean = float(np.asarray(prediction.predicted_mean)[-1])
+        variances = np.asarray(prediction.var_pred_mean, dtype=float)
+        variance = float(variances[-1])
+        if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-14:
+            raise ValueError("arima_nonfinite_forecast")
+
+        residuals = np.asarray(fitted.resid, dtype=float)
+        residuals = residuals[np.isfinite(residuals)]
+        diagnostic_lag = min(24, max(1, len(residuals) // 5))
+        try:
+            lb = acorr_ljungbox(residuals, lags=[diagnostic_lag], return_df=True)
+            ljung_box_p = float(lb["lb_pvalue"].iloc[-1])
+        except Exception:
+            ljung_box_p = None
+        try:
+            arch_p = float(het_arch(residuals, nlags=min(12, max(1, len(residuals)//10)))[1])
+        except Exception:
+            arch_p = None
+
+        stability = (
+            diagnose_arima_order_stability(prices, order)
+            if expensive_diagnostics else {
+                "order_stability_windows": [],
+                "order_stability_rate": None,
+                "order_stability_failures": 0,
+                "diagnostic_fits": 0,
+                "note": "Deferred to opt-in research diagnostics to keep routine forecast latency bounded.",
+            }
+        )
+        residual_sigma = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else None
+        residual_excess_kurtosis = (
+            float(np.mean(((residuals - np.mean(residuals)) / residual_sigma) ** 4) - 3.0)
+            if residual_sigma and residual_sigma > 0 else None
+        )
+        residual_tail_ratio = (
+            float(np.quantile(np.abs(residuals - np.median(residuals)), 0.99) / residual_sigma)
+            if residual_sigma and residual_sigma > 0 else None
+        )
+        warnings = []
+        if ljung_box_p is not None and ljung_box_p < 0.05:
+            warnings.append("remaining_residual_autocorrelation")
+        if arch_p is not None and arch_p < 0.05:
+            warnings.append("conditional_heteroskedasticity_detected")
+        if residual_excess_kurtosis is not None and residual_excess_kurtosis > 3.0:
+            warnings.append("heavy_tailed_residuals")
+        if (stability["order_stability_rate"] is not None
+                and stability["order_stability_rate"] < 0.5):
+            warnings.append("selected_order_unstable_across_training_windows")
+
+        return _distribution(
+            mean, variance, exp(float(x[-1])),
+            diagnostics={
+                "order": list(order),
+                "selection_criterion": "AICc",
+                "selected_aicc": float(aicc),
+                "candidate_orders_searched": 17,
+                "converged_candidates": len(candidates),
+                "failed_or_nonconverged_candidates": failures,
+                "training_observations": int(len(sample)),
+                "ljung_box_p_value": ljung_box_p,
+                "arch_lm_p_value": arch_p,
+                "residual_excess_kurtosis": residual_excess_kurtosis,
+                "residual_abs_tail_p99_over_sigma": residual_tail_ratio,
+                "order_stability_windows": stability["order_stability_windows"],
+                "order_stability_rate": stability["order_stability_rate"],
+                "order_stability_failures": stability["order_stability_failures"],
+                "expensive_diagnostics_enabled": bool(expensive_diagnostics),
+                "diagnostic_fit_count": int(stability["diagnostic_fits"]),
+                "evidence_status": (
+                    "supported" if not warnings else
+                    "weak" if len(warnings) <= 2 else "unreliable"
+                ),
+                "evidence_warnings": warnings,
+                "residual_diagnostics_warning": (
+                    "Low diagnostic p-values indicate remaining serial correlation or conditional heteroskedasticity; "
+                    "they are warnings, not automatic proof that another model forecasts better."
+                ),
+                "validation_requirement": "Compare this selected specification against random walk and alternatives using identical rolling-origin forecasts.",
+                "converged": True,
+                "warning": "ARIMA normal intervals are conditional on the fitted model and parameters; parameter and model-selection uncertainty are not included.",
+            },
+        )
+    except Exception as exc:
+        raise ValueError(f"arima_fit_failed:{type(exc).__name__}:{str(exc)[:120]}") from exc
+
+
+_FRED_CACHE: dict[str, Any] = {}
+
+
+def _fred_observations(series_id: str, api_key: str) -> pd.Series:
+    key = f"{series_id}:{api_key[-4:]}"
+    cached = _FRED_CACHE.get(key)
+    if cached is not None:
+        return cached.copy()
+    response = requests.get(
+        "https://api.stlouisfed.org/fred/series/observations",
+        params={
+            "series_id": series_id, "api_key": api_key, "file_type": "json",
+            "observation_start": "1999-01-01", "sort_order": "asc",
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json().get("observations", [])
+    values = {
+        pd.Timestamp(row["date"]): float(row["value"])
+        for row in rows if row.get("value") not in (None, ".", "")
+    }
+    series = pd.Series(values, dtype=float).sort_index()
+    if series.empty:
+        raise ValueError(f"fred_series_empty:{series_id}")
+    _FRED_CACHE[key] = series
+    return series.copy()
+
+
+def fit_macro_fair_value(prices: Any, horizon_bars: int,
+                         timeframe: str = "H1") -> dict[str, Any]:
+    """PPP-style macro fair value with an estimated error-correction speed.
+
+    The model uses US CPI, euro-area HICP and FRED EUR/USD history. It does
+    not manufacture a fair value if the required macro series are unavailable.
+    """
+    api_key = os.getenv("FRED_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("macro_unavailable:FRED_API_KEY_not_configured")
+
+    try:
+        us_cpi = _fred_observations("CPIAUCSL", api_key)
+        eu_cpi = _fred_observations("CP0000EZ19M086NEST", api_key)
+        fx = _fred_observations("DEXUSEU", api_key)
+    except Exception as exc:
+        raise ValueError(f"macro_data_fetch_failed:{type(exc).__name__}") from exc
+
+    monthly = pd.concat(
+        {
+            "us_cpi": us_cpi.resample("MS").last(),
+            "eu_cpi": eu_cpi.resample("MS").last(),
+            "fx": fx.resample("MS").mean(),
+        }, axis=1,
+    ).dropna()
+    monthly = monthly[(monthly > 0).all(axis=1)]
+    if len(monthly) < 60:
+        raise ValueError("macro_insufficient_overlapping_monthly_observations")
+
+    # Relative price-level anchor: one FX observation at the first common month.
+    relative_price = (
+        np.log(monthly["us_cpi"] / monthly["us_cpi"].iloc[0])
+        - np.log(monthly["eu_cpi"] / monthly["eu_cpi"].iloc[0])
+    )
+    fair_value = float(monthly["fx"].iloc[0] * np.exp(relative_price.iloc[-1]))
+    gap = np.log(monthly["fx"].to_numpy()) - np.log(
+        monthly["fx"].iloc[0] * np.exp(relative_price.to_numpy())
+    )
+    beta, residuals = _ols(gap[:-1], gap[1:])
+    intercept, phi = map(float, beta)
+    residual_var = max(float(np.var(residuals, ddof=2)), 1e-10)
+    gap_se = sqrt(residual_var / len(residuals))
+    half_life_months = log(0.5) / log(phi) if 0 < phi < 1 else None
+
+    x = _valid_log_prices(prices)
+    spot = exp(float(x[-1]))
+    monthly_bars = {"M15": 2880.0, "H1": 720.0, "H4": 180.0, "D1": 30.0}.get(timeframe.upper(), 720.0)
+    gap_now = log(fair_value / spot)
+    correction = 0.0
+    status = "candidate_only_no_stable_error_correction"
+    if 0 < phi < 1:
+        monthly_fraction = float(horizon_bars) / monthly_bars
+        correction = (1.0 - phi ** monthly_fraction) * gap_now
+        status = "available_with_estimated_error_correction"
+
+    returns = np.diff(x)
+    one_bar_var = max(float(np.var(returns[-1000:], ddof=1)), 1e-10)
+    variance = one_bar_var * int(horizon_bars)
+    return _distribution(
+        float(x[-1] + correction), variance, spot, status="available",
+        diagnostics={
+            "error_correction_status": status,
+            "fair_value_price": fair_value,
+            "fair_value_gap_pips": float((fair_value - spot) * 10000.0),
+            "us_cpi_latest": float(monthly["us_cpi"].iloc[-1]),
+            "euro_area_hicp_latest": float(monthly["eu_cpi"].iloc[-1]),
+            "monthly_observations": int(len(monthly)),
+            "gap_ar1_phi": phi,
+            "gap_ar1_intercept": intercept,
+            "gap_residual_sigma": float(sqrt(residual_var)),
+            "half_life_months": half_life_months,
+            "error_correction_supported": bool(0 < phi < 1),
+            "macro_sources": ["FRED:CPIAUCSL", "FRED:CP0000EZ19M086NEST", "FRED:DEXUSEU"],
+            "assumptions": [
+                "PPP-style relative price-level anchor; not a tradable target.",
+                "Short-horizon correction uses an estimated monthly gap persistence.",
+                "No interest-rate differential is included in this first implementation.",
+            ],
+        },
+    )
+
+
+BASE_MODEL_RUNNERS = {
+    "MSM": fit_msm,
+    "TAR_SETAR": fit_tar_setar,
+    "ARIMA": fit_arima,
+}
+
+
+def run_new_models(prices: Any, horizon_bars: int,
+                   timeframe: str = "H1") -> dict[str, dict[str, Any]]:
+    """Run each requested candidate independently; one failure never blocks peers."""
+    results: dict[str, dict[str, Any]] = {}
+    for model_id, runner in BASE_MODEL_RUNNERS.items():
+        try:
+            results[model_id] = runner(prices, horizon_bars)
+        except Exception as exc:
+            results[model_id] = {
+                "status": "unavailable",
+                "reason": str(exc)[:240],
+                "diagnostics": {},
+            }
+    try:
+        results["MACRO_FAIR_VALUE"] = fit_macro_fair_value(
+            prices, horizon_bars, timeframe=timeframe
+        )
+    except Exception as exc:
+        results["MACRO_FAIR_VALUE"] = {
+            "status": "unavailable",
+            "reason": str(exc)[:240],
+            "diagnostics": {},
+        }
+    return results

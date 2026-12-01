@@ -11,11 +11,14 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
-    def test_status_disables_execution_and_forecasts_until_ready(self):
+    def test_status_enables_research_forecasts_but_disables_execution(self):
         data = self.client.get("/v6/status").json()
         self.assertFalse(data["mt5_execution_enabled"])
         self.assertFalse(data["live_trading_enabled"])
-        self.assertFalse(data["forecast_models_enabled"])
+        self.assertTrue(data["forecast_models_enabled"])
+        self.assertTrue(data["forecast_arena_enabled"])
+        self.assertEqual(data["forecast_arena_horizon_hours"], 72)
+        self.assertEqual(data["forecast_arena_refresh_hours"], 6)
         self.assertEqual(data["demo_risk_limit_pct"], 0.5)
 
 
@@ -56,6 +59,19 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(data["timeframes"]["M15"]["candle_count"], 200)
         self.assertNotIn("candles", data["timeframes"]["M15"])
         self.assertFalse(data["trading_enabled"])
+
+
+    def test_arena_mutation_endpoints_require_secret(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
+            self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
+            self.assertEqual(self.client.post("/v6/arena/settle").status_code, 401)
+            headers = {"X-Arena-Cron-Secret": "wrong"}
+            self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
+            headers = {"X-Arena-Cron-Secret": "test-secret"}
+            with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {})), \
+                 patch("v6.forecast_arena.run_forecast_cycle", return_value={"status": "recorded"}):
+                self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 200)
 
     def test_root_identifies_staging(self):
         data = self.client.get("/").json()

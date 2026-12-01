@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import secrets
 from typing import Optional
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 
 from .market_data import fetch_timeframe
 from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adaptive
@@ -16,6 +18,14 @@ from .outcome_backtest import walk_forward_outcome_validation
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
+
+
+def _require_arena_job_secret(value: Optional[str]) -> None:
+    expected = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="arena_job_secret_not_configured")
+    if not value or not secrets.compare_digest(value, expected):
+        raise HTTPException(status_code=401, detail="unauthorized_arena_job")
 
 
 def _parse_horizons(horizons: Optional[str]):
@@ -199,3 +209,57 @@ def outcome_validation(
     except Exception as exc:
         logger.exception("Outcome walk-forward validation failed")
         raise HTTPException(status_code=502, detail=f"Outcome validation data failure: {type(exc).__name__}") from exc
+
+
+@router.post("/v6/arena/run")
+def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Issue and persist a frozen 72-hour model competition forecast."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    from .forecast_arena import run_forecast_cycle
+    try:
+        candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        return run_forecast_cycle(candles, metadata, "H1")
+    except Exception as exc:
+        logger.exception("Forecast Arena cycle failed")
+        raise HTTPException(status_code=502, detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}") from exc
+
+
+@router.post("/v6/arena/settle")
+def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Score every matured 72-hour forecast against completed H1 candles."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    from .forecast_arena import settle_matured
+    try:
+        candles, _metadata = fetch_timeframe("H1", minimum_candles=120)
+        return settle_matured(candles)
+    except Exception as exc:
+        logger.exception("Forecast Arena settlement failed")
+        raise HTTPException(status_code=502, detail=f"Forecast settlement failed: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/arena/history")
+def arena_history_endpoint(
+    days: int = Query(28, ge=1, le=365),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    """Return immutable six-hour forecast vintages and their matured outcomes."""
+    from .forecast_arena import arena_history
+    try:
+        return arena_history(days, limit)
+    except Exception as exc:
+        logger.exception("Forecast Arena history failed")
+        raise HTTPException(status_code=502, detail=f"Forecast history failed: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/arena/leaderboard")
+def arena_leaderboard_endpoint(
+    days: int = Query(28, ge=1, le=365),
+    limit: int = Query(1000, ge=1, le=5000),
+):
+    """Compare matured standalone and supplementary model results."""
+    from .forecast_arena import arena_leaderboard
+    try:
+        return arena_leaderboard(days, limit)
+    except Exception as exc:
+        logger.exception("Forecast Arena leaderboard failed")
+        raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc

@@ -30,6 +30,13 @@ class ProbabilisticForecastTests(unittest.TestCase):
         fit = fit_ou(simulate_ou())
         result = forecast_distribution(fit, timeframe="H1", horizons=[1, 4, 24])
         self.assertEqual(result["status"], "forecast_available")
+        self.assertIn(
+            result["ou_candidate"]["stability_diagnostics"]["status"],
+            {"supported", "weak", "unreliable", "unavailable"},
+        )
+        self.assertGreaterEqual(
+            result["ou_candidate"]["stability_diagnostics"]["available_windows"], 1
+        )
         for row in result["forecasts"]:
             self.assertLess(row["interval_90"]["lower"], row["interval_50"]["lower"])
             self.assertLess(row["interval_50"]["lower"], row["median"])

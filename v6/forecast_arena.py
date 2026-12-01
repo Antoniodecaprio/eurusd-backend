@@ -1,0 +1,517 @@
+"""Persistent six-hour EUR/USD Forecast Arena.
+
+Each run freezes all standalone model forecasts and separately records
+supplementary BMA/AFC combinations. Records are scored only after their
+72-hour target matures. The 28-day leaderboard uses matured records issued
+within the preceding 28 days. Supabase is the sole storage backend; missing configuration or database
+failures stop the operation.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+
+from .probabilistic_forecast import build_forecast
+from .research_models import run_new_models
+
+MODEL_IDS = [
+    "OU_OR_ADAPTIVE", "MSM", "TAR_SETAR", "ARIMA", "MACRO_FAIR_VALUE",
+]
+HORIZON_HOURS = 72
+REFRESH_HOURS = 6
+H1_HORIZON_BARS = 72
+MIN_WEIGHT_OBSERVATIONS = 8
+AFC_HALF_LIFE_DAYS = 10.0
+AFC_BRIER_TEMPERATURE = 0.02
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+
+def _supabase_config() -> tuple[str, str]:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not url or not key:
+        raise RuntimeError("arena_supabase_configuration_required")
+    return url, key
+
+
+class ArenaStore:
+    """Supabase-only store; there is deliberately no local fallback."""
+    def __init__(self) -> None:
+        self.remote = _supabase_config()
+
+    @property
+    def storage_mode(self) -> str:
+        return "supabase"
+
+    def insert(self, record: dict[str, Any]) -> None:
+        import requests
+        url, key = self.remote
+        response = requests.post(f"{url}/rest/v1/arena_forecasts",
+            headers={"apikey": key, "Content-Type": "application/json", "Prefer": "return=representation"},
+            json=record, timeout=20)
+        response.raise_for_status()
+        inserted = response.json()
+        if not isinstance(inserted, list) or len(inserted) != 1 or inserted[0].get("id") != record["id"]:
+            raise RuntimeError("arena_supabase_insert_not_confirmed")
+
+    def pending(self, now: datetime) -> list[dict[str, Any]]:
+        import requests
+        url, key = self.remote
+        response = requests.get(f"{url}/rest/v1/arena_forecasts",
+            params={"select":"*", "outcome":"is.null", "target_at":f"lte.{_iso(now)}",
+                    "order":"target_at.asc", "limit":"500"},
+            headers={"apikey":key, }, timeout=20)
+        response.raise_for_status()
+        return response.json()
+
+    def update_outcome(self, record_id: str, outcome: dict[str, Any]) -> None:
+        import requests
+        url, key = self.remote
+        response = requests.patch(f"{url}/rest/v1/arena_forecasts",
+            params={"id":f"eq.{record_id}", "outcome":"is.null"},
+            headers={"apikey":key, "Content-Type":"application/json", "Prefer":"return=representation"},
+            json={"outcome":outcome, "scored_at":_iso(_now())}, timeout=20)
+        response.raise_for_status()
+        updated = response.json()
+        if not isinstance(updated, list) or len(updated) != 1:
+            raise RuntimeError("arena_supabase_settlement_not_confirmed_or_already_settled")
+
+    def history(self, since: datetime, limit: int = 500) -> list[dict[str, Any]]:
+        import requests
+        url, key = self.remote
+        response = requests.get(f"{url}/rest/v1/arena_forecasts",
+            params={"select":"*", "issued_at":f"gte.{_iso(since)}",
+                    "order":"issued_at.desc", "limit":str(limit)},
+            headers={"apikey":key, }, timeout=20)
+        response.raise_for_status()
+        return response.json()
+
+
+def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
+    rows = result.get("forecasts", [])
+    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS), None)
+    if row is None and rows:
+        row = rows[-1]
+    if row is None:
+        raise ValueError("existing_forecast_72h_missing")
+    spot = float(result["reference_price"])
+    sigma = float(row.get("forecast_log_sigma", 0.0))
+    return {
+        "status": "available",
+        "median": float(row["median"]),
+        "variance_log_price": sigma ** 2,
+        "interval_50": row["interval_50"],
+        "interval_90": row["interval_90"],
+        "probability_up": float(row["probability_above_reference"]),
+        "probability_down": float(row["probability_below_reference"]),
+        "reference_price": spot,
+        "diagnostics": {
+            "selected_model": result.get("model"),
+            "selection_reason": result.get("model_selection_reason"),
+        },
+    }
+
+
+def _distribution_from_ou_candidate(result: dict[str, Any]) -> dict[str, Any]:
+    candidate = result.get("ou_candidate") or {}
+    rows = candidate.get("forecasts") or []
+    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS), None)
+    if row is None:
+        return {"status": "unavailable", "reason": candidate.get("rejection_reason") or "OU candidate forecast unavailable",
+                "diagnostics": candidate.get("diagnostics")}
+    spot = float(result["reference_price"])
+    sigma = float(row["forecast_log_sigma"])
+    mean = float(row["forecast_log_mean"])
+    from math import erf
+    cdf = lambda z: 0.5 * (1.0 + erf(z / (2.0 ** 0.5)))
+    probability_up = cdf((mean - np.log(spot)) / max(sigma, 1e-12))
+    return {
+        "status": "available", "median": float(row["median"]),
+        "variance_log_price": sigma ** 2,
+        "interval_50": row["interval_50"], "interval_90": row["interval_90"],
+        "probability_up": probability_up, "probability_down": 1.0 - probability_up,
+        "reference_price": spot,
+        "diagnostics": {"admissible": candidate.get("admissible"),
+                        "selected": candidate.get("selected"),
+                        "rejection_reason": candidate.get("rejection_reason"),
+                        "parameters": candidate.get("diagnostics")},
+    }
+
+
+def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
+                        method: str, as_of: datetime | None = None) -> dict[str, float]:
+    """Use matured prequential outcomes only; shrink estimates until evidence grows."""
+    if not model_names:
+        return {}
+    cutoff = as_of or _now()
+    evidence = {name: [] for name in model_names}
+    # Overlapping six-hour vintages share the same 72-hour outcome window.
+    # Keep at most one vintage per non-overlapping horizon to avoid pseudo-replication.
+    ordered = []
+    for record in records:
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
+            continue
+        if issued < cutoff:
+            ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+    independent = []
+    last_issued = None
+    for issued, record in ordered:
+        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append((issued, record))
+            last_issued = issued
+    for issued, record in independent:
+        outcome = record.get("outcome")
+        if not isinstance(outcome, dict) or outcome.get("status") != "scored":
+            continue
+        age = max(0.0, (cutoff-issued).total_seconds()/86400.0)
+        # Compare models on identical forecast origins. Otherwise a model with
+        # fewer scored vintages could be rewarded simply for having less evidence.
+        common = {}
+        for name in model_names:
+            item = (outcome.get("models") or {}).get(name) or {}
+            if item.get("status") != "scored":
+                common = {}
+                break
+            try:
+                p, y = float(item["probability_up"]), int(item["actual_up"])
+            except (KeyError, TypeError, ValueError):
+                common = {}
+                break
+            if not np.isfinite(p) or not 0 <= p <= 1 or y not in (0,1):
+                common = {}
+                break
+            p = float(np.clip(p, 1e-6, 1-1e-6))
+            brier = (p-y)**2
+            logloss = -(y*np.log(p)+(1-y)*np.log(1-p))
+            try:
+                log_predictive = float(item["log_predictive_score"])
+            except (KeyError, TypeError, ValueError):
+                common = {}
+                break
+            if not np.isfinite(log_predictive):
+                common = {}
+                break
+            common[name] = (brier, logloss, log_predictive, age)
+        if len(common) == len(model_names):
+            for name, score in common.items():
+                evidence[name].append(score)
+    uniform = {n:1.0/len(model_names) for n in model_names}
+    eligible = [n for n in model_names if len(evidence[n]) >= MIN_WEIGHT_OBSERVATIONS]
+    if not eligible:
+        return uniform
+    if method.upper() == "BMA":
+        # Equal model priors; posterior proportional to cumulative continuous
+        # log predictive density from matured forecast distributions.
+        logp = {n:sum(r[2] for r in evidence[n]) for n in eligible}
+        peak = max(logp.values())
+        raw = {n:float(np.exp(max(-700.0,v-peak))) for n,v in logp.items()}
+    elif method.upper() == "AFC":
+        raw = {}
+        for n in eligible:
+            rows = evidence[n]
+            decay = np.asarray([np.exp(-np.log(2.0)*r[3]/AFC_HALF_LIFE_DAYS) for r in rows])
+            scores = np.asarray([r[0] for r in rows])
+            mean_brier = float(np.sum(decay*scores)/max(float(decay.sum()),1e-12))
+            raw[n] = float(np.exp(-mean_brier/AFC_BRIER_TEMPERATURE))
+    else:
+        raise ValueError("unknown_combination_method")
+    total = sum(raw.values())
+    learned = {n:raw[n]/total for n in eligible}
+    shrink = min(1.0,min(len(evidence[n]) for n in eligible)/(2.0*MIN_WEIGHT_OBSERVATIONS))
+    result = {n:(1-shrink)*uniform[n]+shrink*learned.get(n,0.0) for n in model_names}
+    result = {n:max(0.02/len(model_names),v) for n,v in result.items()}
+    total = sum(result.values())
+    return {n:v/total for n,v in result.items()}
+
+
+def _combine_distributions(distributions: dict[str, dict[str, Any]],
+                           weights: dict[str, float], spot: float) -> dict[str, Any]:
+    available = {name: value for name, value in distributions.items()
+                 if value.get("status") == "available" and
+                 value.get("median") is not None and
+                 value.get("variance_log_price") is not None}
+    active_weights = {name: max(0.0, float(weights.get(name, 0.0))) for name in available}
+    total = sum(active_weights.values())
+    if not available or total <= 0:
+        raise ValueError("no_usable_component_distributions")
+    active_weights = {name: value / total for name, value in active_weights.items()}
+    means = {name: float(np.log(value["median"])) for name, value in available.items()}
+    mean = sum(active_weights[name] * means[name] for name in available)
+    variance = sum(
+        active_weights[name] * (
+            float(available[name]["variance_log_price"]) +
+            (means[name] - mean) ** 2
+        ) for name in available
+    )
+    sd = max(variance, 1e-14) ** 0.5
+    from math import erf
+    cdf = lambda z: 0.5 * (1.0 + erf(z / (2.0 ** 0.5)))
+    return {
+        "status": "available",
+        "median": float(np.exp(mean)),
+        "variance_log_price": float(variance),
+        "interval_50": {"lower": float(np.exp(mean - 0.6744897501960817 * sd)),
+                        "upper": float(np.exp(mean + 0.6744897501960817 * sd))},
+        "interval_90": {"lower": float(np.exp(mean - 1.6448536269514722 * sd)),
+                        "upper": float(np.exp(mean + 1.6448536269514722 * sd))},
+        "probability_up": cdf((mean - np.log(spot)) / sd),
+        "probability_down": cdf((np.log(spot) - mean) / sd),
+        "reference_price": spot,
+        "diagnostics": {"weights": active_weights, "components": list(available)},
+    }
+
+
+def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
+    # De-overlap the 72-hour target windows before reporting effective sample size.
+    ordered = []
+    for record in rows:
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
+            continue
+        ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+    independent = []
+    last_issued = None
+    raw_matured = 0
+    for issued, record in ordered:
+        outcome = record.get("outcome")
+        score = ((outcome or {}).get("models") or {}).get(model_key) or {}
+        if score.get("status") != "scored":
+            continue
+        raw_matured += 1
+        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append(score)
+            last_issued = issued
+    if not independent:
+        return {"status": "insufficient_matured_forecasts", "n": 0,
+                "raw_matured_n": raw_matured, "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window"}
+    actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
+    predicted = np.asarray([r["median"] for r in independent], dtype=float)
+    p_up = np.clip(np.asarray([r["probability_up"] for r in independent], dtype=float), 1e-9, 1-1e-9)
+    up = np.asarray([r["actual_up"] for r in independent], dtype=float)
+    errors_pips = (predicted - actual) * 10000.0
+    n = len(independent)
+    return {
+        "status": "provisional" if n < 30 else "evaluated",
+        "n": n,
+        "raw_matured_n": raw_matured,
+        "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
+        "directional_accuracy": float(np.mean((p_up >= 0.5) == (up == 1))),
+        "mae_pips": float(np.mean(np.abs(errors_pips))),
+        "rmse_pips": float(np.sqrt(np.mean(errors_pips ** 2))),
+        "brier_score": float(np.mean((p_up - up) ** 2)),
+        "log_loss": float(-np.mean(up*np.log(p_up)+(1-up)*np.log(1-p_up))),
+        "mean_signed_error_pips": float(np.mean(errors_pips)),
+    }
+
+
+def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
+                       timeframe: str = "H1") -> dict[str, Any]:
+    """Freeze one complete set of standalone and supplementary 72h forecasts."""
+    tf = timeframe.upper()
+    if tf != "H1":
+        raise ValueError("Forecast Arena 72-hour cycle currently requires H1 candles")
+    frame = candles.sort_index()
+    prices = np.asarray(frame["close"], dtype=float)
+    prices = prices[np.isfinite(prices) & (prices > 0)]
+    if len(prices) < 300:
+        raise ValueError("arena_insufficient_h1_history")
+    spot = float(prices[-1])
+    issued = _now()
+    target = issued + timedelta(hours=HORIZON_HOURS)
+
+    incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
+    standalone: dict[str, dict[str, Any]] = {
+        "SELECTED_BASELINE": _distribution_from_existing(incumbent),
+        "OU_CANDIDATE": _distribution_from_ou_candidate(incumbent),
+    }
+    standalone.update(run_new_models(prices, H1_HORIZON_BARS, tf))
+
+    # Add BMA and AFC as separate, independently evaluated supplementary models.
+    # BMA begins with equal prior weights; AFC uses a conservative equal-weight
+    # blend until matured history supports online weights.
+    usable = {
+        name: value for name, value in standalone.items()
+        if value.get("status") == "available" and value.get("median") is not None
+    }
+    bma_inputs = {}
+    for name, value in usable.items():
+        if value.get("variance_log_price") is not None:
+            bma_inputs[name] = value
+        else:
+            # Reconstruct log variance from the 90% interval where possible.
+            lo, hi = value.get("interval_90", {}).get("lower"), value.get("interval_90", {}).get("upper")
+            if lo and hi and hi > lo:
+                sd = (np.log(hi) - np.log(lo)) / (2 * 1.6448536269514722)
+                value["variance_log_price"] = float(sd ** 2)
+                bma_inputs[name] = value
+
+    supplementary: dict[str, dict[str, Any]] = {}
+    prior_records = ArenaStore().history(_now() - timedelta(days=180), 5000)
+    component_names = list(bma_inputs)
+    if bma_inputs:
+        try:
+            bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=issued)
+            supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
+            supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
+            supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_independent_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
+        except Exception as exc:
+            supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
+        try:
+            afc_weights = _historical_weights(prior_records, component_names, "AFC", as_of=issued)
+            supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
+            supplementary["AFC"]["diagnostics"]["method"] = "exponentially_time_weighted_brier_skill"
+            supplementary["AFC"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS,"half_life_days":AFC_HALF_LIFE_DAYS})
+        except Exception as exc:
+            supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
+    else:
+        supplementary["BMA"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
+        supplementary["AFC"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
+
+    payload = {
+        "cycle_id": str(uuid4()),
+        "issued_at": _iso(issued),
+        "target_at": _iso(target),
+        "horizon_hours": HORIZON_HOURS,
+        "refresh_interval_hours": REFRESH_HOURS,
+        "reference_price": spot,
+        "standalone_models": standalone,
+        "supplementary_models": supplementary,
+        "incumbent_displayed_forecast": incumbent,
+        "data": {
+            "source": metadata.get("source"),
+            "timeframe": tf,
+            "candle_count": metadata.get("quality", {}).get("candle_count", len(prices)),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "quality": metadata.get("quality"),
+            "limitations": metadata.get("limitations", []),
+        },
+        "scoring": {"status": "pending_72h", "target_definition": "latest completed H1 close at or after issued_at + 72 hours"},
+    }
+    record = {
+        "id": payload["cycle_id"], "issued_at": payload["issued_at"],
+        "target_at": payload["target_at"], "timeframe": tf,
+        "spot": spot, "source": metadata.get("source"), "payload": payload,
+    }
+    store = ArenaStore()
+    store.insert(record)
+    return {
+        "status": "recorded",
+        "storage_mode": store.storage_mode,
+        "forecast": payload,
+        "note": "This is a frozen forecast vintage. Later six-hour updates create new records; this record is never overwritten.",
+    }
+
+
+def settle_matured(candles: Any) -> dict[str, Any]:
+    """Score matured forecast vintages using the first completed H1 close at/after target."""
+    frame = candles.sort_index()
+    timestamps = frame.index
+    prices = np.asarray(frame["close"], dtype=float)
+    store = ArenaStore()
+    pending = store.pending(_now())
+    scored = 0
+    for record in pending:
+        target = pd_timestamp(record["target_at"])
+        candidates = np.flatnonzero(np.asarray(timestamps >= target))
+        if not len(candidates):
+            continue
+        actual = float(prices[int(candidates[0])])
+        payload = record["payload"]
+        models: dict[str, Any] = {}
+        all_models = {}
+        all_models.update(payload.get("standalone_models", {}))
+        all_models.update(payload.get("supplementary_models", {}))
+        for name, forecast in all_models.items():
+            if forecast.get("status") != "available" or forecast.get("median") is None:
+                models[name] = {"status": "unavailable"}
+                continue
+            p_up = float(forecast.get("probability_up", 0.5))
+            models[name] = {
+                "status": "scored",
+                "median": float(forecast["median"]),
+                "probability_up": p_up,
+                "actual_up": int(actual > float(record["spot"])),
+                "actual_price": actual,
+                "direction_correct": bool((p_up >= 0.5) == (actual > float(record["spot"]))),
+                "absolute_error_pips": abs(float(forecast["median"]) - actual) * 10000.0,
+                "signed_error_pips": (float(forecast["median"]) - actual) * 10000.0,
+                "brier_score": (p_up - int(actual > float(record["spot"]))) ** 2,
+                "log_predictive_score": float(
+                    -0.5 * (
+                        np.log(2.0 * np.pi * max(float(forecast.get("variance_log_price", 1e-8)), 1e-12))
+                        + (np.log(actual) - np.log(float(forecast["median"]))) ** 2
+                        / max(float(forecast.get("variance_log_price", 1e-8)), 1e-12)
+                    )
+                ),
+            }
+        outcome = {
+            "status": "scored",
+            "settled_at": _iso(_now()),
+            "target_at": record["target_at"],
+            "actual_price": actual,
+            "actual_return_pips": (actual - float(record["spot"])) * 10000.0,
+            "models": models,
+        }
+        store.update_outcome(record["id"], outcome)
+        scored += 1
+    return {"status": "complete", "scored_records": scored,
+            "pending_records": max(0, len(pending) - scored)}
+
+
+def pd_timestamp(value: str) -> datetime:
+    from datetime import datetime
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def arena_history(days: int = 28, limit: int = 500) -> dict[str, Any]:
+    store = ArenaStore()
+    records = store.history(_now() - timedelta(days=days), limit)
+    return {"days": days, "count": len(records), "storage_mode": store.storage_mode,
+            "records": records}
+
+
+def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
+    store = ArenaStore()
+    records = store.history(_now() - timedelta(days=days), limit)
+    keys = set()
+    for record in records:
+        payload = record.get("payload") or {}
+        keys.update((payload.get("standalone_models") or {}).keys())
+        keys.update((payload.get("supplementary_models") or {}).keys())
+    leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
+    ranked = sorted(
+        leaderboard.items(),
+        key=lambda item: (
+            item[1].get("status") == "insufficient_matured_forecasts",
+            item[1].get("brier_score", float("inf")),
+            item[1].get("mae_pips", float("inf")),
+        ),
+    )
+    return {
+        "window_days": days,
+        "leaderboard": leaderboard,
+        "ranking": [{"rank": i + 1, "model": name, **metrics}
+                    for i, (name, metrics) in enumerate(ranked)],
+        "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",
+        "selection_rule": "Brier score primary; MAE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-hour matured outcomes before declaring a champion.",
+        "records_in_window": len(records),
+        "storage_mode": store.storage_mode,
+    }

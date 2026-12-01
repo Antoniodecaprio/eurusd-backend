@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import json
+from hashlib import sha256
 from typing import Any
 
 
@@ -24,10 +26,55 @@ class IntelligenceStore:
         return response.json() if response.content else []
 
     def save_snapshot(self, snapshot: dict[str, Any]) -> bool:
+        """Persist a snapshot manifest and deduplicated 500-observation chunks."""
+        manifest = dict(snapshot)
+        observations = list(manifest.pop("observations", []))
+        chunks = [observations[i:i + 500] for i in range(0, len(observations), 500)]
+        links = []
+        for index, chunk in enumerate(chunks):
+            identity = {
+                "provider_family": manifest["provider_family"],
+                "timeframe": manifest["timeframe"],
+                "observations": chunk,
+            }
+            chunk_id = sha256(json.dumps(identity, sort_keys=True,
+                separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+            chunk_row = {
+                "chunk_id": chunk_id,
+                "provider_family": manifest["provider_family"],
+                "timeframe": manifest["timeframe"],
+                "observation_count": len(chunk),
+                "observations": chunk,
+            }
+            self._request("POST", "v6_data_observation_chunks",
+                params={"on_conflict": "chunk_id"}, payload=chunk_row,
+                prefer="resolution=ignore-duplicates,return=minimal")
+            links.append({"snapshot_id": manifest["snapshot_id"],
+                          "chunk_id": chunk_id, "chunk_index": index})
+        manifest["chunk_count"] = len(chunks)
+        # Publish the manifest only after all referenced content chunks exist.
         rows = self._request("POST", "v6_data_snapshots",
-            params={"on_conflict": "snapshot_id"}, payload=snapshot,
+            params={"on_conflict": "snapshot_id"}, payload=manifest,
             prefer="resolution=ignore-duplicates,return=representation")
+        if links:
+            self._request("POST", "v6_snapshot_chunk_links",
+                params={"on_conflict": "snapshot_id,chunk_index"}, payload=links,
+                prefer="resolution=ignore-duplicates,return=minimal")
         return bool(rows)
+
+    def snapshot_observations(self, snapshot_id: str) -> list[dict[str, Any]]:
+        links = self._request("GET", "v6_snapshot_chunk_links", params={
+            "select": "chunk_id,chunk_index", "snapshot_id": f"eq.{snapshot_id}",
+            "order": "chunk_index.asc",
+        })
+        if not links:
+            return []
+        chunk_ids = [row["chunk_id"] for row in links]
+        chunks = self._request("GET", "v6_data_observation_chunks", params={
+            "select": "chunk_id,observations", "chunk_id": f"in.({','.join(chunk_ids)})",
+        })
+        by_id = {row["chunk_id"]: row.get("observations", []) for row in chunks}
+        return [item for link in links for item in by_id.get(link["chunk_id"], [])]
 
     def save_focus_decision(self, decision: dict[str, Any]) -> bool:
         rows = self._request("POST", "v6_focus_decisions",

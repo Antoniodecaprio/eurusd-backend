@@ -344,30 +344,9 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
     )
 
-    # Persist raw auxiliary macro inputs as immutable source snapshots. Remove
-    # private raw arrays from the forecast payload after persistence so model
-    # diagnostics remain compact. A memory outage is visible but does not gate
-    # independent forecast execution.
-    source_series_status = "not_available"
+    # Keep raw macro inputs outside the forecast payload. Persist them only
+    # after the immutable forecast vintage is safely committed.
     macro_raw = (standalone.get("MACRO_FAIR_VALUE") or {}).pop("_source_observations", {})
-    if macro_raw:
-        try:
-            from .intelligence.data_fabric import build_source_series_snapshot
-            from .intelligence.store import IntelligenceStore
-            intelligence_store = IntelligenceStore()
-            series_ids = []
-            for series_id, observations in macro_raw.items():
-                snapshot = build_source_series_snapshot(series_id, observations, provider="FRED")
-                intelligence_store.save_source_series_snapshot(snapshot)
-                series_ids.append(snapshot["snapshot_id"])
-            source_series_status = "persisted"
-            metadata.setdefault("intelligence", {})
-            metadata["intelligence"]["macro_source_series_snapshot_ids"] = series_ids
-        except Exception as memory_exc:
-            source_series_status = "unavailable"
-            metadata.setdefault("intelligence", {})
-            metadata["intelligence"]["macro_source_series_memory_error"] = type(memory_exc).__name__
-
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
     # blend until matured history supports online weights.
@@ -420,7 +399,6 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "supplementary_models": supplementary,
         "incumbent_displayed_forecast": incumbent,
         "model_registry": MODEL_IDS,
-        "macro_source_series_memory_status": source_series_status,
         "intelligence": metadata.get("intelligence", {"status": "not_attached"}),
         "data": {
             "source": metadata.get("source"),
@@ -439,9 +417,27 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     }
     store = ArenaStore()
     store.insert(record)
+    source_series_status = "not_available"
+    source_series_ids = []
+    if macro_raw:
+        try:
+            from .intelligence.data_fabric import build_source_series_snapshot
+            from .intelligence.store import IntelligenceStore
+            intelligence_store = IntelligenceStore()
+            for series_id, observations in macro_raw.items():
+                snapshot = build_source_series_snapshot(series_id, observations, provider="FRED")
+                intelligence_store.save_source_series_snapshot(snapshot)
+                source_series_ids.append(snapshot["snapshot_id"])
+            source_series_status = "persisted"
+        except Exception as memory_exc:
+            source_series_status = "unavailable"
+            logger.warning("FRED source-series memory unavailable after Arena persistence: %s",
+                           type(memory_exc).__name__)
     return {
         "status": "recorded",
         "storage_mode": store.storage_mode,
+        "macro_source_series_memory_status": source_series_status,
+        "macro_source_series_snapshot_ids": source_series_ids,
         "forecast": payload,
         "note": "This is a frozen forecast vintage. Later six-hour updates create new records; this record is never overwritten.",
     }

@@ -811,6 +811,135 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         raise ValueError(f"arima_fit_failed:{type(exc).__name__}:{str(exc)[:120]}") from exc
 
 
+def backtest_arima_rolling_origin(
+    prices: Any, horizon_bars: int = 72, *, max_origins: int = 6,
+    min_train: int = 600, step_bars: int | None = None,
+) -> dict[str, Any]:
+    """Opt-in leakage-safe rolling-origin comparison: ARIMA vs random walk.
+
+    Each forecast is fitted only on prices strictly before its origin. The
+    realized target is the close exactly horizon_bars ahead. Origins are
+    non-overlapping by default, and this diagnostic never runs in live cycles.
+    """
+    values = np.asarray(prices, dtype=float)
+    values = values[np.isfinite(values) & (values > 0)]
+    horizon = int(horizon_bars)
+    count = int(max_origins)
+    minimum = int(min_train)
+    step = int(step_bars if step_bars is not None else horizon)
+    if horizon < 1 or horizon > 1000:
+        raise ValueError("rolling_backtest_invalid_horizon")
+    if count < 2 or count > 20:
+        raise ValueError("rolling_backtest_invalid_origin_count")
+    if minimum < 300 or step < horizon:
+        raise ValueError("rolling_backtest_invalid_training_or_step")
+    last_origin = len(values) - horizon
+    first_origin = last_origin - (count - 1) * step
+    if first_origin < minimum:
+        raise ValueError(
+            f"rolling_backtest_insufficient_history: need_at_least_{minimum + (count-1)*step + horizon}, got_{len(values)}"
+        )
+
+    origins = list(range(first_origin, last_origin + 1, step))
+    rows = []
+    failures = []
+    for origin in origins:
+        train = values[:origin]
+        spot = float(train[-1])
+        actual = float(values[origin + horizon - 1])
+        try:
+            forecast = fit_arima(train, horizon)
+            if forecast.get("status") != "available":
+                raise ValueError("arima_forecast_unavailable")
+            median = float(forecast["median"])
+            lower = float(forecast["interval_90"]["lower"])
+            upper = float(forecast["interval_90"]["upper"])
+            garch = forecast.get("diagnostics", {}).get("garch_challenger", {})
+            garch_median = (
+                float(garch["median"])
+                if garch.get("status") == "available" and garch.get("median") is not None
+                else None
+            )
+            rows.append({
+                "origin_index": int(origin),
+                "training_observations": int(len(train)),
+                "reference_price": spot,
+                "actual_price": actual,
+                "arima_median": median,
+                "arima_absolute_error": abs(median - actual),
+                "arima_squared_error": (median - actual) ** 2,
+                "arima_direction_correct": bool((median >= spot) == (actual >= spot)),
+                "arima_90_interval_covered": bool(lower <= actual <= upper),
+                "random_walk_forecast": spot,
+                "random_walk_absolute_error": abs(spot - actual),
+                "random_walk_squared_error": (spot - actual) ** 2,
+                "random_walk_direction_correct": bool(actual >= spot) if actual != spot else True,
+                "garch_median": garch_median,
+                "garch_absolute_error": abs(garch_median - actual) if garch_median is not None else None,
+            })
+        except Exception as exc:
+            failures.append({
+                "origin_index": int(origin),
+                "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
+            })
+
+    if not rows:
+        return {
+            "status": "unavailable", "reason": "no_successful_arima_origins",
+            "requested_origins": count, "successful_origins": 0,
+            "failures": failures, "observations": [],
+        }
+
+    def metrics(prefix: str) -> dict[str, Any]:
+        errors = np.asarray([row[f"{prefix}_absolute_error"] for row in rows], dtype=float)
+        squared = np.asarray([row[f"{prefix}_squared_error"] for row in rows], dtype=float)
+        direction_key = f"{prefix}_direction_correct"
+        result = {
+            "mae": float(np.mean(errors)),
+            "rmse": float(np.sqrt(np.mean(squared))),
+            "directional_accuracy": float(np.mean([row[direction_key] for row in rows])),
+        }
+        return result
+
+    arima_metrics = metrics("arima")
+    baseline_metrics = metrics("random_walk")
+    arima_metrics["interval_90_coverage"] = float(np.mean([
+        row["arima_90_interval_covered"] for row in rows
+    ]))
+    garch_rows = [row for row in rows if row["garch_absolute_error"] is not None]
+    garch_metrics = None
+    if garch_rows:
+        garch_errors = np.asarray([row["garch_absolute_error"] for row in garch_rows])
+        garch_metrics = {
+            "mae": float(np.mean(garch_errors)),
+            "evaluated_origins": len(garch_rows),
+        }
+
+    return {
+        "status": "available",
+        "method": "expanding_window_rolling_origin",
+        "target": f"close_{horizon}_bars_after_origin",
+        "horizon_bars": horizon,
+        "requested_origins": count,
+        "successful_origins": len(rows),
+        "failed_origins": len(failures),
+        "origins_non_overlapping": bool(step >= horizon),
+        "arima": arima_metrics,
+        "random_walk_baseline": baseline_metrics,
+        "garch_volatility_challenger": garch_metrics,
+        "arima_mae_skill_vs_random_walk": (
+            float(1.0 - arima_metrics["mae"] / baseline_metrics["mae"])
+            if baseline_metrics["mae"] > 0 else None
+        ),
+        "failures": failures,
+        "observations": rows,
+        "interpretation": (
+            "Research diagnostic only. Small samples are noisy; no model promotion "
+            "or forecast-weight changes are made from this backtest."
+        ),
+    }
+
+
 _FRED_CACHE: dict[str, Any] = {}
 
 

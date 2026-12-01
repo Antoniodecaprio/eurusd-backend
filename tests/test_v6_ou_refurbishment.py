@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from v6.ou_refurbishment import diagnose_ou_stability
+from v6.ou_refurbishment import (\n    diagnose_ou_stability, fit_robust_ou, fit_rolling_equilibrium_ou,\n    volatility_diagnostics,\n)
 
 
 def simulate_ou(n=1400, phi=0.88, seed=91, shock=False):
@@ -35,6 +35,28 @@ class OURefurbishmentTests(unittest.TestCase):
         logs = np.log(1.08) + np.cumsum(rng.normal(0, 0.001, 1400))
         result = diagnose_ou_stability(np.exp(logs))
         self.assertNotEqual(result["status"], "supported")
+
+
+    def test_robust_ou_downweights_injected_shock(self):
+        result = fit_robust_ou(simulate_ou(shock=True))
+        self.assertEqual(result["model"], "robust_huber_ou")
+        self.assertTrue(result["admissible"])
+        self.assertGreaterEqual(result["downweighted_observation_count"], 1)
+
+    def test_rolling_equilibrium_candidate_is_explicit_and_admissible(self):
+        result = fit_rolling_equilibrium_ou(simulate_ou(), window=480)
+        self.assertEqual(result["model"], "rolling_equilibrium_ou")
+        self.assertTrue(result["admissible"])
+        self.assertEqual(result["window_bars"], 480)
+
+    def test_volatility_diagnostics_detect_expansion(self):
+        rng = np.random.default_rng(101)
+        returns = rng.normal(0, 0.0005, 1000)
+        returns[-100:] = rng.normal(0, 0.002, 100)
+        prices = 1.08 * np.exp(np.r_[0.0, np.cumsum(returns)])
+        result = volatility_diagnostics(prices, span=48)
+        self.assertEqual(result["status"], "available")
+        self.assertTrue(result["volatility_expanding"])
 
     def test_shock_is_reported_as_a_diagnostic_or_status_degradation(self):
         result = diagnose_ou_stability(simulate_ou(shock=True))

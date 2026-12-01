@@ -35,6 +35,18 @@ class IntelligenceStore:
             prefer="resolution=ignore-duplicates,return=representation")
         return bool(rows)
 
+    def save_source_series_snapshot(self, snapshot: dict[str, Any]) -> bool:
+        rows = self._request("POST", "v6_source_series_snapshots",
+            params={"on_conflict": "snapshot_id"}, payload=snapshot,
+            prefer="resolution=ignore-duplicates,return=representation")
+        return bool(rows)
+
+    def recent_source_series(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self._request("GET", "v6_source_series_snapshots", params={
+            "select": "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at",
+            "order": "retrieved_at.desc", "limit": str(max(1, min(int(limit), 100))),
+        })
+
     def recent_snapshots(self, limit: int = 20) -> list[dict[str, Any]]:
         return self._request("GET", "v6_data_snapshots", params={
             "select": "snapshot_id,symbol,timeframe,provider,provider_family,independence_status,retrieved_at,observation_count,quality",

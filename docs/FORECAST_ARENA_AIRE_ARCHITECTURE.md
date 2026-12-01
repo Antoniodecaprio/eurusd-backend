@@ -29,7 +29,7 @@ The legacy adaptive/OU forecast may remain available as a separately labelled UI
 
 ## Data fabric and memory
 
-Each market snapshot is content-addressed and preserves observations, provider, provider family, timeframe, retrieval timestamp, quality report and source-lineage status. Source lineage has three explicit states: provider-declared, derived, or unknown. Unknown is not equivalent to independent.
+Each market snapshot is content-addressed and preserves observations, provider, provider family, timeframe, retrieval timestamp, quality report and source-lineage status. Raw observations are stored in immutable 500-row content-addressed chunks, shared across snapshots when unchanged; a manifest and ordered chunk links allow the exact snapshot to be reconstructed without repeatedly duplicating the entire candle history. Source lineage has three explicit states: provider-declared, derived, or unknown. Unknown is not equivalent to independent.
 
 BiQuote lineage must be checked before its data can be counted as independent evidence. If it backfills from Yahoo Finance or a broker/MT5 feed, those observations share an upstream family and must not be counted twice.
 

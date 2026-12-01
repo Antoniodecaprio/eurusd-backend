@@ -59,7 +59,14 @@ def _parse_biquote(pair: str, payload: dict[str, Any]) -> pd.Series:
     required = {"openTime", "close"}
     if not required.issubset(frame.columns):
         raise CurrencyIntelligenceError("biquote_missing_ohlc_fields")
-    frame["timestamp"] = pd.to_datetime(frame["openTime"], utc=True, errors="coerce")
+    raw_time = frame["openTime"]
+    if pd.api.types.is_numeric_dtype(raw_time):
+        numeric_time = pd.to_numeric(raw_time, errors="coerce")
+        median_time = float(numeric_time.dropna().median()) if numeric_time.notna().any() else 0.0
+        unit = "ms" if median_time > 1e12 else "s" if median_time > 1e9 else "ns"
+        frame["timestamp"] = pd.to_datetime(numeric_time, unit=unit, utc=True, errors="coerce")
+    else:
+        frame["timestamp"] = pd.to_datetime(raw_time, utc=True, errors="coerce")
     frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
     if "isOpen" in frame.columns:
         frame = frame[~frame["isOpen"].fillna(False).astype(bool)]
@@ -424,7 +431,7 @@ def build_currency_features(
         "eur_pair_coverage", "usd_pair_coverage", "eur_breadth", "usd_breadth",
         "relative_momentum_72", "eurusd_momentum_72", "eurusd_volatility_72",
     ]
-    features = features.dropna(subset=required)
+    features = features.dropna(subset=required).dropna()
     if features.empty or features.index[-1] != index[-1]:
         raise CurrencyIntelligenceError("latest_currency_features_not_synchronized")
     latest = features.iloc[-1]
@@ -516,10 +523,6 @@ def fit_currency_derived_forecast(
 
         factories = _model_factories()
         model_names = list(factories)
-        validation_predictions: dict[str, list[float]] = {name: [] for name in model_names}
-        validation_actual: list[float] = []
-        validation_baseline: list[float] = []
-        validation_origins: list[str] = []
         # Chronological, non-overlapping origins. Each validation row is
         # predicted using only training labels whose target endpoint is before
         # that origin. The origin's own target is used only for scoring.

@@ -3,6 +3,8 @@ import pandas as pd
 
 from v6.intelligence.data_fabric import build_data_snapshot
 from v6.intelligence.focus import build_focus_decision
+from v6.intelligence.data_fabric import build_source_series_snapshot
+from v6.forecast_arena import MODEL_IDS
 
 
 class StackedIntelligenceTests(unittest.TestCase):
@@ -13,6 +15,17 @@ class StackedIntelligenceTests(unittest.TestCase):
             "low": [1.0798 + i * 0.0001 for i in range(200)],
             "close": [1.08 + i * 0.0001 for i in range(200)],
         }, index=pd.date_range("2026-01-01", periods=200, freq="h", tz="UTC"))
+
+    def test_registry_contains_only_the_six_accepted_arena_systems(self):
+        self.assertEqual(set(MODEL_IDS), {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"})
+
+    def test_macro_source_series_snapshot_is_content_addressed(self):
+        rows = [{"observed_at": "2026-01-01", "value": 100.0},
+                {"observed_at": "2026-02-01", "value": 101.0}]
+        first = build_source_series_snapshot("FRED:CPIAUCSL", rows)
+        second = build_source_series_snapshot("FRED:CPIAUCSL", rows)
+        self.assertEqual(first["snapshot_id"], second["snapshot_id"])
+        self.assertEqual(first["observation_count"], 2)
 
     def test_snapshot_is_content_addressed_and_retains_observations(self):
         meta = {"source": "Twelve Data", "retrieved_at_utc": "2026-12-01T00:00:00+00:00",

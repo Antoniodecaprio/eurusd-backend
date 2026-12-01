@@ -115,3 +115,29 @@ def build_source_series_snapshot(series_id: str, observations: list[dict[str, An
         "last_observation_at": cleaned[-1]["observed_at"],
         "observations": cleaned, "schema_version": "1.0",
     }
+
+
+
+def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSnapshot]:
+    """Convert complete provider-comparison observations into immutable snapshots."""
+    result = {}
+    full = evidence.get("_source_snapshots") or {}
+    providers = evidence.get("providers") or {}
+    for provider, rows in full.items():
+        if not rows:
+            continue
+        frame = pd.DataFrame(rows)
+        if "candle_open_utc" not in frame:
+            continue
+        frame["candle_open_utc"] = pd.to_datetime(frame["candle_open_utc"], utc=True)
+        frame = frame.set_index("candle_open_utc")[["open", "high", "low", "close"]]
+        metadata = {
+            "source": provider,
+            "retrieved_at_utc": evidence.get("retrieved_at_utc"),
+            "quality": (providers.get(provider) or {}).get("quality") or {},
+        }
+        result[provider] = build_data_snapshot(
+            frame, metadata, symbol=str(evidence.get("symbol", "EUR/USD")),
+            timeframe=str(evidence.get("timeframe", "H1")),
+        )
+    return result

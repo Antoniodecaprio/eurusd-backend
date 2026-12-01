@@ -1,8 +1,10 @@
 import unittest
+from threading import Event
+from unittest.mock import patch
 import numpy as np
 
 from v6.research_models import (
-    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
+    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability, run_new_models,
 )
 
 
@@ -20,6 +22,23 @@ def synthetic_prices(n=900, seed=7):
 
 
 class ResearchModelTests(unittest.TestCase):
+    def test_run_new_models_starts_arima_without_waiting_for_msm(self):
+        arima_started = Event()
+        def slow_msm(prices, horizon):
+            self.assertTrue(arima_started.wait(2), "ARIMA start was blocked by MSM")
+            return {"status": "available", "median": 1.08, "diagnostics": {}}
+        def arima(prices, horizon):
+            arima_started.set()
+            return {"status": "available", "median": 1.081, "diagnostics": {}}
+        macro = {"status": "available", "median": 1.079, "diagnostics": {}}
+        with patch("v6.research_models.BASE_MODEL_RUNNERS", {"MSM": slow_msm, "ARIMA": arima}), \
+             patch("v6.research_models.fit_macro_fair_value", return_value=macro):
+            results = run_new_models(synthetic_prices(), 72)
+        self.assertEqual(results["MSM"]["status"], "available")
+        self.assertEqual(results["ARIMA"]["status"], "available")
+        self.assertTrue(arima_started.is_set())
+        self.assertIn("aire_runtime_ms", results["ARIMA"]["diagnostics"])
+
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)
         self.assertEqual(result["status"], "available")

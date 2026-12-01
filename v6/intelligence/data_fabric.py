@@ -1,0 +1,88 @@
+"""Canonical, provenance-aware data snapshots for the V6 intelligence fabric."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from typing import Any
+
+import pandas as pd
+
+
+@dataclass(frozen=True)
+class DataSnapshot:
+    snapshot_id: str
+    symbol: str
+    timeframe: str
+    provider: str
+    provider_family: str
+    upstream_sources: tuple[str, ...]
+    independence_status: str
+    retrieved_at: str
+    observation_count: int
+    first_observation_at: str | None
+    last_observation_at: str | None
+    quality: dict[str, Any]
+    observations: tuple[dict[str, Any], ...]
+    schema_version: str = "1.0"
+
+
+def _provider_lineage(provider: str, metadata: dict[str, Any]) -> tuple[str, tuple[str, ...], str]:
+    """Resolve only evidenced lineage; unknown provenance is never called independent."""
+    explicit = metadata.get("upstream_sources") or metadata.get("source_lineage") or []
+    upstream = tuple(sorted({str(x).strip().lower() for x in explicit if str(x).strip()}))
+    name = provider.strip().lower()
+    if upstream:
+        family = upstream[0] if len(upstream) == 1 else "shared:" + ",".join(upstream)
+        return family, upstream, "derived"
+    if "twelve data" in name:
+        return "twelve_data", (), "provider_declared"
+    if "yahoo" in name:
+        return "yahoo_finance", (), "provider_declared"
+    if "biquote" in name:
+        return "unknown_biquote_lineage", (), "unknown"
+    return "unknown:" + (name or "unspecified"), (), "unknown"
+
+
+def build_data_snapshot(frame: pd.DataFrame, metadata: dict[str, Any], *,
+                        symbol: str = "EUR/USD", timeframe: str = "H1") -> DataSnapshot:
+    if frame is None or frame.empty:
+        raise ValueError("intelligence_snapshot_requires_observations")
+    ordered = frame.sort_index()
+    provider = str(metadata.get("source") or ordered.attrs.get("source") or "unknown")
+    family, upstream, independence = _provider_lineage(provider, metadata)
+    rows = []
+    for timestamp, row in ordered.iterrows():
+        stamp = pd.Timestamp(timestamp)
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        else:
+            stamp = stamp.tz_convert("UTC")
+        item = {"time": stamp.isoformat()}
+        for key in ("open", "high", "low", "close", "volume"):
+            if key in row and pd.notna(row[key]):
+                item[key] = float(row[key])
+        rows.append(item)
+    retrieved = str(metadata.get("retrieved_at_utc") or datetime.now(timezone.utc).isoformat())
+    quality = metadata.get("quality") or {}
+    identity = {
+        "symbol": symbol, "timeframe": timeframe.upper(), "provider": provider,
+        "provider_family": family, "observations": rows,
+    }
+    digest = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return DataSnapshot(
+        snapshot_id=digest, symbol=symbol, timeframe=timeframe.upper(),
+        provider=provider, provider_family=family, upstream_sources=upstream,
+        independence_status=independence, retrieved_at=retrieved,
+        observation_count=len(rows), first_observation_at=rows[0]["time"],
+        last_observation_at=rows[-1]["time"], quality=quality,
+        observations=tuple(rows),
+    )
+
+
+def snapshot_payload(snapshot: DataSnapshot) -> dict[str, Any]:
+    payload = asdict(snapshot)
+    payload["upstream_sources"] = list(snapshot.upstream_sources)
+    payload["observations"] = list(snapshot.observations)
+    return payload

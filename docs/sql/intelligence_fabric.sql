@@ -44,6 +44,7 @@ create table if not exists public.v6_focus_decisions (
   generated_at timestamptz not null,
   focus_score double precision not null check (focus_score >= 0 and focus_score <= 1),
   priority text not null check (priority in ('normal','high','critical')),
+  compute_profile text not null default 'standard' check (compute_profile in ('standard','expanded_diagnostics')),
   attention_areas jsonb not null default '[]'::jsonb,
   metrics jsonb not null default '{}'::jsonb,
   governance jsonb not null default '{}'::jsonb,

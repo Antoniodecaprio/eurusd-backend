@@ -51,6 +51,24 @@ class ResearchModelTests(unittest.TestCase):
         result = diagnose_arima_order_stability(prices, (1, 0, 1))
         self.assertEqual(result["diagnostic_fits"], 34)
         self.assertEqual(len(result["order_stability_windows"]), 2)
+        self.assertEqual(result["order_stability_required_windows"], 2)
+        self.assertEqual(
+            result["order_stability_valid_windows"],
+            sum(w["selection_available"] for w in result["order_stability_windows"]),
+        )
+        if result["order_stability_valid_windows"] == 2:
+            self.assertEqual(result["order_stability_status"], "complete")
+            self.assertIsNotNone(result["order_stability_rate"])
+        else:
+            self.assertEqual(
+                result["order_stability_status"],
+                "inconclusive_insufficient_valid_windows",
+            )
+            self.assertIsNone(result["order_stability_rate"])
+        self.assertEqual(
+            result["diagnostic_fits"],
+            sum(w["attempted_fits"] for w in result["order_stability_windows"]),
+        )
 
 
 if __name__ == "__main__":

@@ -256,12 +256,15 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 "snapshot_id": snapshot.snapshot_id,
                 "focus_decision_id": focus.decision_id,
                 "focus_priority": focus.priority,
+                "focus_profile": focus.compute_profile,
                 "focus_score": focus.focus_score,
             }
             metadata["intelligence"] = {
                 "snapshot_id": snapshot.snapshot_id,
                 "focus_decision_id": focus.decision_id,
                 "focus_priority": focus.priority,
+                "focus_profile": focus.compute_profile,
+                "focus_areas": [area.get("area") for area in focus.attention_areas],
                 "provider_family": snapshot.provider_family,
                 "source_independence_status": snapshot.independence_status,
             }

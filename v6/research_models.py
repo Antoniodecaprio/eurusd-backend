@@ -700,11 +700,22 @@ BASE_MODEL_RUNNERS = {
 
 def run_new_models(prices: Any, horizon_bars: int,
                    timeframe: str = "H1") -> dict[str, dict[str, Any]]:
-    """Run each requested candidate independently; one failure never blocks peers."""
-    results: dict[str, dict[str, Any]] = {}
-    for model_id, runner in BASE_MODEL_RUNNERS.items():
+    """Run all four standalone models concurrently with isolated outcomes.
+
+    MSM, TAR/SETAR, ARIMA and Macro Fair Value all start independently.
+    A slow fit can delay completion of the aggregate cycle, but it cannot
+    prevent another model from starting or completing its own computation.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    runners = dict(BASE_MODEL_RUNNERS)
+    runners["MACRO_FAIR_VALUE"] = lambda values, horizon: fit_macro_fair_value(
+        values, horizon, timeframe=timeframe
+    )
+
+    def execute(model_id, runner):
         started_at = datetime.now(timezone.utc)
-        started = perf_counter()
+        clock = perf_counter()
         try:
             result = runner(prices, horizon_bars)
         except Exception as exc:
@@ -717,29 +728,17 @@ def run_new_models(prices: Any, horizon_bars: int,
         if not isinstance(result.get("diagnostics"), dict):
             result["diagnostics"] = {}
         result["diagnostics"].update({
-            "aire_runtime_ms": round((perf_counter() - started) * 1000.0, 3),
+            "aire_runtime_ms": round((perf_counter() - clock) * 1000.0, 3),
             "aire_started_at_utc": started_at.isoformat(),
             "aire_completed_at_utc": completed_at.isoformat(),
         })
-        results[model_id] = result
+        return model_id, result
 
-    macro_started_at = datetime.now(timezone.utc)
-    started = perf_counter()
-    try:
-        macro_result = fit_macro_fair_value(prices, horizon_bars, timeframe=timeframe)
-    except Exception as exc:
-        macro_result = {
-            "status": "unavailable",
-            "reason": str(exc)[:240],
-            "diagnostics": {},
-        }
-    macro_completed_at = datetime.now(timezone.utc)
-    if not isinstance(macro_result.get("diagnostics"), dict):
-        macro_result["diagnostics"] = {}
-    macro_result["diagnostics"].update({
-        "aire_runtime_ms": round((perf_counter() - started) * 1000.0, 3),
-        "aire_started_at_utc": macro_started_at.isoformat(),
-        "aire_completed_at_utc": macro_completed_at.isoformat(),
-    })
-    results["MACRO_FAIR_VALUE"] = macro_result
-    return results
+    results = {}
+    with ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model") as pool:
+        futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
+        for future in as_completed(futures):
+            model_id, result = future.result()
+            results[model_id] = result
+    # Stable output ordering keeps ensemble diagnostics and serialized payloads reproducible.
+    return {model_id: results[model_id] for model_id in runners}

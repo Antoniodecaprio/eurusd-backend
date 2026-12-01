@@ -300,6 +300,8 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 "snapshot_ids": [],
             }
         intelligence_status["provider_comparison"] = provider_comparison_status
+        intelligence_status["macro_source_series_memory_status"] = result.get("macro_source_series_memory_status", "not_available")
+        intelligence_status["macro_source_series_snapshot_ids"] = result.get("macro_source_series_snapshot_ids", [])
         result["intelligence_status"] = intelligence_status
         # AIRE telemetry is best-effort: a telemetry failure must never
         # invalidate a forecast vintage already persisted by the Arena.

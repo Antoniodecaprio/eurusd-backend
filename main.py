@@ -8,7 +8,8 @@ from fredapi import Fred
 from scipy.stats import norm, linregress
 from sklearn.mixture import GaussianMixture
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import brier_score_loss, accuracy_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, accuracy_score, log_loss
 import yfinance as yf
 import xgboost as xgb
 import os
@@ -246,6 +247,88 @@ def get_macro_state(df):
         model_type = "random_walk_fallback"
         sigma_eps = df['q'].diff().std() * np.sqrt(12)
     return deviation, current_regime, phi, q_bar, model_type, sigma_eps
+
+def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
+    """
+    Fetch an indicative EUR/USD bid/ask snapshot from BiQuote.
+    BiQuote's upstream execution venue is not verified as the user's MT5 broker;
+    this quote is never treated as a Headway fill or historical consensus source.
+    """
+    url = "https://biquote.io/api/EURUSD"
+    try:
+        response = requests.get(url, timeout=4)
+        response.raise_for_status()
+        payload = response.json()
+
+        candidates = [payload]
+        if isinstance(payload, dict):
+            for key in ("data", "quote", "result", "prices"):
+                value = payload.get(key)
+                if isinstance(value, dict):
+                    candidates.insert(0, value)
+
+        quote = next(
+            (item for item in candidates
+             if isinstance(item, dict) and
+             any(k in item for k in ("bid", "Bid")) and
+             any(k in item for k in ("ask", "Ask"))),
+            None
+        )
+        if quote is None:
+            raise ValueError("BiQuote response did not contain bid and ask")
+
+        symbol = str(quote.get("symbol", quote.get("Symbol", "EURUSD"))).upper().replace("/", "")
+        if symbol not in ("EURUSD", "EURUSD.FX"):
+            raise ValueError("BiQuote returned an unexpected symbol")
+
+        bid = float(quote.get("bid", quote.get("Bid")))
+        ask = float(quote.get("ask", quote.get("Ask")))
+        if not np.isfinite([bid, ask]).all() or bid <= 0 or ask < bid:
+            raise ValueError("BiQuote bid/ask values are invalid")
+
+        timestamp_raw = (
+            quote.get("timestamp") or quote.get("time") or
+            quote.get("datetime") or quote.get("updated_at") or
+            quote.get("ts")
+        )
+        if timestamp_raw is None:
+            raise ValueError("BiQuote quote timestamp is missing")
+
+        if isinstance(timestamp_raw, (int, float)):
+            unit = "ms" if timestamp_raw > 1e11 else "s"
+            quote_time = pd.to_datetime(timestamp_raw, unit=unit, utc=True)
+        else:
+            quote_time = pd.to_datetime(timestamp_raw, utc=True)
+        age_seconds = (pd.Timestamp.now(tz="UTC") - quote_time).total_seconds()
+        if not np.isfinite(age_seconds) or age_seconds < -5 or age_seconds > max_age_seconds:
+            raise ValueError("BiQuote quote is stale or has a future timestamp")
+
+        spread_pips = (ask - bid) * 10000.0
+        if spread_pips > max_spread_pips:
+            raise ValueError("BiQuote spread exceeds safety threshold")
+
+        return {
+            "available": True,
+            "symbol": "EUR/USD",
+            "bid": round(bid, 5),
+            "ask": round(ask, 5),
+            "mid": round((bid + ask) / 2.0, 5),
+            "spread_pips": round(spread_pips, 2),
+            "timestamp_utc": quote_time.isoformat(),
+            "age_seconds": round(age_seconds, 1),
+            "source": "BiQuote",
+            "source_verified_as_execution_broker": False,
+            "execution_warning": "Indicative quote only. Confirm Bid/Ask in your MT5 demo broker before placing an order."
+        }
+    except Exception as exc:
+        logger.warning("BiQuote quote unavailable: %s", exc)
+        return {
+            "available": False,
+            "source": "BiQuote",
+            "error": str(exc),
+            "source_verified_as_execution_broker": False
+        }
+
 
 def calculate_wilder_rsi(series, period=14):
     delta = series.diff()
@@ -684,6 +767,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             raise ValueError("Insufficient completed hourly EUR/USD candles.")
 
         current_price = float(df_eur['Close'].iloc[-1])
+        biquote_quote = fetch_biquote_quote()
+        buy_price = biquote_quote.get("ask") if biquote_quote.get("available") else None
+        sell_price = biquote_quote.get("bid") if biquote_quote.get("available") else None
         
         df_eur = df_eur[['Open', 'High', 'Low', 'Close']].rename(
             columns={'Close': 'Close_EUR'}
@@ -918,7 +1004,56 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         p_up_xgb = float(final_xgb.predict_proba(X_live)[0][1])
         p_up_rf = float(final_rf.predict_proba(X_live)[0][1])
-        p_up_pure = (p_up_xgb * 0.5) + (p_up_rf * 0.5)
+        p_up_raw = (p_up_xgb * 0.5) + (p_up_rf * 0.5)
+        p_up_pure = p_up_raw
+        calibration_status = "not_enough_oof_samples"
+        calibration_sample_count = int(len(oof_y_true))
+        calibrated_validation_brier = None
+        calibrated_validation_log_loss = None
+        calibrated_validation_sample_count = 0
+
+        # Platt scaling: chronological split of already walk-forward OOF predictions.
+        # The tail is held out from fitting the calibration map to avoid scoring it in-sample.
+        split_at = int(len(oof_y_pred) * 0.70)
+        if (
+            len(oof_y_pred) >= 200
+            and split_at >= 100
+            and len(np.unique(oof_y_true[:split_at])) == 2
+            and len(np.unique(oof_y_true[split_at:])) == 2
+        ):
+            try:
+                calibration_model = LogisticRegression(solver="lbfgs", random_state=42)
+                calibration_model.fit(
+                    np.asarray(oof_y_pred[:split_at]).reshape(-1, 1),
+                    oof_y_true[:split_at].astype(int)
+                )
+                holdout_calibrated = calibration_model.predict_proba(
+                    np.asarray(oof_y_pred[split_at:]).reshape(-1, 1)
+                )[:, 1]
+                calibrated_validation_brier = float(
+                    brier_score_loss(oof_y_true[split_at:], holdout_calibrated)
+                )
+                calibrated_validation_log_loss = float(
+                    log_loss(oof_y_true[split_at:], np.clip(holdout_calibrated, 1e-6, 1-1e-6))
+                )
+                calibrated_validation_sample_count = int(len(holdout_calibrated))
+
+                # Refit the final calibration map on all historical OOF predictions
+                # solely for transforming the current live model probability.
+                live_calibrator = LogisticRegression(solver="lbfgs", random_state=42)
+                live_calibrator.fit(
+                    np.asarray(oof_y_pred).reshape(-1, 1),
+                    oof_y_true.astype(int)
+                )
+                p_up_pure = float(live_calibrator.predict_proba(
+                    np.asarray([[p_up_raw]])
+                )[0, 1])
+                calibration_status = "platt_scaled_oof_chronological"
+            except Exception as calibration_error:
+                logger.warning("Probability calibration skipped: %s", calibration_error)
+                p_up_pure = p_up_raw
+                calibration_status = "raw_fallback_calibration_error"
+
         model_disagreement = float(abs(p_up_xgb - p_up_rf))
 
         current_atr = float(df['atr'].iloc[-1]) if not pd.isna(df['atr'].iloc[-1]) else None
@@ -929,7 +1064,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 raise ValueError("Invalid ATR and fallback. Forecast aborted.")
             current_atr = fallback_tr
 
-        current_rsi = float(df['rsi'].iloc[-1]) if not pd.isna(df['rsi'].iloc[-1]) else 50.0
+        current_rsi = float(df['rsi'].iloc[-1]) if not pd.isna(df['rsi'].iloc[-1]) else None
         current_trend = int(df['trend_direction'].iloc[-1]) if not pd.isna(df['trend_direction'].iloc[-1]) else 0
         current_z = float(df['z_score'].iloc[-1]) if not pd.isna(df['z_score'].iloc[-1]) else 0.0
         current_plus_di = float(df['plus_di'].iloc[-1]) if not pd.isna(df['plus_di'].iloc[-1]) else 0.0
@@ -1012,6 +1147,21 @@ def get_short_term_forecast(req: ShortTermRequest):
             "current_price": current_price,
             "forecast_days": req.forecast_days,
             "probability_up": float(p_up_pure),
+            "raw_probability_up": float(p_up_raw),
+            "probability_calibration": calibration_status,
+            "calibration_oof_sample_count": calibration_sample_count,
+            "calibrated_validation_brier_score": calibrated_validation_brier,
+            "calibrated_validation_log_loss": calibrated_validation_log_loss,
+            "calibrated_validation_sample_count": calibrated_validation_sample_count,
+            "buy_price": buy_price,
+            "sell_price": sell_price,
+            "buy_price_basis": "BiQuote Ask (indicative only)" if buy_price is not None else "Unavailable",
+            "sell_price_basis": "BiQuote Bid (indicative only)" if sell_price is not None else "Unavailable",
+            "biquote_quote": biquote_quote,
+            "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
+            "rsi_timeframe": "H1 completed candles",
+            "rsi_method": "Wilder RMA(14)",
+            "rsi_available": current_rsi is not None,
             "xgb_probability": p_up_xgb,
             "rf_probability": p_up_rf,
             "model_disagreement": model_disagreement,
@@ -1088,7 +1238,18 @@ def get_short_term_forecast(req: ShortTermRequest):
             },
             "blocking_window_active": False,
             "target_price": None, "stop_loss": None,
-            "last_rsi": 0.0, "macro_bias": "Unavailable", "whale_trap_detected": False,
+            "last_rsi": None, "rsi_timeframe": "H1 completed candles",
+            "rsi_method": "Wilder RMA(14)", "rsi_available": False,
+            "buy_price": None, "sell_price": None,
+            "buy_price_basis": "Unavailable", "sell_price_basis": "Unavailable",
+            "biquote_quote": {"available": False, "source": "BiQuote"},
+            "execution_price_warning": "No verified executable quote. Confirm prices in MT5 demo.",
+            "raw_probability_up": None, "probability_calibration": "unavailable",
+            "calibration_oof_sample_count": 0,
+            "calibrated_validation_brier_score": None,
+            "calibrated_validation_log_loss": None,
+            "calibrated_validation_sample_count": 0,
+            "macro_bias": "Unavailable", "whale_trap_detected": False,
             "event_risk": "UNKNOWN", "dxy_available": False, "dxy_correlation": None,
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,
             "recommended_position_size_pct": 0.0, "model_weights": {"xgb": 0.5, "rf": 0.5},

@@ -60,6 +60,9 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     median = np.array([r["median"] for r in records])
     errors = median - actual
     price_errors_pips = np.array([r["median_price"] - r["actual_price"] for r in records]) * 10000.0
+    mean_price_errors_pips = np.array([
+        r.get("mean_price", r["median_price"]) - r["actual_price"] for r in records
+    ]) * 10000.0
     result: dict[str, Any] = {
         "status": "evaluated",
         "n": int(len(records)),
@@ -67,6 +70,16 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
         "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
         "mae_pips": float(np.mean(np.abs(price_errors_pips))),
         "rmse_pips": float(np.sqrt(np.mean(price_errors_pips ** 2))),
+        "median_price_mae_pips": float(np.mean(np.abs(price_errors_pips))),
+        "median_price_rmse_pips": float(np.sqrt(np.mean(price_errors_pips ** 2))),
+        "median_price_bias_pips": float(np.mean(price_errors_pips)),
+        "mean_price_mae_pips": float(np.mean(np.abs(mean_price_errors_pips))),
+        "mean_price_rmse_pips": float(np.sqrt(np.mean(mean_price_errors_pips ** 2))),
+        "mean_price_bias_pips": float(np.mean(mean_price_errors_pips)),
+        "point_estimate_note": (
+            "Median price is the point forecast for absolute-error (MAE) evaluation; "
+            "the predictive arithmetic mean is also scored for squared-error (RMSE) use."
+        ),
     }
     for level in ("50", "90"):
         covered = np.array([r[f"covered_{level}"] for r in records], dtype=float)
@@ -121,11 +134,13 @@ def walk_forward_validation(
     min_train: int = 300,
     max_origins: int = 400,
 ) -> dict[str, Any]:
-    """Expanding-window validation. Every forecast uses only candles before its origin.
+    """Expanding-window point-estimate and distribution validation.
 
-    Origins are stepped by the forecast horizon to reduce overlap between target
-    observations. Metrics are descriptive and not a claim of statistical
-    significance; a later phase should add block-bootstrap uncertainty bands.
+    Median price is evaluated as the MAE-optimal point estimate; predictive
+    arithmetic mean price is separately evaluated for squared-error use. OU
+    and random walk are also compared on identical origins where OU succeeds.
+    Origins are horizon-spaced to reduce target overlap. All metrics remain
+    descriptive until dependence-aware confidence intervals are added.
     """
     tf = timeframe.upper()
     defaults = {"M15": [1, 4, 16], "H1": [1, 4, 24], "H4": [1, 2, 6], "D1": [1, 5, 10]}
@@ -155,8 +170,11 @@ def walk_forward_validation(
             origins = origins[::stride]
         records = {name: [] for name in ("random_walk", "drift", "ou")}
         ou_rejections: dict[str, int] = {}
+        common_ou_records: list[dict[str, float]] = []
+        common_rw_records: list[dict[str, float]] = []
         for origin in origins:
             train = logs[:origin]
+            origin_rows: dict[str, dict[str, float]] = {}
             actual = float(logs[origin + horizon - 1])
             for model in records:
                 try:
@@ -164,6 +182,7 @@ def walk_forward_validation(
                     sd = sqrt(variance)
                     row = {"actual": actual, "median": mean,
                            "actual_price": exp(actual), "median_price": exp(mean),
+                           "mean_price": exp(mean + 0.5 * variance),
                            "event": float(actual > train[-1]),
                            "probability_above": probability}
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
@@ -172,16 +191,44 @@ def walk_forward_validation(
                         row[f"width_{level}"] = hi - lo
                         row[f"width_{level}_pips"] = (exp(hi) - exp(lo)) * 10000.0
                     records[model].append(row)
+                    origin_rows[model] = row
                 except ForecastModelError as exc:
                     if model == "ou":
                         key = str(exc).split(":")[0]
                         ou_rejections[key] = ou_rejections.get(key, 0) + 1
+            # Paired comparison prevents the OU model being compared with a
+            # random-walk score measured on a different/easier set of origins.
+            if "ou" in origin_rows and "random_walk" in origin_rows:
+                common_ou_records.append(origin_rows["ou"])
+                common_rw_records.append(origin_rows["random_walk"])
         output[str(horizon)] = {
             "horizon_bars": horizon,
             "origins_attempted": len(origins),
             "models": {name: _metrics(rows) for name, rows in records.items()},
             "ou_rejections": ou_rejections,
-            "selection_note": "No winner is selected automatically; compare out-of-sample scores, coverage and sharpness.",
+            "ou_operational_availability": {
+                "attempted_origins": int(len(origins)),
+                "successful_forecasts": int(len(records["ou"])),
+                "rejected_forecasts": int(sum(ou_rejections.values())),
+                "availability_rate": (
+                    float(len(records["ou"]) / len(origins)) if origins else None
+                ),
+                "rejection_reasons": ou_rejections,
+            },
+            "ou_vs_random_walk_common_origins": {
+                "common_origin_count": int(len(common_ou_records)),
+                "ou": _metrics(common_ou_records),
+                "random_walk": _metrics(common_rw_records),
+                "comparison_note": (
+                    "Both models are scored on exactly the same origins where OU "
+                    "produced a valid forecast; operational availability is reported separately."
+                ),
+            },
+            "selection_note": (
+                "Primary point-estimate objective is median-price MAE in pips; "
+                "mean-price RMSE, bias, probability scores and interval performance "
+                "remain visible. No winner is selected automatically."
+            ),
         }
 
     return {

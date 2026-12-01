@@ -30,6 +30,9 @@ def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime |
                 settled.append(record)
         report = build_reflection_report(settled, window_start=start, window_end=current)
         payload = serialise_contract(report)
+        payload["findings"] = list(report.findings)
+        payload["proposals"] = list(report.proposals)
+        payload["limitations"] = list(report.limitations)
         # Meta-reflection: AIRE also reviews whether the data-memory and focus
         # layers are functioning. This is observational and cannot change models.
         try:
@@ -71,8 +74,6 @@ def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime |
             payload.setdefault("limitations", []).append("AIRE could not inspect persistent data-memory/focus history during this reflection.")
 
         payload["report_id"] = str(uuid5(NAMESPACE_URL, f"aire-daily-reflection:{current.date().isoformat()}"))
-        payload.update({"findings": list(report.findings), "proposals": list(report.proposals),
-                        "limitations": list(report.limitations)})
         store.save_reflection(payload)
         return {"status": "recorded", "report": payload}
     finally:

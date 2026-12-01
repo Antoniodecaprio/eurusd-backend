@@ -53,6 +53,7 @@ JOURNAL_LEGACY_FIELDS = [
 
 JOURNAL_FILE = "forecast_journal.csv"
 STATE_FILE = "last_signal_state.json"
+ENTRY_STATE_FILE = "active_entry_setup.json"
 
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
@@ -271,17 +272,17 @@ def build_forecast_entry_levels(df, atr, direction, current_price, spread_pips):
 
 def save_active_entry_setup(setup):
     try:
-        tmp = STATE_FILE + ".tmp"
+        tmp = ENTRY_STATE_FILE + ".tmp"
         with open(tmp, "w") as handle:
             json.dump(setup, handle)
-        os.replace(tmp, STATE_FILE)
+        os.replace(tmp, ENTRY_STATE_FILE)
     except Exception as exc:
         logger.error("Unable to persist entry monitor setup: %s", exc)
 
 
 def load_active_entry_setup():
     try:
-        with open(STATE_FILE, "r") as handle:
+        with open(ENTRY_STATE_FILE, "r") as handle:
             state = json.load(handle)
         return state if state.get("signal") in ("BUY", "SELL") else None
     except Exception:
@@ -291,14 +292,14 @@ def load_active_entry_setup():
 def _entry_monitor_message(stage, setup, quote, distance_pips):
     direction = setup["signal"]
     return (
-        f"EUR/USD {stage}: {direction} {setup.get('setup_type', 'SETUP')}\\n"
-        f"Forecast entry: {float(setup['entry_price']):.5f}\\n"
-        f"Live BiQuote Bid/Ask: {quote['bid']:.5f} / {quote['ask']:.5f}\\n"
-        f"Distance to entry: {distance_pips:.1f} pips\\n"
-        f"Forecast horizon: {setup.get('forecast_days', 'N/A')} days\\n"
-        f"Directional probability: {float(setup.get('probability_up', 0))*100:.1f}%\\n"
-        f"RSI (H1): {setup.get('rsi', 'N/A')} | ATR (H1): {setup.get('atr', 'N/A')}\\n"
-        f"Stop: {setup.get('stop_loss', 'N/A')} | Target: {setup.get('target_price', 'N/A')}\\n"
+        f"EUR/USD {stage}: {direction} {setup.get('setup_type', 'SETUP')}\n"
+        f"Forecast entry: {float(setup['entry_price']):.5f}\n"
+        f"Live BiQuote Bid/Ask: {quote['bid']:.5f} / {quote['ask']:.5f}\n"
+        f"Distance to entry: {distance_pips:.1f} pips\n"
+        f"Forecast horizon: {setup.get('forecast_days', 'N/A')} days\n"
+        f"Directional probability: {float(setup.get('probability_up', 0))*100:.1f}%\n"
+        f"RSI (H1): {setup.get('rsi', 'N/A')} | ATR (H1): {setup.get('atr', 'N/A')}\n"
+        f"Stop: {setup.get('stop_loss', 'N/A')} | Target: {setup.get('target_price', 'N/A')}\n"
         "BiQuote is indicative only. Confirm the actual Headway MT5 price and spread before execution."
     )
 
@@ -1348,8 +1349,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             save_active_entry_setup(setup_state)
         elif signal == "HOLD":
             try:
-                if os.path.exists(STATE_FILE):
-                    os.remove(STATE_FILE)
+                if os.path.exists(ENTRY_STATE_FILE):
+                    os.remove(ENTRY_STATE_FILE)
             except Exception:
                 pass
 
@@ -1372,11 +1373,11 @@ def get_short_term_forecast(req: ShortTermRequest):
                 bss_str = f"{bss*100:.1f}%" if bss is not None else "N/A"
 
                 alert_msg = (
-                    f"NEW {signal} {entry_levels.get('setup_type', 'ENTRY')} SETUP - EUR/USD\\n"
-                    f"Forecast entry: {execution_entry_price:.5f}\\n"
-                    f"Live indicative Bid/Ask: {live_bid if live_bid is not None else 'N/A'} / {live_ask if live_ask is not None else 'N/A'}\\n"
-                    f"Target: {tp_str} | Stop: {sl_str}\\n"
-                    f"Directional probability up: {p_up_pure*100:.1f}% | Brier skill: {bss_str}\\n"
+                    f"NEW {signal} {entry_levels.get('setup_type', 'ENTRY')} SETUP - EUR/USD\n"
+                    f"Forecast entry: {execution_entry_price:.5f}\n"
+                    f"Live indicative Bid/Ask: {live_bid if live_bid is not None else 'N/A'} / {live_ask if live_ask is not None else 'N/A'}\n"
+                    f"Target: {tp_str} | Stop: {sl_str}\n"
+                    f"Directional probability up: {p_up_pure*100:.1f}% | Brier skill: {bss_str}\n"
                     "Telegram monitor will send preparation and level-touch alerts. Verify Headway MT5 price before execution."
                 )
                 send_telegram_alert(alert_msg)

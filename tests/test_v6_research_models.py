@@ -1,6 +1,8 @@
 import unittest
 from threading import Event
+from time import sleep
 from unittest.mock import patch
+from unittest.mock import patch as mock_patch
 import numpy as np
 
 from v6.research_models import (
@@ -38,6 +40,21 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(results["ARIMA"]["status"], "available")
         self.assertTrue(arima_started.is_set())
         self.assertIn("aire_runtime_ms", results["ARIMA"]["diagnostics"])
+
+    def test_timed_out_msm_is_marked_unavailable_while_arima_completes(self):
+        def slow_msm(prices, horizon):
+            sleep(0.2)
+            return {"status": "available", "median": 1.08, "diagnostics": {}}
+        def arima(prices, horizon):
+            return {"status": "available", "median": 1.081, "diagnostics": {}}
+        macro = {"status": "available", "median": 1.079, "diagnostics": {}}
+        with patch("v6.research_models.BASE_MODEL_RUNNERS", {"MSM": slow_msm, "ARIMA": arima}), \
+             patch("v6.research_models.fit_macro_fair_value", return_value=macro), \
+             patch.dict("os.environ", {"AIRE_MODEL_TIMEOUT_SECONDS": "0.05"}):
+            results = run_new_models(synthetic_prices(), 72)
+        self.assertEqual(results["MSM"]["status"], "unavailable")
+        self.assertIn("timeout", results["MSM"]["reason"])
+        self.assertEqual(results["ARIMA"]["status"], "available")
 
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)

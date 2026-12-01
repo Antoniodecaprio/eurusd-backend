@@ -55,6 +55,15 @@ calibrated 90% coverage. Arena settlement remains the final ongoing evaluation.
 - Arena participant `CURRENCY_DERIVED` is stored in the existing frozen
   forecast vintage and scored on the same 72-hour settlement as other models.
 
+## Persistent history and learning
+
+- Cross-pair closes are idempotently archived in Supabase table `currency_observations`, keyed by pair, timeframe, timestamp and provider family.
+- Each six-hour refresh upserts the provider window and reads back up to 50,000 observations per pair. Current live values win timestamp collisions; historical observations are not fabricated or forward-filled.
+- Archive access is best-effort. Missing Supabase configuration or an archive outage does not block the currency model or any existing Arena model.
+- Run `docs/CURRENCY_ARCHIVE_SETUP.sql` once in the Supabase SQL editor. The backend uses the existing `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`; never expose the service-role key to FlutterFlow or a client app.
+- Arena settlement stores matured model outcomes. The currency participant now reports historical Brier score and directional accuracy and applies probability-only reliability calibration after at least 20 effectively independent matured outcomes. Calibration is shrunk toward the raw probability; median and intervals remain unchanged. BMA/AFC continue to learn from the same matured, de-overlapped Arena evidence.
+- No model is automatically promoted and no broker execution is enabled.
+
 ## Operational safeguards
 
 - Every provider request has a bounded timeout.

@@ -710,7 +710,7 @@ BASE_MODEL_RUNNERS = {
 
 
 def run_new_models(prices: Any, horizon_bars: int,
-                   timeframe: str = "H1") -> dict[str, dict[str, Any]]:
+                   timeframe: str = "H1", *, focus_profile: str = "standard") -> dict[str, dict[str, Any]]:
     """Run all four standalone models concurrently with isolated outcomes.
 
     MSM, TAR/SETAR, ARIMA and Macro Fair Value all start independently.
@@ -720,6 +720,10 @@ def run_new_models(prices: Any, horizon_bars: int,
     from concurrent.futures import ThreadPoolExecutor, wait
 
     runners = dict(BASE_MODEL_RUNNERS)
+    if focus_profile == "expanded_diagnostics":
+        runners["ARIMA"] = lambda values, horizon: fit_arima(
+            values, horizon, expensive_diagnostics=True
+        )
     runners["MACRO_FAIR_VALUE"] = lambda values, horizon: fit_macro_fair_value(
         values, horizon, timeframe=timeframe
     )
@@ -744,6 +748,7 @@ def run_new_models(prices: Any, horizon_bars: int,
             "aire_runtime_ms": round((perf_counter() - clock) * 1000.0, 3),
             "aire_started_at_utc": started_at.isoformat(),
             "aire_completed_at_utc": completed_at.isoformat(),
+            "focus_compute_profile": focus_profile,
         })
         return model_id, result
 
@@ -772,6 +777,7 @@ def run_new_models(prices: Any, horizon_bars: int,
                 "aire_started_at_utc": started_at.isoformat(),
                 "aire_completed_at_utc": now.isoformat(),
                 "execution_timed_out": True,
+                "focus_compute_profile": focus_profile,
             },
         }
     # Do not wait for a timed-out peer. Its isolated worker may finish in the

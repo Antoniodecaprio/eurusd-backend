@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from v6.aire.reflection import build_reflection_report
 from v6.aire.store import AIREStore
@@ -53,7 +53,7 @@ class AIREOperationsTests(unittest.TestCase):
         self.assertEqual(summary["effective_matured_n"], 1)
 
     def test_daily_reflection_skips_when_another_worker_holds_lease(self):
-        fake_store = unittest.mock.Mock()
+        fake_store = Mock()
         fake_store.acquire_lease.return_value = False
         with patch("v6.aire.service.AIREStore", return_value=fake_store):
             result = run_daily_reflection([], now=self.now)

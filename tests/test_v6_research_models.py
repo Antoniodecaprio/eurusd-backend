@@ -2,7 +2,6 @@ import unittest
 from threading import Event
 from time import sleep
 from unittest.mock import patch
-from unittest.mock import patch as mock_patch
 import numpy as np
 
 from v6.research_models import (

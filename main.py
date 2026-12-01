@@ -143,7 +143,7 @@ def get_static_calendar(forecast_days):
     }
 
 def adapt_for_flutter(data: dict) -> dict:
-    """Converts None to 0.0 for FlutterFlow's strict typing."""
+    """Preserve unavailable numeric values as null and publish explicit availability flags."""
     safe_data = data.copy()
     numeric_keys = [
         'current_price', 'target_price', 'stop_loss', 'probability_up', 'xgb_probability',
@@ -160,9 +160,10 @@ def adapt_for_flutter(data: dict) -> dict:
         if k in safe_data:
             val = safe_data[k]
             if val is None or not np.isfinite(val):
-                safe_data[k] = 0.0
+                safe_data[k] = None
                 safe_data[f"{k}_available"] = False
             else:
+                safe_data[k] = float(val)
                 safe_data[f"{k}_available"] = True
 
     if safe_data.get('trend_direction') not in ['Up', 'Down']:
@@ -1480,9 +1481,9 @@ def get_short_term_forecast(req: ShortTermRequest):
     except Exception as e:
         logger.exception("Short-term forecast failed")
         fallback_response = {
-            "current_price": 0.0, "forecast_days": req.forecast_days,
-            "probability_up": 0.0, "xgb_probability": 0.0, "rf_probability": 0.0,
-            "model_disagreement": 0.0, "target_up_rate": 0.0,
+            "current_price": None, "forecast_days": req.forecast_days,
+            "probability_up": None, "xgb_probability": None, "rf_probability": None,
+            "model_disagreement": None, "target_up_rate": None,
             "validation_brier_score": None, "validation_accuracy": None,
             "baseline_brier_score": None, "baseline_accuracy": None,
             "brier_skill_score": None, "validation_sample_count": 0,
@@ -1524,7 +1525,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,
             "recommended_position_size_pct": 0.0, "model_weights": {"xgb": 0.5, "rf": 0.5},
             "forecast_horizon_type": "trading_candles", "forecast_horizon_candles": req.forecast_days * 24,
-            "forecast_horizon_requested_days": req.forecast_days, "atr_value": 0.0,
+            "forecast_horizon_requested_days": req.forecast_days, "atr_value": None,
             "history": [],
             "validation_pass": False,
             "forecast_valid": False,

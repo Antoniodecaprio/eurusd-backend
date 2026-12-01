@@ -86,3 +86,32 @@ def snapshot_payload(snapshot: DataSnapshot) -> dict[str, Any]:
     payload["upstream_sources"] = list(snapshot.upstream_sources)
     payload["observations"] = list(snapshot.observations)
     return payload
+
+
+
+def build_source_series_snapshot(series_id: str, observations: list[dict[str, Any]], *,
+                                 provider: str = "FRED", retrieved_at: str | None = None) -> dict[str, Any]:
+    """Create an immutable content-addressed snapshot of an auxiliary source series."""
+    cleaned = []
+    for row in observations:
+        stamp = pd.Timestamp(row["observed_at"])
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        else:
+            stamp = stamp.tz_convert("UTC")
+        value = float(row["value"])
+        if not pd.notna(value):
+            continue
+        cleaned.append({"observed_at": stamp.isoformat(), "value": value})
+    if not cleaned:
+        raise ValueError("source_series_snapshot_empty")
+    identity = {"series_id": series_id, "provider": provider, "observations": cleaned}
+    digest = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return {
+        "snapshot_id": digest, "series_id": series_id, "provider": provider,
+        "retrieved_at": retrieved_at or datetime.now(timezone.utc).isoformat(),
+        "observation_count": len(cleaned),
+        "first_observation_at": cleaned[0]["observed_at"],
+        "last_observation_at": cleaned[-1]["observed_at"],
+        "observations": cleaned, "schema_version": "1.0",
+    }

@@ -250,31 +250,7 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
             memory = IntelligenceStore()
             snapshot_saved = memory.save_snapshot(snapshot_payload(snapshot))
             focus_saved = memory.save_focus_decision(focus_payload(focus))
-            # Capture both comparison feeds independently as well as the feed
-            # selected for the model input. No provider consensus is fabricated.
-            provider_comparison_status = {"status": "unavailable", "snapshot_ids": []}
-            try:
-                from .provider_comparison import fetch_provider_evidence
-                from .intelligence.data_fabric import build_provider_data_snapshots
-                provider_evidence = fetch_provider_evidence("H1")
-                provider_snapshots = build_provider_data_snapshots(provider_evidence)
-                provider_ids = []
-                for provider_snapshot in provider_snapshots.values():
-                    memory.save_snapshot(snapshot_payload(provider_snapshot))
-                    provider_ids.append(provider_snapshot.snapshot_id)
-                provider_comparison_status = {
-                    "status": (provider_evidence.get("comparison") or {}).get("status", "unknown"),
-                    "latest_close_difference_pips": (provider_evidence.get("comparison") or {}).get("latest_close_difference_pips"),
-                    "deviation_status": (provider_evidence.get("comparison") or {}).get("deviation_status"),
-                    "snapshot_ids": provider_ids,
-                }
-            except Exception as provider_memory_exc:
-                logger.exception("Independent provider evidence capture unavailable")
-                provider_comparison_status = {
-                    "status": "unavailable",
-                    "error": type(provider_memory_exc).__name__,
-                    "snapshot_ids": [],
-                }
+            provider_comparison_status = {"status": "deferred_until_forecast_persisted", "snapshot_ids": []}
             intelligence_status = {
                 "snapshot": "persisted" if snapshot_saved else "already_present_or_not_confirmed",
                 "focus": "persisted" if focus_saved else "already_present_or_not_confirmed",
@@ -283,7 +259,6 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 "focus_priority": focus.priority,
                 "focus_profile": focus.compute_profile,
                 "focus_score": focus.focus_score,
-                "provider_comparison": provider_comparison_status,
             }
             metadata["intelligence"] = {
                 "snapshot_id": snapshot.snapshot_id,
@@ -299,6 +274,32 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
             logger.exception("V6 intelligence memory/focus capture unavailable")
             intelligence_status["error"] = type(intelligence_exc).__name__
         result = run_forecast_cycle(candles, metadata, "H1")
+        # Supplementary provider comparison is captured after the immutable
+        # forecast is safely stored, so a slow secondary feed cannot delay it.
+        try:
+            from .provider_comparison import fetch_provider_evidence
+            from .intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
+            from .intelligence.store import IntelligenceStore
+            provider_evidence = fetch_provider_evidence("H1")
+            provider_snapshots = build_provider_data_snapshots(provider_evidence)
+            memory = IntelligenceStore()
+            provider_ids = []
+            for provider_snapshot in provider_snapshots.values():
+                memory.save_snapshot(snapshot_payload(provider_snapshot))
+                provider_ids.append(provider_snapshot.snapshot_id)
+            provider_comparison_status = {
+                "status": (provider_evidence.get("comparison") or {}).get("status", "unknown"),
+                "latest_close_difference_pips": (provider_evidence.get("comparison") or {}).get("latest_close_difference_pips"),
+                "deviation_status": (provider_evidence.get("comparison") or {}).get("deviation_status"),
+                "snapshot_ids": provider_ids,
+            }
+        except Exception as provider_memory_exc:
+            logger.exception("Independent provider evidence capture unavailable")
+            provider_comparison_status = {
+                "status": "unavailable", "error": type(provider_memory_exc).__name__,
+                "snapshot_ids": [],
+            }
+        intelligence_status["provider_comparison"] = provider_comparison_status
         result["intelligence_status"] = intelligence_status
         # AIRE telemetry is best-effort: a telemetry failure must never
         # invalidate a forecast vintage already persisted by the Arena.

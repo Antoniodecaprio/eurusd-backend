@@ -1216,6 +1216,7 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         oof_y_true = []
         oof_y_pred = []
+        oof_baseline_pred = []
         fold_bss_list = []
 
         for train_fold, test_fold in folds:
@@ -1231,8 +1232,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             oof_y_pred.extend(fold_preds.tolist())
 
             fold_brier = float(brier_score_loss(test_fold['target'], fold_preds))
+            # Baseline is estimated only from the training data available at this
+            # fold's forecast origin; never use the full sample's future class rate.
             fold_baseline_prob = float(train_fold['target'].mean())
             fold_baseline_preds = np.full(len(test_fold), fold_baseline_prob)
+            oof_baseline_pred.extend(fold_baseline_preds.tolist())
             fold_baseline_brier = float(brier_score_loss(test_fold['target'], fold_baseline_preds))
             
             if fold_baseline_brier > 0:
@@ -1248,8 +1252,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         brier = float(brier_score_loss(oof_y_true, oof_y_pred))
         acc = float(accuracy_score(oof_y_true, (oof_y_pred > 0.5).astype(int)))
 
-        pooled_baseline_prob = float(df_train['target'].mean())
-        pooled_baseline_preds = np.full(len(oof_y_true), pooled_baseline_prob)
+        pooled_baseline_preds = np.asarray(oof_baseline_pred, dtype=float)
+        if len(pooled_baseline_preds) != len(oof_y_true):
+            raise ValueError("Out-of-fold baseline predictions are misaligned.")
         baseline_brier = float(brier_score_loss(oof_y_true, pooled_baseline_preds))
         baseline_acc = float(accuracy_score(oof_y_true, (pooled_baseline_preds > 0.5).astype(int)))
 

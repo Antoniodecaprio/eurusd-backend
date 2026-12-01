@@ -52,6 +52,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss
 from sklearn.mixture import GaussianMixture
 from statsmodels.tsa.stattools import adfuller
+from arima_engine import forecast_arima
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -376,6 +377,12 @@ class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=14)
 
 
+class ARIMARequest(BaseModel):
+    horizon_years: float = Field(default=3.0, gt=0.0, le=10.0)
+    pi_us: float = Field(default=0.02, ge=-0.05, le=0.25)
+    pi_ez: float = Field(default=0.02, ge=-0.05, le=0.25)
+
+
 # ============================================================================
 # COMMON UTILITIES
 # ============================================================================
@@ -643,6 +650,56 @@ def get_macro_state() -> dict[str, Any]:
 # MACRO ENDPOINTS
 # ============================================================================
 
+@app.post("/arima_forecast")
+def get_arima_forecast(req: ARIMARequest) -> dict[str, Any]:
+    """Independent ARIMA macro forecast. MSM/regime models are not called here."""
+    try:
+        df = fetch_macro_data()
+        horizon_months = max(1, int(round(req.horizon_years * 12.0)))
+        # ARIMA forecasts the real-exchange-rate proxy q. Nominal EUR/USD is
+        # reconstructed using the requested deterministic inflation differential.
+        result = forecast_arima(df["q"], steps=horizon_months)
+        current_spot = float(df["spot"].iloc[-1])
+        current_p_us = float(df["p_us"].iloc[-1])
+        current_p_ez = float(df["p_ez"].iloc[-1])
+        years = np.arange(1, horizon_months + 1, dtype=float) / 12.0
+        inflation_adjustment = (req.pi_ez - req.pi_us) * years
+        q_mean = np.asarray(result["forecast"], dtype=float)
+        q_low = np.asarray(result["lower_90"], dtype=float)
+        q_high = np.asarray(result["upper_90"], dtype=float)
+        base_log = -current_p_us + current_p_ez
+        spot_median = np.exp(q_mean + base_log + inflation_adjustment)
+        spot_low = np.exp(q_low + base_log + inflation_adjustment)
+        spot_high = np.exp(q_high + base_log + inflation_adjustment)
+        result["nominal_eurusd"] = {
+            "median": spot_median.tolist(),
+            "lower_90": spot_low.tolist(),
+            "upper_90": spot_high.tolist(),
+            "current_spot": current_spot,
+            "inflation_assumption": {
+                "pi_us": req.pi_us,
+                "pi_ez": req.pi_ez,
+                "annualized_differential": req.pi_ez - req.pi_us,
+            },
+        }
+        result["forecast_dates"] = [
+            (df.index[-1] + pd.offsets.MonthEnd(i)).strftime("%Y-%m-%d")
+            for i in range(1, horizon_months + 1)
+        ]
+        result["engine"] = "independent_arima_on_log_real_exchange_rate"
+        result["regime_model_dependency"] = False
+        return {"status": "success", "data": _safe_json(result)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log_exception("/arima_forecast failed", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Independent ARIMA forecast failed; inspect ARIMA diagnostics and server logs.",
+        ) from exc
+
+
+
 @app.get("/")
 def read_root() -> dict[str, str]:
     return {
@@ -728,8 +785,8 @@ def get_forecast(req: ForecastRequest) -> dict[str, Any]:
                 current_q=current_q,
                 horizon_months=months_ahead,
                 horizon_years=years_ahead,
-                pi_us=macro_req.pi_us,
-                pi_ez=macro_req.pi_ez,
+                pi_us=req.pi_us,
+                pi_ez=req.pi_ez,
             )
             sd = math.sqrt(max(v_delta, 0.0))
             log_mid = math.log(current_spot) + m_delta

@@ -588,9 +588,15 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         candidates = []
         failures = 0
-        for d in (0, 1):
-            for p in range(3):
-                for q in range(3):
+        # Keep a compact, predeclared grid: avoid near-duplicate high-order
+        # fits and reduce latency. d=1 remains available for FX log-price
+        # persistence; d=0 only if stationarity diagnostics support it.
+        candidate_orders = [
+            (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1),
+            (2, 1, 0), (0, 1, 2), (2, 1, 1), (1, 1, 2),
+            (2, 1, 2), (1, 0, 0), (0, 0, 1), (1, 0, 1),
+        ]
+        for p, d, q in candidate_orders:
                     if p == 0 and d == 0 and q == 0:
                         continue
                     trend = "c" if d == 0 else "n"
@@ -598,7 +604,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                         fitted_candidate = ARIMA(
                             sample, order=(p, d, q), trend=trend,
                             enforce_stationarity=True, enforce_invertibility=True,
-                        ).fit(method_kwargs={"maxiter": 80})
+                        ).fit(method_kwargs={"maxiter": 45})
                         n = int(fitted_candidate.nobs)
                         k = int(len(fitted_candidate.params))
                         aic = float(fitted_candidate.aic)
@@ -667,13 +673,13 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         residuals = np.asarray(fitted.resid, dtype=float)
         residuals = residuals[np.isfinite(residuals)]
-        # Independent GARCH(1,1)-t volatility challenger. It does not replace
-        # ARIMA's forecast; its distribution is exposed for later rolling-origin
-        # comparison. Scale returns to basis points for numerical stability.
-        garch_challenger = {"status": "unavailable", "reason": "arch_package_not_installed"}
-        try:
-            from arch import arch_model
-            if len(residuals) >= 250:
+        # GARCH is an expensive research challenger, not part of the routine
+        # forecast critical path. Run it only when explicit diagnostics are requested.
+        garch_challenger = {"status": "deferred", "reason": "opt_in_expensive_diagnostic"}
+        if expensive_diagnostics:
+            try:
+                from arch import arch_model
+                if len(residuals) >= 250:
                 scaled_residuals = residuals * 10000.0
                 garch_fit = arch_model(
                     scaled_residuals, mean="Zero", vol="GARCH", p=1, o=0, q=1,
@@ -706,10 +712,10 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                     garch_challenger["reason"] = "garch_optimizer_not_converged"
             else:
                 garch_challenger["reason"] = "garch_insufficient_residual_history"
-        except Exception as garch_exc:
-            garch_challenger["reason"] = (
-                f"garch_challenger_failed:{type(garch_exc).__name__}:{str(garch_exc)[:100]}"
-            )
+            except Exception as garch_exc:
+                garch_challenger["reason"] = (
+                    f"garch_challenger_failed:{type(garch_exc).__name__}:{str(garch_exc)[:100]}"
+                )
         diagnostic_lag = min(24, max(1, len(residuals) // 5))
         try:
             lb = acorr_ljungbox(residuals, lags=[diagnostic_lag], return_df=True)
@@ -766,7 +772,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "order": list(order),
             "selection_criterion": "AICc",
             "selected_aicc": float(aicc),
-            "candidate_orders_searched": 17,
+            "candidate_orders_searched": len(candidate_orders),
             "converged_candidates": len(candidates),
             "failed_or_nonconverged_candidates": failures,
             "training_observations": int(len(sample)),

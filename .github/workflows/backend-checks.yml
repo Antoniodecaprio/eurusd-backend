@@ -5,10 +5,12 @@ on:
     branches:
       - v6-development
       - feature/forecast-arena-six-models
+      - feature/forecast-arena-aire-foundation
   pull_request:
     branches:
       - v6-development
       - feature/forecast-arena-six-models
+      - feature/forecast-arena-aire-foundation
 
 jobs:
   python-checks:

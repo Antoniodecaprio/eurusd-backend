@@ -56,7 +56,7 @@ class StackedIntelligenceTests(unittest.TestCase):
 
     def test_focus_engine_produces_normal_monitoring_when_no_trigger_exists(self):
         stable = self.frame.copy()
-        stable["close"] = 1.08 * (1.0001 ** range(len(stable)))
+        stable["close"] = [1.08 * (1.0001 ** i) for i in range(len(stable))]
         decision = build_focus_decision(stable, "snapshot-2", {"ready": True, "stale": False})
         self.assertEqual(decision.priority, "normal")
         self.assertEqual(decision.attention_areas[0]["area"], "baseline_monitoring")

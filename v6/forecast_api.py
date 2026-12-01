@@ -237,7 +237,39 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                            type(lease_exc).__name__)
 
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        # Capture the exact input vintage and compute a transparent focus decision.
+        # Persistence is best-effort: the Forecast Arena remains operational if
+        # intelligence memory is temporarily unavailable, and reports that state.
+        intelligence_status = {"snapshot": "unavailable", "focus": "unavailable"}
+        try:
+            from .intelligence.data_fabric import build_data_snapshot, snapshot_payload
+            from .intelligence.focus import build_focus_decision, focus_payload
+            from .intelligence.store import IntelligenceStore
+            snapshot = build_data_snapshot(candles, metadata, symbol="EUR/USD", timeframe="H1")
+            focus = build_focus_decision(candles, snapshot.snapshot_id, metadata.get("quality") or {})
+            memory = IntelligenceStore()
+            snapshot_saved = memory.save_snapshot(snapshot_payload(snapshot))
+            focus_saved = memory.save_focus_decision(focus_payload(focus))
+            intelligence_status = {
+                "snapshot": "persisted" if snapshot_saved else "already_present_or_not_confirmed",
+                "focus": "persisted" if focus_saved else "already_present_or_not_confirmed",
+                "snapshot_id": snapshot.snapshot_id,
+                "focus_decision_id": focus.decision_id,
+                "focus_priority": focus.priority,
+                "focus_score": focus.focus_score,
+            }
+            metadata["intelligence"] = {
+                "snapshot_id": snapshot.snapshot_id,
+                "focus_decision_id": focus.decision_id,
+                "focus_priority": focus.priority,
+                "provider_family": snapshot.provider_family,
+                "source_independence_status": snapshot.independence_status,
+            }
+        except Exception as intelligence_exc:
+            logger.exception("V6 intelligence memory/focus capture unavailable")
+            intelligence_status["error"] = type(intelligence_exc).__name__
         result = run_forecast_cycle(candles, metadata, "H1")
+        result["intelligence_status"] = intelligence_status
         # AIRE telemetry is best-effort: a telemetry failure must never
         # invalidate a forecast vintage already persisted by the Arena.
         try:

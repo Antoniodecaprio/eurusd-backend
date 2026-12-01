@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import unittest
 from threading import Event
+from time import sleep
 from v6.aire.contracts import ForecastContext, ModelForecast
 from v6.aire.orchestrator import run_independent_models
 from v6.aire.reflection import build_reflection_report
@@ -36,6 +37,17 @@ class AIREFoundationTests(unittest.TestCase):
             return ModelForecast("ARIMA","available",context.issued_at,context.horizon_hours,context.reference_price,median=1.082)
         results = run_independent_models(self.context, {"MSM": slow_msm, "ARIMA": arima})
         self.assertEqual([r.status for r in results], ["succeeded","succeeded"])
+
+    def test_timed_out_msm_does_not_hold_arima_or_the_arena_cycle(self):
+        def slow_msm(context):
+            sleep(0.2)
+            return ModelForecast("MSM","available",context.issued_at,context.horizon_hours,context.reference_price,median=1.081)
+        def arima(context):
+            return ModelForecast("ARIMA","available",context.issued_at,context.horizon_hours,context.reference_price,median=1.082)
+        results = run_independent_models(self.context, {"MSM": slow_msm, "ARIMA": arima}, timeout_seconds=0.05)
+        self.assertEqual([r.status for r in results], ["failed","succeeded"])
+        self.assertEqual(results[0].error_type, "TimeoutError")
+        self.assertIsNotNone(results[1].forecast)
 
     def test_supplementary_model_cannot_use_standalone_executor(self):
         with self.assertRaises(ValueError):

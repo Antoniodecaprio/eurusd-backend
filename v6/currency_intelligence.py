@@ -657,12 +657,21 @@ def fit_currency_derived_forecast(
             }
 
         skill_total = sum(raw_skill.values())
-        if skill_total > 0:
-            weights = {name: raw_skill[name] / skill_total for name in model_names}
-            shrinkage = 1.0
-            promotion_state = "provisional_positive_walk_forward_skill"
+        equal_weights = {name: 1.0 / len(model_names) for name in model_names}
+        if skill_total > 0 and len(common_actual) >= 3:
+            skill_weights = {name: raw_skill[name] / skill_total for name in model_names}
+            # Eight or fewer origins are weak evidence. Shrink learned weights
+            # toward equal priors and shrink the forecast toward zero return.
+            evidence_fraction = len(common_actual) / (len(common_actual) + 12.0)
+            weights = {
+                name: (1.0 - evidence_fraction) * equal_weights[name]
+                + evidence_fraction * skill_weights[name]
+                for name in model_names
+            }
+            shrinkage = min(0.75, len(common_actual) / (len(common_actual) + 8.0))
+            promotion_state = "provisional_positive_walk_forward_skill_shrunk_for_small_sample"
         else:
-            weights = {name: 1.0 / len(model_names) for name in model_names}
+            weights = equal_weights
             shrinkage = 0.20
             promotion_state = "validation_pending_or_no_skill_vs_random_walk"
 

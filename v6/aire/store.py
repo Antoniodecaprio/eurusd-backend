@@ -87,6 +87,12 @@ class AIREStore:
         self._request("POST", "aire_reflection_reports", payload=report,
                       prefer="resolution=ignore-duplicates,return=representation")
 
+    def recent_reflections(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self._request("GET", "aire_reflection_reports", params={
+            "select": "*", "order": "generated_at.desc",
+            "limit": str(max(1, min(int(limit), 100))),
+        })
+
     def latest_reflection(self) -> dict[str, Any] | None:
         rows = self._request("GET", "aire_reflection_reports", params={
             "select": "*", "order": "generated_at.desc", "limit": "1",

@@ -42,14 +42,14 @@ class ResearchModelTests(unittest.TestCase):
 
     def test_timed_out_msm_is_marked_unavailable_while_arima_completes(self):
         def slow_msm(prices, horizon):
-            sleep(0.2)
+            sleep(1.0)
             return {"status": "available", "median": 1.08, "diagnostics": {}}
         def arima(prices, horizon):
             return {"status": "available", "median": 1.081, "diagnostics": {}}
         macro = {"status": "available", "median": 1.079, "diagnostics": {}}
         with patch("v6.research_models.BASE_MODEL_RUNNERS", {"MSM": slow_msm, "ARIMA": arima}), \
              patch("v6.research_models.fit_macro_fair_value", return_value=macro), \
-             patch.dict("os.environ", {"AIRE_MODEL_TIMEOUT_SECONDS": "0.05"}):
+             patch.dict("os.environ", {"AIRE_MODEL_TIMEOUT_SECONDS": "0.5"}):
             results = run_new_models(synthetic_prices(), 72)
         self.assertEqual(results["MSM"]["status"], "unavailable")
         self.assertIn("timeout", results["MSM"]["reason"])

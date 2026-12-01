@@ -341,6 +341,30 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
     standalone: dict[str, dict[str, Any]] = run_new_models(prices, H1_HORIZON_BARS, tf)
 
+    # Persist raw auxiliary macro inputs as immutable source snapshots. Remove
+    # private raw arrays from the forecast payload after persistence so model
+    # diagnostics remain compact. A memory outage is visible but does not gate
+    # independent forecast execution.
+    source_series_status = "not_available"
+    macro_raw = (standalone.get("MACRO_FAIR_VALUE") or {}).pop("_source_observations", {})
+    if macro_raw:
+        try:
+            from .intelligence.data_fabric import build_source_series_snapshot
+            from .intelligence.store import IntelligenceStore
+            intelligence_store = IntelligenceStore()
+            series_ids = []
+            for series_id, observations in macro_raw.items():
+                snapshot = build_source_series_snapshot(series_id, observations, provider="FRED")
+                intelligence_store.save_source_series_snapshot(snapshot)
+                series_ids.append(snapshot["snapshot_id"])
+            source_series_status = "persisted"
+            metadata.setdefault("intelligence", {})
+            metadata["intelligence"]["macro_source_series_snapshot_ids"] = series_ids
+        except Exception as memory_exc:
+            source_series_status = "unavailable"
+            metadata.setdefault("intelligence", {})
+            metadata["intelligence"]["macro_source_series_memory_error"] = type(memory_exc).__name__
+
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
     # blend until matured history supports online weights.
@@ -393,6 +417,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "supplementary_models": supplementary,
         "incumbent_displayed_forecast": incumbent,
         "model_registry": MODEL_IDS,
+        "macro_source_series_memory_status": source_series_status,
         "intelligence": metadata.get("intelligence", {"status": "not_attached"}),
         "data": {
             "source": metadata.get("source"),

@@ -56,6 +56,26 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("timeout", results["MSM"]["reason"])
         self.assertEqual(results["ARIMA"]["status"], "available")
 
+    def test_currency_model_is_registered_without_changing_existing_models(self):
+        from unittest.mock import patch
+        def quick_model(prices, horizon):
+            return {"status": "available", "median": float(prices[-1]),
+                    "variance_log_price": 1e-6, "interval_90": {"lower": 1.0, "upper": 2.0},
+                    "diagnostics": {}}
+        currency = {"status": "unavailable", "reason": "test_feed_down", "diagnostics": {}}
+        macro = {"status": "unavailable", "diagnostics": {}}
+        with patch("v6.research_models.BASE_MODEL_RUNNERS", {"ARIMA": quick_model}), \\
+             patch("v6.research_models.fit_macro_fair_value", return_value=macro), \\
+             patch("v6.currency_intelligence.fit_currency_derived_forecast", return_value=currency):
+            results = run_new_models(
+                synthetic_prices(), 72, currency_candles=__import__("pandas").DataFrame(
+                    {"close": synthetic_prices(900)},
+                    index=__import__("pandas").date_range("2025-01-01", periods=900, freq="h", tz="UTC")
+                )
+            )
+        self.assertEqual(results["ARIMA"]["status"], "available")
+        self.assertEqual(results["CURRENCY_DERIVED"]["status"], "unavailable")
+
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)
         self.assertEqual(result["status"], "available")

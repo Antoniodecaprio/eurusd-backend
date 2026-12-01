@@ -150,7 +150,9 @@ def adapt_for_flutter(data: dict) -> dict:
         'validation_accuracy', 'baseline_brier_score', 'baseline_accuracy', 'brier_skill_score',
         'adx_value', 'plus_di', 'minus_di', 'last_rsi', 'dxy_correlation',
         'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
-        'reference_price', 'reference_discrepancy_pct'
+        'reference_price', 'reference_discrepancy_pct',
+        'buy_price', 'sell_price', 'execution_entry_price', 'raw_probability_up',
+        'calibrated_validation_brier_score', 'calibrated_validation_log_loss'
     ]
 
     for k in numeric_keys:

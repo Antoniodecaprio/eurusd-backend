@@ -55,7 +55,9 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertFalse(decision.governance["can_change_forecast_weights"])
 
     def test_focus_engine_produces_normal_monitoring_when_no_trigger_exists(self):
-        decision = build_focus_decision(self.frame, "snapshot-2", {"ready": True, "stale": False})
+        stable = self.frame.copy()
+        stable["close"] = 1.08 * (1.0001 ** range(len(stable)))
+        decision = build_focus_decision(stable, "snapshot-2", {"ready": True, "stale": False})
         self.assertEqual(decision.priority, "normal")
         self.assertEqual(decision.attention_areas[0]["area"], "baseline_monitoring")
 

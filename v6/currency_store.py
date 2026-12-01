@@ -147,7 +147,7 @@ def load_currency_histories(
                 histories[pair] = series[~series.index.duplicated(keep="last")]
                 total += len(histories[pair])
         except Exception as exc:
-            errors[pair] = type(exc).__name__
+            errors[pair] = f"{type(exc).__name__}:{str(exc)[:120]}"
             logger.warning("Currency archive read failed for %s: %s", pair, type(exc).__name__)
     return histories, {
         "status": "partial" if errors else "available",

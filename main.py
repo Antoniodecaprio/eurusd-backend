@@ -1096,7 +1096,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
 
         raw_signal = "HOLD"
-        if validation_pass and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS:
+        if validation_pass and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS and biquote_quote.get("available"):
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
 
@@ -1112,12 +1112,16 @@ def get_short_term_forecast(req: ShortTermRequest):
         elif signal == "BUY":
             if current_trend == -1 or current_z > 2.5: signal = "HOLD"
 
-        if signal == "BUY":
-            target_price = current_price + (3.0 * current_atr)
-            stop_loss = current_price - (1.5 * current_atr)
-        elif signal == "SELL":
-            target_price = current_price - (3.0 * current_atr)
-            stop_loss = current_price + (1.5 * current_atr)
+        execution_entry_price = (
+            buy_price if signal == "BUY" else
+            sell_price if signal == "SELL" else None
+        )
+        if signal == "BUY" and execution_entry_price is not None:
+            target_price = execution_entry_price + (3.0 * current_atr)
+            stop_loss = execution_entry_price - (1.5 * current_atr)
+        elif signal == "SELL" and execution_entry_price is not None:
+            target_price = execution_entry_price - (3.0 * current_atr)
+            stop_loss = execution_entry_price + (1.5 * current_atr)
         else:
             target_price = None
             stop_loss = None
@@ -1126,7 +1130,7 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         journal_record = {
             "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "spot": current_price, "prob_up": round(p_up_pure, 4), "signal": signal,
+            "spot": execution_entry_price if execution_entry_price is not None else current_price, "prob_up": round(p_up_pure, 4), "signal": signal,
             "target": round(target_price, 5) if target_price else None, "stop": round(stop_loss, 5) if stop_loss else None,
             "mtf_trend": mtf_alignment, "regime": market_regime, "adx": round(current_adx, 2), "forecast_days": req.forecast_days
         }
@@ -1143,7 +1147,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 alert_msg = (
                     f"🚨 *NEW {signal} SIGNAL* 🚨\n\n"
                     f"💵 *Asset:* EUR/USD\n"
-                    f"📍 *Entry Price:* {current_price:.5f}\n"
+                    f"📍 *Entry Price:* {execution_entry_price:.5f}\n"
                     f"🎯 *Target:* {tp_str}\n"
                     f"🛑 *Stop Loss:* {sl_str}\n"
                     f"📊 *Prob Up:* {p_up_pure*100:.1f}%\n"
@@ -1167,6 +1171,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
             "buy_price": buy_price,
             "sell_price": sell_price,
+            "execution_entry_price": execution_entry_price,
             "buy_price_basis": "BiQuote Ask (indicative only)" if buy_price is not None else "Unavailable",
             "sell_price_basis": "BiQuote Bid (indicative only)" if sell_price is not None else "Unavailable",
             "biquote_quote": biquote_quote,
@@ -1252,7 +1257,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "target_price": None, "stop_loss": None,
             "last_rsi": None, "rsi_timeframe": "H1 completed candles",
             "rsi_method": "Wilder RMA(14)", "rsi_available": False,
-            "buy_price": None, "sell_price": None,
+            "buy_price": None, "sell_price": None, "execution_entry_price": None,
             "buy_price_basis": "Unavailable", "sell_price_basis": "Unavailable",
             "biquote_quote": {"available": False, "source": "BiQuote"},
             "execution_price_warning": "No verified executable quote. Confirm prices in MT5 demo.",

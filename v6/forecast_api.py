@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import numpy as np
@@ -218,7 +219,41 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
     from .forecast_arena import run_forecast_cycle
     try:
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
-        return run_forecast_cycle(candles, metadata, "H1")
+        result = run_forecast_cycle(candles, metadata, "H1")
+        # AIRE telemetry is deliberately best-effort: a telemetry failure must
+        # never invalidate a forecast vintage already persisted by the Arena.
+        try:
+            from .aire.store import AIREStore
+            forecast_payload = result.get("forecast", {})
+            cycle_id = forecast_payload.get("cycle_id")
+            issued_raw = forecast_payload.get("issued_at")
+            issued = datetime.fromisoformat(issued_raw.replace("Z", "+00:00"))
+            run_rows = []
+            for model_id in ("ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE"):
+                model = (forecast_payload.get("standalone_models") or {}).get(model_id)
+                if model is None:
+                    status, runtime_ms = "not_implemented", 0.0
+                else:
+                    status = "succeeded" if model.get("status") == "available" else "failed"
+                    runtime_ms = float((model.get("diagnostics") or {}).get("aire_runtime_ms", 0.0))
+                started_at = issued
+                completed_at = issued + timedelta(milliseconds=max(0.0, runtime_ms))
+                run_rows.append({
+                    "model_id": model_id, "status": status,
+                    "started_at": started_at.isoformat(),
+                    "completed_at": completed_at.isoformat(),
+                    "duration_ms": max(0.0, runtime_ms),
+                    "forecast": model,
+                    "error_type": "ForecastUnavailable" if status == "failed" else None,
+                    "error_message": (model or {}).get("reason") if status == "failed" else None,
+                })
+            AIREStore().record_model_runs(cycle_id, run_rows)
+            result["aire_telemetry_status"] = "recorded"
+        except Exception as telemetry_exc:
+            logger.exception("AIRE telemetry failed after Arena forecast persistence")
+            result["aire_telemetry_status"] = "unavailable"
+            result["aire_telemetry_error"] = type(telemetry_exc).__name__
+        return result
     except Exception as exc:
         logger.exception("Forecast Arena cycle failed")
         raise HTTPException(status_code=502, detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}") from exc
@@ -263,3 +298,37 @@ def arena_leaderboard_endpoint(
     except Exception as exc:
         logger.exception("Forecast Arena leaderboard failed")
         raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/aire/health")
+def aire_health():
+    """Read-only operational overview for the autonomous operations layer."""
+    try:
+        from .aire.store import AIREStore
+        store = AIREStore()
+        return {
+            "service": "EUR/USD AIRE",
+            "status": "available",
+            "model_health": store.model_health(),
+            "latest_reflection": store.latest_reflection(),
+            "autonomous_scheduler_enabled": False,
+            "automatic_model_promotion": False,
+            "trading_enabled": False,
+        }
+    except Exception as exc:
+        logger.exception("AIRE health read failed")
+        raise HTTPException(status_code=503, detail=f"AIRE health unavailable: {type(exc).__name__}") from exc
+
+
+@router.post("/v6/aire/reflect")
+def aire_reflect(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Generate and persist a read-only reflection over matured Arena evidence."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    try:
+        from .forecast_arena import arena_history
+        from .aire.service import run_daily_reflection
+        history = arena_history(days=28, limit=2000)
+        return run_daily_reflection(history["records"])
+    except Exception as exc:
+        logger.exception("AIRE daily reflection failed")
+        raise HTTPException(status_code=502, detail=f"AIRE reflection failed: {type(exc).__name__}") from exc

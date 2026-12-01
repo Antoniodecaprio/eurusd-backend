@@ -313,7 +313,7 @@ def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[st
         "persistent_history": {
             "write": archive_write,
             "read": archive_read,
-            "archive_augmented_pairs": sorted(set(archived) - set(histories.keys() - set(archived))),
+            "archive_augmented_pairs": sorted(set(archived) - set(pair_metadata)),
         },
     }, reference, reference_metadata
 

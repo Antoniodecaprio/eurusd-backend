@@ -1,9 +1,11 @@
 import unittest
 import math
 import pandas as pd
+from unittest.mock import patch
 
 from v6.intelligence.data_fabric import build_data_snapshot
 from v6.intelligence.focus import build_focus_decision
+from v6.intelligence.store import IntelligenceStore
 from v6.intelligence.data_fabric import build_source_series_snapshot, build_provider_data_snapshots
 from v6.forecast_arena import MODEL_IDS
 
@@ -36,6 +38,29 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertEqual(first.snapshot_id, second.snapshot_id)
         self.assertEqual(first.observation_count, 200)
         self.assertEqual(first.independence_status, "provider_declared")
+
+    def test_snapshot_storage_chunks_and_deduplicates_immutable_observations(self):
+        store = object.__new__(IntelligenceStore)
+        calls = []
+        def fake_request(method, table, **kwargs):
+            calls.append((method, table, kwargs))
+            if table == "v6_data_snapshots":
+                return [{"snapshot_id": kwargs["payload"]["snapshot_id"]}]
+            return []
+        observations = [{"time": f"2026-01-{(i % 28) + 1:02d}T00:00:00+00:00",
+                         "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.08}
+                        for i in range(1200)]
+        snapshot = {"snapshot_id": "snap-a", "provider_family": "twelve_data",
+                    "timeframe": "H1", "observations": observations}
+        with patch.object(store, "_request", side_effect=fake_request):
+            self.assertTrue(store.save_snapshot(snapshot))
+        chunk_calls = [call for call in calls if call[1] == "v6_data_observation_chunks"]
+        self.assertEqual(len(chunk_calls), 3)
+        manifest = next(call for call in calls if call[1] == "v6_data_snapshots")
+        self.assertEqual(manifest[2]["payload"]["chunk_count"], 3)
+        self.assertNotIn("observations", manifest[2]["payload"])
+        links = next(call for call in calls if call[1] == "v6_snapshot_chunk_links")
+        self.assertEqual([row["chunk_index"] for row in links[2]["payload"]], [0, 1, 2])
 
     def test_provider_comparison_preserves_both_independent_source_snapshots(self):
         row = {"candle_open_utc": "2026-12-01T00:00:00+00:00",

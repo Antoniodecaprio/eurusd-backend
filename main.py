@@ -71,9 +71,9 @@ class ForecastRequest(BaseModel):
 
 def get_static_calendar(forecast_days):
     """
-    Deterministic Economic Calendar. No API needed.
-    Calculates NFP dynamically (1st Friday of month, 13:30 UTC).
-    Hardcodes FOMC and ECB for the next 12 months.
+    Maintained static high-impact event calendar. BLS dates are sourced from
+    the published Employment Situation schedule; Fed/ECB policy dates require
+    periodic review. This is not a complete all-indicator economic calendar.
     """
     now = datetime.datetime.now(datetime.timezone.utc)
     horizon_end = now + datetime.timedelta(days=forecast_days)
@@ -96,7 +96,7 @@ def get_static_calendar(forecast_days):
                        "impact": "high"})
 
     # 2. Hardcode FOMC and ECB dates (Update these quarterly)
-    # Note: Dates are set to 18:00 UTC (FOMC) and 12:15 UTC (ECB) for standard release times
+    # Event timestamps are converted/entered in UTC for the scheduled policy release.
     # Official scheduled policy-decision dates. Keep this list maintained against
     # the Fed and ECB calendars; do not label an unmaintained static list as live.
     hardcoded_dates = [
@@ -257,9 +257,14 @@ def build_forecast_entry_levels(df, atr, direction, current_price, spread_pips):
     pullback_sell = resistance - 0.10 * atr
     breakout_sell = support - 0.05 * atr
 
-    buffer = max(0.20 * atr, (float(spread_pips or 0.0) * 2.0) / 10000.0)
-    # Avoid alert zones so wide that they become meaningless in quiet markets.
-    buffer = min(buffer, 0.45 * atr)
+    spread_price = (float(spread_pips or 0.0)) / 10000.0
+    # Do not publish an entry when transaction costs consume too much of the
+    # volatility budget. Never clamp the buffer below the actual spread.
+    if spread_price >= 0.25 * atr:
+        return empty
+    buffer = max(0.20 * atr, 1.5 * spread_price)
+    if buffer > 0.45 * atr:
+        return empty
 
     result = dict(empty)
     result.update({

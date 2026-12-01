@@ -61,7 +61,7 @@ class AIREOperationsTests(unittest.TestCase):
         fake_store.save_reflection.assert_not_called()
 
     def test_daily_reflection_persists_report_and_releases_lease(self):
-        fake_store = unittest.mock.Mock()
+        fake_store = Mock()
         fake_store.acquire_lease.return_value = True
         with patch("v6.aire.service.AIREStore", return_value=fake_store):
             result = run_daily_reflection([], now=self.now)

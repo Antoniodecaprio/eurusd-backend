@@ -161,35 +161,59 @@ def get_static_calendar(forecast_days):
     }
 
 def adapt_for_flutter(data: dict) -> dict:
-    """Preserve unavailable numeric values as null and publish explicit availability flags."""
-    safe_data = data.copy()
+    """
+    Keep the short-term API schema compatible with FlutterFlow's generated
+    numeric response types. Missing numeric values are encoded as 0.0 ONLY
+    alongside an explicit '<field>_available: false' flag. UI must check the
+    flag before displaying the value; zero is never a valid substitute price.
+    """
+    safe_data = dict(data)
     numeric_keys = [
         'current_price', 'target_price', 'stop_loss', 'probability_up', 'xgb_probability',
         'rf_probability', 'model_disagreement', 'target_up_rate', 'validation_brier_score',
         'validation_accuracy', 'baseline_brier_score', 'baseline_accuracy', 'brier_skill_score',
         'adx_value', 'plus_di', 'minus_di', 'last_rsi', 'dxy_correlation',
         'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
-        'reference_price', 'reference_discrepancy_pct',
-        'buy_price', 'sell_price', 'execution_entry_price', 'raw_probability_up',
-        'calibrated_validation_brier_score', 'calibrated_validation_log_loss',
-        'feed_discrepancy_pips', 'feed_tolerance_pips', 'processing_time_ms',
-        'recommended_position_size_pct'
+        'reference_price', 'reference_discrepancy_pct', 'buy_price', 'sell_price',
+        'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
+        'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
+        'processing_time_ms', 'recommended_position_size_pct', 'live_bid', 'live_ask',
+        'entry_buffer_pips', 'support_reference', 'resistance_reference'
     ]
+    for key in numeric_keys:
+        if key not in safe_data:
+            continue
+        value = safe_data[key]
+        try:
+            valid = value is not None and bool(np.isfinite(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        safe_data[key] = float(value) if valid else 0.0
+        safe_data[f"{key}_available"] = bool(valid)
 
-    for k in numeric_keys:
-        if k in safe_data:
-            val = safe_data[k]
-            if val is None or not np.isfinite(val):
-                safe_data[k] = None
-                safe_data[f"{k}_available"] = False
-            else:
-                safe_data[k] = float(val)
-                safe_data[f"{k}_available"] = True
+    # Explicit semantic flags take precedence over numeric sentinel values.
+    if safe_data.get("signal") not in ("BUY", "SELL"):
+        safe_data["tp_sl_available"] = False
+    if not safe_data.get("tp_sl_available", False):
+        safe_data["tp_sl_status"] = safe_data.get("tp_sl_status", "not_applicable_no_validated_entry")
 
     if safe_data.get('trend_direction') not in ['Up', 'Down']:
         safe_data['trend_direction'] = 'Unknown'
-
     return safe_data
+
+
+def short_term_api_response(status: str, payload: dict) -> dict:
+    """
+    Return both the historical {status, data:{...}} envelope and flat aliases.
+    This supports FlutterFlow API calls configured against either JSON path.
+    """
+    normalized = adapt_for_flutter(payload)
+    return {
+        "status": status,
+        "schema_version": "1.1",
+        "data": normalized,
+        **normalized,
+    }
 
 def get_last_signal():
     if os.path.exists(STATE_FILE):
@@ -940,7 +964,7 @@ def get_forecast(req: ForecastRequest):
             "historical_data": historical_data
         }
 
-        return {"status": "success", "data": adapt_for_flutter(raw_response)}
+        return short_term_api_response("success", raw_response)
     except Exception as e:
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
@@ -1632,7 +1656,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "tp_sl_available": False, "tp_sl_status": "unavailable_calculation_error",
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1)
         }
-        return {"status": "degraded", "data": adapt_for_flutter(fallback_response)}
+        return short_term_api_response("degraded", fallback_response)
 
 @app.get("/journal")
 def get_journal():

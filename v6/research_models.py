@@ -1070,7 +1070,8 @@ BASE_MODEL_RUNNERS = {
 
 
 def run_new_models(prices: Any, horizon_bars: int,
-                   timeframe: str = "H1", *, focus_profile: str = "standard") -> dict[str, dict[str, Any]]:
+                   timeframe: str = "H1", *, focus_profile: str = "standard",
+                   currency_candles: Any | None = None) -> dict[str, dict[str, Any]]:
     """Run all four standalone models concurrently with isolated outcomes.
 
     MSM, TAR/SETAR, ARIMA and Macro Fair Value all start independently.
@@ -1087,6 +1088,15 @@ def run_new_models(prices: Any, horizon_bars: int,
     runners["MACRO_FAIR_VALUE"] = lambda values, horizon: fit_macro_fair_value(
         values, horizon, timeframe=timeframe
     )
+    if currency_candles is not None:
+        # Lazy import and an isolated runner ensure optional currency data,
+        # provider outages and model failures cannot affect existing models.
+        def currency_runner(values, horizon):
+            from .currency_intelligence import fit_currency_derived_forecast
+            return fit_currency_derived_forecast(
+                currency_candles, horizon_bars=horizon, timeframe=timeframe
+            )
+        runners["CURRENCY_DERIVED"] = currency_runner
 
     def execute(model_id, runner):
         started_at = datetime.now(timezone.utc)

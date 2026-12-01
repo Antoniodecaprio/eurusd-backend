@@ -44,6 +44,38 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
 
+
+
+    def test_run_new_models_keeps_arima_independent_of_msm(self):
+        from unittest.mock import patch
+        from v6.research_models import run_new_models
+
+        def fail_msm(prices, horizon):
+            raise RuntimeError("MSM diagnostic failure")
+
+        def fail_tar(prices, horizon):
+            raise RuntimeError("TAR diagnostic failure")
+
+        def good_arima(prices, horizon):
+            return {
+                "status": "available",
+                "median": 1.09,
+                "probability_up": 0.6,
+                "probability_down": 0.4,
+                "diagnostics": {"order": [1, 1, 1]},
+            }
+
+        with patch.dict(
+            "v6.research_models.BASE_MODEL_RUNNERS",
+            {"MSM": fail_msm, "TAR_SETAR": fail_tar, "ARIMA": good_arima},
+        ):
+            results = run_new_models(synthetic_prices(), 24)
+
+        self.assertEqual(results["MSM"]["status"], "unavailable")
+        self.assertEqual(results["TAR_SETAR"]["status"], "unavailable")
+        self.assertEqual(results["ARIMA"]["status"], "available")
+        self.assertAlmostEqual(results["ARIMA"]["probability_up"] + results["ARIMA"]["probability_down"], 1.0)
+
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()
         result = diagnose_arima_order_stability(prices, (1, 0, 1))

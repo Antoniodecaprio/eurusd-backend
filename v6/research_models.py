@@ -462,6 +462,69 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
         except Exception:
             arch_p = None
 
+        # ARIMA order stability: reselect on chronological subwindows ending
+        # before the forecast origin. This is diagnostic only; it does not
+        # cherry-pick a different order for the final forecast.
+        stability_orders = []
+        stability_failures = 0
+        for fraction in (0.65, 0.80):
+            sub = sample[-max(180, int(len(sample) * fraction)):]
+            sub_best = None
+            for d in (0, 1):
+                for p in range(3):
+                    for q in range(3):
+                        if p == 0 and d == 0 and q == 0:
+                            continue
+                        try:
+                            subfit = ARIMA(
+                                sub, order=(p, d, q),
+                                trend=("c" if d == 0 else "n"),
+                                enforce_stationarity=True,
+                                enforce_invertibility=True,
+                            ).fit(method_kwargs={"maxiter": 60})
+                            n_sub, k_sub = int(subfit.nobs), int(len(subfit.params))
+                            aic_sub = float(subfit.aic)
+                            if (not np.isfinite(aic_sub) or n_sub <= k_sub + 1
+                                    or not bool(getattr(subfit, "mle_retvals", {}).get("converged", True))):
+                                continue
+                            aicc_sub = aic_sub + (2.0*k_sub*(k_sub+1))/(n_sub-k_sub-1)
+                            if sub_best is None or aicc_sub < sub_best[0]:
+                                sub_best = (aicc_sub, (p, d, q))
+                        except Exception:
+                            stability_failures += 1
+            stability_orders.append({
+                "training_fraction": fraction,
+                "selected_order": list(sub_best[1]) if sub_best else None,
+                "selected_aicc": float(sub_best[0]) if sub_best else None,
+            })
+        available_stability_orders = [
+            tuple(item["selected_order"]) for item in stability_orders
+            if item["selected_order"] is not None
+        ]
+        order_stability_rate = (
+            float(sum(item == order for item in available_stability_orders)
+                  / len(available_stability_orders))
+            if available_stability_orders else None
+        )
+        residual_sigma = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else None
+        residual_excess_kurtosis = (
+            float(np.mean(((residuals - np.mean(residuals)) / residual_sigma) ** 4) - 3.0)
+            if residual_sigma and residual_sigma > 0 else None
+        )
+        residual_tail_ratio = (
+            float(np.quantile(np.abs(residuals - np.median(residuals)), 0.99) / residual_sigma)
+            if residual_sigma and residual_sigma > 0 else None
+        )
+        warnings = []
+        if ljung_box_p is not None and ljung_box_p < 0.05:
+            warnings.append("remaining_residual_autocorrelation")
+        if arch_p is not None and arch_p < 0.05:
+            warnings.append("conditional_heteroskedasticity_detected")
+        if residual_excess_kurtosis is not None and residual_excess_kurtosis > 3.0:
+            warnings.append("heavy_tailed_residuals")
+        if order_stability_rate is not None and order_stability_rate < 0.5:
+            warnings.append("selected_order_unstable_across_training_windows")
+
         return _distribution(
             mean, variance, exp(float(x[-1])),
             diagnostics={
@@ -474,6 +537,16 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
                 "training_observations": int(len(sample)),
                 "ljung_box_p_value": ljung_box_p,
                 "arch_lm_p_value": arch_p,
+                "residual_excess_kurtosis": residual_excess_kurtosis,
+                "residual_abs_tail_p99_over_sigma": residual_tail_ratio,
+                "order_stability_windows": stability_orders,
+                "order_stability_rate": order_stability_rate,
+                "order_stability_failures": stability_failures,
+                "evidence_status": (
+                    "supported" if not warnings else
+                    "weak" if len(warnings) <= 2 else "unreliable"
+                ),
+                "evidence_warnings": warnings,
                 "residual_diagnostics_warning": (
                     "Low diagnostic p-values indicate remaining serial correlation or conditional heteroskedasticity; "
                     "they are warnings, not automatic proof that another model forecasts better."

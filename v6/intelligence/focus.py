@@ -59,7 +59,8 @@ def build_focus_decision(frame: pd.DataFrame, snapshot_id: str, quality: dict[st
         areas.append({"area": "baseline_monitoring", "priority": "normal",
                       "reason": "No exceptional data-quality or volatility trigger detected", "score": 0.1})
     score = min(1.0, score)
-    priority = "critical" if score >= 0.7 else "high" if score >= 0.4 else "normal"
+    priority = ("critical" if (not ready or stale) else
+                "high" if score >= 0.4 else "normal")
     metrics = {"recent_24_bar_realised_volatility": recent_vol,
                "baseline_168_bar_realised_volatility": baseline_vol,
                "volatility_ratio": vol_ratio, "data_ready": ready,

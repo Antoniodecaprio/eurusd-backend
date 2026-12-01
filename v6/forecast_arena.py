@@ -19,7 +19,7 @@ from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
-    "OU_OR_ADAPTIVE", "MSM", "TAR_SETAR", "ARIMA", "MACRO_FAIR_VALUE",
+    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC",
 ]
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
@@ -321,6 +321,97 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
     }
 
 
+def _calibrate_currency_probability(
+    forecast: dict[str, Any], records: list[dict[str, Any]],
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Reliability-bin recalibration from prior, non-overlapping matured outcomes.
+
+    This is deliberately conservative: fewer than 20 effective outcomes leaves
+    the raw model probability untouched. Calibration never changes the median,
+    interval, or any other model.
+    """
+    if forecast.get("status") != "available":
+        return {"status": "not_applied", "reason": "currency_forecast_unavailable", "n": 0}
+    cutoff = as_of or _now()
+    rows = []
+    for record in records:
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
+            continue
+        if issued >= cutoff:
+            continue
+        outcome = record.get("outcome") or {}
+        item = (outcome.get("models") or {}).get("CURRENCY_DERIVED") or {}
+        if outcome.get("status") != "scored" or item.get("status") != "scored":
+            continue
+        try:
+            p = float(item["probability_up"])
+            y = int(item["actual_up"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if np.isfinite(p) and 0 <= p <= 1 and y in (0, 1):
+            rows.append((issued, p, y))
+    rows.sort(key=lambda row: row[0])
+    independent = []
+    last_issued = None
+    for row in rows:
+        if last_issued is None or row[0] - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append(row)
+            last_issued = row[0]
+    raw = float(np.clip(forecast.get("probability_up", 0.5), 0.001, 0.999))
+    if len(independent) < 20:
+        return {
+            "status": "not_applied",
+            "reason": "need_20_effectively_independent_matured_currency_outcomes",
+            "effective_observations": len(independent),
+            "raw_probability_up": raw,
+            "calibrated_probability_up": raw,
+            "reflection": {
+                "status": "collecting_evidence",
+                "effective_matured_outcomes": len(independent),
+                "minimum_for_probability_calibration": 20,
+            },
+        }
+    # Use the nearest 20%-wide probability neighbourhood, with a Beta(2,2)
+    # prior to prevent extreme calibration from small local samples.
+    neighbourhood = [row for row in independent if abs(row[1] - raw) <= 0.20]
+    if len(neighbourhood) < 8:
+        neighbourhood = sorted(independent, key=lambda row: abs(row[1] - raw))[:min(20, len(independent))]
+    wins = sum(row[2] for row in neighbourhood)
+    n = len(neighbourhood)
+    brier = float(np.mean([(row[1] - row[2]) ** 2 for row in independent]))
+    directional_accuracy = float(np.mean([(row[1] >= 0.5) == bool(row[2]) for row in independent]))
+    empirical = (wins + 2.0) / (n + 4.0)
+    evidence_fraction = n / (n + 20.0)
+    calibrated = float(np.clip((1.0 - evidence_fraction) * raw + evidence_fraction * empirical, 0.001, 0.999))
+    forecast["probability_up"] = calibrated
+    forecast["probability_down"] = 1.0 - calibrated
+    diagnostics = forecast.setdefault("diagnostics", {})
+    diagnostics["probability_calibration"] = {
+        "method": "shrunk_local_reliability_calibration_beta_2_2",
+        "status": "applied",
+        "effective_matured_outcomes": len(independent),
+        "local_neighbourhood_n": n,
+        "local_empirical_frequency": empirical,
+        "raw_probability_up": raw,
+        "calibrated_probability_up": calibrated,
+        "evidence_fraction": evidence_fraction,
+        "median_and_intervals_changed": False,
+        "reflection": {
+            "status": "evaluated",
+            "effective_matured_outcomes": len(independent),
+            "historical_brier_score": brier,
+            "historical_directional_accuracy": directional_accuracy,
+            "local_neighbourhood_n": n,
+            "learning_rule": "probability_only_shrunk_reliability_calibration",
+            "automatic_model_promotion": False,
+        },
+    }
+    return diagnostics["probability_calibration"]
+
+
 def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                        timeframe: str = "H1") -> dict[str, Any]:
     """Freeze one complete set of standalone and supplementary 72h forecasts."""
@@ -335,14 +426,28 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     spot = float(prices[-1])
     issued = _now()
     target = issued + timedelta(hours=HORIZON_HOURS)
+    # Retrieve only prior frozen vintages; their outcomes are used for learning,
+    # never as features for the historical forecasts that produced them.
+    prior_records = ArenaStore().history(_now() - timedelta(days=180), 5000)
 
+    # Keep the legacy adaptive forecast available for UI comparison only.
+    # It is not a seventh Arena participant and cannot influence BMA/AFC.
     incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
-    standalone: dict[str, dict[str, Any]] = {
-        "SELECTED_BASELINE": _distribution_from_existing(incumbent),
-        "OU_CANDIDATE": _distribution_from_ou_candidate(incumbent),
-    }
-    standalone.update(run_new_models(prices, H1_HORIZON_BARS, tf))
+    standalone: dict[str, dict[str, Any]] = run_new_models(
+        prices, H1_HORIZON_BARS, tf,
+        focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
+        currency_candles=frame,
+    )
 
+    # Apply probability-only calibration from matured, non-overlapping outcomes.
+    # No point forecast or uncertainty interval is modified.
+    currency_learning = _calibrate_currency_probability(
+        standalone.get("CURRENCY_DERIVED") or {}, prior_records, as_of=issued
+    )
+
+    # Keep raw macro inputs outside the forecast payload. Persist them only
+    # after the immutable forecast vintage is safely committed.
+    macro_raw = (standalone.get("MACRO_FAIR_VALUE") or {}).pop("_source_observations", {})
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
     # blend until matured history supports online weights.
@@ -363,7 +468,6 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                 bma_inputs[name] = value
 
     supplementary: dict[str, dict[str, Any]] = {}
-    prior_records = ArenaStore().history(_now() - timedelta(days=180), 5000)
     component_names = list(bma_inputs)
     if bma_inputs:
         try:
@@ -393,7 +497,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "reference_price": spot,
         "standalone_models": standalone,
         "supplementary_models": supplementary,
+        "currency_learning": currency_learning,
         "incumbent_displayed_forecast": incumbent,
+        "model_registry": MODEL_IDS,
+        "intelligence": metadata.get("intelligence", {"status": "not_attached"}),
         "data": {
             "source": metadata.get("source"),
             "timeframe": tf,
@@ -411,9 +518,27 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     }
     store = ArenaStore()
     store.insert(record)
+    source_series_status = "not_available"
+    source_series_ids = []
+    if macro_raw:
+        try:
+            from .intelligence.data_fabric import build_source_series_snapshot
+            from .intelligence.store import IntelligenceStore
+            intelligence_store = IntelligenceStore()
+            for series_id, observations in macro_raw.items():
+                snapshot = build_source_series_snapshot(series_id, observations, provider="FRED")
+                intelligence_store.save_source_series_snapshot(snapshot)
+                source_series_ids.append(snapshot["snapshot_id"])
+            source_series_status = "persisted"
+        except Exception as memory_exc:
+            source_series_status = "unavailable"
+            logger.warning("FRED source-series memory unavailable after Arena persistence: %s",
+                           type(memory_exc).__name__)
     return {
         "status": "recorded",
         "storage_mode": store.storage_mode,
+        "macro_source_series_memory_status": source_series_status,
+        "macro_source_series_snapshot_ids": source_series_ids,
         "forecast": payload,
         "note": "This is a frozen forecast vintage. Later six-hour updates create new records; this record is never overwritten.",
     }
@@ -496,6 +621,9 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
         payload = record.get("payload") or {}
         keys.update((payload.get("standalone_models") or {}).keys())
         keys.update((payload.get("supplementary_models") or {}).keys())
+    # Historical legacy OU/adaptive and selected-baseline labels are excluded
+    # from the six-system Arena leaderboard going forward.
+    keys.intersection_update(MODEL_IDS)
     leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
     ranked = sorted(
         leaderboard.items(),

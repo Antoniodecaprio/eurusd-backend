@@ -6,3 +6,4 @@ pandas>=2.2,<3.0
 yfinance>=0.2.40,<1.0
 requests>=2.31,<3.0
 statsmodels>=0.14.2,<1.0
+scikit-learn>=1.4,<2.0

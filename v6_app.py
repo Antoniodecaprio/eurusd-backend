@@ -15,6 +15,7 @@ from v6.provider_comparison import fetch_provider_evidence
 from v6.forecast_api import router as forecast_router
 from v6.aire import AIRE_VERSION, MODEL_SPECS
 from v6.intelligence.api import router as intelligence_router
+from v6.aire.api import router as aire_readonly_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -30,6 +31,7 @@ app = FastAPI(
 
 app.include_router(forecast_router)
 app.include_router(intelligence_router)
+app.include_router(aire_readonly_router)
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(

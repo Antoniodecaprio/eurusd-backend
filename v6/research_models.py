@@ -734,9 +734,10 @@ def run_new_models(prices: Any, horizon_bars: int,
         })
         return model_id, result
 
-    timeout_seconds = max(1.0, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
+    timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
     results = {}
     pool = ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model")
+    submission_times = {name: datetime.now(timezone.utc) for name in runners}
     futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
     done, pending = wait(futures, timeout=timeout_seconds)
     for future in done:
@@ -746,12 +747,13 @@ def run_new_models(prices: Any, horizon_bars: int,
         model_id = futures[future]
         future.cancel()
         now = datetime.now(timezone.utc)
+        started_at = submission_times[model_id]
         results[model_id] = {
             "status": "unavailable",
             "reason": f"model_execution_timeout_after_{timeout_seconds:g}_seconds",
             "diagnostics": {
-                "aire_runtime_ms": timeout_seconds * 1000.0,
-                "aire_started_at_utc": now.isoformat(),
+                "aire_runtime_ms": max(0.0, (now - started_at).total_seconds() * 1000.0),
+                "aire_started_at_utc": started_at.isoformat(),
                 "aire_completed_at_utc": now.isoformat(),
                 "execution_timed_out": True,
             },

@@ -84,6 +84,12 @@ class IntelligenceStore:
             prefer="resolution=ignore-duplicates,return=representation")
         return bool(rows)
 
+    def get_source_series_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        rows = self._request("GET", "v6_source_series_snapshots", params={
+            "select": "*", "snapshot_id": f"eq.{snapshot_id}", "limit": "1",
+        })
+        return rows[0] if rows else None
+
     def save_source_series_snapshot(self, snapshot: dict[str, Any]) -> bool:
         rows = self._request("POST", "v6_source_series_snapshots",
             params={"on_conflict": "snapshot_id"}, payload=snapshot,

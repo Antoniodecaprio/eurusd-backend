@@ -286,7 +286,8 @@ def _robust_cross_section(matrix: pd.DataFrame, minimum: int) -> tuple[pd.Series
     with np.errstate(all="ignore"):
         means = np.nanmean(clipped, axis=1)
         dispersion = np.nanstd(values, axis=1)
-        breadth = np.nanmean((values > 0).astype(float), axis=1)
+        breadth_values = np.where(np.isfinite(values), (values > 0).astype(float), np.nan)
+        breadth = np.nanmean(breadth_values, axis=1)
     valid = counts >= int(minimum)
     return (
         pd.Series(np.where(valid, means, np.nan), index=matrix.index),
@@ -412,6 +413,11 @@ def build_currency_features(
         ).std(ddof=1) * sqrt(window)
 
     features = _merge_slow_context(features, reference_context, index)
+    # Slow official references may begin later than the intraday history.
+    # Their absence is explicit and neutral; cross-pair features are never filled.
+    for column in list(features.columns):
+        if column.startswith("ecb_") or column.startswith("fred_"):
+            features[column] = features[column].fillna(0.0)
     features = features.replace([np.inf, -np.inf], np.nan)
     required = [
         "eur_strength_return", "usd_strength_return", "relative_strength_return",

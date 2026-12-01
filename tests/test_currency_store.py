@@ -33,8 +33,8 @@ class CurrencyStoreTests(unittest.TestCase):
         response = Mock()
         response.raise_for_status.return_value = None
         response.json.return_value = [
-            {"observed_at": "2026-01-01T00:00:00Z", "close": 0.85},
-            {"observed_at": "2026-01-01T01:00:00Z", "close": 0.851},
+            {"observed_at": "2026-01-01T00:00:00Z", "close": 0.85, "captured_at": "2026-01-01T01:00:00Z", "provider_family": "biquote"},
+            {"observed_at": "2026-01-01T01:00:00Z", "close": 0.851, "captured_at": "2026-01-01T02:00:00Z", "provider_family": "biquote"},
         ]
         get.return_value = response
         with patch.dict(os.environ, {

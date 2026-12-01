@@ -30,11 +30,11 @@ def synthetic_ohlc(n=120):
     }, index=idx)
 
 
-def test_flutter_adapter_preserves_unavailable_values():
+def test_flutter_adapter_encodes_unavailable_values_for_strict_numeric_clients():
     payload = main.adapt_for_flutter({"target_price": None, "stop_loss": float("nan"), "last_rsi": 52.0})
-    assert payload["target_price"] is None
+    assert payload["target_price"] == 0.0
     assert payload["target_price_available"] is False
-    assert payload["stop_loss"] is None
+    assert payload["stop_loss"] == 0.0
     assert payload["stop_loss_available"] is False
     assert payload["last_rsi"] == 52.0
     assert payload["last_rsi_available"] is True

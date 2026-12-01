@@ -14,6 +14,7 @@ from v6.market_data import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
 from v6.forecast_api import router as forecast_router
 from v6.aire import AIRE_VERSION, MODEL_SPECS
+from v6.intelligence.api import router as intelligence_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -28,6 +29,7 @@ app = FastAPI(
 )
 
 app.include_router(forecast_router)
+app.include_router(intelligence_router)
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(
@@ -72,6 +74,9 @@ def status():
         "aire_runtime_enabled": True,
         "aire_scheduler_enabled": False,
         "aire_reflection_enabled": True,
+        "stacked_intelligence_enabled": True,
+        "intelligence_memory": "supabase_persistent_snapshots",
+        "focus_engine_enabled": True,
         "forecast_arena_horizon_hours": 72,
         "forecast_arena_refresh_hours": 6,
         "forecast_arena_review_days": 28,
@@ -108,6 +113,11 @@ def aire_architecture():
                 "description": spec.description,
             }
             for spec in MODEL_SPECS
+        ],
+        "layers": [
+            "data_acquisition_and_provenance", "persistent_intelligence_memory",
+            "market_context_and_features", "independent_forecast_compute",
+            "forecast_fusion", "aire_reflection_and_evaluation", "intelligence_focus_engine",
         ],
         "governance": {
             "independent_model_failure_isolation": True,

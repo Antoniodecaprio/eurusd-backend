@@ -17,6 +17,7 @@ import requests
 import warnings
 import datetime
 import logging
+import time
 import csv
 import io
 import json
@@ -153,7 +154,9 @@ def adapt_for_flutter(data: dict) -> dict:
         'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
         'reference_price', 'reference_discrepancy_pct',
         'buy_price', 'sell_price', 'execution_entry_price', 'raw_probability_up',
-        'calibrated_validation_brier_score', 'calibrated_validation_log_loss'
+        'calibrated_validation_brier_score', 'calibrated_validation_log_loss',
+        'feed_discrepancy_pips', 'feed_tolerance_pips', 'processing_time_ms',
+        'recommended_position_size_pct'
     ]
 
     for k in numeric_keys:
@@ -321,12 +324,12 @@ async def entry_price_monitor():
                     market_price = float(quote["ask"] if direction == "BUY" else quote["bid"])
                     if direction == "BUY":
                         distance = (market_price - level) * 10000.0
-                        prep = market_price <= level + buffer if kind == "PULLBACK" else market_price >= level - buffer
-                        hit = market_price <= level if kind == "PULLBACK" else market_price >= level
+                        prep = abs(market_price - level) <= buffer
+                        hit = (level - buffer) <= market_price <= level if kind == "PULLBACK" else level <= market_price <= (level + buffer)
                     else:
                         distance = (level - market_price) * 10000.0
-                        prep = market_price >= level - buffer if kind == "PULLBACK" else market_price <= level + buffer
-                        hit = market_price >= level if kind == "PULLBACK" else market_price <= level
+                        prep = abs(market_price - level) <= buffer
+                        hit = level <= market_price <= (level + buffer) if kind == "PULLBACK" else (level - buffer) <= market_price <= level
 
                     if prep and not setup.get("prep_alerted"):
                         delivered = await asyncio.to_thread(
@@ -887,6 +890,7 @@ def get_forecast(req: ForecastRequest):
 
 @app.post("/short_term_forecast")
 def get_short_term_forecast(req: ShortTermRequest):
+    request_started = time.perf_counter()
     try:
         # 1. Macro
         macro_available = False
@@ -1281,6 +1285,20 @@ def get_short_term_forecast(req: ShortTermRequest):
         SPREAD_PIPS = 0.00015
         expected_move = current_atr * 1.5
 
+        # The candle close is the last completed H1 value; BiQuote is a live snapshot.
+        # Allow normal intrahour movement using an ATR/spread-scaled tolerance.
+        quote_mid = biquote_quote.get("mid") if biquote_quote.get("available") else None
+        feed_discrepancy_pips = (abs(float(quote_mid) - current_price) * 10000.0) if quote_mid is not None else None
+        feed_tolerance_pips = max(8.0, 1.5 * current_atr * 10000.0,
+                                  4.0 * float(biquote_quote.get("spread_pips", 0.0) or 0.0))
+        feed_consistency = bool(
+            biquote_quote.get("available") and feed_discrepancy_pips is not None
+            and np.isfinite(feed_discrepancy_pips) and feed_discrepancy_pips <= feed_tolerance_pips
+        )
+        if not feed_consistency:
+            logger.warning("EURUSD feed mismatch: candle_close=%s quote_mid=%s discrepancy_pips=%s tolerance_pips=%s",
+                           current_price, quote_mid, feed_discrepancy_pips, feed_tolerance_pips)
+
         validation_pass = (
             bss is not None
             and bss > 0.0
@@ -1291,7 +1309,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
 
         raw_signal = "HOLD"
-        if validation_pass and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS and biquote_quote.get("available"):
+        if validation_pass and feed_consistency and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS:
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
 
@@ -1423,6 +1441,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "resistance_reference": entry_levels.get("resistance_reference"),
             "live_bid": live_bid,
             "live_ask": live_ask,
+            "feed_consistency": feed_consistency,
+            "feed_discrepancy_pips": feed_discrepancy_pips,
+            "feed_tolerance_pips": feed_tolerance_pips,
+            "feed_warning": None if feed_consistency else "H1 candle close and BiQuote live mid disagree beyond the ATR/spread tolerance. Signal generation is blocked until feeds agree.",
             "biquote_quote": biquote_quote,
             "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
             "rsi_timeframe": "H1 completed candles",
@@ -1463,8 +1485,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "dxy_available": dxy_available,
             "dxy_correlation": float(df['dxy_corr'].iloc[-1]) if dxy_available and not pd.isna(df['dxy_corr'].iloc[-1]) else None,
             "trend_direction": "Up" if current_trend == 1 else "Down" if current_trend == -1 else "Unknown",
-            "estimated_zscore_half_life_hours": 0.0,
-            "recommended_position_size_pct": 0.0,
+            "estimated_zscore_half_life_hours": None,
+            "recommended_position_size_pct": None,
             "model_weights": {"xgb": 0.5, "rf": 0.5},
             "forecast_horizon_type": "trading_candles",
             "forecast_horizon_candles": periods_ahead,
@@ -1473,7 +1495,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "history": history,
             "validation_pass": validation_pass,
             "forecast_valid": validation_pass,
-            "response_state": "normal" if validation_pass else "validation_failed"
+            "tp_sl_available": target_price is not None and stop_loss is not None,
+            "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",
+            "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1),
+            "response_state": "normal" if validation_pass and feed_consistency else "feed_mismatch" if not feed_consistency else "validation_failed"
         }
 
         return {"status": "success", "data": adapt_for_flutter(raw_response)}
@@ -1523,14 +1548,16 @@ def get_short_term_forecast(req: ShortTermRequest):
             "macro_bias": "Unavailable", "whale_trap_detected": False,
             "event_risk": "UNKNOWN", "dxy_available": False, "dxy_correlation": None,
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,
-            "recommended_position_size_pct": 0.0, "model_weights": {"xgb": 0.5, "rf": 0.5},
+            "recommended_position_size_pct": None, "model_weights": {"xgb": 0.5, "rf": 0.5},
             "forecast_horizon_type": "trading_candles", "forecast_horizon_candles": req.forecast_days * 24,
             "forecast_horizon_requested_days": req.forecast_days, "atr_value": None,
             "history": [],
             "validation_pass": False,
             "forecast_valid": False,
             "response_state": "degraded",
-            "error_code": "CALCULATION_ERROR", "diagnostic_error": str(e)[:240]
+            "error_code": "CALCULATION_ERROR", "diagnostic_error": str(e)[:240],
+            "tp_sl_available": False, "tp_sl_status": "unavailable_calculation_error",
+            "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1)
         }
         return {"status": "degraded", "data": adapt_for_flutter(fallback_response)}
 

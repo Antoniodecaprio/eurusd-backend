@@ -26,7 +26,7 @@ class ModelSpec:
     role: Literal["standalone", "supplementary"]
     description: str
     consumes_matured_evidence: bool = False
-    enabled: bool = False
+    enabled: bool = True
 
 @dataclass(frozen=True)
 class ModelForecast:

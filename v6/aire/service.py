@@ -1,7 +1,7 @@
 """AIRE reflection and operations over settled Forecast Arena evidence."""
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
-from uuid import uuid5, NAMESPACE_URL
+from uuid import uuid4, uuid5, NAMESPACE_URL
 from typing import Any
 from .contracts import serialise_contract
 from .reflection import build_reflection_report

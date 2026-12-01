@@ -107,3 +107,24 @@ def test_entry_levels_fail_closed_when_spread_dominates_volatility():
     assert result["buy_price"] is None
     assert result["sell_price"] is None
     assert result["setup_type"] == "NONE"
+
+
+def test_short_term_response_exposes_wrapped_and_flat_schema():
+    payload = {
+        "signal": "HOLD",
+        "target_price": None,
+        "stop_loss": None,
+        "tp_sl_available": False,
+        "probability_up": 0.57,
+    }
+    result = main.short_term_api_response("success", payload)
+    assert result["status"] == "success"
+    assert result["schema_version"] == "1.1"
+    assert result["data"]["signal"] == "HOLD"
+    assert result["signal"] == "HOLD"
+    assert result["data"]["target_price"] == 0.0
+    assert result["target_price"] == 0.0
+    assert result["data"]["target_price_available"] is False
+    assert result["target_price_available"] is False
+    assert result["tp_sl_available"] is False
+    assert result["probability_up"] == 0.57

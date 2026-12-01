@@ -309,11 +309,21 @@ def aire_health():
     """Read-only operational overview for the autonomous operations layer."""
     try:
         from .aire.store import AIREStore
+        from .aire.registry import MODEL_SPECS
         store = AIREStore()
+        observed = store.model_health()
+        observed_by_id = {item["model_id"]: item for item in observed["models"]}
+        model_rows = []
+        for spec in MODEL_SPECS:
+            item = observed_by_id.get(spec.model_id)
+            model_rows.append(item or {
+                "model_id": spec.model_id, "health": "not_observed",
+                "consecutive_failures": 0, "latest": None,
+            })
         return {
             "service": "EUR/USD AIRE",
             "status": "available",
-            "model_health": store.model_health(),
+            "model_health": {"status": "available", "model_count": len(model_rows), "models": model_rows},
             "latest_reflection": store.latest_reflection(),
             "autonomous_scheduler_enabled": False,
             "automatic_model_promotion": False,

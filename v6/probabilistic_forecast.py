@@ -15,6 +15,8 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from .ou_refurbishment import diagnose_ou_stability
+
 MODEL = "discrete_ou_ar1"
 DEFAULT_HORIZONS = {"M15": [1, 4, 16, 32, 96], "H1": [1, 4, 8, 24, 72],
                     "H4": [1, 2, 6, 12, 30], "D1": [1, 5, 10, 20, 60]}
@@ -122,8 +124,15 @@ def fit_adaptive(prices: Sequence[float]) -> dict[str, Any]:
     """Select only admissible OU; always retain an explicit OU research record."""
     try:
         candidate = fit_ou_candidate(prices)
+        stability = diagnose_ou_stability(prices)
+        candidate["stability_diagnostics"] = stability
+        # Keep the existing selection gate unchanged until paired historical
+        # evaluation validates a stricter multi-window gate.
         if candidate["admissible"]:
-            candidate["selection_reason"] = "OU passed the conservative mean-reversion admissibility gates."
+            candidate["selection_reason"] = (
+                "OU passed the single-window admissibility gate; multi-window "
+                f"stability status is {stability['status']} and is reported for monitoring."
+            )
             candidate["ou_candidate"] = {**candidate, "available": True, "selected": True}
             return candidate
         candidate_record = {**candidate, "available": True, "selected": False}
@@ -134,6 +143,10 @@ def fit_adaptive(prices: Sequence[float]) -> dict[str, Any]:
             "model": MODEL, "available": False, "selected": False,
             "admissible": False, "fit_status": "not_estimable",
             "rejection_reason": rejection_reason, "diagnostics": None,
+            "stability_diagnostics": {
+                "status": "unavailable",
+                "reasons": ["OU parameter fit was not estimable"],
+            },
             "forecasts": [],
         }
 
@@ -230,6 +243,9 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
             "status": ou_candidate.get("fit_status", "not_estimable"),
             "rejection_reason": ou_candidate.get("rejection_reason"),
             "diagnostics": ou_candidate.get("diagnostics"),
+            "stability_diagnostics": ou_candidate.get("stability_diagnostics", {
+                "status": "not_evaluated", "reasons": ["stability diagnostic absent"]
+            }),
             "forecasts": ou_candidate_rows,
             "forecast_note": (
                 "Conditional OU distribution; selection still requires the admissibility gate and out-of-sample validation."

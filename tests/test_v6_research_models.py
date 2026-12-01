@@ -5,7 +5,8 @@ from unittest.mock import patch
 import numpy as np
 
 from v6.research_models import (
-    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability, run_new_models,
+    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
+    _arima_heavy_tail_distribution, run_new_models,
 )
 
 
@@ -80,6 +81,44 @@ class ResearchModelTests(unittest.TestCase):
         self.assertFalse(diagnostics["expensive_diagnostics_enabled"])
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
+        self.assertIn("aicc_ensemble", diagnostics)
+        self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
+        self.assertEqual(diagnostics["forecast_distribution_method"], "aicc_specification_mixture_student_t_ewma")
+        self.assertGreater(diagnostics["effective_student_t_degrees_of_freedom"], 4.0)
+        self.assertLessEqual(diagnostics["effective_student_t_degrees_of_freedom"], 200.0)
+        self.assertLess(result["interval_90"]["lower"], result["interval_50"]["lower"])
+        self.assertLess(result["interval_50"]["lower"], result["median"])
+        self.assertLess(result["median"], result["interval_50"]["upper"])
+        self.assertLess(result["interval_50"]["upper"], result["interval_90"]["upper"])
+
+
+    def test_arima_robust_distribution_responds_to_recent_volatility(self):
+        rng = np.random.default_rng(19)
+        quiet = rng.normal(0.0, 0.0005, 1200)
+        clustered = quiet.copy()
+        clustered[-80:] = rng.normal(0.0, 0.0018, 80)
+        base = _arima_heavy_tail_distribution(
+            np.log(1.09), 0.00002, 1.09, 72, quiet
+        )
+        stressed = _arima_heavy_tail_distribution(
+            np.log(1.09), 0.00002, 1.09, 72, clustered
+        )
+        self.assertGreater(
+            stressed["diagnostics"]["volatility_adjustment_applied"],
+            base["diagnostics"]["volatility_adjustment_applied"],
+        )
+        self.assertGreater(stressed["interval_90"]["upper"] - stressed["interval_90"]["lower"],
+                           base["interval_90"]["upper"] - base["interval_90"]["lower"])
+
+    def test_arima_robust_distribution_probabilities_are_complements(self):
+        rng = np.random.default_rng(23)
+        residuals = rng.standard_t(df=5, size=1000) * 0.0006
+        result = _arima_heavy_tail_distribution(
+            np.log(1.08), 0.00003, 1.08, 72, residuals
+        )
+        self.assertAlmostEqual(
+            result["probability_up"] + result["probability_down"], 1.0, places=10
+        )
 
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()

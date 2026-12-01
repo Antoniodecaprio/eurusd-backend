@@ -85,7 +85,7 @@ class AIREStore:
 
     def save_reflection(self, report: dict[str, Any]) -> None:
         self._request("POST", "aire_reflection_reports", payload=report,
-                      prefer="return=representation")
+                      prefer="resolution=ignore-duplicates,return=representation")
 
     def latest_reflection(self) -> dict[str, Any] | None:
         rows = self._request("GET", "aire_reflection_reports", params={

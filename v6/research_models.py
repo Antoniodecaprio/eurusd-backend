@@ -403,14 +403,20 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
 
     stability_orders = []
     stability_failures = 0
+    attempted_fits = 0
+    converged_fits = 0
     for fraction in (0.65, 0.80):
         sub = sample[-max(180, int(len(sample) * fraction)):]
         sub_best = None
+        window_attempts = 0
+        window_converged = 0
         for d in (0, 1):
             for p in range(3):
                 for q in range(3):
                     if p == 0 and d == 0 and q == 0:
                         continue
+                    attempted_fits += 1
+                    window_attempts += 1
                     try:
                         subfit = ARIMA(
                             sub, order=(p, d, q),
@@ -422,7 +428,10 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
                         aic_sub = float(subfit.aic)
                         if (not np.isfinite(aic_sub) or n_sub <= k_sub + 1
                                 or not bool(getattr(subfit, "mle_retvals", {}).get("converged", True))):
+                            stability_failures += 1
                             continue
+                        converged_fits += 1
+                        window_converged += 1
                         aicc_sub = aic_sub + (2.0*k_sub*(k_sub+1))/(n_sub-k_sub-1)
                         if sub_best is None or aicc_sub < sub_best[0]:
                             sub_best = (aicc_sub, (p, d, q))
@@ -432,16 +441,26 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
             "training_fraction": fraction,
             "selected_order": list(sub_best[1]) if sub_best else None,
             "selected_aicc": float(sub_best[0]) if sub_best else None,
+            "attempted_fits": window_attempts,
+            "converged_fits": window_converged,
+            "selection_available": sub_best is not None,
         })
     available = [tuple(item["selected_order"]) for item in stability_orders if item["selected_order"]]
-    rate = (float(sum(item == tuple(selected_order) for item in available) / len(available))
-            if available else None)
+    complete = len(available) == 2 and len(stability_orders) == 2
+    rate = (
+        float(sum(item == tuple(selected_order) for item in available) / 2)
+        if complete else None
+    )
     return {
         "order_stability_windows": stability_orders,
         "order_stability_rate": rate,
+        "order_stability_status": "complete" if complete else "inconclusive_insufficient_valid_windows",
+        "order_stability_valid_windows": len(available),
+        "order_stability_required_windows": 2,
         "order_stability_failures": stability_failures,
-        "diagnostic_fits": 34,
-        "note": "Research diagnostic only; not executed by the routine forecast path.",
+        "diagnostic_fits": attempted_fits,
+        "converged_diagnostic_fits": converged_fits,
+        "note": "Research diagnostic only; order stability is reported only when both training windows select a valid order.",
     }
 
 

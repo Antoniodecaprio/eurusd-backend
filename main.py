@@ -1555,7 +1555,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "validation_pass": validation_pass,
             "forecast_valid": bool(validation_pass and feed_consistency),
             "signal_eligible": bool(signal in ("BUY", "SELL") and execution_entry_price is not None),
-            "calendar_source": "maintained_static_official_policy_dates_plus_dynamic_nfp_rule",
+            "calendar_source": "maintained_BLS_release_dates_plus_Fed_ECB_policy_dates",
             "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
             "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",

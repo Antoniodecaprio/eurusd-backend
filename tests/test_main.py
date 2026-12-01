@@ -81,3 +81,14 @@ def test_calendar_response_has_explicit_risk_and_block_fields():
 def test_forecast_horizon_request_validation():
     assert main.ShortTermRequest(forecast_days=1).forecast_days == 1
     assert main.ShortTermRequest(forecast_days=7).forecast_days == 7
+
+
+def test_entry_levels_fail_closed_when_spread_dominates_volatility():
+    frame = synthetic_ohlc()
+    result = main.build_forecast_entry_levels(
+        frame, atr=0.001, direction="BUY", current_price=float(frame["Close"].iloc[-1]),
+        spread_pips=5.0
+    )
+    assert result["buy_price"] is None
+    assert result["sell_price"] is None
+    assert result["setup_type"] == "NONE"

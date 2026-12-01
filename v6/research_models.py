@@ -8,6 +8,7 @@ from __future__ import annotations
 from math import erf, exp, isfinite, log, pi, sqrt
 import os
 from typing import Any
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -701,22 +702,27 @@ def run_new_models(prices: Any, horizon_bars: int,
     """Run each requested candidate independently; one failure never blocks peers."""
     results: dict[str, dict[str, Any]] = {}
     for model_id, runner in BASE_MODEL_RUNNERS.items():
+        started = perf_counter()
         try:
-            results[model_id] = runner(prices, horizon_bars)
+            result = runner(prices, horizon_bars)
         except Exception as exc:
-            results[model_id] = {
+            result = {
                 "status": "unavailable",
                 "reason": str(exc)[:240],
                 "diagnostics": {},
             }
+        result.setdefault("diagnostics", {})["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+        results[model_id] = result
+
+    started = perf_counter()
     try:
-        results["MACRO_FAIR_VALUE"] = fit_macro_fair_value(
-            prices, horizon_bars, timeframe=timeframe
-        )
+        macro_result = fit_macro_fair_value(prices, horizon_bars, timeframe=timeframe)
     except Exception as exc:
-        results["MACRO_FAIR_VALUE"] = {
+        macro_result = {
             "status": "unavailable",
             "reason": str(exc)[:240],
             "diagnostics": {},
         }
+    macro_result.setdefault("diagnostics", {})["aire_runtime_ms"] = round((perf_counter() - started) * 1000.0, 3)
+    results["MACRO_FAIR_VALUE"] = macro_result
     return results

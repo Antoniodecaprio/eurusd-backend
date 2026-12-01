@@ -50,3 +50,8 @@ Establish the architecture before further model development. The product is a co
 ## AIRE foundation implementation status
 
 The repository now includes Supabase tables and atomic lease RPCs for model-run telemetry and reflection reports (docs/sql/aire.sql), best-effort per-model telemetry after Arena forecast persistence, read-only health reporting at /v6/aire/health, and a protected daily reflection endpoint at /v6/aire/reflect. A separate daily workflow is gated by V6_ARENA_SCHEDULE_ENABLED=true. Apply the Arena and AIRE SQL migrations in order, configure the existing Arena base URL and cron secret in GitHub Actions, and deploy the branch to a staging service before enabling the schedule. Reflection does not mutate production models or authorize promotion. No model execution or broker trading is controlled by AIRE.
+
+
+## Independent execution guarantee
+
+The four standalone runners are launched concurrently, not serially. Each has a configurable execution deadline (AIRE_MODEL_TIMEOUT_SECONDS, default 180 seconds). A model that exceeds the deadline is marked unavailable for that frozen cycle; its late result is ignored. The remaining models and supplementary combinations proceed with the forecasts that are ready. In particular, MSM is not a prerequisite for ARIMA and cannot hold the cycle indefinitely.

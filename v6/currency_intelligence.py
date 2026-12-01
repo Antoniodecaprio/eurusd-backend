@@ -347,7 +347,7 @@ def _merge_slow_context(
         stamps = pd.Series(series.index, index=series.index).reindex(index, method="ffill")
         age_days = (pd.Series(index, index=index) - stamps).dt.total_seconds() / 86400.0
         joined = joined.where(age_days <= 10.0)
-        if joined.notna().sum() >= max(80, int(0.50 * len(index))):
+        if joined.notna().sum() >= 80:
             features[column] = joined.to_numpy(dtype=float)
             features[f"{column}_age_days"] = age_days.where(age_days <= 10.0).to_numpy(dtype=float)
     return features
@@ -470,7 +470,15 @@ def build_currency_features(
         "eur_pair_coverage", "usd_pair_coverage", "eur_breadth", "usd_breadth",
         "relative_momentum_72", "eurusd_momentum_72", "eurusd_volatility_72",
     ]
-    features = features.dropna(subset=required).dropna()
+    features = features.dropna(subset=required)
+    # Optional diagnostic features can be undefined in quiet markets. Preserve
+    # a missingness flag and use a neutral value rather than discarding the latest bar.
+    optional_columns = [column for column in features.columns if column not in required]
+    for column in optional_columns:
+        if features[column].isna().any():
+            features[f"{column}_missing"] = features[column].isna().astype(float)
+            features[column] = features[column].fillna(0.0)
+    features = features.replace([np.inf, -np.inf], 0.0)
     if features.empty or features.index[-1] != index[-1]:
         raise CurrencyIntelligenceError("latest_currency_features_not_synchronized")
     latest = features.iloc[-1]

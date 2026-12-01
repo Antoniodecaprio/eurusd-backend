@@ -19,7 +19,7 @@ from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
-    "OU_OR_ADAPTIVE", "MSM", "TAR_SETAR", "ARIMA", "MACRO_FAIR_VALUE",
+    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC",
 ]
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
@@ -336,12 +336,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     issued = _now()
     target = issued + timedelta(hours=HORIZON_HOURS)
 
+    # Keep the legacy adaptive forecast available for UI comparison only.
+    # It is not a seventh Arena participant and cannot influence BMA/AFC.
     incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
-    standalone: dict[str, dict[str, Any]] = {
-        "SELECTED_BASELINE": _distribution_from_existing(incumbent),
-        "OU_CANDIDATE": _distribution_from_ou_candidate(incumbent),
-    }
-    standalone.update(run_new_models(prices, H1_HORIZON_BARS, tf))
+    standalone: dict[str, dict[str, Any]] = run_new_models(prices, H1_HORIZON_BARS, tf)
 
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
@@ -394,6 +392,8 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "standalone_models": standalone,
         "supplementary_models": supplementary,
         "incumbent_displayed_forecast": incumbent,
+        "model_registry": MODEL_IDS,
+        "intelligence": metadata.get("intelligence", {"status": "not_attached"}),
         "data": {
             "source": metadata.get("source"),
             "timeframe": tf,

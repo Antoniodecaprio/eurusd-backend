@@ -89,6 +89,7 @@ def fit_ou(prices: Sequence[float], *, min_observations: int = 120) -> dict[str,
     candidate = fit_ou_candidate(prices, min_observations=min_observations)
     if not candidate["admissible"]:
         raise ForecastModelError(candidate["rejection_reason"])
+    candidate["stability_diagnostics"] = diagnose_ou_stability(prices)
     return candidate
 
 
@@ -197,7 +198,11 @@ def forecast_distribution(fit: dict[str, Any], *, timeframe: str,
         })
     fit_summary = {"observations": fit["diagnostics"]["observations"],
                    "status": fit["fit_status"], **fit["diagnostics"]}
+    # Direct fit_ou callers do not pass through fit_adaptive, so preserve
+    # their OU fit as the candidate record instead of dropping its diagnostics.
     ou_candidate = fit.get("ou_candidate")
+    if ou_candidate is None and model == MODEL:
+        ou_candidate = fit
     ou_candidate_rows = []
     if (ou_candidate and ou_candidate.get("available", True)
             and ou_candidate.get("phi") is not None

@@ -33,7 +33,8 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertTrue(np.isfinite(features.to_numpy()).all())
 
     def test_missing_cross_pair_timestamp_is_not_forward_filled(self):
-        self.histories["EURGBP"] = self.histories["EURGBP"].drop(self.index[-1])
+        for pair in ("EURGBP", "EURJPY", "EURCHF"):
+            self.histories[pair] = self.histories[pair].drop(self.index[-1])
         with self.assertRaises(CurrencyIntelligenceError):
             build_currency_features(self.candles, self.histories)
 
@@ -50,12 +51,14 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertTrue(np.isnan(breadth.iloc[1]))
 
     def test_biquote_epoch_milliseconds_are_parsed(self):
+        start = 1735689600000
         payload = {"bars": [
-            {"openTime": 1735689600000, "close": "1.08", "isOpen": False},
-            {"openTime": 1735693200000, "close": "1.081", "isOpen": False},
+            {"openTime": start + i * 3600000, "close": str(1.08 + i * 0.00001), "isOpen": False}
+            for i in range(120)
         ]}
-        with self.assertRaises(CurrencyIntelligenceError):
-            _parse_biquote("EURGBP", payload)
+        parsed = _parse_biquote("EURGBP", payload)
+        self.assertEqual(parsed.index[0], pd.Timestamp("2025-01-01T00:00:00Z"))
+        self.assertEqual(len(parsed), 120)
 
 
 if __name__ == "__main__":

@@ -291,18 +291,30 @@ def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[st
                 histories[pair], pair_metadata[pair] = future.result()
             except Exception as exc:
                 errors[pair] = f"{type(exc).__name__}:{str(exc)[:120]}"
+    # Archive writes are idempotent and best-effort. Existing forecasts do not
+    # depend on the archive being reachable.
+    from .currency_store import load_currency_histories, merge_currency_histories, persist_currency_histories
+    archive_write = persist_currency_histories(histories, pair_metadata, tf)
+    archived, archive_read = load_currency_histories(list(pairs), tf)
+    histories = merge_currency_histories(histories, archived)
     reference, reference_metadata = fetch_reference_context()
     return histories, {
         "requested_pairs": list(pairs),
         "pair_metadata": pair_metadata,
         "pair_errors": errors,
         "successful_pairs": sorted(histories),
+        "live_pairs": sorted(pair_metadata),
         "biquote_or_twelve_data_only": True,
         "source_independence_status": "not_assumed",
         "pair_source_independence": (
             "Provider and cross-pair provenance are recorded, but the pairs are "
             "correlated market observations, not independent confirmations."
         ),
+        "persistent_history": {
+            "write": archive_write,
+            "read": archive_read,
+            "archive_augmented_pairs": sorted(set(archived) - set(histories.keys() - set(archived))),
+        },
     }, reference, reference_metadata
 
 

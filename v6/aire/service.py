@@ -1,4 +1,4 @@
-"""AIRE service operations built on settled Forecast Arena evidence."""
+"""AIRE reflection and operations over settled Forecast Arena evidence."""
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -8,7 +8,6 @@ from .reflection import build_reflection_report
 from .store import AIREStore
 
 def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime | None = None) -> dict[str, Any]:
-    """Persist a daily read-only reflection; a database lease prevents duplicates."""
     current = now or datetime.now(timezone.utc)
     start = current - timedelta(days=28)
     store = AIREStore()
@@ -18,11 +17,8 @@ def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime |
     try:
         settled = []
         for record in arena_records:
-            issued = record.get("issued_at")
-            outcome = record.get("outcome")
-            if not isinstance(issued, str) or not isinstance(outcome, dict):
-                continue
-            if outcome.get("status") != "scored":
+            outcome, issued = record.get("outcome"), record.get("issued_at")
+            if not isinstance(outcome, dict) or outcome.get("status") != "scored" or not isinstance(issued, str):
                 continue
             try:
                 stamp = datetime.fromisoformat(issued.replace("Z", "+00:00"))
@@ -32,13 +28,10 @@ def run_daily_reflection(arena_records: list[dict[str, Any]], *, now: datetime |
                 continue
             if start <= stamp <= current:
                 settled.append(record)
-        report = build_reflection_report(
-            settled, window_start=start, window_end=current,
-        )
+        report = build_reflection_report(settled, window_start=start, window_end=current)
         payload = serialise_contract(report)
-        payload["findings"] = list(report.findings)
-        payload["proposals"] = list(report.proposals)
-        payload["limitations"] = list(report.limitations)
+        payload.update({"findings": list(report.findings), "proposals": list(report.proposals),
+                        "limitations": list(report.limitations)})
         store.save_reflection(payload)
         return {"status": "recorded", "report": payload}
     finally:

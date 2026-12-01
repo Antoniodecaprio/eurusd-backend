@@ -447,13 +447,140 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
     }
 
 
-def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = False) -> dict[str, Any]:
-    """Select a compact ARIMA specification by AICc; score it later out of sample.
+def _arima_heavy_tail_distribution(
+    mean_log: float,
+    forecast_variance: float,
+    spot: float,
+    horizon_bars: int,
+    residuals: Any,
+    *,
+    diagnostics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an ARIMA predictive distribution with EWMA volatility and t tails.
 
-    This is a transparent within-class specification search, not a claim that
-    information-criterion selection guarantees the best forecasting model.
+    The ARIMA mean dynamics remain unchanged. Its Gaussian one-fit variance is
+    adjusted using recent residual volatility, while robust residual kurtosis
+    determines the finite-horizon Student-t tail thickness. This is a
+    conditional distribution, not a calibrated success probability.
+    """
+    from scipy.stats import t as student_t
+
+    values = np.asarray(residuals, dtype=float)
+    values = values[np.isfinite(values)]
+    if len(values) < 30:
+        raise ValueError("arima_residual_history_too_short_for_distribution")
+
+    center = float(np.median(values))
+    centered = values - center
+    unconditional_variance = float(np.mean(centered ** 2))
+    if not np.isfinite(unconditional_variance) or unconditional_variance <= 1e-14:
+        raise ValueError("arima_residual_variance_invalid")
+
+    # EWMA reacts to recent volatility while retaining a stable long-run scale.
+    ewma_lambda = 0.94
+    initial_count = min(len(centered), max(30, min(200, len(centered) // 5)))
+    ewma_variance = float(np.mean(centered[:initial_count] ** 2))
+    for residual in centered[initial_count:]:
+        ewma_variance = (
+            ewma_lambda * ewma_variance
+            + (1.0 - ewma_lambda) * float(residual ** 2)
+        )
+    volatility_ratio_raw = ewma_variance / unconditional_variance
+    volatility_ratio = float(np.clip(volatility_ratio_raw, 0.25, 4.0))
+    adjusted_variance = max(float(forecast_variance) * volatility_ratio, 1e-14)
+
+    # Estimate ordinary tail shape after limiting the influence of the most
+    # extreme 0.5% of observations. The raw tail statistics remain reported.
+    lower_bound, upper_bound = np.quantile(centered, [0.005, 0.995])
+    winsorized = np.clip(centered, lower_bound, upper_bound)
+    winsor_scale = float(np.sqrt(np.mean(winsorized ** 2)))
+    if not np.isfinite(winsor_scale) or winsor_scale <= 1e-14:
+        raise ValueError("arima_winsorized_residual_scale_invalid")
+    standardized_winsorized = winsorized / winsor_scale
+    excess_kurtosis = max(
+        0.0, float(np.mean(standardized_winsorized ** 4) - 3.0)
+    )
+
+    raw_sigma = float(np.sqrt(unconditional_variance))
+    raw_standardized = centered / raw_sigma
+    raw_excess_kurtosis = float(np.mean(raw_standardized ** 4) - 3.0)
+    raw_abs_p99_ratio = float(
+        np.quantile(np.abs(centered), 0.99) / max(raw_sigma, 1e-14)
+    )
+    extreme_residual_rate = float(np.mean(np.abs(raw_standardized) > 4.0))
+
+    # For a sum of h innovations, excess kurtosis falls approximately as 1/h.
+    # Convert the robust one-step estimate to an effective finite-horizon df.
+    effective_df = float(np.clip(
+        4.0 + 6.0 * max(1, int(horizon_bars)) / max(excess_kurtosis, 0.03),
+        4.1, 200.0,
+    ))
+    scale = float(np.sqrt(
+        adjusted_variance * (effective_df - 2.0) / effective_df
+    ))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("arima_predictive_scale_invalid")
+
+    q25 = float(student_t.ppf(0.25, df=effective_df))
+    q75 = float(student_t.ppf(0.75, df=effective_df))
+    q05 = float(student_t.ppf(0.05, df=effective_df))
+    q95 = float(student_t.ppf(0.95, df=effective_df))
+    log_spot = log(float(spot))
+    z_reference = (log_spot - float(mean_log)) / scale
+    probability_up = float(student_t.sf(z_reference, df=effective_df))
+    probability_up = float(np.clip(probability_up, 0.0, 1.0))
+
+    details = dict(diagnostics or {})
+    details.update({
+        "forecast_distribution_method": "aicc_specification_mixture_student_t_ewma",
+        "volatility_model": "ewma_residual_variance",
+        "ewma_lambda": ewma_lambda,
+        "ewma_residual_variance": ewma_variance,
+        "unconditional_residual_variance": unconditional_variance,
+        "volatility_adjustment_raw": float(volatility_ratio_raw),
+        "volatility_adjustment_applied": volatility_ratio,
+        "robust_winsorized_excess_kurtosis": excess_kurtosis,
+        "raw_residual_excess_kurtosis": raw_excess_kurtosis,
+        "effective_student_t_degrees_of_freedom": effective_df,
+        "residual_abs_p99_over_sigma": raw_abs_p99_ratio,
+        "residual_extreme_rate_over_4_sigma": extreme_residual_rate,
+        "residual_tail_winsorization_quantiles": [0.005, 0.995],
+        "parameter_uncertainty_note": (
+            "AICc averaging captures some specification uncertainty; "
+            "parameter uncertainty and future structural breaks remain additional."
+        ),
+    })
+    distribution = _distribution(
+        float(mean_log), adjusted_variance, float(spot), diagnostics=details
+    )
+    distribution.update({
+        "median": float(exp(float(mean_log))),
+        "variance_log_price": adjusted_variance,
+        "interval_50": {
+            "lower": float(exp(float(mean_log) + scale * q25)),
+            "upper": float(exp(float(mean_log) + scale * q75)),
+        },
+        "interval_90": {
+            "lower": float(exp(float(mean_log) + scale * q05)),
+            "upper": float(exp(float(mean_log) + scale * q95)),
+        },
+        "probability_up": probability_up,
+        "probability_down": float(1.0 - probability_up),
+    })
+    return distribution
+
+
+def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = False) -> dict[str, Any]:
+    """Fit and AICc-average compact ARIMA specifications with robust tails.
+
+    Candidate selection remains deterministic and bounded. Close specifications
+    with the same differencing order are averaged, reducing dependence on one
+    information-criterion winner. Forecast uncertainty then uses recent EWMA
+    residual volatility and finite-horizon Student-t tails.
     """
     x = _valid_log_prices(prices)
+    if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
+        raise ValueError("arima_invalid_horizon")
     sample = x[-1800:]
     try:
         from statsmodels.tsa.arima.model import ARIMA
@@ -461,13 +588,10 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         candidates = []
         failures = 0
-        # Small, bounded search: stationary ARMA and first-difference ARIMA
-        # candidates. Keep the search deterministic and affordable per cycle.
         for d in (0, 1):
             for p in range(3):
                 for q in range(3):
                     if p == 0 and d == 0 and q == 0:
-                        # A constant-only log-price model is not a useful FX benchmark.
                         continue
                     trend = "c" if d == 0 else "n"
                     try:
@@ -482,7 +606,9 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                             failures += 1
                             continue
                         aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
-                        converged = bool(getattr(fitted_candidate, "mle_retvals", {}).get("converged", True))
+                        converged = bool(
+                            getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
+                        )
                         if not converged:
                             failures += 1
                             continue
@@ -491,12 +617,51 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                         failures += 1
         if not candidates:
             raise ValueError("arima_no_converged_candidate")
+
         candidates.sort(key=lambda item: item[0])
         aicc, order, fitted = candidates[0]
-        prediction = fitted.get_forecast(steps=int(horizon_bars))
-        mean = float(np.asarray(prediction.predicted_mean)[-1])
-        variances = np.asarray(prediction.var_pred_mean, dtype=float)
-        variance = float(variances[-1])
+
+        # AICc comparisons across different differencing orders can be difficult
+        # to interpret. Average only nearby specifications with the same d.
+        eligible = [
+            item for item in candidates
+            if item[1][1] == order[1] and item[0] - aicc <= 8.0
+        ][:5]
+        raw_weights = np.asarray(
+            [np.exp(-0.5 * min(item[0] - aicc, 1400.0)) for item in eligible],
+            dtype=float,
+        )
+        raw_weights /= max(float(raw_weights.sum()), 1e-300)
+
+        forecast_components = []
+        for weight, (candidate_aicc, candidate_order, candidate_fit) in zip(raw_weights, eligible):
+            try:
+                prediction = candidate_fit.get_forecast(steps=int(horizon_bars))
+                candidate_mean = float(np.asarray(prediction.predicted_mean)[-1])
+                candidate_variance = float(np.asarray(prediction.var_pred_mean, dtype=float)[-1])
+                if (np.isfinite(candidate_mean) and np.isfinite(candidate_variance)
+                        and candidate_variance > 1e-14):
+                    forecast_components.append({
+                        "weight": float(weight),
+                        "mean": candidate_mean,
+                        "variance": candidate_variance,
+                        "order": candidate_order,
+                        "aicc": float(candidate_aicc),
+                    })
+            except Exception:
+                continue
+        if not forecast_components:
+            raise ValueError("arima_no_valid_ensemble_forecast")
+
+        weight_sum = sum(item["weight"] for item in forecast_components)
+        for item in forecast_components:
+            item["weight"] /= weight_sum
+        mean = float(sum(item["weight"] * item["mean"] for item in forecast_components))
+        variance = float(sum(
+            item["weight"] * (
+                item["variance"] + (item["mean"] - mean) ** 2
+            ) for item in forecast_components
+        ))
         if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-14:
             raise ValueError("arima_nonfinite_forecast")
 
@@ -509,7 +674,9 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         except Exception:
             ljung_box_p = None
         try:
-            arch_p = float(het_arch(residuals, nlags=min(12, max(1, len(residuals)//10)))[1])
+            arch_p = float(het_arch(
+                residuals, nlags=min(12, max(1, len(residuals) // 10))
+            )[1])
         except Exception:
             arch_p = None
 
@@ -543,38 +710,56 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                 and stability["order_stability_rate"] < 0.5):
             warnings.append("selected_order_unstable_across_training_windows")
 
-        return _distribution(
-            mean, variance, exp(float(x[-1])),
-            diagnostics={
-                "order": list(order),
-                "selection_criterion": "AICc",
-                "selected_aicc": float(aicc),
-                "candidate_orders_searched": 17,
-                "converged_candidates": len(candidates),
-                "failed_or_nonconverged_candidates": failures,
-                "training_observations": int(len(sample)),
-                "ljung_box_p_value": ljung_box_p,
-                "arch_lm_p_value": arch_p,
-                "residual_excess_kurtosis": residual_excess_kurtosis,
-                "residual_abs_tail_p99_over_sigma": residual_tail_ratio,
-                "order_stability_windows": stability["order_stability_windows"],
-                "order_stability_rate": stability["order_stability_rate"],
-                "order_stability_failures": stability["order_stability_failures"],
-                "expensive_diagnostics_enabled": bool(expensive_diagnostics),
-                "diagnostic_fit_count": int(stability["diagnostic_fits"]),
-                "evidence_status": (
-                    "supported" if not warnings else
-                    "weak" if len(warnings) <= 2 else "unreliable"
-                ),
-                "evidence_warnings": warnings,
-                "residual_diagnostics_warning": (
-                    "Low diagnostic p-values indicate remaining serial correlation or conditional heteroskedasticity; "
-                    "they are warnings, not automatic proof that another model forecasts better."
-                ),
-                "validation_requirement": "Compare this selected specification against random walk and alternatives using identical rolling-origin forecasts.",
-                "converged": True,
-                "warning": "ARIMA normal intervals are conditional on the fitted model and parameters; parameter and model-selection uncertainty are not included.",
-            },
+        ensemble_diagnostics = [{
+            "order": list(item["order"]),
+            "aicc": item["aicc"],
+            "delta_aicc": float(item["aicc"] - aicc),
+            "weight": item["weight"],
+        } for item in forecast_components]
+        ensemble_effective_count = float(
+            1.0 / sum(item["weight"] ** 2 for item in forecast_components)
+        )
+        diagnostics = {
+            "order": list(order),
+            "selection_criterion": "AICc",
+            "selected_aicc": float(aicc),
+            "candidate_orders_searched": 17,
+            "converged_candidates": len(candidates),
+            "failed_or_nonconverged_candidates": failures,
+            "training_observations": int(len(sample)),
+            "aicc_ensemble": ensemble_diagnostics,
+            "aicc_ensemble_effective_count": ensemble_effective_count,
+            "aicc_ensemble_differencing_order": int(order[1]),
+            "ljung_box_p_value": ljung_box_p,
+            "arch_lm_p_value": arch_p,
+            "residual_excess_kurtosis": residual_excess_kurtosis,
+            "residual_abs_tail_p99_over_sigma": residual_tail_ratio,
+            "order_stability_windows": stability["order_stability_windows"],
+            "order_stability_rate": stability["order_stability_rate"],
+            "order_stability_failures": stability["order_stability_failures"],
+            "expensive_diagnostics_enabled": bool(expensive_diagnostics),
+            "diagnostic_fit_count": int(stability["diagnostic_fits"]),
+            "evidence_status": (
+                "supported" if not warnings else
+                "weak" if len(warnings) <= 2 else "unreliable"
+            ),
+            "evidence_warnings": warnings,
+            "residual_diagnostics_warning": (
+                "Low diagnostic p-values indicate remaining serial correlation or conditional heteroskedasticity; "
+                "they are warnings, not automatic proof that another model forecasts better."
+            ),
+            "validation_requirement": (
+                "Compare this selected specification against random walk and alternatives using identical rolling-origin forecasts."
+            ),
+            "converged": True,
+            "warning": (
+                "AICc averaging and Student-t/EWMA uncertainty improve specification and innovation treatment; "
+                "parameter uncertainty and structural breaks remain additional."
+            ),
+        }
+        return _arima_heavy_tail_distribution(
+            mean, variance, exp(float(x[-1])), int(horizon_bars), residuals,
+            diagnostics=diagnostics,
         )
     except Exception as exc:
         raise ValueError(f"arima_fit_failed:{type(exc).__name__}:{str(exc)[:120]}") from exc

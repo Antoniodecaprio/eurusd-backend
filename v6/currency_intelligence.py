@@ -304,10 +304,15 @@ def _fetch_currency_inputs_uncached(timeframe: str) -> tuple[dict[str, pd.Series
     # Archive writes are idempotent and best-effort. Existing forecasts do not
     # depend on the archive being reachable.
     from .currency_store import persist_currency_histories
-    # Do not scan up to 50k archived rows per pair on the interactive request.
-    # Live provider history is sufficient for feature alignment; historical
-    # archive backfills are a separate maintenance workload.
-    archive_write = persist_currency_histories(histories, pair_metadata, tf)
+    # Persist only the latest three completed observations per pair on the
+    # request path. The previous implementation re-upserted up to 1,000 rows
+    # for each of nine pairs on every cache refresh. Full history backfill is
+    # intentionally a separate maintenance workload.
+    incremental_histories = {
+        pair: series.sort_index().tail(3)
+        for pair, series in histories.items()
+    }
+    archive_write = persist_currency_histories(incremental_histories, pair_metadata, tf)
     reference, reference_metadata = fetch_reference_context()
     return histories, {
         "requested_pairs": list(pairs),

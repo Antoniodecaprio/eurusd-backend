@@ -16,6 +16,7 @@ from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adap
 from .outcome_probabilities import outcome_probabilities
 from .walk_forward import walk_forward_validation
 from .outcome_backtest import walk_forward_outcome_validation
+from .research_models import backtest_arima_rolling_origin
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
@@ -70,6 +71,40 @@ def probabilistic_forecast(
     except Exception as exc:
         logger.exception("Probabilistic forecast failed")
         raise HTTPException(status_code=502, detail=f"Forecast data failure: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/research/arima-rolling-backtest")
+def arima_rolling_backtest(
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(72, ge=1, le=240),
+    origins: int = Query(3, ge=2, le=8),
+):
+    """Opt-in ARIMA vs random-walk rolling-origin research; never changes live forecasts."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=900)
+        frame = candles.copy().sort_index()
+        prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+        prices = prices[np.isfinite(prices) & (prices > 0)]
+        result = backtest_arima_rolling_origin(
+            prices, horizon_bars=horizon_bars, max_origins=origins,
+            min_train=600, step_bars=horizon_bars,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "timeframe": tf,
+            "candle_count": int(len(prices)),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+        }
+        result["trading_enabled"] = False
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)[:240]) from exc
+    except Exception as exc:
+        logger.exception("ARIMA rolling-origin research failed")
+        raise HTTPException(status_code=502, detail=f"ARIMA research failure: {type(exc).__name__}") from exc
 
 
 @router.get("/v6/outcome-probabilities")

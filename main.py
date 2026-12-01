@@ -80,17 +80,20 @@ def get_static_calendar(forecast_days):
     
     events = []
     
-    # 1. Generate NFP dates dynamically (First Friday of current and next month)
-    for month_offset in [0, 1]:
-        target_month = now.replace(day=1) + datetime.timedelta(days=32 * month_offset)
-        first_day = target_month.replace(day=1)
-        # 4 = Friday
-        days_to_friday = (4 - first_day.weekday()) % 7
-        first_friday = first_day + datetime.timedelta(days=days_to_friday)
-        nfp_local = first_friday.replace(hour=8, minute=30, second=0, microsecond=0,
-                                         tzinfo=ZoneInfo("America/New_York"))
-        nfp_time = nfp_local.astimezone(datetime.timezone.utc)
-        events.append({"name": "NFP", "time": nfp_time, "impact": "high"})
+    # 1. BLS Employment Situation release dates, checked against the published
+    # BLS schedule on 2026-12-02. Do not infer NFP from "first Friday": holidays
+    # and schedule changes can move the release. Times are 08:30 New York time.
+    bls_release_dates = [
+        (2026, 12, 4), (2027, 1, 8), (2027, 2, 5), (2027, 3, 5),
+        (2027, 4, 2), (2027, 5, 7), (2027, 6, 4), (2027, 7, 2),
+        (2027, 8, 6), (2027, 9, 3), (2027, 10, 8), (2027, 11, 5),
+        (2027, 12, 3),
+    ]
+    for year, month, day in bls_release_dates:
+        release_local = datetime.datetime(year, month, day, 8, 30,
+                                          tzinfo=ZoneInfo("America/New_York"))
+        events.append({"name": "NFP", "time": release_local.astimezone(datetime.timezone.utc),
+                       "impact": "high"})
 
     # 2. Hardcode FOMC and ECB dates (Update these quarterly)
     # Note: Dates are set to 18:00 UTC (FOMC) and 12:15 UTC (ECB) for standard release times
@@ -107,7 +110,6 @@ def get_static_calendar(forecast_days):
         {"name": "FOMC", "time": datetime.datetime(2027, 9, 15, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
         # October 26-27 is designated for strategy discussion, not a policy decision.
         {"name": "FOMC", "time": datetime.datetime(2027, 11, 17, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2027, 12, 8, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
         # ECB monetary-policy decision / press-conference dates
         {"name": "ECB", "time": datetime.datetime(2026, 12, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
         {"name": "ECB", "time": datetime.datetime(2027, 2, 4, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},

@@ -45,3 +45,8 @@ Establish the architecture before further model development. The product is a co
 - Scheduled execution remains disabled until credentials, idempotency, locking, persistence read/write and monitoring are validated.
 - CI tests independent failure isolation, immutability, leakage prevention, reflection and API compatibility.
 - Deployment does not enable trading or broker execution.
+
+
+## AIRE foundation implementation status
+
+The repository now includes Supabase tables and atomic lease RPCs for model-run telemetry and reflection reports (docs/sql/aire.sql), best-effort per-model telemetry after Arena forecast persistence, read-only health reporting at /v6/aire/health, and a protected daily reflection endpoint at /v6/aire/reflect. A separate daily workflow is gated by V6_ARENA_SCHEDULE_ENABLED=true. Apply the Arena and AIRE SQL migrations in order, configure the existing Arena base URL and cron secret in GitHub Actions, and deploy the branch to a staging service before enabling the schedule. Reflection does not mutate production models or authorize promotion. No model execution or broker trading is controlled by AIRE.

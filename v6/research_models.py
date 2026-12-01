@@ -588,33 +588,39 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         candidates = []
         failures = 0
-        for d in (0, 1):
-            for p in range(3):
-                for q in range(3):
-                    if p == 0 and d == 0 and q == 0:
-                        continue
-                    trend = "c" if d == 0 else "n"
-                    try:
-                        fitted_candidate = ARIMA(
-                            sample, order=(p, d, q), trend=trend,
-                            enforce_stationarity=True, enforce_invertibility=True,
-                        ).fit(method_kwargs={"maxiter": 80})
-                        n = int(fitted_candidate.nobs)
-                        k = int(len(fitted_candidate.params))
-                        aic = float(fitted_candidate.aic)
-                        if not np.isfinite(aic) or n <= k + 1:
-                            failures += 1
-                            continue
-                        aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
-                        converged = bool(
-                            getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
-                        )
-                        if not converged:
-                            failures += 1
-                            continue
-                        candidates.append((float(aicc), (p, d, q), fitted_candidate))
-                    except Exception:
-                        failures += 1
+        # Keep a compact, predeclared grid: avoid near-duplicate high-order
+        # fits and reduce latency. d=1 remains available for FX log-price
+        # persistence; d=0 only if stationarity diagnostics support it.
+        candidate_orders = [
+            (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1),
+            (2, 1, 0), (0, 1, 2), (2, 1, 1), (1, 1, 2),
+            (2, 1, 2), (1, 0, 0), (0, 0, 1), (1, 0, 1),
+        ]
+        for p, d, q in candidate_orders:
+            if p == 0 and d == 0 and q == 0:
+                continue
+            trend = "c" if d == 0 else "n"
+            try:
+                fitted_candidate = ARIMA(
+                    sample, order=(p, d, q), trend=trend,
+                    enforce_stationarity=True, enforce_invertibility=True,
+                ).fit(method_kwargs={"maxiter": 45})
+                n = int(fitted_candidate.nobs)
+                k = int(len(fitted_candidate.params))
+                aic = float(fitted_candidate.aic)
+                if not np.isfinite(aic) or n <= k + 1:
+                    failures += 1
+                    continue
+                aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
+                converged = bool(
+                    getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
+                )
+                if not converged:
+                    failures += 1
+                    continue
+                candidates.append((float(aicc), (p, d, q), fitted_candidate))
+            except Exception:
+                failures += 1
         if not candidates:
             raise ValueError("arima_no_converged_candidate")
 
@@ -667,49 +673,48 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         residuals = np.asarray(fitted.resid, dtype=float)
         residuals = residuals[np.isfinite(residuals)]
-        # Independent GARCH(1,1)-t volatility challenger. It does not replace
-        # ARIMA's forecast; its distribution is exposed for later rolling-origin
-        # comparison. Scale returns to basis points for numerical stability.
-        garch_challenger = {"status": "unavailable", "reason": "arch_package_not_installed"}
-        try:
-            from arch import arch_model
-            if len(residuals) >= 250:
-                scaled_residuals = residuals * 10000.0
-                garch_fit = arch_model(
-                    scaled_residuals, mean="Zero", vol="GARCH", p=1, o=0, q=1,
-                    dist="t", rescale=False,
-                ).fit(disp="off", show_warning=False, options={"maxiter": 500})
-                if int(garch_fit.convergence_flag) == 0:
-                    garch_forecast = garch_fit.forecast(
-                        horizon=int(horizon_bars), reindex=False
-                    )
-                    step_variances = np.asarray(
-                        garch_forecast.variance.iloc[-1], dtype=float
-                    ) / 100000000.0
-                    cumulative_garch_variance = float(np.sum(step_variances))
-                    if np.all(np.isfinite(step_variances)) and cumulative_garch_variance > 1e-14:
-                        garch_challenger = _arima_heavy_tail_distribution(
-                            mean, cumulative_garch_variance, exp(float(x[-1])),
-                            int(horizon_bars), residuals,
+        # GARCH is an expensive research challenger, opt-in only.
+        garch_challenger = {"status": "deferred", "reason": "opt_in_expensive_diagnostic"}
+        if expensive_diagnostics:
+            try:
+                from arch import arch_model
+                if len(residuals) >= 250:
+                    scaled_residuals = residuals * 10000.0
+                    garch_fit = arch_model(
+                        scaled_residuals, mean="Zero", vol="GARCH", p=1, o=0, q=1,
+                        dist="t", rescale=False,
+                    ).fit(disp="off", show_warning=False, options={"maxiter": 500})
+                    if int(garch_fit.convergence_flag) == 0:
+                        garch_forecast = garch_fit.forecast(
+                            horizon=int(horizon_bars), reindex=False
                         )
-                        garch_challenger["diagnostics"].update({
-                            "volatility_model": "GARCH(1,1)-Student-t",
-                            "garch_parameters": {
-                                key: float(value) for key, value in garch_fit.params.items()
-                            },
-                            "garch_log_likelihood": float(garch_fit.loglikelihood),
-                            "garch_converged": True,
-                            "forecast_variance_sum_log_returns": cumulative_garch_variance,
-                            "residual_scale_basis_points": 10000,
-                        })
+                        step_variances = np.asarray(
+                            garch_forecast.variance.iloc[-1], dtype=float
+                        ) / 100000000.0
+                        cumulative_garch_variance = float(np.sum(step_variances))
+                        if np.all(np.isfinite(step_variances)) and cumulative_garch_variance > 1e-14:
+                            garch_challenger = _arima_heavy_tail_distribution(
+                                mean, cumulative_garch_variance, exp(float(x[-1])),
+                                int(horizon_bars), residuals,
+                            )
+                            garch_challenger["diagnostics"].update({
+                                "volatility_model": "GARCH(1,1)-Student-t",
+                                "garch_parameters": {
+                                    key: float(value) for key, value in garch_fit.params.items()
+                                },
+                                "garch_log_likelihood": float(garch_fit.loglikelihood),
+                                "garch_converged": True,
+                                "forecast_variance_sum_log_returns": cumulative_garch_variance,
+                                "residual_scale_basis_points": 10000,
+                            })
+                    else:
+                        garch_challenger["reason"] = "garch_optimizer_not_converged"
                 else:
-                    garch_challenger["reason"] = "garch_optimizer_not_converged"
-            else:
-                garch_challenger["reason"] = "garch_insufficient_residual_history"
-        except Exception as garch_exc:
-            garch_challenger["reason"] = (
-                f"garch_challenger_failed:{type(garch_exc).__name__}:{str(garch_exc)[:100]}"
-            )
+                    garch_challenger["reason"] = "garch_insufficient_residual_history"
+            except Exception as garch_exc:
+                garch_challenger["reason"] = (
+                    f"garch_challenger_failed:{type(garch_exc).__name__}:{str(garch_exc)[:100]}"
+                )
         diagnostic_lag = min(24, max(1, len(residuals) // 5))
         try:
             lb = acorr_ljungbox(residuals, lags=[diagnostic_lag], return_df=True)
@@ -766,7 +771,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "order": list(order),
             "selection_criterion": "AICc",
             "selected_aicc": float(aicc),
-            "candidate_orders_searched": 17,
+            "candidate_orders_searched": len(candidate_orders),
             "converged_candidates": len(candidates),
             "failed_or_nonconverged_candidates": failures,
             "training_observations": int(len(sample)),

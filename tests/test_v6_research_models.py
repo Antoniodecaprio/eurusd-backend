@@ -101,7 +101,7 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("evidence_warnings", diagnostics)
         self.assertIn("aicc_ensemble", diagnostics)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
-        self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
+        self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable", "deferred"})
         if diagnostics["garch_challenger_status"] == "available":
             challenger = diagnostics["garch_challenger"]
             self.assertEqual(challenger["diagnostics"]["volatility_model"], "GARCH(1,1)-Student-t")

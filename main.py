@@ -19,6 +19,7 @@ import datetime
 import logging
 import time
 import csv
+from zoneinfo import ZoneInfo
 import io
 import json
 from statsmodels.tsa.stattools import adfuller
@@ -86,8 +87,9 @@ def get_static_calendar(forecast_days):
         # 4 = Friday
         days_to_friday = (4 - first_day.weekday()) % 7
         first_friday = first_day + datetime.timedelta(days=days_to_friday)
-        nfp_time = first_friday.replace(hour=13, minute=30, second=0, microsecond=0, tzinfo=datetime.timezone.utc)
-        
+        nfp_local = first_friday.replace(hour=8, minute=30, second=0, microsecond=0,
+                                         tzinfo=ZoneInfo("America/New_York"))
+        nfp_time = nfp_local.astimezone(datetime.timezone.utc)
         events.append({"name": "NFP", "time": nfp_time, "impact": "high"})
 
     # 2. Hardcode FOMC and ECB dates (Update these quarterly)
@@ -103,7 +105,9 @@ def get_static_calendar(forecast_days):
         {"name": "FOMC", "time": datetime.datetime(2027, 6, 9, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
         {"name": "FOMC", "time": datetime.datetime(2027, 7, 28, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
         {"name": "FOMC", "time": datetime.datetime(2027, 9, 15, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2027, 10, 27, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # October 26-27 is designated for strategy discussion, not a policy decision.
+        {"name": "FOMC", "time": datetime.datetime(2027, 11, 17, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 12, 8, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
         # ECB monetary-policy decision / press-conference dates
         {"name": "ECB", "time": datetime.datetime(2026, 12, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
         {"name": "ECB", "time": datetime.datetime(2027, 2, 4, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
@@ -365,7 +369,8 @@ async def entry_price_monitor():
                             crossed = previous_price < level and market_price >= level
                         elif direction == "SELL" and kind == "BREAKOUT":
                             crossed = previous_price > level and market_price <= level
-                    hit = inside_zone or crossed
+                    hit = inside_zone
+                    crossed_without_touch = crossed and not inside_zone
 
                     if prep and not setup.get("prep_alerted"):
                         delivered = await asyncio.to_thread(
@@ -379,11 +384,19 @@ async def entry_price_monitor():
                     if hit and not setup.get("entry_alerted"):
                         delivered = await asyncio.to_thread(
                             send_telegram_alert,
-                            _entry_monitor_message("ENTRY LEVEL REACHED", setup, quote, distance)
+                            _entry_monitor_message("ENTRY ZONE REACHED", setup, quote, distance)
                         )
                         if delivered:
                             setup["entry_alerted"] = True
-                            setup["monitor_status"] = "entry_level_touched"
+                            setup["monitor_status"] = "entry_zone_touched"
+                    elif crossed_without_touch and not setup.get("crossed_alerted"):
+                        delivered = await asyncio.to_thread(
+                            send_telegram_alert,
+                            _entry_monitor_message("ENTRY LEVEL CROSSED — CHECK MT5; ZONE MAY HAVE BEEN MISSED", setup, quote, distance)
+                        )
+                        if delivered:
+                            setup["crossed_alerted"] = True
+                            setup["monitor_status"] = "entry_level_crossed_without_touch"
                     setup["last_market_price"] = market_price
                     save_active_entry_setup(setup)
         except Exception:
@@ -1346,7 +1359,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
 
         raw_signal = "HOLD"
-        if validation_pass and feed_consistency and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS:
+        # Events elsewhere in the forecast horizon raise awareness; only the
+        # +/-2h event window blocks an entry now.
+        if validation_pass and feed_consistency and macro_available and market_regime != "Unknown" and calendar_available and not blocking_window_active and expected_move > SPREAD_PIPS:
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
 

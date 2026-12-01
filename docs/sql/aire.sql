@@ -42,6 +42,10 @@ create table if not exists public.aire_job_leases (
 alter table public.aire_model_runs enable row level security;
 alter table public.aire_reflection_reports enable row level security;
 alter table public.aire_job_leases enable row level security;
+revoke all on public.aire_model_runs, public.aire_reflection_reports, public.aire_job_leases
+  from anon, authenticated;
+grant all on public.aire_model_runs, public.aire_reflection_reports, public.aire_job_leases
+  to service_role;
 
 create or replace function public.aire_acquire_job_lease(
   p_job_key text, p_owner_token uuid, p_lease_seconds integer

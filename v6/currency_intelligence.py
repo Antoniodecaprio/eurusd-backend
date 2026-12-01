@@ -99,6 +99,7 @@ def _fetch_biquote_pair(pair: str, timeframe: str) -> tuple[pd.Series, dict[str,
         "provider": "BiQuote",
         "provider_source": str(source),
         "provider_family": "biquote",
+        "independence_status": "unverified_may_include_yahoo_bootstrap_or_shared_mt5_upstream",
         "observations": int(len(series)),
         "first_timestamp": series.index[0].isoformat(),
         "last_timestamp": series.index[-1].isoformat(),
@@ -297,6 +298,7 @@ def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[st
         "pair_errors": errors,
         "successful_pairs": sorted(histories),
         "biquote_or_twelve_data_only": True,
+        "source_independence_status": "not_assumed",
         "pair_source_independence": (
             "Provider and cross-pair provenance are recorded, but the pairs are "
             "correlated market observations, not independent confirmations."

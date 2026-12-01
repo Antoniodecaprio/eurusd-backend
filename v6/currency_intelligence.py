@@ -212,6 +212,9 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
                     "ecb_eur_strength_return": eur_strength,
                     "ecb_usd_strength_return": usd_strength,
                     "ecb_relative_strength_return": eur_strength - usd_strength,
+                    "ecb_eur_strength_index": eur_strength.fillna(0.0).cumsum(),
+                    "ecb_usd_strength_index": usd_strength.fillna(0.0).cumsum(),
+                    "ecb_relative_strength_index": (eur_strength - usd_strength).fillna(0.0).cumsum(),
                     "ecb_eur_breadth": eur_breadth,
                     "ecb_usd_breadth": usd_breadth,
                 })
@@ -416,9 +419,15 @@ def build_currency_features(
     features["eur_strength_return"] = eur_return
     features["usd_strength_return"] = usd_return
     features["relative_strength_return"] = relative_return
-    features["eur_strength_index"] = eur_return.fillna(0.0).cumsum()
-    features["usd_strength_index"] = usd_return.fillna(0.0).cumsum()
-    features["relative_strength_index"] = relative_return.fillna(0.0).cumsum()
+    features["eur_strength_index"] = features.get(
+        "ecb_eur_strength_index", eur_return.fillna(0.0).cumsum()
+    )
+    features["usd_strength_index"] = features.get(
+        "ecb_usd_strength_index", usd_return.fillna(0.0).cumsum()
+    )
+    features["relative_strength_index"] = features.get(
+        "ecb_relative_strength_index", relative_return.fillna(0.0).cumsum()
+    )
     features["eur_pair_coverage"] = eur_matrix.notna().sum(axis=1)
     features["usd_pair_coverage"] = usd_matrix.notna().sum(axis=1)
     features["eur_breadth"] = eur_breadth

@@ -33,7 +33,7 @@ Each market snapshot is content-addressed and preserves observations, provider, 
 
 BiQuote lineage must be checked before its data can be counted as independent evidence. If it backfills from Yahoo Finance or a broker/MT5 feed, those observations share an upstream family and must not be counted twice.
 
-The first integrated capture path records the H1 candle vintage used by each six-hour Arena cycle and its corresponding focus decision. Macro model diagnostics identify FRED series used and their latest values. Extending immutable raw-series capture to every auxiliary provider is a required next data-fabric milestone; the system must not claim complete source capture until that work is verified.
+The integrated capture path records the H1 candle vintage used by each six-hour Arena cycle, its corresponding focus decision, and the raw FRED observations for the three macro series consumed by Macro Fair Value (US CPI, euro-area HICP and EUR/USD). These are stored as separate immutable source-series snapshots. Other auxiliary providers must be added through the same provenance-aware contract before the system claims complete source capture.
 
 ## Focus Engine
 

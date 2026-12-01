@@ -6,6 +6,8 @@ from uuid import uuid4
 import math
 from .contracts import ReflectionReport
 
+REFLECTED_MODEL_IDS = {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"}
+
 def build_reflection_report(settled_evidence: Iterable[dict[str, Any]], *, window_start: datetime, window_end: datetime) -> ReflectionReport:
     """Calculate descriptive per-model evidence summaries without changing models."""
     rows = list(settled_evidence)
@@ -22,7 +24,7 @@ def build_reflection_report(settled_evidence: Iterable[dict[str, Any]], *, windo
         except (KeyError, TypeError, ValueError):
             continue
         for model_id, score in (outcome.get("models") or {}).items():
-            if isinstance(score, dict) and score.get("status") == "scored":
+            if model_id in REFLECTED_MODEL_IDS and isinstance(score, dict) and score.get("status") == "scored":
                 model_rows.setdefault(model_id, []).append((issued, score))
 
     summaries = {}

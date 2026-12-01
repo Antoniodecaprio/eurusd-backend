@@ -1,57 +1,74 @@
-# EUR/USD Forecast Arena and AIRE — Architecture Charter
+# V6 Stacked Intelligence Architecture
 
-## Purpose
-Establish the architecture before further model development. The product is a continuously evaluated EUR/USD forecasting platform, not a chain of models whose outputs gate one another.
+## Design intent
 
-## Components
-1. **Data and provenance** — timestamped market/macro snapshots, quality flags, source lineage and dependency notes. BiQuote must not count as independent confirmation when its observed history is backfilled from Yahoo Finance or broker/MT5 feeds.
-2. **Independent Forecast Arena** — ARIMA, MSM, TAR/SETAR and Macro Fair Value.
-3. **Supplementary combination layer** — BMA and AFC, separately evaluated.
-4. **Forecast lifecycle** — immutable issuance, six-hour refresh, 72-hour maturity/settlement, leakage-safe scoring and 28-day review.
-5. **AIRE** — orchestration, operational health, reflection and controlled research proposals.
-6. **Observability/API/UI** — status, run history, data freshness, model availability, performance, reflection reports and audit history.
+V6 is a single integrated forecasting intelligence system inspired by vertically stacked compute architectures: specialised layers share a governed evidence substrate while retaining clear boundaries and independent failure domains. This is a logical software architecture, not a requirement for separate servers or processes.
 
-## Non-negotiable dependency rules
-- ARIMA, MSM, TAR/SETAR and Macro Fair Value execute independently.
+## Seven logical layers
+
+1. **Data acquisition and provenance** — retrieve market and macro observations; retain provider identity, upstream lineage, retrieval time, timeframe, quality and raw observation content.
+2. **Persistent intelligence memory** — immutable, content-addressed snapshots and forecast vintages, model runs, settled outcomes, focus decisions and reflection reports in the existing Supabase project.
+3. **Market context and feature intelligence** — derive volatility, trend, regime, event and quality context from versioned observations.
+4. **Independent forecast compute** — ARIMA, MSM, TAR/SETAR and Macro Fair Value run independently and concurrently.
+5. **Forecast fusion** — BMA and AFC are distinct supplementary systems using only eligible component forecasts and matured prequential evidence.
+6. **AIRE meta-intelligence** — operational monitoring, matured-outcome reflection, diagnostics, research proposals and controlled experiment tracking.
+7. **Intelligence Focus Engine** — transparent allocation of additional analytical attention based on data integrity and measured market conditions.
+
+## Accepted model registry
+
+| System | Role |
+|---|---|
+| ARIMA | Standalone statistical forecaster |
+| MSM | Standalone regime-switching forecaster |
+| TAR/SETAR | Standalone threshold autoregressive forecaster |
+| Macro Fair Value | Standalone macro valuation benchmark |
+| BMA | Supplementary Bayesian combination |
+| AFC | Supplementary adaptive combination |
+
+The legacy adaptive/OU forecast may remain available as a separately labelled UI comparison where useful, but it is not a seventh Arena participant and must not contribute to BMA/AFC or the six-system leaderboard.
+
+## Data fabric and memory
+
+Each market snapshot is content-addressed and preserves observations, provider, provider family, timeframe, retrieval timestamp, quality report and source-lineage status. Source lineage has three explicit states: provider-declared, derived, or unknown. Unknown is not equivalent to independent.
+
+BiQuote lineage must be checked before its data can be counted as independent evidence. If it backfills from Yahoo Finance or a broker/MT5 feed, those observations share an upstream family and must not be counted twice.
+
+The first integrated capture path records the H1 candle vintage used by each six-hour Arena cycle and its corresponding focus decision. Macro model diagnostics identify FRED series used and their latest values. Extending immutable raw-series capture to every auxiliary provider is a required next data-fabric milestone; the system must not claim complete source capture until that work is verified.
+
+## Focus Engine
+
+The first focus policy is deterministic and inspectable. It flags stale/invalid/incomplete data and material changes in realised volatility. Its output is an attention recommendation, not a trading signal, model weight, forecast gate or automatic model-selection instruction. Later policies may be learned from evidence, but must remain versioned, testable and reversible.
+
+## AIRE reflection and controlled enhancement
+
+AIRE evaluates matured evidence, model reliability, calibration, directional accuracy, MAE, RMSE, signed error, source quality and system execution health. It can propose experiments and compare candidates in isolated research. It cannot silently alter production model parameters, weights or forecasts. Promotion requires rolling-origin/out-of-sample validation, calibration review, regression tests, audit trail and explicit approval.
+
+## Independence and failure isolation
+
+- ARIMA, MSM, TAR/SETAR and Macro Fair Value start independently.
 - MSM is never a prerequisite, validator, parent or lock for ARIMA.
-- A failed or slow model cannot cancel another model's execution.
-- BMA and AFC are supplementary; neither controls standalone execution.
-- AIRE coordinates and observes. AIRE failure must not disable forecasting.
-- Reflection can recommend and test changes in isolated research; it cannot silently mutate production models or promote a candidate.
+- One failed or slow model cannot cancel another model's execution.
+- BMA and AFC are supplementary and never gate standalone runs.
+- Data-memory and focus persistence failures are surfaced but do not silently corrupt or block a valid Arena forecast.
+- AIRE failure cannot disable forecasting.
+- No broker execution or live trading is enabled.
 
-## Lifecycle
-1. Validate and version input data.
-2. Run each available standalone model independently.
-3. Persist each forecast vintage with model version, input snapshot ID, issuance time, target time, horizon and uncertainty.
-4. Build BMA/AFC forecasts from eligible components and matured prior evidence.
-5. Settle matured vintages against the predefined completed-candle rule.
-6. Update per-model calibration and comparative performance.
-7. AIRE reflects on daily and rolling windows; model review occurs every 28 days.
-8. Research proposals enter controlled experiments and require validation before promotion.
+## Lifecycle and cadence
 
-## Cadence
 | Activity | Target |
 |---|---|
-| Data refresh and independent forecasts | Every 6 hours |
-| Settlement | Each scheduled cycle; matured forecasts only |
-| Operational summary | Daily |
-| Reflection | Daily and after material settlement batches |
-| Champion/challenger review | Every 28 days |
-| Research experiments | Evidence-triggered, isolated |
+| Data acquisition and forecast refresh | Every 6 hours |
+| Forecast maturity and settlement | 72 hours after issuance |
+| AIRE operational reflection | Daily |
+| Model and focus-policy review | Every 28 days |
+| Controlled research experiments | Evidence-triggered |
 
-## Deployment and release gates
-- Staging and production are separate.
-- Supabase remains Arena authoritative persistence.
-- Scheduled execution remains disabled until credentials, idempotency, locking, persistence read/write and monitoring are validated.
-- CI tests independent failure isolation, immutability, leakage prevention, reflection and API compatibility.
-- Deployment does not enable trading or broker execution.
+Each forecast vintage and snapshot remains immutable. Outcomes are scored only after maturity, and overlapping 72-hour horizons are de-duplicated when estimating effective evidence.
 
+## Deployment topology
 
-## AIRE foundation implementation status
+All layers are modules inside the existing V6 FastAPI application and use the existing Render production service and Supabase project. No separate production Render deployment or Supabase project is required. Optional isolated staging resources may be used for validation. SQL migrations currently target Supabase `public`; do not apply them to production as a staging shortcut.
 
-The repository now includes Supabase tables and atomic lease RPCs for model-run telemetry and reflection reports (docs/sql/aire.sql), best-effort per-model telemetry after Arena forecast persistence, read-only health reporting at /v6/aire/health, and a protected daily reflection endpoint at /v6/aire/reflect. A separate daily workflow is gated by V6_ARENA_SCHEDULE_ENABLED=true. Apply the Arena and AIRE SQL migrations in order, configure the existing Arena base URL and cron secret in GitHub Actions, and deploy the branch to a staging service before enabling the schedule. Reflection does not mutate production models or authorize promotion. No model execution or broker trading is controlled by AIRE.
+## Implementation status
 
-
-## Independent execution guarantee
-
-The four standalone runners are launched concurrently, not serially. Each has a configurable execution deadline (AIRE_MODEL_TIMEOUT_SECONDS, default 180 seconds). A model that exceeds the deadline is marked unavailable for that frozen cycle; its late result is ignored. The remaining models and supplementary combinations proceed with the forecasts that are ready. In particular, MSM is not a prerequisite for ARIMA and cannot hold the cycle indefinitely.
+The branch contains the AIRE registry/orchestration/reflection foundation, persistent AIRE telemetry, the additive intelligence snapshot/focus schema, content-addressed market-data snapshots, deterministic focus decisions, read-only memory/focus APIs and integration of snapshot/focus capture into each Arena cycle. The full raw acquisition pipeline for every auxiliary macro/provider series remains a subsequent implementation milestone. Schedules remain disabled pending isolated database migration, CI and runtime verification.

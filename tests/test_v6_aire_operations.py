@@ -39,6 +39,7 @@ class AIREOperationsTests(unittest.TestCase):
         self.assertEqual(summary["effective_matured_n"], 4)
         self.assertEqual(summary["evidence_status"], "provisional")
         self.assertAlmostEqual(summary["mean_brier_score"], 0.125)
+        self.assertAlmostEqual(summary["rmse_pips"], 2.0)
 
     def test_overlapping_vintages_are_not_counted_as_independent_reflection_evidence(self):
         rows = [

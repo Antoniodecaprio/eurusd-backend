@@ -31,6 +31,7 @@ class IntelligenceStore:
         observations = list(manifest.pop("observations", []))
         chunks = [observations[i:i + 500] for i in range(0, len(observations), 500)]
         links = []
+        chunk_rows = []
         for index, chunk in enumerate(chunks):
             identity = {
                 "provider_family": manifest["provider_family"],
@@ -39,18 +40,19 @@ class IntelligenceStore:
             }
             chunk_id = sha256(json.dumps(identity, sort_keys=True,
                 separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-            chunk_row = {
+            chunk_rows.append({
                 "chunk_id": chunk_id,
                 "provider_family": manifest["provider_family"],
                 "timeframe": manifest["timeframe"],
                 "observation_count": len(chunk),
                 "observations": chunk,
-            }
-            self._request("POST", "v6_data_observation_chunks",
-                params={"on_conflict": "chunk_id"}, payload=chunk_row,
-                prefer="resolution=ignore-duplicates,return=minimal")
+            })
             links.append({"snapshot_id": manifest["snapshot_id"],
                           "chunk_id": chunk_id, "chunk_index": index})
+        if chunk_rows:
+            self._request("POST", "v6_data_observation_chunks",
+                params={"on_conflict": "chunk_id"}, payload=chunk_rows,
+                prefer="resolution=ignore-duplicates,return=minimal")
         manifest["chunk_count"] = len(chunks)
         # Publish the manifest only after all referenced content chunks exist.
         rows = self._request("POST", "v6_data_snapshots",

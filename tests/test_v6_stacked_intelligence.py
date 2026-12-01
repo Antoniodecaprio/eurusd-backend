@@ -20,7 +20,7 @@ class StackedIntelligenceTests(unittest.TestCase):
         }, index=pd.date_range("2026-01-01", periods=200, freq="h", tz="UTC"))
 
     def test_registry_contains_only_the_six_accepted_arena_systems(self):
-        self.assertEqual(set(MODEL_IDS), {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"})
+        self.assertEqual(set(MODEL_IDS), {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC"})
 
     def test_macro_source_series_snapshot_is_content_addressed(self):
         rows = [{"observed_at": "2026-01-01", "value": 100.0},

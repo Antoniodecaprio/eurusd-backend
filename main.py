@@ -185,15 +185,206 @@ def update_last_signal(signal):
     except Exception as e:
         logger.error(f"Failed to save state: {e}")
 
+
+def build_forecast_entry_levels(df, atr, direction, current_price, spread_pips):
+    """
+    Structure-derived H1 entry candidates. Uses only completed candles.
+    Confirmed 5-bar pivots exclude the latest two bars to avoid unconfirmed pivots.
+    These are conditional setup levels, not statistical point-price predictions.
+    """
+    empty = {
+        "buy_price": None, "sell_price": None, "setup_type": "NONE",
+        "pullback_buy_price": None, "breakout_buy_price": None,
+        "pullback_sell_price": None, "breakout_sell_price": None,
+        "entry_buffer_pips": None, "entry_level_method": "confirmed_H1_pivots_plus_ATR"
+    }
+    if len(df) < 30 or atr is None or not np.isfinite(atr) or atr <= 0:
+        return empty
+
+    window = df.iloc[-80:].copy()
+    highs = window["High"].astype(float).to_numpy()
+    lows = window["Low"].astype(float).to_numpy()
+    pivot_highs, pivot_lows = [], []
+    # A pivot is used only after two candles have formed to its right.
+    for i in range(2, len(window) - 2):
+        if highs[i] >= max(highs[i-2:i+3]) and highs[i] > max(highs[i-2:i]):
+            pivot_highs.append(float(highs[i]))
+        if lows[i] <= min(lows[i-2:i+3]) and lows[i] < min(lows[i-2:i]):
+            pivot_lows.append(float(lows[i]))
+
+    prior = window.iloc[:-2]
+    if not pivot_highs:
+        pivot_highs = [float(prior["High"].tail(20).max())]
+    if not pivot_lows:
+        pivot_lows = [float(prior["Low"].tail(20).min())]
+
+    resistances = sorted(set(x for x in pivot_highs if x > current_price))
+    supports = sorted(set(x for x in pivot_lows if x < current_price), reverse=True)
+    if not resistances:
+        resistances = [float(prior["High"].tail(20).max())]
+    if not supports:
+        supports = [float(prior["Low"].tail(20).min())]
+
+    resistance = next((x for x in resistances if x > current_price), None)
+    support = next((x for x in supports if x < current_price), None)
+    if resistance is None or support is None:
+        return empty
+
+    pullback_buy = support + 0.10 * atr
+    breakout_buy = resistance + 0.05 * atr
+    pullback_sell = resistance - 0.10 * atr
+    breakout_sell = support - 0.05 * atr
+
+    buffer = max(0.20 * atr, (float(spread_pips or 0.0) * 2.0) / 10000.0)
+    # Avoid alert zones so wide that they become meaningless in quiet markets.
+    buffer = min(buffer, 0.45 * atr)
+
+    result = dict(empty)
+    result.update({
+        "pullback_buy_price": round(pullback_buy, 5),
+        "breakout_buy_price": round(breakout_buy, 5),
+        "pullback_sell_price": round(pullback_sell, 5),
+        "breakout_sell_price": round(breakout_sell, 5),
+        "entry_buffer_pips": round(buffer * 10000.0, 1),
+        "support_reference": round(support, 5),
+        "resistance_reference": round(resistance, 5)
+    })
+
+    if direction == "BUY":
+        breakout_distance = abs(breakout_buy - current_price) / atr
+        pullback_distance = abs(current_price - pullback_buy) / atr
+        # Prefer a breakout only when price is genuinely close to resistance;
+        # otherwise wait for a pullback to confirmed support.
+        if breakout_distance <= 0.35:
+            result.update({"buy_price": round(breakout_buy, 5), "setup_type": "BREAKOUT"})
+        elif pullback_distance <= 1.50:
+            result.update({"buy_price": round(pullback_buy, 5), "setup_type": "PULLBACK"})
+    elif direction == "SELL":
+        breakout_distance = abs(current_price - breakout_sell) / atr
+        pullback_distance = abs(pullback_sell - current_price) / atr
+        if breakout_distance <= 0.35:
+            result.update({"sell_price": round(breakout_sell, 5), "setup_type": "BREAKOUT"})
+        elif pullback_distance <= 1.50:
+            result.update({"sell_price": round(pullback_sell, 5), "setup_type": "PULLBACK"})
+    return result
+
+
+def save_active_entry_setup(setup):
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as handle:
+            json.dump(setup, handle)
+        os.replace(tmp, STATE_FILE)
+    except Exception as exc:
+        logger.error("Unable to persist entry monitor setup: %s", exc)
+
+
+def load_active_entry_setup():
+    try:
+        with open(STATE_FILE, "r") as handle:
+            state = json.load(handle)
+        return state if state.get("signal") in ("BUY", "SELL") else None
+    except Exception:
+        return None
+
+
+def _entry_monitor_message(stage, setup, quote, distance_pips):
+    direction = setup["signal"]
+    return (
+        f"EUR/USD {stage}: {direction} {setup.get('setup_type', 'SETUP')}\\n"
+        f"Forecast entry: {float(setup['entry_price']):.5f}\\n"
+        f"Live BiQuote Bid/Ask: {quote['bid']:.5f} / {quote['ask']:.5f}\\n"
+        f"Distance to entry: {distance_pips:.1f} pips\\n"
+        f"Forecast horizon: {setup.get('forecast_days', 'N/A')} days\\n"
+        f"Directional probability: {float(setup.get('probability_up', 0))*100:.1f}%\\n"
+        f"RSI (H1): {setup.get('rsi', 'N/A')} | ATR (H1): {setup.get('atr', 'N/A')}\\n"
+        f"Stop: {setup.get('stop_loss', 'N/A')} | Target: {setup.get('target_price', 'N/A')}\\n"
+        "BiQuote is indicative only. Confirm the actual Headway MT5 price and spread before execution."
+    )
+
+
+async def entry_price_monitor():
+    """Persistent-process monitor; polls BiQuote and sends one prep + one touch alert per setup."""
+    import asyncio
+    while True:
+        try:
+            setup = load_active_entry_setup()
+            if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
+                quote = await asyncio.to_thread(fetch_biquote_quote)
+                if quote.get("available"):
+                    direction = setup["signal"]
+                    kind = setup.get("setup_type", "PULLBACK")
+                    level = float(setup["entry_price"])
+                    buffer = float(setup.get("entry_buffer", 0.0002))
+                    market_price = float(quote["ask"] if direction == "BUY" else quote["bid"])
+                    if direction == "BUY":
+                        distance = (market_price - level) * 10000.0
+                        prep = market_price <= level + buffer if kind == "PULLBACK" else market_price >= level - buffer
+                        hit = market_price <= level if kind == "PULLBACK" else market_price >= level
+                    else:
+                        distance = (level - market_price) * 10000.0
+                        prep = market_price >= level - buffer if kind == "PULLBACK" else market_price <= level + buffer
+                        hit = market_price >= level if kind == "PULLBACK" else market_price <= level
+
+                    if prep and not setup.get("prep_alerted"):
+                        delivered = await asyncio.to_thread(
+                            send_telegram_alert,
+                            _entry_monitor_message("PREPARE", setup, quote, abs(distance))
+                        )
+                        if delivered:
+                            setup["prep_alerted"] = True
+                            save_active_entry_setup(setup)
+
+                    if hit and not setup.get("entry_alerted"):
+                        delivered = await asyncio.to_thread(
+                            send_telegram_alert,
+                            _entry_monitor_message("ENTRY LEVEL REACHED", setup, quote, abs(distance))
+                        )
+                        if delivered:
+                            setup["entry_alerted"] = True
+                            setup["monitor_status"] = "entry_level_touched"
+                            save_active_entry_setup(setup)
+        except Exception:
+            logger.exception("Entry price monitor iteration failed")
+        await asyncio.sleep(max(5, int(os.getenv("TELEGRAM_MONITOR_INTERVAL_SECONDS", "15"))))
+
+
+_monitor_task = None
+
+
+@app.on_event("startup")
+async def start_entry_price_monitor():
+    global _monitor_task
+    import asyncio
+    if _monitor_task is None or _monitor_task.done():
+        _monitor_task = asyncio.create_task(entry_price_monitor())
+
+
+@app.on_event("shutdown")
+async def stop_entry_price_monitor():
+    global _monitor_task
+    if _monitor_task is not None:
+        _monitor_task.cancel()
+        _monitor_task = None
+
+
 def send_telegram_alert(message: str):
     if not ENABLE_TELEGRAM_ALERTS or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
+        logger.info("Telegram alerts disabled or credentials missing.")
+        return False
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
-        requests.post(url, json=payload, timeout=3)
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
+        response = requests.post(url, json=payload, timeout=8)
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            logger.error("Telegram rejected alert: %s", result.get("description", "unknown error"))
+            return False
+        return True
     except Exception as e:
-        logger.error(f"Telegram alert failed: {e}")
+        logger.error("Telegram alert delivery failed: %s", e)
+        return False
 
 @lru_cache(maxsize=1)
 def fetch_macro_data_cached(cache_buster: str):
@@ -776,8 +967,8 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         current_price = float(df_eur['Close'].iloc[-1])
         biquote_quote = fetch_biquote_quote()
-        buy_price = biquote_quote.get("ask") if biquote_quote.get("available") else None
-        sell_price = biquote_quote.get("bid") if biquote_quote.get("available") else None
+        live_bid = biquote_quote.get("bid") if biquote_quote.get("available") else None
+        live_ask = biquote_quote.get("ask") if biquote_quote.get("available") else None
         
         df_eur = df_eur[['Open', 'High', 'Low', 'Close']].rename(
             columns={'Close': 'Close_EUR'}
@@ -1114,10 +1305,19 @@ def get_short_term_forecast(req: ShortTermRequest):
         elif signal == "BUY":
             if current_trend == -1 or current_z > 2.5: signal = "HOLD"
 
-        execution_entry_price = (
-            buy_price if signal == "BUY" else
-            sell_price if signal == "SELL" else None
+        entry_levels = build_forecast_entry_levels(
+            df, current_atr, signal, current_price,
+            biquote_quote.get("spread_pips", 0.0)
         )
+        buy_price = entry_levels.get("buy_price")
+        sell_price = entry_levels.get("sell_price")
+        execution_entry_price = buy_price if signal == "BUY" else sell_price if signal == "SELL" else None
+
+        if execution_entry_price is None and signal in ("BUY", "SELL"):
+            # A directional view without a defensible nearby structure level is not an entry instruction.
+            signal = "HOLD"
+            execution_entry_price = None
+
         if signal == "BUY" and execution_entry_price is not None:
             target_price = execution_entry_price + (3.0 * current_atr)
             stop_loss = execution_entry_price - (1.5 * current_atr)
@@ -1127,6 +1327,31 @@ def get_short_term_forecast(req: ShortTermRequest):
         else:
             target_price = None
             stop_loss = None
+
+        if signal in ("BUY", "SELL") and execution_entry_price is not None:
+            setup_state = {
+                "signal": signal,
+                "setup_type": entry_levels.get("setup_type", "PULLBACK"),
+                "entry_price": float(execution_entry_price),
+                "entry_buffer": float((entry_levels.get("entry_buffer_pips") or 2.0) / 10000.0),
+                "forecast_days": req.forecast_days,
+                "probability_up": float(p_up_pure),
+                "rsi": round(current_rsi, 1) if current_rsi is not None else "N/A",
+                "atr": round(current_atr, 5),
+                "stop_loss": round(stop_loss, 5),
+                "target_price": round(target_price, 5),
+                "prep_alerted": False,
+                "entry_alerted": False,
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "monitor_status": "watching"
+            }
+            save_active_entry_setup(setup_state)
+        elif signal == "HOLD":
+            try:
+                if os.path.exists(STATE_FILE):
+                    os.remove(STATE_FILE)
+            except Exception:
+                pass
 
         history = [{"date": d.strftime("%Y-%m-%d %H:%M:%S"), "price": float(r['Close'])} for d, r in df.tail(48).iterrows()]
 
@@ -1147,13 +1372,12 @@ def get_short_term_forecast(req: ShortTermRequest):
                 bss_str = f"{bss*100:.1f}%" if bss is not None else "N/A"
 
                 alert_msg = (
-                    f"🚨 *NEW {signal} SIGNAL* 🚨\n\n"
-                    f"💵 *Asset:* EUR/USD\n"
-                    f"📍 *Entry Price:* {execution_entry_price:.5f}\n"
-                    f"🎯 *Target:* {tp_str}\n"
-                    f"🛑 *Stop Loss:* {sl_str}\n"
-                    f"📊 *Prob Up:* {p_up_pure*100:.1f}%\n"
-                    f"⚖️ *Brier Edge:* {bss_str}"
+                    f"NEW {signal} {entry_levels.get('setup_type', 'ENTRY')} SETUP - EUR/USD\\n"
+                    f"Forecast entry: {execution_entry_price:.5f}\\n"
+                    f"Live indicative Bid/Ask: {live_bid if live_bid is not None else 'N/A'} / {live_ask if live_ask is not None else 'N/A'}\\n"
+                    f"Target: {tp_str} | Stop: {sl_str}\\n"
+                    f"Directional probability up: {p_up_pure*100:.1f}% | Brier skill: {bss_str}\\n"
+                    "Telegram monitor will send preparation and level-touch alerts. Verify Headway MT5 price before execution."
                 )
                 send_telegram_alert(alert_msg)
             elif signal == "HOLD" and last_signal in ["BUY", "SELL"]:
@@ -1174,8 +1398,19 @@ def get_short_term_forecast(req: ShortTermRequest):
             "buy_price": buy_price,
             "sell_price": sell_price,
             "execution_entry_price": execution_entry_price,
-            "buy_price_basis": "BiQuote Ask (indicative only)" if buy_price is not None else "Unavailable",
-            "sell_price_basis": "BiQuote Bid (indicative only)" if sell_price is not None else "Unavailable",
+            "buy_price_basis": "Forecast H1 structure entry level" if buy_price is not None else "Unavailable",
+            "sell_price_basis": "Forecast H1 structure entry level" if sell_price is not None else "Unavailable",
+            "entry_setup_type": entry_levels.get("setup_type", "NONE"),
+            "entry_level_method": entry_levels.get("entry_level_method"),
+            "pullback_buy_price": entry_levels.get("pullback_buy_price"),
+            "breakout_buy_price": entry_levels.get("breakout_buy_price"),
+            "pullback_sell_price": entry_levels.get("pullback_sell_price"),
+            "breakout_sell_price": entry_levels.get("breakout_sell_price"),
+            "entry_buffer_pips": entry_levels.get("entry_buffer_pips"),
+            "support_reference": entry_levels.get("support_reference"),
+            "resistance_reference": entry_levels.get("resistance_reference"),
+            "live_bid": live_bid,
+            "live_ask": live_ask,
             "biquote_quote": biquote_quote,
             "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
             "rsi_timeframe": "H1 completed candles",
@@ -1261,6 +1496,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             "rsi_method": "Wilder RMA(14)", "rsi_available": False,
             "buy_price": None, "sell_price": None, "execution_entry_price": None,
             "buy_price_basis": "Unavailable", "sell_price_basis": "Unavailable",
+            "entry_setup_type": "NONE", "entry_level_method": "unavailable",
+            "pullback_buy_price": None, "breakout_buy_price": None,
+            "pullback_sell_price": None, "breakout_sell_price": None,
+            "entry_buffer_pips": None, "support_reference": None, "resistance_reference": None,
+            "live_bid": None, "live_ask": None,
             "biquote_quote": {"available": False, "source": "BiQuote"},
             "execution_price_warning": "No verified executable quote. Confirm prices in MT5 demo.",
             "raw_probability_up": None, "probability_calibration": "unavailable",

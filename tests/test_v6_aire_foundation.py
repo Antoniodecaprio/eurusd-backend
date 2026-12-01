@@ -40,11 +40,11 @@ class AIREFoundationTests(unittest.TestCase):
 
     def test_timed_out_msm_does_not_hold_arima_or_the_arena_cycle(self):
         def slow_msm(context):
-            sleep(0.2)
+            sleep(1.0)
             return ModelForecast("MSM","available",context.issued_at,context.horizon_hours,context.reference_price,median=1.081)
         def arima(context):
             return ModelForecast("ARIMA","available",context.issued_at,context.horizon_hours,context.reference_price,median=1.082)
-        results = run_independent_models(self.context, {"MSM": slow_msm, "ARIMA": arima}, timeout_seconds=0.05)
+        results = run_independent_models(self.context, {"MSM": slow_msm, "ARIMA": arima}, timeout_seconds=0.5)
         self.assertEqual([r.status for r in results], ["failed","succeeded"])
         self.assertEqual(results[0].error_type, "TimeoutError")
         self.assertIsNotNone(results[1].forecast)

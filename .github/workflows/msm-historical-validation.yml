@@ -1,16 +1,10 @@
 name: MSM historical validation
 
+# MSM historical validation is intentionally manual: it is a long-running
+# research job and must not be coupled to routine model-development pushes.
 on:
-  push:
-    branches:
-      - feature/forecast-arena-six-models
-    paths:
-      - "scripts/run_msm_historical_validation.py"
-      - "v6/walk_forward.py"
-      - "v6/research_models.py"
-      - "v6/data_quality.py"
-      - ".github/workflows/msm-historical-validation.yml"
   workflow_dispatch:
+
 
 permissions:
   contents: read

@@ -19,6 +19,7 @@ import datetime
 import logging
 import time
 import csv
+from zoneinfo import ZoneInfo
 import io
 import json
 from statsmodels.tsa.stattools import adfuller
@@ -70,39 +71,55 @@ class ForecastRequest(BaseModel):
 
 def get_static_calendar(forecast_days):
     """
-    Deterministic Economic Calendar. No API needed.
-    Calculates NFP dynamically (1st Friday of month, 13:30 UTC).
-    Hardcodes FOMC and ECB for the next 12 months.
+    Maintained static high-impact event calendar. BLS dates are sourced from
+    the published Employment Situation schedule; Fed/ECB policy dates require
+    periodic review. This is not a complete all-indicator economic calendar.
     """
     now = datetime.datetime.now(datetime.timezone.utc)
     horizon_end = now + datetime.timedelta(days=forecast_days)
     
     events = []
     
-    # 1. Generate NFP dates dynamically (First Friday of current and next month)
-    for month_offset in [0, 1]:
-        target_month = now.replace(day=1) + datetime.timedelta(days=32 * month_offset)
-        first_day = target_month.replace(day=1)
-        # 4 = Friday
-        days_to_friday = (4 - first_day.weekday()) % 7
-        first_friday = first_day + datetime.timedelta(days=days_to_friday)
-        nfp_time = first_friday.replace(hour=13, minute=30, second=0, microsecond=0, tzinfo=datetime.timezone.utc)
-        
-        events.append({"name": "NFP", "time": nfp_time, "impact": "high"})
+    # 1. BLS Employment Situation release dates, checked against the published
+    # BLS schedule on 2026-12-02. Do not infer NFP from "first Friday": holidays
+    # and schedule changes can move the release. Times are 08:30 New York time.
+    bls_release_dates = [
+        (2026, 12, 4), (2027, 1, 8), (2027, 2, 5), (2027, 3, 5),
+        (2027, 4, 2), (2027, 5, 7), (2027, 6, 4), (2027, 7, 2),
+        (2027, 8, 6), (2027, 9, 3), (2027, 10, 8), (2027, 11, 5),
+        (2027, 12, 3),
+    ]
+    for year, month, day in bls_release_dates:
+        release_local = datetime.datetime(year, month, day, 8, 30,
+                                          tzinfo=ZoneInfo("America/New_York"))
+        events.append({"name": "NFP", "time": release_local.astimezone(datetime.timezone.utc),
+                       "impact": "high"})
 
     # 2. Hardcode FOMC and ECB dates (Update these quarterly)
-    # Note: Dates are set to 18:00 UTC (FOMC) and 12:15 UTC (ECB) for standard release times
+    # Event timestamps are converted/entered in UTC for the scheduled policy release.
+    # Official scheduled policy-decision dates. Keep this list maintained against
+    # the Fed and ECB calendars; do not label an unmaintained static list as live.
     hardcoded_dates = [
-        # FOMC 2024/2025
-        {"name": "FOMC", "time": datetime.datetime(2024, 12, 18, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 1, 29, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 3, 19, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 5, 7, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        # ECB 2024/2025
-        {"name": "ECB", "time": datetime.datetime(2024, 12, 12, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 1, 30, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 3, 6, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 4, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # FOMC decision / press-conference dates (UTC; schedule dates from Fed calendar)
+        {"name": "FOMC", "time": datetime.datetime(2026, 12, 9, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 1, 27, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 3, 17, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 4, 28, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 6, 9, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 7, 28, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 9, 15, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # October 26-27 is designated for strategy discussion, not a policy decision.
+        {"name": "FOMC", "time": datetime.datetime(2027, 11, 17, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # ECB monetary-policy decision / press-conference dates
+        {"name": "ECB", "time": datetime.datetime(2026, 12, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 2, 4, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 3, 18, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 4, 29, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 6, 10, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 7, 22, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 9, 9, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 10, 28, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 12, 16, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
     ]
     events.extend(hardcoded_dates)
 
@@ -144,35 +161,59 @@ def get_static_calendar(forecast_days):
     }
 
 def adapt_for_flutter(data: dict) -> dict:
-    """Preserve unavailable numeric values as null and publish explicit availability flags."""
-    safe_data = data.copy()
+    """
+    Keep the short-term API schema compatible with FlutterFlow's generated
+    numeric response types. Missing numeric values are encoded as 0.0 ONLY
+    alongside an explicit '<field>_available: false' flag. UI must check the
+    flag before displaying the value; zero is never a valid substitute price.
+    """
+    safe_data = dict(data)
     numeric_keys = [
         'current_price', 'target_price', 'stop_loss', 'probability_up', 'xgb_probability',
         'rf_probability', 'model_disagreement', 'target_up_rate', 'validation_brier_score',
         'validation_accuracy', 'baseline_brier_score', 'baseline_accuracy', 'brier_skill_score',
         'adx_value', 'plus_di', 'minus_di', 'last_rsi', 'dxy_correlation',
         'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
-        'reference_price', 'reference_discrepancy_pct',
-        'buy_price', 'sell_price', 'execution_entry_price', 'raw_probability_up',
-        'calibrated_validation_brier_score', 'calibrated_validation_log_loss',
-        'feed_discrepancy_pips', 'feed_tolerance_pips', 'processing_time_ms',
-        'recommended_position_size_pct'
+        'reference_price', 'reference_discrepancy_pct', 'buy_price', 'sell_price',
+        'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
+        'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
+        'processing_time_ms', 'recommended_position_size_pct', 'live_bid', 'live_ask',
+        'entry_buffer_pips', 'support_reference', 'resistance_reference'
     ]
+    for key in numeric_keys:
+        if key not in safe_data:
+            continue
+        value = safe_data[key]
+        try:
+            valid = value is not None and bool(np.isfinite(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        safe_data[key] = float(value) if valid else 0.0
+        safe_data[f"{key}_available"] = bool(valid)
 
-    for k in numeric_keys:
-        if k in safe_data:
-            val = safe_data[k]
-            if val is None or not np.isfinite(val):
-                safe_data[k] = None
-                safe_data[f"{k}_available"] = False
-            else:
-                safe_data[k] = float(val)
-                safe_data[f"{k}_available"] = True
+    # Explicit semantic flags take precedence over numeric sentinel values.
+    if safe_data.get("signal") not in ("BUY", "SELL"):
+        safe_data["tp_sl_available"] = False
+    if not safe_data.get("tp_sl_available", False):
+        safe_data["tp_sl_status"] = safe_data.get("tp_sl_status", "not_applicable_no_validated_entry")
 
     if safe_data.get('trend_direction') not in ['Up', 'Down']:
         safe_data['trend_direction'] = 'Unknown'
-
     return safe_data
+
+
+def short_term_api_response(status: str, payload: dict) -> dict:
+    """
+    Return both the historical {status, data:{...}} envelope and flat aliases.
+    This supports FlutterFlow API calls configured against either JSON path.
+    """
+    normalized = adapt_for_flutter(payload)
+    return {
+        "status": status,
+        "schema_version": "1.1",
+        "data": normalized,
+        **normalized,
+    }
 
 def get_last_signal():
     if os.path.exists(STATE_FILE):
@@ -240,9 +281,14 @@ def build_forecast_entry_levels(df, atr, direction, current_price, spread_pips):
     pullback_sell = resistance - 0.10 * atr
     breakout_sell = support - 0.05 * atr
 
-    buffer = max(0.20 * atr, (float(spread_pips or 0.0) * 2.0) / 10000.0)
-    # Avoid alert zones so wide that they become meaningless in quiet markets.
-    buffer = min(buffer, 0.45 * atr)
+    spread_price = (float(spread_pips or 0.0)) / 10000.0
+    # Do not publish an entry when transaction costs consume too much of the
+    # volatility budget. Never clamp the buffer below the actual spread.
+    if spread_price >= 0.25 * atr:
+        return empty
+    buffer = max(0.20 * atr, 1.5 * spread_price)
+    if buffer > 0.45 * atr:
+        return empty
 
     result = dict(empty)
     result.update({
@@ -314,6 +360,20 @@ async def entry_price_monitor():
     while True:
         try:
             setup = load_active_entry_setup()
+            if setup:
+                try:
+                    created = datetime.datetime.fromisoformat(setup.get("created_at", "").replace("Z", "+00:00"))
+                    expiry = created + datetime.timedelta(days=int(setup.get("forecast_days", 3)))
+                    if datetime.datetime.now(datetime.timezone.utc) >= expiry:
+                        logger.info("Expiring stale Telegram entry setup created at %s", setup.get("created_at"))
+                        if os.path.exists(ENTRY_STATE_FILE):
+                            os.remove(ENTRY_STATE_FILE)
+                        setup = None
+                except Exception:
+                    logger.warning("Discarding entry setup with invalid creation timestamp")
+                    if os.path.exists(ENTRY_STATE_FILE):
+                        os.remove(ENTRY_STATE_FILE)
+                    setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):
@@ -322,14 +382,26 @@ async def entry_price_monitor():
                     level = float(setup["entry_price"])
                     buffer = float(setup.get("entry_buffer", 0.0002))
                     market_price = float(quote["ask"] if direction == "BUY" else quote["bid"])
-                    if direction == "BUY":
-                        distance = (market_price - level) * 10000.0
-                        prep = abs(market_price - level) <= buffer
-                        hit = (level - buffer) <= market_price <= level if kind == "PULLBACK" else level <= market_price <= (level + buffer)
-                    else:
-                        distance = (level - market_price) * 10000.0
-                        prep = abs(market_price - level) <= buffer
-                        hit = level <= market_price <= (level + buffer) if kind == "PULLBACK" else (level - buffer) <= market_price <= level
+                    distance = abs(market_price - level) * 10000.0
+                    previous_price = setup.get("last_market_price")
+                    prep = buffer < abs(market_price - level) <= (3.0 * buffer)
+
+                    # Detect entry-zone occupancy OR a crossing between polls, so a
+                    # fast quote jump cannot silently skip the alert zone.
+                    inside_zone = abs(market_price - level) <= buffer
+                    crossed = False
+                    if previous_price is not None:
+                        previous_price = float(previous_price)
+                        if direction == "BUY" and kind == "PULLBACK":
+                            crossed = previous_price > level and market_price <= level
+                        elif direction == "BUY" and kind == "BREAKOUT":
+                            crossed = previous_price < level and market_price >= level
+                        elif direction == "SELL" and kind == "PULLBACK":
+                            crossed = previous_price < level and market_price >= level
+                        elif direction == "SELL" and kind == "BREAKOUT":
+                            crossed = previous_price > level and market_price <= level
+                    hit = inside_zone
+                    crossed_without_touch = crossed and not inside_zone
 
                     if prep and not setup.get("prep_alerted"):
                         delivered = await asyncio.to_thread(
@@ -343,12 +415,21 @@ async def entry_price_monitor():
                     if hit and not setup.get("entry_alerted"):
                         delivered = await asyncio.to_thread(
                             send_telegram_alert,
-                            _entry_monitor_message("ENTRY LEVEL REACHED", setup, quote, abs(distance))
+                            _entry_monitor_message("ENTRY ZONE REACHED", setup, quote, distance)
                         )
                         if delivered:
                             setup["entry_alerted"] = True
-                            setup["monitor_status"] = "entry_level_touched"
-                            save_active_entry_setup(setup)
+                            setup["monitor_status"] = "entry_zone_touched"
+                    elif crossed_without_touch and not setup.get("crossed_alerted"):
+                        delivered = await asyncio.to_thread(
+                            send_telegram_alert,
+                            _entry_monitor_message("ENTRY LEVEL CROSSED — CHECK MT5; ZONE MAY HAVE BEEN MISSED", setup, quote, distance)
+                        )
+                        if delivered:
+                            setup["crossed_alerted"] = True
+                            setup["monitor_status"] = "entry_level_crossed_without_touch"
+                    setup["last_market_price"] = market_price
+                    save_active_entry_setup(setup)
         except Exception:
             logger.exception("Entry price monitor iteration failed")
         await asyncio.sleep(max(5, int(os.getenv("TELEGRAM_MONITOR_INTERVAL_SECONDS", "15"))))
@@ -883,7 +964,7 @@ def get_forecast(req: ForecastRequest):
             "historical_data": historical_data
         }
 
-        return {"status": "success", "data": adapt_for_flutter(raw_response)}
+        return short_term_api_response("success", raw_response)
     except Exception as e:
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
@@ -1159,6 +1240,7 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         oof_y_true = []
         oof_y_pred = []
+        oof_baseline_pred = []
         fold_bss_list = []
 
         for train_fold, test_fold in folds:
@@ -1174,8 +1256,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             oof_y_pred.extend(fold_preds.tolist())
 
             fold_brier = float(brier_score_loss(test_fold['target'], fold_preds))
+            # Baseline is estimated only from the training data available at this
+            # fold's forecast origin; never use the full sample's future class rate.
             fold_baseline_prob = float(train_fold['target'].mean())
             fold_baseline_preds = np.full(len(test_fold), fold_baseline_prob)
+            oof_baseline_pred.extend(fold_baseline_preds.tolist())
             fold_baseline_brier = float(brier_score_loss(test_fold['target'], fold_baseline_preds))
             
             if fold_baseline_brier > 0:
@@ -1191,8 +1276,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         brier = float(brier_score_loss(oof_y_true, oof_y_pred))
         acc = float(accuracy_score(oof_y_true, (oof_y_pred > 0.5).astype(int)))
 
-        pooled_baseline_prob = float(df_train['target'].mean())
-        pooled_baseline_preds = np.full(len(oof_y_true), pooled_baseline_prob)
+        pooled_baseline_preds = np.asarray(oof_baseline_pred, dtype=float)
+        if len(pooled_baseline_preds) != len(oof_y_true):
+            raise ValueError("Out-of-fold baseline predictions are misaligned.")
         baseline_brier = float(brier_score_loss(oof_y_true, pooled_baseline_preds))
         baseline_acc = float(accuracy_score(oof_y_true, (pooled_baseline_preds > 0.5).astype(int)))
 
@@ -1309,7 +1395,15 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
 
         raw_signal = "HOLD"
-        if validation_pass and feed_consistency and macro_available and market_regime != "Unknown" and calendar_available and event_risk == "LOW" and not blocking_window_active and expected_move > SPREAD_PIPS:
+        # Events elsewhere in the forecast horizon raise awareness; only the
+        # +/-2h event window blocks an entry now.
+        live_spread_price = (
+            float(biquote_quote.get("spread_pips", 0.0) or 0.0) / 10000.0
+            if biquote_quote.get("available") else SPREAD_PIPS
+        )
+        if (validation_pass and feed_consistency and market_regime != "Unknown"
+                and calendar_available and not blocking_window_active
+                and expected_move > max(SPREAD_PIPS, 3.0 * live_spread_price)):
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
 
@@ -1494,7 +1588,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_value": current_atr,
             "history": history,
             "validation_pass": validation_pass,
-            "forecast_valid": validation_pass,
+            "forecast_valid": bool(validation_pass and feed_consistency),
+            "signal_eligible": bool(signal in ("BUY", "SELL") and execution_entry_price is not None),
+            "calendar_source": "maintained_BLS_release_dates_plus_Fed_ECB_policy_dates",
+            "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
             "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1),
@@ -1559,7 +1656,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "tp_sl_available": False, "tp_sl_status": "unavailable_calculation_error",
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1)
         }
-        return {"status": "degraded", "data": adapt_for_flutter(fallback_response)}
+        return short_term_api_response("degraded", fallback_response)
 
 @app.get("/journal")
 def get_journal():

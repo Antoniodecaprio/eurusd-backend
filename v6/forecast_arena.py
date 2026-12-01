@@ -368,6 +368,11 @@ def _calibrate_currency_probability(
             "effective_observations": len(independent),
             "raw_probability_up": raw,
             "calibrated_probability_up": raw,
+            "reflection": {
+                "status": "collecting_evidence",
+                "effective_matured_outcomes": len(independent),
+                "minimum_for_probability_calibration": 20,
+            },
         }
     # Use the nearest 20%-wide probability neighbourhood, with a Beta(2,2)
     # prior to prevent extreme calibration from small local samples.
@@ -376,6 +381,8 @@ def _calibrate_currency_probability(
         neighbourhood = sorted(independent, key=lambda row: abs(row[1] - raw))[:min(20, len(independent))]
     wins = sum(row[2] for row in neighbourhood)
     n = len(neighbourhood)
+    brier = float(np.mean([(row[1] - row[2]) ** 2 for row in independent]))
+    directional_accuracy = float(np.mean([(row[1] >= 0.5) == bool(row[2]) for row in independent]))
     empirical = (wins + 2.0) / (n + 4.0)
     evidence_fraction = n / (n + 20.0)
     calibrated = float(np.clip((1.0 - evidence_fraction) * raw + evidence_fraction * empirical, 0.001, 0.999))
@@ -392,6 +399,15 @@ def _calibrate_currency_probability(
         "calibrated_probability_up": calibrated,
         "evidence_fraction": evidence_fraction,
         "median_and_intervals_changed": False,
+        "reflection": {
+            "status": "evaluated",
+            "effective_matured_outcomes": len(independent),
+            "historical_brier_score": brier,
+            "historical_directional_accuracy": directional_accuracy,
+            "local_neighbourhood_n": n,
+            "learning_rule": "probability_only_shrunk_reliability_calibration",
+            "automatic_model_promotion": False,
+        },
     }
     return diagnostics["probability_calibration"]
 

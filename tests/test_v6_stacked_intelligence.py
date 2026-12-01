@@ -39,6 +39,54 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertEqual(first.observation_count, 200)
         self.assertEqual(first.independence_status, "provider_declared")
 
+    def test_currency_probability_calibration_uses_only_matured_independent_outcomes(self):
+        from datetime import datetime, timedelta, timezone
+        from v6.forecast_arena import _calibrate_currency_probability
+        issued = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        records = []
+        for i in range(24):
+            p = 0.7
+            y = 1 if i % 4 else 0
+            records.append({
+                "issued_at": (issued + timedelta(hours=72*i)).isoformat(),
+                "outcome": {"status": "scored", "models": {
+                    "CURRENCY_DERIVED": {
+                        "status": "scored", "probability_up": p, "actual_up": y
+                    }
+                }},
+            })
+        forecast = {"status": "available", "probability_up": 0.7,
+                    "probability_down": 0.3, "median": 1.09,
+                    "interval_90": {"lower": 1.08, "upper": 1.10}}
+        result = _calibrate_currency_probability(
+            forecast, records,
+            as_of=issued + timedelta(days=100),
+        )
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["effective_matured_outcomes"], 24)
+        self.assertNotEqual(forecast["probability_up"], 0.7)
+        self.assertEqual(forecast["median"], 1.09)
+        self.assertEqual(forecast["interval_90"], {"lower": 1.08, "upper": 1.10})
+
+    def test_currency_calibration_does_not_apply_with_small_sample(self):
+        from datetime import datetime, timedelta, timezone
+        from v6.forecast_arena import _calibrate_currency_probability
+        issued = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        records = [{
+            "issued_at": (issued + timedelta(hours=72*i)).isoformat(),
+            "outcome": {"status": "scored", "models": {
+                "CURRENCY_DERIVED": {
+                    "status": "scored", "probability_up": 0.7, "actual_up": 1
+                }
+            }},
+        } for i in range(10)]
+        forecast = {"status": "available", "probability_up": 0.7}
+        result = _calibrate_currency_probability(
+            forecast, records, as_of=issued + timedelta(days=40)
+        )
+        self.assertEqual(result["status"], "not_applied")
+        self.assertEqual(forecast["probability_up"], 0.7)
+
     def test_snapshot_storage_chunks_and_deduplicates_immutable_observations(self):
         store = object.__new__(IntelligenceStore)
         calls = []

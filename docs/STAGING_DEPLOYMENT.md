@@ -1,58 +1,57 @@
-# EUR/USD Forecast Arena — staging deployment runbook
+# V6 stacked intelligence — deployment and verification runbook
 
-## Deployment target
-Create or select a **separate Render Web Service for staging**. Do not repoint the production service.
+## Deployment topology
 
-- Repository: `Antoniodecaprio/eurusd-backend`
-- Staging branch: `feature/forecast-arena-aire-foundation`
-- Runtime: Python 3.11
-- Build command: `pip install -r requirements.txt && pip install -r requirements-v6.txt`
-- Start command: `uvicorn v6_app:app --host 0.0.0.0 --port $PORT`
-- Health check path: `/health`
+AIRE, the Unified Data Fabric, Persistent Intelligence Memory and Focus Engine are modules inside the existing V6 FastAPI application. They are served by the existing V6 Render service using:
 
-## Required environment configuration
+`uvicorn v6_app:app --host 0.0.0.0 --port $PORT`
 
-Set these in the staging service only:
+No second production Render service and no separate production Supabase project are required. The branch is the integration/staging boundary; the production deployment is not changed by this work.
 
-- `SUPABASE_URL`: staging Supabase project URL.
-- `SUPABASE_SERVICE_ROLE_KEY`: staging service-role key; keep secret and never put it in FlutterFlow or client code.
-- `V6_ARENA_CRON_SECRET`: long random secret used by protected Arena and AIRE job endpoints.
-- `TWELVE_DATA_KEY`: optional provider key, if staging market-data tests should use Twelve Data.
-- `CORS_ORIGINS`: explicitly allowed staging frontend origins, comma-separated.
+For safe pre-production verification, use an existing Render preview/branch environment if available. A separate temporary Render staging service and isolated Supabase database/project are optional safety tools, not architectural requirements. The SQL migrations in this repository explicitly create objects in `public`; do not claim schema isolation by merely setting a search path.
 
-Do not copy production database credentials into staging. Keep `V6_ARENA_SCHEDULE_ENABLED` unset/false initially.
+## Existing service configuration
 
-## Database setup
+The integrated V6 service uses its existing environment and provider credentials. Required for persistent Arena/AIRE/intelligence operation:
 
-In the staging Supabase SQL editor, apply in this order:
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY` — backend only; never expose to FlutterFlow or a client
+- `V6_ARENA_CRON_SECRET` — protects scheduled Arena and reflection endpoints
+
+Optional provider configuration includes `TWELVE_DATA_KEY`, `FRED_API_KEY` and other provider keys already used by V6. Do not create duplicate production credentials solely for AIRE.
+
+Keep `V6_ARENA_SCHEDULE_ENABLED` unset/false until all verification gates pass. The six-hour Arena and daily reflection workflows use the same existing V6 base URL and cron secret.
+
+## Database migration
+
+The migrations are additive and target the existing Supabase project. Apply in this order only after review and with a recoverable database backup:
 
 1. `docs/sql/forecast_arena.sql`
 2. `docs/sql/aire.sql`
+3. `docs/sql/intelligence_fabric.sql`
 
-Do not apply either migration to production as part of this staging exercise.
+For staging tests, use a Supabase development branch or an isolated test project if available. Because the SQL currently targets `public`, do not run these migrations against production merely to test the feature. No migration has been applied by this code change.
 
-## First-deploy verification
+## Verification sequence
 
-After Render reports the service as live, verify:
+1. Run the repository CI and Python tests.
+2. Confirm `GET /health` returns HTTP 200.
+3. Confirm `GET /v6/status` reports the six accepted systems: ARIMA, MSM, TAR/SETAR, Macro Fair Value, BMA and AFC.
+4. Confirm `GET /v6/aire/architecture` reports reflection as read-only and automatic promotion/trading disabled.
+5. Confirm `GET /v6/intelligence/memory` and `GET /v6/intelligence/focus` respond with an explicit unavailable status if credentials/migrations are absent, not fabricated data.
+6. In an isolated database, run one protected Arena cycle. Verify its immutable forecast vintage, source snapshot and focus decision.
+7. Verify AIRE model-run telemetry and daily reflection persistence.
+8. Test provider outages, stale candles, duplicated/invalid observations and slow model execution. AIRE or focus failures must not block independent model forecasts.
 
-1. `GET /` identifies `environment=staging`, `mode=research_only` and `trading_enabled=false`.
-2. `GET /health` returns HTTP 200.
-3. `GET /v6/status` lists the six canonical registered models and shows scheduler disabled.
-4. `GET /v6/aire/architecture` lists four standalone systems and two supplementary systems; reflection is read-only.
-5. `GET /v6/aire/health` returns model health. Before any Arena cycles, models may correctly show `not_observed`.
-6. With the staging cron secret, manually trigger one protected Arena cycle and verify the immutable forecast vintage and corresponding `aire_model_runs` rows in staging Supabase.
-7. Trigger one protected AIRE reflection and verify one daily report in `aire_reflection_reports`; repeating it on the same UTC date must not create a duplicate.
-8. Verify logs, response times, provider freshness and error isolation. In particular, a slow MSM must not gate ARIMA.
+## Scheduling gate
 
-## Schedule activation gate
+Only after the checks above, configure the existing GitHub Actions secrets `V6_ARENA_BASE_URL` and `V6_ARENA_CRON_SECRET` to point to the approved V6 environment. Then explicitly enable `V6_ARENA_SCHEDULE_ENABLED=true`. Do not enable production schedules as part of branch development.
 
-Only after all checks pass, configure GitHub Actions secrets:
+## Safety and governance
 
-- `V6_ARENA_BASE_URL`: the staging service base URL.
-- `V6_ARENA_CRON_SECRET`: same secret as the staging Render service.
-
-Then set the repository variable `V6_ARENA_SCHEDULE_ENABLED=true` to enable the staging six-hour Arena cycle and daily AIRE reflection. Keep this variable false until explicit staging approval.
-
-## Safety boundary
-
-This is a research/observability staging service. No broker execution, live trading, automatic model promotion or production mutation is enabled. Staging results do not establish predictive profitability; the system needs matured forecast vintages and repeated settlement cycles before performance conclusions are justified.
+- No broker execution, live trading or autonomous position management.
+- Focus decisions allocate research attention only; they cannot gate standalone models or change BMA/AFC weights.
+- Reflection produces evidence-backed proposals; it cannot silently mutate or promote production models.
+- Forecasts and data snapshots are immutable, content-addressed evidence.
+- Unknown source lineage remains unknown. BiQuote must not be treated as independent until upstream provenance is verified.
+- A deployment is not evidence of predictive profitability; matured outcomes and leakage-safe validation are required.

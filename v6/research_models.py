@@ -706,7 +706,7 @@ def run_new_models(prices: Any, horizon_bars: int,
     A slow fit can delay completion of the aggregate cycle, but it cannot
     prevent another model from starting or completing its own computation.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, wait
 
     runners = dict(BASE_MODEL_RUNNERS)
     runners["MACRO_FAIR_VALUE"] = lambda values, horizon: fit_macro_fair_value(
@@ -734,11 +734,30 @@ def run_new_models(prices: Any, horizon_bars: int,
         })
         return model_id, result
 
+    timeout_seconds = max(1.0, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
     results = {}
-    with ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model") as pool:
-        futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
-        for future in as_completed(futures):
-            model_id, result = future.result()
-            results[model_id] = result
+    pool = ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model")
+    futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
+    done, pending = wait(futures, timeout=timeout_seconds)
+    for future in done:
+        model_id, result = future.result()
+        results[model_id] = result
+    for future in pending:
+        model_id = futures[future]
+        future.cancel()
+        now = datetime.now(timezone.utc)
+        results[model_id] = {
+            "status": "unavailable",
+            "reason": f"model_execution_timeout_after_{timeout_seconds:g}_seconds",
+            "diagnostics": {
+                "aire_runtime_ms": timeout_seconds * 1000.0,
+                "aire_started_at_utc": now.isoformat(),
+                "aire_completed_at_utc": now.isoformat(),
+                "execution_timed_out": True,
+            },
+        }
+    # Do not wait for a timed-out peer. Its isolated worker may finish in the
+    # background, but its late result is not allowed to mutate this frozen cycle.
+    pool.shutdown(wait=False, cancel_futures=True)
     # Stable output ordering keeps ensemble diagnostics and serialized payloads reproducible.
     return {model_id: results[model_id] for model_id in runners}

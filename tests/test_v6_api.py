@@ -61,6 +61,19 @@ class V6ApiTests(unittest.TestCase):
         self.assertFalse(data["trading_enabled"])
 
 
+    def test_currency_forecast_research_endpoint_is_available_and_non_trading(self):
+        from unittest.mock import patch
+        fake = {
+            "status": "available", "median": 1.09, "probability_up": 0.55,
+            "diagnostics": {"model_family": "currency_strength_supervised_walk_forward_ensemble"},
+        }
+        with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {"source": "test", "quality": {}})), \
+             patch("v6.currency_intelligence.fit_currency_derived_forecast", return_value=fake):
+            response = self.client.get("/v6/research/currency-forecast?timeframe=H1&horizon_bars=72")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "available")
+        self.assertFalse(response.json()["trading_enabled"])
+
     def test_arena_mutation_endpoints_require_secret(self):
         from unittest.mock import patch
         with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):

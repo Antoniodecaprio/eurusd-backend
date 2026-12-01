@@ -339,7 +339,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     # Keep the legacy adaptive forecast available for UI comparison only.
     # It is not a seventh Arena participant and cannot influence BMA/AFC.
     incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
-    standalone: dict[str, dict[str, Any]] = run_new_models(prices, H1_HORIZON_BARS, tf)
+    standalone: dict[str, dict[str, Any]] = run_new_models(
+        prices, H1_HORIZON_BARS, tf,
+        focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
+    )
 
     # Persist raw auxiliary macro inputs as immutable source snapshots. Remove
     # private raw arrays from the forecast payload after persistence so model

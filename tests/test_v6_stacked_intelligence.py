@@ -55,7 +55,8 @@ class StackedIntelligenceTests(unittest.TestCase):
         with patch.object(store, "_request", side_effect=fake_request):
             self.assertTrue(store.save_snapshot(snapshot))
         chunk_calls = [call for call in calls if call[1] == "v6_data_observation_chunks"]
-        self.assertEqual(len(chunk_calls), 3)
+        self.assertEqual(len(chunk_calls), 1)
+        self.assertEqual(len(chunk_calls[0][2]["payload"]), 3)
         manifest = next(call for call in calls if call[1] == "v6_data_snapshots")
         self.assertEqual(manifest[2]["payload"]["chunk_count"], 3)
         self.assertNotIn("observations", manifest[2]["payload"])

@@ -1530,7 +1530,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "validation_pass": False,
             "forecast_valid": False,
             "response_state": "degraded",
-            "error_code": "CALCULATION_ERROR"
+            "error_code": "CALCULATION_ERROR", "diagnostic_error": str(e)[:240]
         }
         return {"status": "degraded", "data": adapt_for_flutter(fallback_response)}
 

@@ -70,6 +70,15 @@ class AIREOperationsTests(unittest.TestCase):
         fake_store.save_reflection.assert_called_once()
         fake_store.release_lease.assert_called_once()
 
+    def test_daily_reflection_uses_stable_report_id_for_retries_same_utc_day(self):
+        fake_store = Mock()
+        fake_store.acquire_lease.return_value = True
+        with patch("v6.aire.service.AIREStore", return_value=fake_store):
+            first = run_daily_reflection([], now=self.now)
+            second = run_daily_reflection([], now=self.now + timedelta(hours=3))
+        self.assertEqual(first["report"]["report_id"], second["report"]["report_id"])
+        self.assertEqual(fake_store.save_reflection.call_count, 2)
+
     def test_model_health_counts_only_latest_consecutive_failure_streak(self):
         store = object.__new__(AIREStore)
         rows = [

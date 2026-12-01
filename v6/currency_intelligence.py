@@ -495,6 +495,8 @@ def fit_currency_derived_forecast(
         horizon = int(horizon_bars)
         target = log_price.shift(-horizon) - log_price
         positions = close.index.get_indexer(features.index)
+        if np.any(positions < 0):
+            raise CurrencyIntelligenceError("currency_feature_price_index_mismatch")
         x_all = features.to_numpy(dtype=float)
         y_all = target.reindex(features.index).to_numpy(dtype=float)
         matured = np.isfinite(y_all) & ((positions + horizon) < len(close))
@@ -512,41 +514,42 @@ def fit_currency_derived_forecast(
         validation_actual: list[float] = []
         validation_baseline: list[float] = []
         validation_origins: list[str] = []
-        # Up to eight chronological, non-overlapping forecast origins. Each
-        # training set is purged so every training label ends before its test
-        # origin; no random shuffling or future leakage is permitted.
-        start = int(len(pos_train_all) * 0.48)
-        candidates = np.arange(start, len(pos_train_all), dtype=int)
-        if len(candidates) > 8:
-            selected_offsets = np.linspace(0, len(candidates) - 1, 8).round().astype(int)
-            candidates = candidates[np.unique(selected_offsets)]
-        selected_positions = pos_train_all[candidates]
-        last_validation_position = -horizon
-        for local_idx, origin_position in enumerate(selected_positions):
-            if origin_position - last_validation_position < horizon:
+        # Chronological, non-overlapping origins. Each validation row is
+        # predicted using only training labels whose target endpoint is before
+        # that origin. The origin's own target is used only for scoring.
+        validation_predictions: dict[str, list[float]] = {name: [] for name in model_names}
+        validation_actual: list[float] = []
+        validation_origins: list[str] = []
+        n_rows = len(features)
+        candidate_rows = np.arange(max(220, int(n_rows * 0.50)), n_rows, dtype=int)
+        if len(candidate_rows) > 8:
+            offsets = np.linspace(0, len(candidate_rows) - 1, 8).round().astype(int)
+            candidate_rows = candidate_rows[np.unique(offsets)]
+        last_origin_position = -10**12
+        for row_index in candidate_rows:
+            origin_position = int(positions[row_index])
+            if origin_position - last_origin_position < horizon:
                 continue
-            purged = pos_train_all + horizon < origin_position
-            x_fit = x_train_all[purged]
-            y_fit = y_train_all[purged]
-            if len(y_fit) < 180:
+            train_mask = matured & ((positions + horizon) < origin_position)
+            x_fit = x_all[train_mask]
+            y_fit = y_all[train_mask]
+            if len(y_fit) < 180 or not np.isfinite(y_all[row_index]):
                 continue
-            sample_x = x_all[features.index.get_indexer([features.index[positions.tolist().index(origin_position)]])[0]]
-            # The origin row is available at this timestamp; target is only
-            # evaluated after its horizon has elapsed.
+            x_test = x_all[row_index].reshape(1, -1)
+            row_predictions = {}
             for name, factory in factories.items():
                 try:
-                    prediction = _fit_predict(
-                        factory(), x_fit, y_fit, sample_x.reshape(1, -1)
-                    )[0]
-                    validation_predictions[name].append(float(prediction))
+                    row_predictions[name] = float(
+                        _fit_predict(factory(), x_fit, y_fit, x_test)[0]
+                    )
                 except Exception as exc:
                     logger.debug("currency validation model %s failed: %s", name, type(exc).__name__)
-                    validation_predictions[name].append(float("nan"))
-            actual_idx = int(np.flatnonzero(positions == origin_position)[0])
-            validation_actual.append(float(y_train_all[candidates[local_idx]]))
-            validation_baseline.append(0.0)
-            validation_origins.append(features.index[actual_idx].isoformat())
-            last_validation_position = origin_position
+                    row_predictions[name] = float("nan")
+            for name in model_names:
+                validation_predictions[name].append(row_predictions[name])
+            validation_actual.append(float(y_all[row_index]))
+            validation_origins.append(features.index[row_index].isoformat())
+            last_origin_position = origin_position
 
         # Validation lists can contain NaN for a failed candidate. Preserve a
         # common origin set for fair model-vs-baseline comparison.

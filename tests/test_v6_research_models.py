@@ -36,6 +36,11 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(result["status"], "available")
         self.assertGreater(result["median"], 0)
         self.assertAlmostEqual(result["probability_up"] + result["probability_down"], 1.0, places=6)
+        diagnostics = result["diagnostics"]
+        self.assertIn(diagnostics["evidence_status"], {"supported", "weak", "unreliable"})
+        self.assertIn("order_stability_windows", diagnostics)
+        self.assertIn("residual_excess_kurtosis", diagnostics)
+        self.assertIn("evidence_warnings", diagnostics)
 
 
 if __name__ == "__main__":

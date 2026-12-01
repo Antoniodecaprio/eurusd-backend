@@ -53,6 +53,7 @@ def build_reflection_report(settled_evidence: Iterable[dict[str, Any]], *, windo
             brier = [(p-y)**2 for p, y in zip(probs, outcomes)]
         absolute = values("absolute_error_pips") or [abs(x) for x in values("signed_error_pips")]
         signed, direction = values("signed_error_pips"), values("direction_correct")
+        rmse = math.sqrt(sum(x*x for x in signed)/len(signed)) if signed else None
         n = len(independent)
         summaries[model_id] = {
             "effective_matured_n": n, "raw_matured_n": len(observations),
@@ -60,6 +61,7 @@ def build_reflection_report(settled_evidence: Iterable[dict[str, Any]], *, windo
             "mean_brier_score": sum(brier)/len(brier) if brier else None,
             "directional_accuracy": sum(direction)/len(direction) if direction else None,
             "mae_pips": sum(absolute)/len(absolute) if absolute else None,
+            "rmse_pips": rmse,
             "mean_signed_error_pips": sum(signed)/len(signed) if signed else None,
             "sample_rule": "one forecast per non-overlapping 72-hour issuance window",
         }

@@ -1346,6 +1346,16 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "monitor_status": "watching"
             }
+            previous_setup = load_active_entry_setup()
+            if (
+                previous_setup
+                and previous_setup.get("signal") == setup_state["signal"]
+                and previous_setup.get("setup_type") == setup_state["setup_type"]
+                and abs(float(previous_setup.get("entry_price", 0)) - setup_state["entry_price"]) <= max(0.00005, current_atr * 0.10)
+            ):
+                setup_state["prep_alerted"] = bool(previous_setup.get("prep_alerted", False))
+                setup_state["entry_alerted"] = bool(previous_setup.get("entry_alerted", False))
+                setup_state["created_at"] = previous_setup.get("created_at", setup_state["created_at"])
             save_active_entry_setup(setup_state)
         elif signal == "HOLD":
             try:
@@ -1445,7 +1455,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "blocking_window_active": blocking_window_active,
             "target_price": target_price,
             "stop_loss": stop_loss,
-            "last_rsi": float(current_rsi),
+            "last_rsi": float(current_rsi) if current_rsi is not None else None,
             "macro_bias": macro_bias,
             "whale_trap_detected": bool(df['net_sweep'].iloc[-1] != 0),
             "event_risk": event_risk,

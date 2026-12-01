@@ -83,6 +83,12 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("evidence_warnings", diagnostics)
         self.assertIn("aicc_ensemble", diagnostics)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
+        self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
+        if diagnostics["garch_challenger_status"] == "available":
+            challenger = diagnostics["garch_challenger"]
+            self.assertEqual(challenger["diagnostics"]["volatility_model"], "GARCH(1,1)-Student-t")
+            self.assertTrue(challenger["diagnostics"]["garch_converged"])
+            self.assertGreater(challenger["variance_log_price"], 0.0)
         self.assertEqual(diagnostics["forecast_distribution_method"], "aicc_specification_mixture_student_t_ewma")
         self.assertGreater(diagnostics["effective_student_t_degrees_of_freedom"], 4.0)
         self.assertLessEqual(diagnostics["effective_student_t_degrees_of_freedom"], 200.0)

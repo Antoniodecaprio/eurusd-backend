@@ -396,7 +396,56 @@ def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
     )
 
 
-def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
+def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, int]) -> dict[str, Any]:
+    """Expensive, opt-in order-stability study; never runs in routine forecasts."""
+    sample = _valid_log_prices(prices)[-1800:]
+    from statsmodels.tsa.arima.model import ARIMA
+
+    stability_orders = []
+    stability_failures = 0
+    for fraction in (0.65, 0.80):
+        sub = sample[-max(180, int(len(sample) * fraction)):]
+        sub_best = None
+        for d in (0, 1):
+            for p in range(3):
+                for q in range(3):
+                    if p == 0 and d == 0 and q == 0:
+                        continue
+                    try:
+                        subfit = ARIMA(
+                            sub, order=(p, d, q),
+                            trend=("c" if d == 0 else "n"),
+                            enforce_stationarity=True,
+                            enforce_invertibility=True,
+                        ).fit(method_kwargs={"maxiter": 60})
+                        n_sub, k_sub = int(subfit.nobs), int(len(subfit.params))
+                        aic_sub = float(subfit.aic)
+                        if (not np.isfinite(aic_sub) or n_sub <= k_sub + 1
+                                or not bool(getattr(subfit, "mle_retvals", {}).get("converged", True))):
+                            continue
+                        aicc_sub = aic_sub + (2.0*k_sub*(k_sub+1))/(n_sub-k_sub-1)
+                        if sub_best is None or aicc_sub < sub_best[0]:
+                            sub_best = (aicc_sub, (p, d, q))
+                    except Exception:
+                        stability_failures += 1
+        stability_orders.append({
+            "training_fraction": fraction,
+            "selected_order": list(sub_best[1]) if sub_best else None,
+            "selected_aicc": float(sub_best[0]) if sub_best else None,
+        })
+    available = [tuple(item["selected_order"]) for item in stability_orders if item["selected_order"]]
+    rate = (float(sum(item == tuple(selected_order) for item in available) / len(available))
+            if available else None)
+    return {
+        "order_stability_windows": stability_orders,
+        "order_stability_rate": rate,
+        "order_stability_failures": stability_failures,
+        "diagnostic_fits": 34,
+        "note": "Research diagnostic only; not executed by the routine forecast path.",
+    }
+
+
+def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = False) -> dict[str, Any]:
     """Select a compact ARIMA specification by AICc; score it later out of sample.
 
     This is a transparent within-class specification search, not a claim that
@@ -462,49 +511,15 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
         except Exception:
             arch_p = None
 
-        # ARIMA order stability: reselect on chronological subwindows ending
-        # before the forecast origin. This is diagnostic only; it does not
-        # cherry-pick a different order for the final forecast.
-        stability_orders = []
-        stability_failures = 0
-        for fraction in (0.65, 0.80):
-            sub = sample[-max(180, int(len(sample) * fraction)):]
-            sub_best = None
-            for d in (0, 1):
-                for p in range(3):
-                    for q in range(3):
-                        if p == 0 and d == 0 and q == 0:
-                            continue
-                        try:
-                            subfit = ARIMA(
-                                sub, order=(p, d, q),
-                                trend=("c" if d == 0 else "n"),
-                                enforce_stationarity=True,
-                                enforce_invertibility=True,
-                            ).fit(method_kwargs={"maxiter": 60})
-                            n_sub, k_sub = int(subfit.nobs), int(len(subfit.params))
-                            aic_sub = float(subfit.aic)
-                            if (not np.isfinite(aic_sub) or n_sub <= k_sub + 1
-                                    or not bool(getattr(subfit, "mle_retvals", {}).get("converged", True))):
-                                continue
-                            aicc_sub = aic_sub + (2.0*k_sub*(k_sub+1))/(n_sub-k_sub-1)
-                            if sub_best is None or aicc_sub < sub_best[0]:
-                                sub_best = (aicc_sub, (p, d, q))
-                        except Exception:
-                            stability_failures += 1
-            stability_orders.append({
-                "training_fraction": fraction,
-                "selected_order": list(sub_best[1]) if sub_best else None,
-                "selected_aicc": float(sub_best[0]) if sub_best else None,
-            })
-        available_stability_orders = [
-            tuple(item["selected_order"]) for item in stability_orders
-            if item["selected_order"] is not None
-        ]
-        order_stability_rate = (
-            float(sum(item == order for item in available_stability_orders)
-                  / len(available_stability_orders))
-            if available_stability_orders else None
+        stability = (
+            diagnose_arima_order_stability(prices, order)
+            if expensive_diagnostics else {
+                "order_stability_windows": [],
+                "order_stability_rate": None,
+                "order_stability_failures": 0,
+                "diagnostic_fits": 0,
+                "note": "Deferred to opt-in research diagnostics to keep routine forecast latency bounded.",
+            }
         )
         residual_sigma = float(np.std(residuals, ddof=1)) if len(residuals) > 1 else None
         residual_excess_kurtosis = (
@@ -539,9 +554,11 @@ def fit_arima(prices: Any, horizon_bars: int) -> dict[str, Any]:
                 "arch_lm_p_value": arch_p,
                 "residual_excess_kurtosis": residual_excess_kurtosis,
                 "residual_abs_tail_p99_over_sigma": residual_tail_ratio,
-                "order_stability_windows": stability_orders,
-                "order_stability_rate": order_stability_rate,
-                "order_stability_failures": stability_failures,
+                "order_stability_windows": stability["order_stability_windows"],
+                "order_stability_rate": stability["order_stability_rate"],
+                "order_stability_failures": stability["order_stability_failures"],
+                "expensive_diagnostics_enabled": bool(expensive_diagnostics),
+                "diagnostic_fit_count": int(stability["diagnostic_fits"]),
                 "evidence_status": (
                     "supported" if not warnings else
                     "weak" if len(warnings) <= 2 else "unreliable"

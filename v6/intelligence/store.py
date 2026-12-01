@@ -94,6 +94,16 @@ class IntelligenceStore:
             "order": "retrieved_at.desc", "limit": str(max(1, min(int(limit), 100))),
         })
 
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        rows = self._request("GET", "v6_data_snapshots", params={
+            "select": "*", "snapshot_id": f"eq.{snapshot_id}", "limit": "1",
+        })
+        if not rows:
+            return None
+        result = rows[0]
+        result["observations"] = self.snapshot_observations(snapshot_id)
+        return result
+
     def recent_snapshots(self, limit: int = 20) -> list[dict[str, Any]]:
         return self._request("GET", "v6_data_snapshots", params={
             "select": "snapshot_id,symbol,timeframe,provider,provider_family,independence_status,retrieved_at,observation_count,quality",

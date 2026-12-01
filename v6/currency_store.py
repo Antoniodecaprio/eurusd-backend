@@ -115,7 +115,7 @@ def load_currency_histories(
                 response = requests.get(
                     f"{url}/rest/v1/{TABLE}",
                     params={
-                        "select": "observed_at,close",
+                        "select": "observed_at,close,captured_at,provider_family",
                         "pair": f"eq.{pair}",
                         "timeframe": f"eq.{timeframe.upper()}",
                         "order": "observed_at.asc",
@@ -133,6 +133,9 @@ def load_currency_histories(
                     break
             if rows:
                 frame = pd.DataFrame(rows)
+                frame["captured_at"] = pd.to_datetime(frame["captured_at"], utc=True, errors="coerce")
+                frame = frame.sort_values(["observed_at", "captured_at"])
+                frame = frame.drop_duplicates("observed_at", keep="last")
                 stamps = pd.to_datetime(frame["observed_at"], utc=True, errors="coerce")
                 closes = pd.to_numeric(frame["close"], errors="coerce")
                 valid = stamps.notna() & closes.notna() & (closes > 0)

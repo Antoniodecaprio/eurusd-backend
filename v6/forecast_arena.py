@@ -19,7 +19,7 @@ from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
-    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC",
+    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC",
 ]
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
@@ -342,6 +342,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     standalone: dict[str, dict[str, Any]] = run_new_models(
         prices, H1_HORIZON_BARS, tf,
         focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
+        currency_candles=frame,
     )
 
     # Keep raw macro inputs outside the forecast payload. Persist them only

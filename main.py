@@ -92,17 +92,28 @@ def get_static_calendar(forecast_days):
 
     # 2. Hardcode FOMC and ECB dates (Update these quarterly)
     # Note: Dates are set to 18:00 UTC (FOMC) and 12:15 UTC (ECB) for standard release times
+    # Official scheduled policy-decision dates. Keep this list maintained against
+    # the Fed and ECB calendars; do not label an unmaintained static list as live.
     hardcoded_dates = [
-        # FOMC 2024/2025
-        {"name": "FOMC", "time": datetime.datetime(2024, 12, 18, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 1, 29, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 3, 19, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "FOMC", "time": datetime.datetime(2025, 5, 7, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
-        # ECB 2024/2025
-        {"name": "ECB", "time": datetime.datetime(2024, 12, 12, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 1, 30, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 3, 6, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
-        {"name": "ECB", "time": datetime.datetime(2025, 4, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # FOMC decision / press-conference dates (UTC; schedule dates from Fed calendar)
+        {"name": "FOMC", "time": datetime.datetime(2026, 12, 9, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 1, 27, 19, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 3, 17, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 4, 28, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 6, 9, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 7, 28, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 9, 15, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "FOMC", "time": datetime.datetime(2027, 10, 27, 18, 0, tzinfo=datetime.timezone.utc), "impact": "high"},
+        # ECB monetary-policy decision / press-conference dates
+        {"name": "ECB", "time": datetime.datetime(2026, 12, 17, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 2, 4, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 3, 18, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 4, 29, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 6, 10, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 7, 22, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 9, 9, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 10, 28, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
+        {"name": "ECB", "time": datetime.datetime(2027, 12, 16, 13, 15, tzinfo=datetime.timezone.utc), "impact": "high"},
     ]
     events.extend(hardcoded_dates)
 
@@ -314,6 +325,20 @@ async def entry_price_monitor():
     while True:
         try:
             setup = load_active_entry_setup()
+            if setup:
+                try:
+                    created = datetime.datetime.fromisoformat(setup.get("created_at", "").replace("Z", "+00:00"))
+                    expiry = created + datetime.timedelta(days=int(setup.get("forecast_days", 3)))
+                    if datetime.datetime.now(datetime.timezone.utc) >= expiry:
+                        logger.info("Expiring stale Telegram entry setup created at %s", setup.get("created_at"))
+                        if os.path.exists(ENTRY_STATE_FILE):
+                            os.remove(ENTRY_STATE_FILE)
+                        setup = None
+                except Exception:
+                    logger.warning("Discarding entry setup with invalid creation timestamp")
+                    if os.path.exists(ENTRY_STATE_FILE):
+                        os.remove(ENTRY_STATE_FILE)
+                    setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):
@@ -322,14 +347,25 @@ async def entry_price_monitor():
                     level = float(setup["entry_price"])
                     buffer = float(setup.get("entry_buffer", 0.0002))
                     market_price = float(quote["ask"] if direction == "BUY" else quote["bid"])
-                    if direction == "BUY":
-                        distance = (market_price - level) * 10000.0
-                        prep = abs(market_price - level) <= buffer
-                        hit = (level - buffer) <= market_price <= level if kind == "PULLBACK" else level <= market_price <= (level + buffer)
-                    else:
-                        distance = (level - market_price) * 10000.0
-                        prep = abs(market_price - level) <= buffer
-                        hit = level <= market_price <= (level + buffer) if kind == "PULLBACK" else (level - buffer) <= market_price <= level
+                    distance = abs(market_price - level) * 10000.0
+                    previous_price = setup.get("last_market_price")
+                    prep = buffer < abs(market_price - level) <= (3.0 * buffer)
+
+                    # Detect entry-zone occupancy OR a crossing between polls, so a
+                    # fast quote jump cannot silently skip the alert zone.
+                    inside_zone = abs(market_price - level) <= buffer
+                    crossed = False
+                    if previous_price is not None:
+                        previous_price = float(previous_price)
+                        if direction == "BUY" and kind == "PULLBACK":
+                            crossed = previous_price > level and market_price <= level
+                        elif direction == "BUY" and kind == "BREAKOUT":
+                            crossed = previous_price < level and market_price >= level
+                        elif direction == "SELL" and kind == "PULLBACK":
+                            crossed = previous_price < level and market_price >= level
+                        elif direction == "SELL" and kind == "BREAKOUT":
+                            crossed = previous_price > level and market_price <= level
+                    hit = inside_zone or crossed
 
                     if prep and not setup.get("prep_alerted"):
                         delivered = await asyncio.to_thread(
@@ -343,12 +379,13 @@ async def entry_price_monitor():
                     if hit and not setup.get("entry_alerted"):
                         delivered = await asyncio.to_thread(
                             send_telegram_alert,
-                            _entry_monitor_message("ENTRY LEVEL REACHED", setup, quote, abs(distance))
+                            _entry_monitor_message("ENTRY LEVEL REACHED", setup, quote, distance)
                         )
                         if delivered:
                             setup["entry_alerted"] = True
                             setup["monitor_status"] = "entry_level_touched"
-                            save_active_entry_setup(setup)
+                    setup["last_market_price"] = market_price
+                    save_active_entry_setup(setup)
         except Exception:
             logger.exception("Entry price monitor iteration failed")
         await asyncio.sleep(max(5, int(os.getenv("TELEGRAM_MONITOR_INTERVAL_SECONDS", "15"))))
@@ -1494,7 +1531,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_value": current_atr,
             "history": history,
             "validation_pass": validation_pass,
-            "forecast_valid": validation_pass,
+            "forecast_valid": bool(validation_pass and feed_consistency),
+            "signal_eligible": bool(signal in ("BUY", "SELL") and execution_entry_price is not None),
+            "calendar_source": "maintained_static_official_policy_dates_plus_dynamic_nfp_rule",
+            "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
             "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1),

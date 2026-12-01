@@ -1,0 +1,703 @@
+"""Currency intelligence and currency-derived EUR/USD forecasting.
+
+This is a standalone research participant. It never modifies ARIMA, MSM or
+TAR/SETAR and must fail closed without affecting those models.
+
+Intraday currency strength uses EUR and USD crosses (EUR/USD is deliberately
+excluded). Optional ECB and Federal Reserve reference series are slow context
+features, shifted one full UTC day to avoid using a publication-day value before
+it was available. Historical targets are direct H-bar EUR/USD log returns.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+from math import erf, sqrt
+import logging
+import os
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+
+logger = logging.getLogger("eurusd_v6.currency_intelligence")
+
+BIQUOTE_BASE = "https://biquote.io/api"
+TWELVE_DATA_URL = "https://api.twelvedata.com/time_series"
+ECB_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.GBP+JPY+CHF+CAD.EUR.SP00.A"
+FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+# EUR is the base currency in EUR crosses. USD is the base currency in the
+# first three USD crosses and the quote currency in GBPUSD/AUDUSD.
+EUR_PAIRS = ("EURGBP", "EURJPY", "EURCHF", "EURAUD")
+USD_PAIRS = ("USDJPY", "USDCHF", "USDCAD", "GBPUSD", "AUDUSD")
+PAIR_SIGN = {
+    "EURGBP": 1.0, "EURJPY": 1.0, "EURCHF": 1.0, "EURAUD": 1.0,
+    "USDJPY": 1.0, "USDCHF": 1.0, "USDCAD": 1.0,
+    "GBPUSD": -1.0, "AUDUSD": -1.0,
+}
+INTERVALS = {"M15": "15m", "H1": "1h", "H4": "4h", "D1": "1d"}
+TWELVE_INTERVALS = {"M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
+MAX_BARS = 1000
+
+
+class CurrencyIntelligenceError(RuntimeError):
+    """Raised when the currency feature set cannot be constructed safely."""
+
+
+def _utc_index(values: Any) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(pd.to_datetime(values, utc=True, errors="coerce"))
+
+
+def _parse_biquote(pair: str, payload: dict[str, Any]) -> pd.Series:
+    bars = payload.get("bars")
+    if not isinstance(bars, list) or not bars:
+        raise CurrencyIntelligenceError("biquote_empty_ohlc")
+    frame = pd.DataFrame(bars)
+    required = {"openTime", "close"}
+    if not required.issubset(frame.columns):
+        raise CurrencyIntelligenceError("biquote_missing_ohlc_fields")
+    frame["timestamp"] = pd.to_datetime(frame["openTime"], utc=True, errors="coerce")
+    frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+    if "isOpen" in frame.columns:
+        frame = frame[~frame["isOpen"].fillna(False).astype(bool)]
+    frame = frame.dropna(subset=["timestamp", "close"])
+    frame = frame[frame["close"] > 0].sort_values("timestamp")
+    frame = frame.drop_duplicates("timestamp", keep="last")
+    series = pd.Series(
+        frame["close"].to_numpy(dtype=float),
+        index=pd.DatetimeIndex(frame["timestamp"]),
+        name=pair,
+        dtype=float,
+    )
+    if len(series) < 120:
+        raise CurrencyIntelligenceError("biquote_insufficient_closed_bars")
+    return series
+
+
+def _fetch_biquote_pair(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
+    interval = INTERVALS[timeframe]
+    response = requests.get(
+        f"{BIQUOTE_BASE}/{pair}/ohlc",
+        params={"interval": interval, "limit": MAX_BARS},
+        timeout=(3, 9),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    series = _parse_biquote(pair, payload)
+    source = payload.get("source") or payload.get("provider") or "BiQuote"
+    return series, {
+        "provider": "BiQuote",
+        "provider_source": str(source),
+        "provider_family": "biquote",
+        "observations": int(len(series)),
+        "first_timestamp": series.index[0].isoformat(),
+        "last_timestamp": series.index[-1].isoformat(),
+        "open_bars_excluded": True,
+    }
+
+
+def _fetch_twelve_data_pair(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
+    api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
+    if not api_key:
+        raise CurrencyIntelligenceError("twelve_data_key_not_configured")
+    response = requests.get(
+        TWELVE_DATA_URL,
+        params={
+            "symbol": f"{pair[:3]}/{pair[3:]}",
+            "interval": TWELVE_INTERVALS[timeframe],
+            "outputsize": 5000,
+            "timezone": "UTC",
+            "format": "JSON",
+            "apikey": api_key,
+        },
+        timeout=(4, 12),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("status") == "error" or not isinstance(payload.get("values"), list):
+        raise CurrencyIntelligenceError(
+            f"twelve_data_rejected_pair:{str(payload.get('message', 'no_values'))[:100]}"
+        )
+    frame = pd.DataFrame(payload["values"])
+    if not {"datetime", "close"}.issubset(frame.columns):
+        raise CurrencyIntelligenceError("twelve_data_missing_close_fields")
+    frame["timestamp"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
+    frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+    frame = frame.dropna(subset=["timestamp", "close"])
+    frame = frame[frame["close"] > 0].sort_values("timestamp")
+    frame = frame.drop_duplicates("timestamp", keep="last")
+    series = pd.Series(
+        frame["close"].to_numpy(dtype=float),
+        index=pd.DatetimeIndex(frame["timestamp"]),
+        name=pair,
+        dtype=float,
+    )
+    if len(series) < 120:
+        raise CurrencyIntelligenceError("twelve_data_insufficient_bars")
+    return series, {
+        "provider": "Twelve Data",
+        "provider_source": "Twelve Data time_series",
+        "provider_family": "twelve_data",
+        "observations": int(len(series)),
+        "first_timestamp": series.index[0].isoformat(),
+        "last_timestamp": series.index[-1].isoformat(),
+        "open_bars_excluded": True,
+    }
+
+
+def fetch_pair_history(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
+    """Use BiQuote first, then Twelve Data; no Yahoo-derived fallback."""
+    errors = []
+    try:
+        return _fetch_biquote_pair(pair, timeframe)
+    except Exception as exc:
+        errors.append(f"biquote:{type(exc).__name__}")
+    try:
+        series, metadata = _fetch_twelve_data_pair(pair, timeframe)
+        metadata["fallback_reason"] = errors
+        return series, metadata
+    except Exception as exc:
+        errors.append(f"twelve_data:{type(exc).__name__}")
+    raise CurrencyIntelligenceError(
+        f"pair_unavailable:{pair}:{','.join(errors)}"
+    )
+
+
+def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fetch slow official context; absence never blocks the cross-pair model."""
+    pieces: dict[str, pd.Series] = {}
+    sources: dict[str, Any] = {}
+    try:
+        response = requests.get(
+            ECB_URL,
+            params={"format": "csvdata", "startPeriod": "2010-01-01"},
+            timeout=(3, 8),
+            headers={"Accept": "text/csv"},
+        )
+        response.raise_for_status()
+        raw = pd.read_csv(StringIO(response.text))
+        required = {"CURRENCY", "TIME_PERIOD", "OBS_VALUE"}
+        if required.issubset(raw.columns):
+            raw["TIME_PERIOD"] = pd.to_datetime(raw["TIME_PERIOD"], errors="coerce")
+            raw["OBS_VALUE"] = pd.to_numeric(raw["OBS_VALUE"], errors="coerce")
+            raw = raw.dropna(subset=["TIME_PERIOD", "OBS_VALUE"])
+            wide = raw.pivot_table(
+                index="TIME_PERIOD", columns="CURRENCY", values="OBS_VALUE",
+                aggfunc="last",
+            ).sort_index()
+            selected = [name for name in ("GBP", "JPY", "CHF", "CAD") if name in wide]
+            if len(selected) >= 3:
+                daily_log_returns = np.log(wide[selected]).diff()
+                eur_reference = daily_log_returns.median(axis=1)
+                # One-day conservative publication lag; the same-day official
+                # reference rate is never exposed to an earlier intraday bar.
+                eur_reference.index = pd.DatetimeIndex(
+                    pd.to_datetime(eur_reference.index, utc=True)
+                    + pd.Timedelta(days=1)
+                )
+                pieces["ecb_eur_reference_return"] = eur_reference
+                sources["ecb"] = {
+                    "status": "available", "series": selected,
+                    "observations": int(len(eur_reference)),
+                    "availability_rule": "published_date_plus_one_utc_day",
+                }
+    except Exception as exc:
+        sources["ecb"] = {"status": "unavailable", "reason": type(exc).__name__}
+
+    try:
+        response = requests.get(
+            FRED_CSV_URL, params={"id": "DTWEXBGS"},
+            timeout=(3, 8), headers={"Accept": "text/csv"},
+        )
+        response.raise_for_status()
+        raw = pd.read_csv(StringIO(response.text))
+        if {"observation_date", "DTWEXBGS"}.issubset(raw.columns):
+            dates = pd.to_datetime(raw["observation_date"], utc=True, errors="coerce")
+            values = pd.to_numeric(raw["DTWEXBGS"], errors="coerce")
+            valid = dates.notna() & values.notna() & (values > 0)
+            series = pd.Series(
+                np.log(values[valid].to_numpy(dtype=float)),
+                index=pd.DatetimeIndex(dates[valid]),
+                name="fred_usd_broad_log_level",
+            ).sort_index()
+            # Conservative one-day availability lag. DTWEXBGS is a broad,
+            # trade-weighted USD index, not an EUR/USD-specific independent vote.
+            series.index = series.index + pd.Timedelta(days=1)
+            pieces["fred_usd_broad_return"] = series.diff()
+            sources["fred_dtwexbgs"] = {
+                "status": "available", "observations": int(len(series)),
+                "interpretation": "broad_trade_weighted_usd_context_not_pair_specific",
+                "availability_rule": "observation_date_plus_one_utc_day",
+            }
+    except Exception as exc:
+        sources["fred_dtwexbgs"] = {"status": "unavailable", "reason": type(exc).__name__}
+
+    if not pieces:
+        return pd.DataFrame(), {"status": "unavailable", "sources": sources}
+    return pd.concat(pieces, axis=1).sort_index(), {
+        "status": "available", "sources": sources,
+    }
+
+
+def fetch_currency_inputs(timeframe: str) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
+    """Fetch all cross-pairs concurrently and preserve per-pair provenance."""
+    tf = timeframe.strip().upper()
+    if tf not in INTERVALS:
+        raise ValueError("currency_timeframe_unsupported")
+    histories: dict[str, pd.Series] = {}
+    pair_metadata: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    pairs = (*EUR_PAIRS, *USD_PAIRS)
+    with ThreadPoolExecutor(max_workers=min(9, len(pairs))) as pool:
+        futures = {pool.submit(fetch_pair_history, pair, tf): pair for pair in pairs}
+        for future in as_completed(futures):
+            pair = futures[future]
+            try:
+                histories[pair], pair_metadata[pair] = future.result()
+            except Exception as exc:
+                errors[pair] = f"{type(exc).__name__}:{str(exc)[:120]}"
+    reference, reference_metadata = fetch_reference_context()
+    return histories, {
+        "requested_pairs": list(pairs),
+        "pair_metadata": pair_metadata,
+        "pair_errors": errors,
+        "successful_pairs": sorted(histories),
+        "biquote_or_twelve_data_only": True,
+        "pair_source_independence": (
+            "Provider and cross-pair provenance are recorded, but the pairs are "
+            "correlated market observations, not independent confirmations."
+        ),
+    }, reference, reference_metadata
+
+
+def _robust_cross_section(matrix: pd.DataFrame, minimum: int) -> tuple[pd.Series, pd.Series, pd.Series]:
+    values = matrix.to_numpy(dtype=float)
+    counts = np.isfinite(values).sum(axis=1)
+    with np.errstate(all="ignore"):
+        medians = np.nanmedian(values, axis=1)
+        deviations = np.abs(values - medians[:, None])
+        mad = np.nanmedian(deviations, axis=1)
+    lower = medians - 3.0 * np.maximum(mad, 1e-12)
+    upper = medians + 3.0 * np.maximum(mad, 1e-12)
+    clipped = np.minimum(np.maximum(values, lower[:, None]), upper[:, None])
+    with np.errstate(all="ignore"):
+        means = np.nanmean(clipped, axis=1)
+        dispersion = np.nanstd(values, axis=1)
+        breadth = np.nanmean((values > 0).astype(float), axis=1)
+    valid = counts >= int(minimum)
+    return (
+        pd.Series(np.where(valid, means, np.nan), index=matrix.index),
+        pd.Series(np.where(valid, dispersion, np.nan), index=matrix.index),
+        pd.Series(np.where(valid, breadth, np.nan), index=matrix.index),
+    )
+
+
+def _slope(values: pd.Series, window: int) -> pd.Series:
+    weights = np.arange(window, dtype=float)
+    weights -= weights.mean()
+    denominator = float(weights @ weights)
+    return values.rolling(window, min_periods=window).apply(
+        lambda row: float(np.dot(row, weights) / denominator), raw=True
+    )
+
+
+def _merge_slow_context(
+    features: pd.DataFrame, reference: pd.DataFrame, index: pd.DatetimeIndex
+) -> pd.DataFrame:
+    if reference is None or reference.empty:
+        return features
+    for column in reference.columns:
+        series = pd.to_numeric(reference[column], errors="coerce").dropna().sort_index()
+        if series.empty:
+            continue
+        # Values become visible only after their conservative publication lag.
+        joined = series.reindex(index, method="ffill")
+        stamps = pd.Series(series.index, index=series.index).reindex(index, method="ffill")
+        age_days = (pd.Series(index, index=index) - stamps).dt.total_seconds() / 86400.0
+        joined = joined.where(age_days <= 10.0)
+        if joined.notna().sum() >= max(80, int(0.50 * len(index))):
+            features[column] = joined.to_numpy(dtype=float)
+            features[f"{column}_age_days"] = age_days.where(age_days <= 10.0).to_numpy(dtype=float)
+    return features
+
+
+def build_currency_features(
+    candles: pd.DataFrame,
+    histories: dict[str, pd.Series],
+    reference_context: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Create timestamp-exact currency strength features; never forward-fill crosses."""
+    if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
+        raise CurrencyIntelligenceError("eurusd_timestamps_must_be_unique_datetime_index")
+    if "close" not in candles:
+        raise CurrencyIntelligenceError("eurusd_close_missing")
+    frame = candles.sort_index().copy()
+    index = pd.DatetimeIndex(pd.to_datetime(frame.index, utc=True))
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    close.index = index
+    close = close.where(np.isfinite(close) & (close > 0))
+    if close.notna().sum() < 400:
+        raise CurrencyIntelligenceError("eurusd_history_below_400")
+
+    pair_returns = pd.DataFrame(index=index)
+    for pair, series in histories.items():
+        if pair not in PAIR_SIGN:
+            continue
+        clean = pd.to_numeric(series, errors="coerce").copy()
+        clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index, utc=True))
+        clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+        clean = clean.where(np.isfinite(clean) & (clean > 0))
+        # Exact timestamp reindex: no synthetic values and no cross-pair future fill.
+        pair_returns[pair] = (np.log(clean).diff()).reindex(index) * PAIR_SIGN[pair]
+
+    eur_available = [pair for pair in EUR_PAIRS if pair in pair_returns]
+    usd_available = [pair for pair in USD_PAIRS if pair in pair_returns]
+    if len(eur_available) < 2 or len(usd_available) < 3:
+        raise CurrencyIntelligenceError(
+            f"currency_basket_coverage_too_low:eur={len(eur_available)}_usd={len(usd_available)}"
+        )
+
+    eur_matrix = pair_returns[eur_available]
+    usd_matrix = pair_returns[usd_available]
+    eur_return, eur_dispersion, eur_breadth = _robust_cross_section(eur_matrix, 2)
+    usd_return, usd_dispersion, usd_breadth = _robust_cross_section(usd_matrix, 3)
+    relative_return = eur_return - usd_return
+
+    features = pd.DataFrame(index=index)
+    features["eur_strength_return"] = eur_return
+    features["usd_strength_return"] = usd_return
+    features["relative_strength_return"] = relative_return
+    features["eur_strength_index"] = eur_return.fillna(0.0).cumsum()
+    features["usd_strength_index"] = usd_return.fillna(0.0).cumsum()
+    features["relative_strength_index"] = relative_return.fillna(0.0).cumsum()
+    features["eur_pair_coverage"] = eur_matrix.notna().sum(axis=1)
+    features["usd_pair_coverage"] = usd_matrix.notna().sum(axis=1)
+    features["eur_breadth"] = eur_breadth
+    features["usd_breadth"] = usd_breadth
+    features["eur_dispersion"] = eur_dispersion
+    features["usd_dispersion"] = usd_dispersion
+
+    for window in (1, 3, 6, 12, 24, 48, 72):
+        for currency, series in (
+            ("eur", eur_return), ("usd", usd_return), ("relative", relative_return)
+        ):
+            features[f"{currency}_momentum_{window}"] = (
+                series.rolling(window, min_periods=window).sum()
+            )
+    for window in (24, 72):
+        rolling_mean = relative_return.rolling(window, min_periods=window).mean()
+        rolling_std = relative_return.rolling(window, min_periods=window).std(ddof=1)
+        features[f"relative_zscore_{window}"] = (
+            relative_return.rolling(window, min_periods=window).sum()
+            / (rolling_std * sqrt(window)).replace(0, np.nan)
+        )
+        features[f"relative_slope_{window}"] = _slope(
+            features["relative_strength_index"], window
+        )
+        features[f"relative_volatility_{window}"] = rolling_std * sqrt(window)
+
+    log_price = np.log(close)
+    price_return = log_price.diff()
+    features["eurusd_log_return_1"] = price_return
+    for window in (3, 6, 12, 24, 48, 72):
+        features[f"eurusd_momentum_{window}"] = price_return.rolling(
+            window, min_periods=window
+        ).sum()
+    for window in (12, 24, 72):
+        features[f"eurusd_volatility_{window}"] = price_return.rolling(
+            window, min_periods=window
+        ).std(ddof=1) * sqrt(window)
+
+    features = _merge_slow_context(features, reference_context, index)
+    features = features.replace([np.inf, -np.inf], np.nan)
+    required = [
+        "eur_strength_return", "usd_strength_return", "relative_strength_return",
+        "eur_pair_coverage", "usd_pair_coverage", "eur_breadth", "usd_breadth",
+        "relative_momentum_72", "eurusd_momentum_72", "eurusd_volatility_72",
+    ]
+    features = features.dropna(subset=required)
+    if features.empty or features.index[-1] != index[-1]:
+        raise CurrencyIntelligenceError("latest_currency_features_not_synchronized")
+    latest = features.iloc[-1]
+    latest_summary = {
+        "eur_strength_momentum_24": float(latest["eur_momentum_24"]),
+        "usd_strength_momentum_24": float(latest["usd_momentum_24"]),
+        "relative_strength_momentum_24": float(latest["relative_momentum_24"]),
+        "relative_strength_momentum_72": float(latest["relative_momentum_72"]),
+        "eur_breadth": float(latest["eur_breadth"]),
+        "usd_breadth": float(latest["usd_breadth"]),
+        "eur_pair_coverage": int(latest["eur_pair_coverage"]),
+        "usd_pair_coverage": int(latest["usd_pair_coverage"]),
+        "observed_at": features.index[-1].isoformat(),
+    }
+    metadata = {
+        "eur_pairs_used": eur_available,
+        "usd_pairs_used": usd_available,
+        "pair_count": len(eur_available) + len(usd_available),
+        "latest": latest_summary,
+        "features": list(features.columns),
+        "feature_timestamp_policy": "exact_completed_bar_alignment_no_forward_fill_for_crosses",
+    }
+    return features, metadata
+
+
+def _model_factories(seed: int = 2026) -> dict[str, Any]:
+    from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.linear_model import Ridge
+
+    return {
+        "regularized_linear": lambda: make_pipeline(
+            StandardScaler(), Ridge(alpha=12.0)
+        ),
+        "extra_trees": lambda: ExtraTreesRegressor(
+            n_estimators=140, max_depth=6, min_samples_leaf=10,
+            max_features=0.85, random_state=seed, n_jobs=1,
+        ),
+        "hist_gradient_boosting": lambda: HistGradientBoostingRegressor(
+            learning_rate=0.04, max_iter=100, max_leaf_nodes=7,
+            min_samples_leaf=20, l2_regularization=3.0,
+            random_state=seed,
+        ),
+    }
+
+
+def _fit_predict(model: Any, x_train: np.ndarray, y_train: np.ndarray,
+                 x_test: np.ndarray) -> np.ndarray:
+    model.fit(x_train, y_train)
+    prediction = np.asarray(model.predict(x_test), dtype=float).reshape(-1)
+    if not np.all(np.isfinite(prediction)):
+        raise CurrencyIntelligenceError("currency_model_nonfinite_prediction")
+    return prediction
+
+
+def fit_currency_derived_forecast(
+    candles: pd.DataFrame,
+    horizon_bars: int = 72,
+    timeframe: str = "H1",
+) -> dict[str, Any]:
+    """Fit a leakage-safe ensemble and validate it against a zero-return baseline."""
+    tf = timeframe.strip().upper()
+    if tf not in INTERVALS or int(horizon_bars) < 1 or int(horizon_bars) > 240:
+        return {"status": "unavailable", "reason": "unsupported_currency_model_horizon",
+                "diagnostics": {}}
+    try:
+        histories, source_meta, reference, reference_meta = fetch_currency_inputs(tf)
+        features, feature_meta = build_currency_features(candles, histories, reference)
+        close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
+        close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
+        close = close.where(np.isfinite(close) & (close > 0))
+        log_price = np.log(close)
+        horizon = int(horizon_bars)
+        target = log_price.shift(-horizon) - log_price
+        positions = close.index.get_indexer(features.index)
+        x_all = features.to_numpy(dtype=float)
+        y_all = target.reindex(features.index).to_numpy(dtype=float)
+        matured = np.isfinite(y_all) & ((positions + horizon) < len(close))
+        x_train_all = x_all[matured]
+        y_train_all = y_all[matured]
+        pos_train_all = positions[matured]
+        if len(y_train_all) < 220:
+            raise CurrencyIntelligenceError(
+                f"currency_model_insufficient_matured_samples:{len(y_train_all)}_need_220"
+            )
+
+        factories = _model_factories()
+        model_names = list(factories)
+        validation_predictions: dict[str, list[float]] = {name: [] for name in model_names}
+        validation_actual: list[float] = []
+        validation_baseline: list[float] = []
+        validation_origins: list[str] = []
+        # Up to eight chronological, non-overlapping forecast origins. Each
+        # training set is purged so every training label ends before its test
+        # origin; no random shuffling or future leakage is permitted.
+        start = int(len(pos_train_all) * 0.48)
+        candidates = np.arange(start, len(pos_train_all), dtype=int)
+        if len(candidates) > 8:
+            selected_offsets = np.linspace(0, len(candidates) - 1, 8).round().astype(int)
+            candidates = candidates[np.unique(selected_offsets)]
+        selected_positions = pos_train_all[candidates]
+        last_validation_position = -horizon
+        for local_idx, origin_position in enumerate(selected_positions):
+            if origin_position - last_validation_position < horizon:
+                continue
+            purged = pos_train_all + horizon < origin_position
+            x_fit = x_train_all[purged]
+            y_fit = y_train_all[purged]
+            if len(y_fit) < 180:
+                continue
+            sample_x = x_all[features.index.get_indexer([features.index[positions.tolist().index(origin_position)]])[0]]
+            # The origin row is available at this timestamp; target is only
+            # evaluated after its horizon has elapsed.
+            for name, factory in factories.items():
+                try:
+                    prediction = _fit_predict(
+                        factory(), x_fit, y_fit, sample_x.reshape(1, -1)
+                    )[0]
+                    validation_predictions[name].append(float(prediction))
+                except Exception as exc:
+                    logger.debug("currency validation model %s failed: %s", name, type(exc).__name__)
+                    validation_predictions[name].append(float("nan"))
+            actual_idx = int(np.flatnonzero(positions == origin_position)[0])
+            validation_actual.append(float(y_train_all[candidates[local_idx]]))
+            validation_baseline.append(0.0)
+            validation_origins.append(features.index[actual_idx].isoformat())
+            last_validation_position = origin_position
+
+        # Validation lists can contain NaN for a failed candidate. Preserve a
+        # common origin set for fair model-vs-baseline comparison.
+        actual = np.asarray(validation_actual, dtype=float)
+        baseline_rmse = float(np.sqrt(np.mean(actual ** 2))) if len(actual) else None
+        metrics: dict[str, Any] = {}
+        raw_skill: dict[str, float] = {}
+        for name, values in validation_predictions.items():
+            pred = np.asarray(values, dtype=float)
+            valid = np.isfinite(pred) & np.isfinite(actual)
+            if int(valid.sum()) < 3:
+                metrics[name] = {"status": "insufficient_validation", "n": int(valid.sum())}
+                raw_skill[name] = 0.0
+                continue
+            errors = pred[valid] - actual[valid]
+            rmse = float(np.sqrt(np.mean(errors ** 2)))
+            mae = float(np.mean(np.abs(errors)))
+            skill = (
+                max(0.0, 1.0 - rmse / baseline_rmse)
+                if baseline_rmse is not None and baseline_rmse > 1e-12 else 0.0
+            )
+            raw_skill[name] = skill
+            metrics[name] = {
+                "status": "evaluated", "n": int(valid.sum()),
+                "rmse_log_return": rmse, "mae_log_return": mae,
+                "directional_accuracy": float(np.mean((pred[valid] >= 0) == (actual[valid] >= 0))),
+                "skill_vs_random_walk": float(skill),
+            }
+
+        skill_total = sum(raw_skill.values())
+        if skill_total > 0:
+            weights = {name: raw_skill[name] / skill_total for name in model_names}
+            shrinkage = 1.0
+            promotion_state = "provisional_positive_walk_forward_skill"
+        else:
+            weights = {name: 1.0 / len(model_names) for name in model_names}
+            shrinkage = 0.20
+            promotion_state = "validation_pending_or_no_skill_vs_random_walk"
+
+        final_predictions: dict[str, float] = {}
+        final_models: dict[str, Any] = {}
+        x_current = features.iloc[-1].to_numpy(dtype=float).reshape(1, -1)
+        for name, factory in factories.items():
+            model = factory()
+            final_predictions[name] = float(
+                _fit_predict(model, x_train_all, y_train_all, x_current)[0]
+            )
+            final_models[name] = model
+        blended = float(sum(weights[name] * final_predictions[name] for name in model_names))
+        expected_log_return = blended * shrinkage
+
+        # Use only chronological out-of-sample residuals for the predictive
+        # distribution. If the validation sample is tiny, widen around a
+        # conservative historical target-volatility estimate.
+        residuals = []
+        for i, actual_value in enumerate(actual):
+            point = []
+            for name in model_names:
+                values = validation_predictions[name]
+                if i < len(values) and np.isfinite(values[i]):
+                    point.append(weights[name] * values[i])
+            point_total = sum(weights[name] for name in model_names if
+                              i < len(validation_predictions[name]) and
+                              np.isfinite(validation_predictions[name][i]))
+            if point and point_total > 0:
+                predicted_value = sum(point) / point_total * shrinkage
+                residuals.append(float(actual_value - predicted_value))
+        if len(residuals) >= 3:
+            residual_array = np.asarray(residuals, dtype=float)
+            q05, q25, q50, q75, q95 = np.quantile(
+                residual_array, [0.05, 0.25, 0.50, 0.75, 0.95]
+            )
+            p_up = float(np.mean(expected_log_return + residual_array > 0.0))
+            interval_method = "chronological_out_of_sample_empirical_residual_quantiles"
+        else:
+            sigma = max(float(np.std(y_train_all, ddof=1)), 1e-5)
+            q05, q25, q50, q75, q95 = (
+                -1.6448536*sigma, -0.6744898*sigma, 0.0,
+                0.6744898*sigma, 1.6448536*sigma,
+            )
+            p_up = float(0.5 * (1.0 + erf(expected_log_return / (sigma * sqrt(2.0)))))
+            interval_method = "conservative_historical_target_volatility_fallback"
+
+        spot = float(close.dropna().iloc[-1])
+        median = float(spot * np.exp(expected_log_return + q50))
+        result = {
+            "status": "available",
+            "median": median,
+            "mean_log_price": float(np.log(spot) + expected_log_return),
+            "variance_log_price": float(max(np.var(residuals, ddof=1) if len(residuals) > 1 else np.var(y_train_all), 1e-10)),
+            "interval_50": {
+                "lower": float(spot * np.exp(expected_log_return + q25)),
+                "upper": float(spot * np.exp(expected_log_return + q75)),
+            },
+            "interval_90": {
+                "lower": float(spot * np.exp(expected_log_return + q05)),
+                "upper": float(spot * np.exp(expected_log_return + q95)),
+            },
+            "probability_up": float(np.clip(p_up, 0.001, 0.999)),
+            "probability_down": float(1.0 - np.clip(p_up, 0.001, 0.999)),
+            "reference_price": spot,
+            "diagnostics": {
+                "model_family": "currency_strength_supervised_walk_forward_ensemble",
+                "target": f"EURUSD_log_return_{horizon}_bars",
+                "timeframe": tf,
+                "training_observations": int(len(y_train_all)),
+                "feature_count": int(features.shape[1]),
+                "validation_origins": validation_origins,
+                "validation_origin_count": int(len(validation_origins)),
+                "random_walk_baseline_rmse": baseline_rmse,
+                "candidate_validation": metrics,
+                "ensemble_weights": weights,
+                "ensemble_shrinkage": shrinkage,
+                "promotion_state": promotion_state,
+                "distribution_method": interval_method,
+                "validation_residual_count": int(len(residuals)),
+                "final_component_predictions_log_return": final_predictions,
+                "feature_importance": _feature_importance(final_models, features.columns),
+                "currency_strength": feature_meta,
+                "pair_sources": source_meta,
+                "slow_reference_context": reference_meta,
+                "limitations": [
+                    "Cross-pair returns are correlated exposures, not independent votes.",
+                    "BiQuote and Twelve Data are research feeds; provider lineage is not guaranteed.",
+                    "ECB and broad USD reference series are lagged slow context, not intraday prices.",
+                    "Walk-forward validation is provisional until more non-overlapping matured Arena outcomes accumulate.",
+                    "This model is research-only and never controls broker execution.",
+                ],
+            },
+        }
+        return result
+    except Exception as exc:
+        logger.exception("Currency-derived forecast unavailable")
+        return {
+            "status": "unavailable",
+            "reason": f"{type(exc).__name__}:{str(exc)[:200]}",
+            "diagnostics": {
+                "model_family": "currency_strength_supervised_walk_forward_ensemble",
+                "trading_enabled": False,
+            },
+        }
+
+
+def _feature_importance(models: dict[str, Any], columns: Any) -> list[dict[str, Any]]:
+    model = models.get("extra_trees")
+    importance = getattr(model, "feature_importances_", None)
+    if importance is None:
+        return []
+    rows = [
+        {"feature": str(name), "importance": float(value)}
+        for name, value in zip(columns, importance)
+        if np.isfinite(value)
+    ]
+    return sorted(rows, key=lambda item: item["importance"], reverse=True)[:12]

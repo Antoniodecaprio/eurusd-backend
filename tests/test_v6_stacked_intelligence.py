@@ -1,4 +1,5 @@
 import unittest
+import math
 import pandas as pd
 
 from v6.intelligence.data_fabric import build_data_snapshot
@@ -53,6 +54,20 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertEqual(decision.priority, "critical")
         self.assertFalse(decision.governance["can_block_standalone_models"])
         self.assertFalse(decision.governance["can_change_forecast_weights"])
+
+    def test_focus_engine_expands_diagnostics_only_for_elevated_volatility_with_ready_data(self):
+        volatile = self.frame.copy()
+        prices = [1.08]
+        for i in range(199):
+            magnitude = 0.0001 if i < 175 else 0.003
+            sign = 1 if i % 2 else -1
+            prices.append(prices[-1] * math.exp(magnitude * sign))
+        volatile["close"] = prices
+        decision = build_focus_decision(volatile, "snapshot-volatile",
+            {"ready": True, "stale": False})
+        self.assertEqual(decision.compute_profile, "expanded_diagnostics")
+        self.assertIn("volatility_regime", [area["area"] for area in decision.attention_areas])
+        self.assertFalse(decision.governance["can_block_standalone_models"])
 
     def test_focus_engine_produces_normal_monitoring_when_no_trigger_exists(self):
         stable = self.frame.copy()

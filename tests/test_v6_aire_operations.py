@@ -71,6 +71,27 @@ class AIREOperationsTests(unittest.TestCase):
         fake_store.save_reflection.assert_called_once()
         fake_store.release_lease.assert_called_once()
 
+    def test_daily_reflection_includes_data_memory_and_focus_health(self):
+        fake_store = Mock()
+        fake_store.acquire_lease.return_value = True
+        fake_intelligence = Mock()
+        fake_intelligence.recent_snapshots.return_value = [
+            {"provider_family": "twelve_data", "independence_status": "provider_declared"},
+            {"provider_family": "unknown_biquote_lineage", "independence_status": "unknown"},
+        ]
+        fake_intelligence.recent_source_series.return_value = [{"series_id": "FRED:CPIAUCSL"}]
+        fake_intelligence.recent_focus.return_value = [
+            {"priority": "high", "attention_areas": [{"area": "volatility_regime"}]}
+        ]
+        with patch("v6.aire.service.AIREStore", return_value=fake_store), \\
+             patch("v6.intelligence.store.IntelligenceStore", return_value=fake_intelligence):
+            result = run_daily_reflection([], now=self.now)
+        finding = next(x for x in result["report"]["findings"] if x["kind"] == "intelligence_stack_health")
+        self.assertEqual(finding["market_snapshot_count"], 2)
+        self.assertEqual(finding["macro_source_series_snapshot_count"], 1)
+        self.assertEqual(finding["unknown_lineage_snapshot_count"], 1)
+        self.assertEqual(finding["focus_priority_distribution"]["high"], 1)
+
     def test_daily_reflection_uses_stable_report_id_for_retries_same_utc_day(self):
         fake_store = Mock()
         fake_store.acquire_lease.return_value = True

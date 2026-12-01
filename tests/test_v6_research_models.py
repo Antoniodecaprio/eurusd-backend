@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from v6.research_models import fit_msm, fit_tar_setar, fit_arima
+from v6.research_models import (\n    fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,\n)
 
 
 def synthetic_prices(n=900, seed=7):
@@ -38,9 +38,17 @@ class ResearchModelTests(unittest.TestCase):
         self.assertAlmostEqual(result["probability_up"] + result["probability_down"], 1.0, places=6)
         diagnostics = result["diagnostics"]
         self.assertIn(diagnostics["evidence_status"], {"supported", "weak", "unreliable"})
-        self.assertIn("order_stability_windows", diagnostics)
+        self.assertEqual(diagnostics["order_stability_windows"], [])
+        self.assertEqual(diagnostics["diagnostic_fit_count"], 0)
+        self.assertFalse(diagnostics["expensive_diagnostics_enabled"])
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
+
+    def test_arima_expensive_order_stability_is_opt_in(self):
+        prices = synthetic_prices()
+        result = diagnose_arima_order_stability(prices, (1, 0, 1))
+        self.assertEqual(result["diagnostic_fits"], 34)
+        self.assertEqual(len(result["order_stability_windows"]), 2)
 
 
 if __name__ == "__main__":

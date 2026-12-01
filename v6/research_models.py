@@ -718,6 +718,8 @@ def run_new_models(prices: Any, horizon_bars: int,
         clock = perf_counter()
         try:
             result = runner(prices, horizon_bars)
+            if not isinstance(result, dict):
+                raise TypeError("model_runner_must_return_a_distribution_dictionary")
         except Exception as exc:
             result = {
                 "status": "unavailable",
@@ -734,7 +736,10 @@ def run_new_models(prices: Any, horizon_bars: int,
         })
         return model_id, result
 
-    timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
+    try:
+        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
+    except (TypeError, ValueError):
+        timeout_seconds = 180.0
     results = {}
     pool = ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model")
     submission_times = {name: datetime.now(timezone.utc) for name in runners}

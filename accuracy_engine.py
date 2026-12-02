@@ -19,6 +19,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.stats import norm, t as student_t
+from scipy.integrate import trapezoid
 from scipy.special import logsumexp
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, LinearRegression
@@ -702,7 +703,7 @@ def _quantile_crps(y, quantile_predictions):
         np.maximum(q * (y - qhat[:, i]), (q - 1.0) * (y - qhat[:, i]))
         for i, q in enumerate(QUANTILES)
     ])
-    return float(2.0 * np.trapz(losses, x=np.asarray(QUANTILES), axis=1).mean())
+    return float(2.0 * trapezoid(losses, x=np.asarray(QUANTILES), axis=1).mean())
 
 
 def _reliability_bins(y, p, bins=10):

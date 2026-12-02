@@ -189,6 +189,7 @@ def _fit_stack_and_calibrator(base_oof, names):
     status, gate, calibrator = "identity_retained", 0.0, None
     cal_brier = None
     cal_logloss = None
+    cal_sample_count = 0
     if (len(crossfit_y) - split >= 25
             and len(np.unique(crossfit_y[:split])) == 2
             and len(np.unique(crossfit_y[split:])) == 2):
@@ -207,6 +208,7 @@ def _fit_stack_and_calibrator(base_oof, names):
         cal_brier = float(brier_score_loss(crossfit_y[split:], holdout_cal))
         cal_logloss = float(log_loss(crossfit_y[split:], holdout_cal,
                                      labels=[0, 1]))
+        cal_sample_count = int(len(holdout_cal))
         if cal_brier + 1e-5 < raw_brier:
             # Refit on all matured cross-fitted predictions only after the
             # untouched chronological holdout has demonstrated improvement.
@@ -220,7 +222,8 @@ def _fit_stack_and_calibrator(base_oof, names):
     return {"mode": "multi_layer_stack", "l2": None, "l3": l3,
             "calibrator": calibrator, "calibration_gate": gate,
             "calibration_status": status, "calibrated_validation_brier": cal_brier,
-            "calibrated_validation_log_loss": cal_logloss}
+            "calibrated_validation_log_loss": cal_logloss,
+            "calibrated_validation_sample_count": cal_sample_count}
 
 
 def _stack_predict(bank, stack):
@@ -352,6 +355,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     b_arr = np.asarray(baseline_oof, dtype=float)
     model_brier = float(brier_score_loss(y_arr, p_arr))
     baseline_brier = float(brier_score_loss(y_arr, b_arr))
+    model_logloss = float(log_loss(y_arr, np.clip(p_arr, EPS, 1-EPS), labels=[0, 1]))
+    baseline_logloss = float(log_loss(y_arr, np.clip(b_arr, EPS, 1-EPS), labels=[0, 1]))
     bss = float(1.0 - model_brier / baseline_brier) if baseline_brier > 0 else None
 
     # Final live model: all training labels have matured by construction.
@@ -383,6 +388,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "model_disagreement": float(abs(p_xgb - p_rf)),
         "validation_brier_score": model_brier,
         "baseline_brier_score": baseline_brier,
+        "validation_log_loss": model_logloss,
+        "baseline_log_loss": baseline_logloss,
         "brier_skill_score": bss,
         "validation_sample_count": int(len(y_arr)),
         "validation_fold_count": int(len(fold_scores)),
@@ -393,7 +400,9 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "calibration_oof_sample_count": int(len(final_inner)),
         "calibrated_validation_brier_score": stack.get("calibrated_validation_brier"),
         "calibrated_validation_log_loss": stack.get("calibrated_validation_log_loss"),
-        "calibrated_validation_sample_count": int(len(final_inner)),
+        "calibrated_validation_sample_count": int(
+            stack.get("calibrated_validation_sample_count", 0)
+        ),
         "ensemble_model_names": names,
         "model_weights": {name: 1.0 / len(names) for name in names},
         "calibration_gate": float(stack.get("calibration_gate", 0.0) * drift_gate),

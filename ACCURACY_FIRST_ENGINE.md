@@ -34,6 +34,10 @@ The artifact is **not** automatically trained or refreshed by this branch. Confi
 
 BiQuote remains available for quote/spread/context and entry monitoring. It is not treated as independent historical-price confirmation unless upstream provenance is independently established. Existing Twelve Data/Yahoo source quality checks remain in place.
 
+## Out-of-sample regime stability
+
+The 72-hour evaluator now reports direction Brier score and Brier skill separately for low- and high-volatility origins, plus weak/range-like and stronger-trend origins. Volatility labels use the causal rolling high-volatility proxy already available at each forecast origin. Trend strength is computed from the trailing 72-hour return divided by trailing 72-hour realized volatility. These slices are descriptive diagnostics only: they do not change model weights, calibration, or promotion gates. A slice with fewer than 30 OOS observations is explicitly marked insufficient rather than presented as evidence. Inspect the sample counts and per-slice base-rate comparison before interpreting apparent stability; a positive score in one regime does not establish a tradable edge.
+
 ## Promotion rules
 
 - Direction: Brier skill must be non-negative on purged out-of-sample windows.

@@ -130,6 +130,11 @@ def _paired_block_bootstrap_skill(
     }
 
 
+def _matured_forecast_records(records: list[dict], origin: int, horizon: int) -> list[dict]:
+    """Return only forecast records whose full target horizon has matured."""
+    return [record for record in records if int(record["position"]) + horizon <= origin]
+
+
 def evaluate_regime_tournament(
     ohlc: pd.DataFrame,
     horizon: int = 72,
@@ -172,7 +177,7 @@ def evaluate_regime_tournament(
         # Outcomes ending at this bar close are already fully observed; later
         # horizons are not. Rebuild calibration histories only from matured
         # forecast records, never from labels that are still in flight.
-        matured = [r for r in records if r["position"] + horizon <= origin]
+        _matured_forecast_records(records, origin, horizon)
         histories = {
             name: [(float(r["raw"][name]), int(r["event"]))
                    for r in matured if r["raw"].get(name) is not None]

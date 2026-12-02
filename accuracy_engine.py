@@ -483,7 +483,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         ytest = test["direction"].astype(int).to_numpy()
         model_bs, base_bs, bss = _brier_skill(ytest, ptest, base)
         # Volatility forecast candidates are evaluated at each test origin.
-        # Expensive ARCH fits run on a 6-hour cadence; all origins remain causal.
+        # Expensive ARCH fits run once per 24 H1 bars; all origins remain causal.
         for j, ts in enumerate(test.index):
             history = ohlc.loc[:ts, "Close"].astype(float)
             r = np.log(history).diff().dropna()

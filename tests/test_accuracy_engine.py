@@ -309,7 +309,11 @@ def test_markov_one_step_probability_rejects_invalid_transition_orientation():
 
 def test_regime_evaluator_uses_origin_specific_baseline(monkeypatch):
     frame = synthetic_ohlc(24 * 30 + 120)
-    seen = {"markov": 0, "hmm": 0}
+    seen = {"markov": 0, "hmm": 0, "garch": 0}
+
+    def fake_garch(history, absolute_return_threshold, asymmetry=0):
+        seen["garch"] += 1
+        return 0.22 + 0.01 * asymmetry
 
     def fake_markov(history, absolute_return_threshold=None):
         seen["markov"] += 1
@@ -327,13 +331,14 @@ def test_regime_evaluator_uses_origin_specific_baseline(monkeypatch):
 
     monkeypatch.setattr(ae, "markov_regime_state", fake_markov)
     monkeypatch.setattr(ae, "hmm_regime_state", fake_hmm)
+    monkeypatch.setattr(ae, "_garch_next_hour_exceedance_probability", fake_garch)
     result = ae.evaluate_regime_challengers(
         frame, step_hours=12, max_origins=5, min_history=24 * 30
     )
     assert result["status"] == "available"
     assert result["forecast_origins"] == 5
-    assert seen == {"markov": 5, "hmm": 5}
-    for name in ("markov", "hmm"):
+    assert seen == {"markov": 5, "hmm": 5, "garch": 10}
+    for name in ("markov", "hmm", "ewma_normal", "garch_t", "gjr_garch_t"):
         model = result["models"][name]
         assert model["sample_count"] == 5
         assert model["baseline_method"] == "origin_specific_rolling_empirical_event_rate"
@@ -403,6 +408,9 @@ def test_regime_evaluator_caps_history_to_fixed_rolling_window(monkeypatch):
     frame = synthetic_ohlc(24 * 30 + 100)
     observed_lengths = []
 
+    def fake_garch(history, absolute_return_threshold, asymmetry=0):
+        return 0.22
+
     def fake_markov(history, absolute_return_threshold=None):
         observed_lengths.append(len(history))
         return {"status": "available", "next_period_exceedance_probability": 0.20}
@@ -412,6 +420,7 @@ def test_regime_evaluator_caps_history_to_fixed_rolling_window(monkeypatch):
 
     monkeypatch.setattr(ae, "markov_regime_state", fake_markov)
     monkeypatch.setattr(ae, "hmm_regime_state", fake_hmm)
+    monkeypatch.setattr(ae, "_garch_next_hour_exceedance_probability", fake_garch)
     result = ae.evaluate_regime_challengers(
         frame, step_hours=24, max_origins=3, min_history=24 * 30,
         history_hours=24 * 30,
@@ -419,3 +428,22 @@ def test_regime_evaluator_caps_history_to_fixed_rolling_window(monkeypatch):
     assert result["forecast_origins"] == 3
     assert observed_lengths == [24 * 30] * 3
     assert result["history_hours"] == 24 * 30
+
+
+
+def test_student_t_tail_probability_uses_unit_variance_standardization():
+    threshold, variance, df = 1.5, 4.0, 8.0
+    expected_scale = np.sqrt(variance) * np.sqrt((df - 2.0) / df)
+    expected = 2.0 * ae.student_t.sf(threshold / expected_scale, df=df)
+    actual = ae._student_t_absolute_tail_probability(threshold, variance, df)
+    assert np.isclose(actual, expected)
+    assert 0.0 <= actual <= 1.0
+
+
+def test_student_t_tail_probability_rejects_invalid_parameters():
+    for threshold, variance, df in ((0, 1, 8), (1, 0, 8), (1, 1, 2)):
+        try:
+            ae._student_t_absolute_tail_probability(threshold, variance, df)
+            assert False, "invalid Student-t parameters must fail closed"
+        except ValueError:
+            pass

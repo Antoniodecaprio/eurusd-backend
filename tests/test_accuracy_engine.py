@@ -875,3 +875,32 @@ def test_sealed_holdout_volatility_refuses_underpowered_holdout():
     )
     assert report["status"] == "insufficient_holdout_origins"
     assert report["candidate_beats_ewma"] is False
+
+
+
+def test_sealed_holdout_volatility_scores_frozen_development_winner(monkeypatch):
+    periods = 72 * 30
+    index = pd.date_range("2025-01-01", periods=periods, freq="h", tz="UTC")
+    close = 1.10 * np.exp(np.cumsum(np.full(periods, 0.0001)))
+    ohlc = pd.DataFrame({"Close": close}, index=index)
+    holdout = pd.DataFrame({
+        "realized_future_variance": np.ones(periods),
+    }, index=index)
+    calls = []
+
+    def fake_candidates(returns, horizon):
+        calls.append((len(returns), horizon))
+        return {"ewma": 2.0, "har_rv": 1.0}
+
+    monkeypatch.setattr(ae, "volatility_candidates", fake_candidates)
+    report = ae._sealed_holdout_volatility_report(
+        ohlc, holdout, "har_rv", horizon=72, min_forecasts=30,
+    )
+    assert report["status"] == "scored"
+    assert report["sample_count"] == 30
+    assert report["selection_source"] == "development_walk_forward_only"
+    assert report["holdout_used_for_model_selection"] is False
+    assert report["candidate_beats_ewma"] is True
+    assert len(calls) == 30
+    assert all(horizon == 72 for _, horizon in calls)
+    assert all(calls[i][0] < calls[i + 1][0] for i in range(len(calls) - 1))

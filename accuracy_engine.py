@@ -744,6 +744,15 @@ def _three_way_calibration_blocks(cal: pd.DataFrame, horizon: int = 72,
     return b1, b2, b3
 
 
+
+def _is_non_overlapping_origin(position: int, last_position: int | None, horizon: int) -> bool:
+    """Whether a forward realized-variance target is disjoint from the last one."""
+    if horizon < 1 or position < 0 or (last_position is not None and last_position < 0):
+        raise ValueError("Origin positions and horizon are invalid.")
+    return last_position is None or position - last_position >= horizon
+
+
+
 def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                              n_splits: int = 3) -> dict:
     """Purged OOS evaluation. No fitted object or score is reused across folds."""
@@ -857,8 +866,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # three-day realized-variance targets do not overlap. All origins causal.
         for ts in test.index:
             origin_position = int(data_positions.loc[ts])
-            if (last_volatility_origin_position is None
-                    or origin_position - last_volatility_origin_position >= horizon):
+            if _is_non_overlapping_origin(
+                origin_position, last_volatility_origin_position, horizon
+            ):
                 history = ohlc.loc[:ts, "Close"].astype(float)
                 r = np.log(history).diff().dropna()
                 candidates = volatility_candidates(r, horizon=horizon)

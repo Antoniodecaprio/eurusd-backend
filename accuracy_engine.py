@@ -458,9 +458,25 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         ptest = 0.5 * pdist + 0.25 * _prob(direction_models[0], test[features]) + 0.25 * _prob(direction_models[1], test[features])
         ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
         sig_test = test.dropna(subset=["significant_direction"])
-        if sig_models is not None and len(sig_test) and sig_test["significant_direction"].nunique() == 2:
-            psig = 0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_test[features])) + 0.25 * _prob(sig_models[0], sig_test[features]) + 0.25 * _prob(sig_models[1], sig_test[features])
-            sig_base = float(sig_fit["significant_direction"].mean())
+        sig_cal = cal.dropna(subset=["significant_direction"])
+        if (sig_models is not None and len(sig_cal) >= 30
+                and sig_cal["significant_direction"].nunique() == 2
+                and len(sig_test) and sig_test["significant_direction"].nunique() == 2):
+            psig_cal = (
+                0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_cal[features]))
+                + 0.25 * _prob(sig_models[0], sig_cal[features])
+                + 0.25 * _prob(sig_models[1], sig_cal[features])
+            )
+            sig_base = float(sig_cal["significant_direction"].mean())
+            sig_lambda = _best_shrinkage(
+                sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
+            )
+            psig = (
+                0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_test[features]))
+                + 0.25 * _prob(sig_models[0], sig_test[features])
+                + 0.25 * _prob(sig_models[1], sig_test[features])
+            )
+            psig = np.clip(sig_base + sig_lambda * (psig - sig_base), EPS, 1 - EPS)
             sig_brier = float(brier_score_loss(sig_test["significant_direction"].astype(int), psig))
         else:
             sig_base, sig_brier, sig_lambda = None, None, None
@@ -669,6 +685,20 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     sig_fit = fit.dropna(subset=["significant_direction"])
     sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))
                   if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
+    sig_cal = cal.dropna(subset=["significant_direction"])
+    sig_base = None
+    sig_shrink = 0.0
+    if (sig_models is not None and len(sig_cal) >= 30
+            and sig_cal["significant_direction"].nunique() == 2):
+        psig_cal = (
+            0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_cal[list(FEATURES)]))
+            + 0.25 * _prob(sig_models[0], sig_cal[list(FEATURES)])
+            + 0.25 * _prob(sig_models[1], sig_cal[list(FEATURES)])
+        )
+        sig_base = float(sig_cal["significant_direction"].mean())
+        sig_shrink = _best_shrinkage(
+            sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
+        )
     pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(dmodels[0], cal[list(FEATURES)]) + 0.25 * _prob(dmodels[1], cal[list(FEATURES)])
     base = float(cal["direction"].mean())
     shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
@@ -677,7 +707,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "horizon_hours": int(horizon), "features": list(FEATURES),
         "quantile_models": qmodels, "direction_models": dmodels,
         "significant_direction_models": sig_models,
-        "significant_move_base_rate": float(sig_fit["significant_direction"].mean()) if sig_models is not None else None,
+        "significant_move_base_rate": sig_base,
+        "significant_move_shrinkage_lambda": float(sig_shrink),
         "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
         "validation": metrics, "promotion_passed": bool(
             metrics["promotion_gates"]["direction_bss_nonnegative"]
@@ -742,9 +773,17 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
         "validation": artifact.get("validation", {}),
         "significant_move_probability": (
-            float(_prob(artifact["significant_direction_models"][0], x)[0] * 0.5
-                  + _prob(artifact["significant_direction_models"][1], x)[0] * 0.5)
-            if artifact.get("significant_direction_models") is not None else None
+            float(np.clip(
+                float(artifact.get("significant_move_base_rate") or 0.5)
+                + float(artifact.get("significant_move_shrinkage_lambda", 0.0)) * (
+                    0.5 * _distribution_p_up(q.reshape(1, -1))[0]
+                    + 0.25 * _prob(artifact["significant_direction_models"][0], x)[0]
+                    + 0.25 * _prob(artifact["significant_direction_models"][1], x)[0]
+                    - float(artifact.get("significant_move_base_rate") or 0.5)
+                ), EPS, 1.0 - EPS
+            ))
+            if artifact.get("significant_direction_models") is not None
+            and artifact.get("significant_move_base_rate") is not None else None
         ),
         "significant_move_base_rate": artifact.get("significant_move_base_rate"),
         "significant_move_note": (

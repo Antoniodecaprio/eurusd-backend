@@ -1073,7 +1073,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Twelve Data is preferred, but row count alone is never evidence of freshness.
         if TWELVE_DATA_KEY:
             try:
-                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=1000&apikey={TWELVE_DATA_KEY}"
+                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=1000&timezone=UTC&apikey={TWELVE_DATA_KEY}"
                 response = requests.get(url, timeout=8)
                 response.raise_for_status()
                 payload = response.json()

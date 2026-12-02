@@ -750,36 +750,63 @@ def calculate_true_wilder_adx(df, window=14):
     return adx_s, pdi, mdi, adx_s > adx_s.shift(1)
 
 def purged_walk_forward_folds(df_train, n_folds=5, min_train=150, min_test=100):
+    """
+    Build expanding chronological folds with the minimum training size checked
+    AFTER purging labels whose forward target window overlaps the test period.
+
+    The purge span is inferred from target_end_time and the observed index
+    cadence, so 24h/72h/etc. forecast horizons are handled without hardcoding.
+    """
     n = len(df_train)
     if n < min_train + min_test:
         return []
 
-    n_folds_eff = n_folds
-    test_block_size = (n - min_train) // n_folds_eff
-    if test_block_size < min_test:
-        n_folds_eff = (n - min_train) // min_test
-        if n_folds_eff < 1:
-            return []
-        test_block_size = (n - min_train) // n_folds_eff
+    if "target_end_time" not in df_train.columns:
+        raise ValueError("Purged validation requires target_end_time.")
 
+    index = pd.DatetimeIndex(pd.to_datetime(df_train.index, utc=True))
+    target_ends = pd.to_datetime(df_train["target_end_time"], utc=True, errors="coerce")
+    valid_horizons = (target_ends - index.to_series(index=df_train.index)).dropna()
+    if len(valid_horizons):
+        horizon = valid_horizons.median()
+        cadence = pd.Series(index).diff().dropna().median()
+        purge_rows = (
+            max(0, int(np.ceil(horizon / cadence)))
+            if pd.notna(cadence) and cadence > pd.Timedelta(0)
+            else 0
+        )
+    else:
+        purge_rows = 0
+
+    # Reserve the inferred purge span before the first test block. This ensures
+    # at least min_train observations remain after target-window purging.
+    first_test_start = min_train + purge_rows
+    available_test_rows = n - first_test_start
+    n_folds_eff = min(int(n_folds), available_test_rows // min_test)
+    if n_folds_eff < 1:
+        return []
+
+    test_block_size = available_test_rows // n_folds_eff
     folds = []
     for i in range(n_folds_eff):
-        test_start_idx = min_train + i * test_block_size
-        test_end_idx = n if i == n_folds_eff - 1 else test_start_idx + test_block_size
-
+        test_start_idx = first_test_start + i * test_block_size
+        test_end_idx = (
+            n if i == n_folds_eff - 1
+            else first_test_start + (i + 1) * test_block_size
+        )
         test_fold = df_train.iloc[test_start_idx:test_end_idx].copy()
         if len(test_fold) < min_test:
             continue
+
         test_start_time = test_fold.index[0]
-
         train_fold = df_train.iloc[:test_start_idx].copy()
-        train_fold = train_fold[train_fold['target_end_time'] < test_start_time]
+        train_fold = train_fold[
+            pd.to_datetime(train_fold["target_end_time"], utc=True) < test_start_time
+        ]
 
-        if len(train_fold) < min_train:
+        # Crucially, enforce the minimum on the matured, purged training set.
+        if len(train_fold) < min_train or train_fold["target"].nunique() < 2:
             continue
-        if train_fold['target'].nunique() < 2:
-            continue
-
         folds.append((train_fold, test_fold))
 
     return folds

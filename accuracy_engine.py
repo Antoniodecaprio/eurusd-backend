@@ -768,12 +768,13 @@ def _regime_stability_report(records, min_samples: int = 30) -> dict:
         raise ValueError("min_samples must be positive.")
     groups = {
         "low_volatility": lambda row: row["volatility_state"] < 0.5,
-        "high_volatility": lambda row: row["volatility_state"] >= 0.5,
+        "high_volatility": lambda row: row["volatility_state"] > 0.5,
+        "unclassified_volatility": lambda row: row["volatility_state"] == 0.5,
         "range_or_weak_trend": lambda row: row["trend_strength"] is not None and row["trend_strength"] < 0.5,
         "stronger_trend": lambda row: row["trend_strength"] is not None and row["trend_strength"] >= 0.5,
     }
     result = {"minimum_sample_count": int(min_samples), "label_method": {
-        "volatility": "causal_rolling_30_day_70th_percentile_proxy_at_forecast_origin",
+        "volatility": "causal_rolling_30_day_70th_percentile_proxy_at_forecast_origin; exactly_0.5_is_unclassified",
         "trend": "abs_trailing_72h_log_return_divided_by_trailing_72h_realized_volatility; threshold=0.5",
     }, "groups": {}}
     for name, predicate in groups.items():

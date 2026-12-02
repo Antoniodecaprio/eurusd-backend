@@ -1240,6 +1240,12 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['atr'] = calculate_true_wilder_atr(df, window=14)
         df['adx'], df['plus_di'], df['minus_di'], df['adx_rising'] = calculate_true_wilder_adx(df)
 
+        # Preserve the latest completed H1 ATR for entry levels and TP/SL.
+        atr_latest = df['atr'].iloc[-1]
+        if pd.isna(atr_latest) or not np.isfinite(float(atr_latest)) or float(atr_latest) <= 0:
+            raise ValueError("Latest completed H1 ATR is unavailable or invalid.")
+        current_atr = float(atr_latest)
+
         current_adx = float(df['adx'].iloc[-1]) if not pd.isna(df['adx'].iloc[-1]) else 0.0
         market_regime = "Unknown"
         if current_adx > 25:
@@ -1294,7 +1300,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         # The nested stack needs enough history inside each outer training
         # window to create its own purged base-model OOF predictions.
         folds = purged_walk_forward_folds(
-            df_train, n_folds=3, min_train=500, min_test=100
+            df_train, n_folds=2, min_train=350, min_test=100
         )
         if not folds:
             raise ValueError("Insufficient data to construct purged walk-forward folds.")

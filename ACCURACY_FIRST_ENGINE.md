@@ -125,8 +125,11 @@ The frozen models and calibration parameters are scored on the final block witho
 refitting. The report includes Brier skill against the development-period base rate,
 log loss, quantile pinball losses and 90% interval coverage. The final holdout is
 not used for model selection, feature selection, calibration or tuning. A candidate
-cannot be promoted unless the holdout has at least 100 observations and non-negative
-direction Brier skill, in addition to the existing walk-forward promotion gates.
+cannot be promoted unless the holdout has at least 100 observations, positive
+direction Brier skill, and a positive lower 95% moving-block-bootstrap skill bound
+with at least 95% of bootstrap replicates showing positive skill, in addition to
+the existing walk-forward promotion gates. Bootstrap blocks are 72 observations
+to respect the overlapping three-day target horizon.
 
 This is a single final historical test, not proof of future profitability. Repeatedly
 changing the model after inspecting this score turns the holdout into development

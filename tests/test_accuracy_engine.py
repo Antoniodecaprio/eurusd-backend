@@ -250,3 +250,22 @@ def test_live_context_preserves_dxy_when_training_had_dxy():
         {"dxy_context_trained": True}, frame
     )
     pd.testing.assert_frame_equal(aligned, frame)
+
+
+
+def test_hmm_regime_state_returns_filtered_probability():
+    rng = np.random.default_rng(42)
+    low = rng.normal(0.0, 0.0003, 420)
+    high = rng.normal(0.0, 0.0012, 420)
+    returns = pd.Series(np.concatenate([low, high]))
+    result = ae.hmm_regime_state(returns, max_iter=30)
+    assert result["status"] == "available"
+    assert 0.0 <= result["high_vol_probability"] <= 1.0
+    assert len(result["transition_matrix"]) == 2
+    assert result["method"] == "two_state_gaussian_hmm_baum_welch_forward_filter"
+
+
+def test_hmm_regime_state_fails_closed_with_insufficient_history():
+    result = ae.hmm_regime_state(pd.Series(np.zeros(200)))
+    assert result["status"] == "insufficient_history"
+    assert result["high_vol_probability"] is None

@@ -98,3 +98,21 @@ def test_get_with_retries_fails_after_retry_budget(monkeypatch):
     monkeypatch.setattr(downloader.time, "sleep", lambda delay: None)
     with pytest.raises(RuntimeError):
         downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=1)
+
+
+def test_get_with_retries_recovers_from_connection_error(monkeypatch):
+    attempts = {"count": 0}
+    sleeps = []
+
+    def fake_get(*args, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise downloader.requests.ConnectionError("temporary network failure")
+        return FakeResponse({"values": []})
+
+    monkeypatch.setattr(downloader.requests, "get", fake_get)
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: sleeps.append(delay))
+    response = downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=2)
+    assert response.status_code == 200
+    assert attempts["count"] == 2
+    assert sleeps == [1.0]

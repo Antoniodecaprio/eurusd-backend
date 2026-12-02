@@ -134,10 +134,10 @@ def test_hourly_feed_validator_accepts_fresh_completed_candles_and_excludes_open
     now = pd.Timestamp("2026-12-02T12:35:00Z")
     frame = synthetic_ohlc(240)
     frame.index = pd.date_range(end="2026-12-02T11:00:00Z", periods=240, freq="h")
-    # The candle at 12:00 is still forming and must never enter the model.
+    # Add a still-forming 12:00 candle; retain all 240 completed candles through 11:00.
     forming = frame.iloc[[-1]].copy()
     forming.index = [pd.Timestamp("2026-12-02T12:00:00Z")]
-    frame = pd.concat([frame.iloc[:-1], forming])
+    frame = pd.concat([frame, forming])
     clean, meta = main.validate_hourly_ohlc(frame, "test-feed", now_utc=now)
     assert clean.index[-1] == pd.Timestamp("2026-12-02T11:00:00Z")
     assert meta["source"] == "test-feed"

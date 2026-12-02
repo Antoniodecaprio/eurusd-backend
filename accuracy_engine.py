@@ -804,6 +804,72 @@ def _regime_stability_report(records, min_samples: int = 30) -> dict:
     return result
 
 
+def _causal_shock_threshold(absolute_returns: pd.Series, lookback_hours: int = 24 * 30,
+                           min_periods: int = 24 * 7, quantile: float = 0.99) -> pd.Series:
+    """Prior-history absolute-return quantile, aligned to each forecast origin.
+
+    The shift(1) is essential: the threshold at t uses bars strictly before t.
+    The current completed return at t may then be compared with that threshold.
+    """
+    if lookback_hours < 1 or min_periods < 1 or min_periods > lookback_hours:
+        raise ValueError("Invalid shock-threshold rolling-window configuration.")
+    if not 0.0 < quantile < 1.0:
+        raise ValueError("Shock quantile must be strictly between zero and one.")
+    values = pd.to_numeric(pd.Series(absolute_returns), errors="coerce").abs()
+    values = values.replace([np.inf, -np.inf], np.nan)
+    return values.shift(1).rolling(
+        lookback_hours, min_periods=min_periods
+    ).quantile(quantile)
+
+
+def _shock_stability_report(records, min_samples: int = 30) -> dict:
+    """Compare OOS forecasts made at causally identified shock and non-shock origins."""
+    if min_samples < 1:
+        raise ValueError("min_samples must be positive.")
+    groups = {
+        "shock_origin": [row for row in records if row.get("shock_origin") is True],
+        "non_shock_origin": [row for row in records if row.get("shock_origin") is False],
+    }
+    result = {
+        "minimum_sample_count": int(min_samples),
+        "shock_definition": "completed_origin_H1_absolute_log_return_exceeds_prior_30_day_99th_percentile; threshold_shifted_one_bar_to_exclude_current_and_future_data",
+        "forecast_target": "next_72_completed_H1_bars_from_forecast_origin",
+        "groups": {},
+    }
+    for name, selected in groups.items():
+        n = len(selected)
+        item = {"sample_count": int(n),
+                "status": "scored" if n >= min_samples else "insufficient_sample"}
+        if n:
+            y = np.asarray([row["actual"] for row in selected], dtype=int)
+            p = np.clip(np.asarray([row["probability"] for row in selected], dtype=float), EPS, 1.0-EPS)
+            prior = np.clip(np.asarray([row["baseline"] for row in selected], dtype=float), EPS, 1.0-EPS)
+            model_brier = float(np.mean((p-y)**2))
+            baseline_brier = float(np.mean((prior-y)**2))
+            item.update({
+                "event_rate_up": float(np.mean(y)),
+                "mean_probability_up": float(np.mean(p)),
+                "brier_score": model_brier,
+                "baseline_brier_score": baseline_brier,
+                "brier_skill_score": float((baseline_brier-model_brier)/max(baseline_brier, EPS)),
+                "log_loss": float(-np.mean(y*np.log(p)+(1-y)*np.log(1-p))),
+            })
+        else:
+            item.update({"event_rate_up": None, "mean_probability_up": None,
+                         "brier_score": None, "baseline_brier_score": None,
+                         "brier_skill_score": None, "log_loss": None})
+        result["groups"][name] = item
+    result["status"] = (
+        "available" if any(v["status"] == "scored" for v in result["groups"].values())
+        else "insufficient_shock_samples"
+    )
+    result["interpretation"] = (
+        "Descriptive conditional OOS diagnostics only. Shock classification is known at the forecast origin; "
+        "it does not use the future 72-hour target and does not alter model fitting, weights, or promotion gates."
+    )
+    return result
+
+
 def _temporal_stability_report(records, windows: int = 4, min_samples: int = 30) -> dict:
     """Measure chronological OOS score drift without refitting or reordering predictions."""
     if windows < 2 or min_samples < 1:
@@ -869,6 +935,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
     stability_records = []
+    origin_log_returns = np.log(pd.to_numeric(ohlc.sort_index()["Close"], errors="coerce")).diff()
+    origin_abs_returns = origin_log_returns.abs()
+    shock_thresholds = _causal_shock_threshold(origin_abs_returns)
     # Keep the volatility-target origins non-overlapping across fold boundaries.
     # Resetting a 72-bar counter inside each fold can create overlapping future
     # realized-variance windows when a fold length is not divisible by horizon.
@@ -956,11 +1025,20 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             test["regime_high_vol_probability"].to_numpy(),
             trend_strength.to_numpy(),
         ):
+            threshold = shock_thresholds.get(ts, np.nan)
+            current_abs_return = origin_abs_returns.get(ts, np.nan)
+            shock_known = bool(
+                np.isfinite(threshold) and np.isfinite(current_abs_return)
+                and current_abs_return > threshold
+            ) if np.isfinite(threshold) and np.isfinite(current_abs_return) else None
             stability_records.append({
                 "timestamp": str(ts), "actual": int(actual),
                 "probability": float(probability), "baseline": float(prior),
                 "volatility_state": float(vol_state),
                 "trend_strength": float(trend_value) if np.isfinite(trend_value) else None,
+                "shock_origin": shock_known,
+                "shock_threshold_abs_return": float(threshold) if np.isfinite(threshold) else None,
+                "origin_abs_return": float(current_abs_return) if np.isfinite(current_abs_return) else None,
             })
         sig_test = test.dropna(subset=["significant_direction"])
         sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
@@ -1130,10 +1208,12 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     aggregate_pinball_better = float(np.mean(list(candidate_pinball.values()))) < float(np.mean(list(normal_pinball.values())))
     regime_stability = _regime_stability_report(stability_records)
     temporal_stability = _temporal_stability_report(stability_records)
+    shock_stability = _shock_stability_report(stability_records)
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
         "regime_stability": regime_stability,
         "temporal_stability": temporal_stability,
+        "shock_stability": shock_stability,
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,

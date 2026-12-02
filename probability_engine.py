@@ -133,22 +133,23 @@ def _meta_matrix(base_frame, names):
 
 
 def _crossfit_meta(base_frame, names):
-    """Cross-fit two distinct level-2 stackers to train the level-3 combiner."""
+    """Cross-fit level-2 learners with target-window purging at every boundary."""
     n = len(base_frame)
-    if n < 100:
-        return None, None
+    if n < 120 or "target_end_time" not in base_frame:
+        return None, None, None, None
     X = _meta_matrix(base_frame, names)
     y = base_frame["target"].to_numpy(dtype=int)
-    # Reserve the early segment for learning; each later block is predicted
-    # only by stackers fitted on preceding matured OOF predictions.
-    start = max(50, int(n * 0.45))
+    target_ends = pd.to_datetime(base_frame["target_end_time"], utc=True, errors="coerce")
+    start = max(60, int(n * 0.45))
     boundaries = np.linspace(start, n, 4, dtype=int)
-    rows, targets = [], []
+    rows, targets, times, ends = [], [], [], []
     for left, right in zip(boundaries[:-1], boundaries[1:]):
         if right <= left:
             continue
-        train_idx = np.arange(0, left)
-        if len(np.unique(y[train_idx])) < 2 or right - left == 0:
+        validation_start = base_frame.index[left]
+        eligible = (target_ends.iloc[:left] < validation_start).to_numpy()
+        train_idx = np.flatnonzero(eligible)
+        if len(train_idx) < 50 or len(np.unique(y[train_idx])) < 2:
             continue
         linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
         linear.fit(X[train_idx], y[train_idx])
@@ -161,17 +162,19 @@ def _crossfit_meta(base_frame, names):
         p_nonlinear = _safe_probability(nonlinear, X[left:right])
         rows.extend(np.column_stack([p_linear, p_nonlinear]).tolist())
         targets.extend(y[left:right].tolist())
+        times.extend(base_frame.index[left:right].tolist())
+        ends.extend(target_ends.iloc[left:right].tolist())
     if len(targets) < 40 or len(np.unique(targets)) < 2:
-        return None, None
-    return np.asarray(rows, dtype=float), np.asarray(targets, dtype=int)
-
+        return None, None, None, None
+    return (np.asarray(rows, dtype=float), np.asarray(targets, dtype=int),
+            pd.DatetimeIndex(times), pd.DatetimeIndex(ends))
 
 def _fit_stack_and_calibrator(base_oof, names):
     """Fit L2/L3 stackers and a past-only, gated residual probability map."""
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
 
-    crossfit_l2, crossfit_y = _crossfit_meta(base_oof, names)
+    crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(base_oof, names)
     if crossfit_l2 is None:
         # Low-sample fallback: regularized linear stack only.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
@@ -183,42 +186,47 @@ def _fit_stack_and_calibrator(base_oof, names):
     l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
     l3.fit(crossfit_l2, crossfit_y)
 
-    # Validate the residual calibration map on the most recent chronological
-    # 30% of cross-fitted meta predictions. It is never scored on its fit rows.
-    split = max(30, int(len(crossfit_y) * 0.70))
+    # Three chronological segments: fit the level-3 combiner, fit the
+    # residual calibrator on later predictions, then evaluate on a final
+    # untouched block. Purge overlapping target horizons at both boundaries.
+    n_meta = len(crossfit_y)
+    split1 = int(n_meta * 0.50)
+    split2 = int(n_meta * 0.75)
     status, gate, calibrator = "identity_retained", 0.0, None
     cal_brier = None
     cal_logloss = None
     cal_sample_count = 0
-    if (len(crossfit_y) - split >= 25
-            and len(np.unique(crossfit_y[:split])) == 2
-            and len(np.unique(crossfit_y[split:])) == 2):
-        l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
-        l3_pre.fit(crossfit_l2[:split], crossfit_y[:split])
-        train_raw = _safe_probability(l3_pre, crossfit_l2[:split]).reshape(-1, 1)
-        holdout_raw = _safe_probability(l3_pre, crossfit_l2[split:]).reshape(-1, 1)
-        train_logit = np.log(np.clip(train_raw, EPS, 1-EPS) /
-                             (1-np.clip(train_raw, EPS, 1-EPS)))
-        holdout_logit = np.log(np.clip(holdout_raw, EPS, 1-EPS) /
-                               (1-np.clip(holdout_raw, EPS, 1-EPS)))
-        candidate = LogisticRegression(C=0.08, max_iter=1000)
-        candidate.fit(train_logit, crossfit_y[:split])
-        holdout_cal = _safe_probability(candidate, holdout_logit)
-        raw_brier = brier_score_loss(crossfit_y[split:], holdout_raw.ravel())
-        cal_brier = float(brier_score_loss(crossfit_y[split:], holdout_cal))
-        cal_logloss = float(log_loss(crossfit_y[split:], holdout_cal,
-                                     labels=[0, 1]))
-        cal_sample_count = int(len(holdout_cal))
-        if cal_brier + 1e-5 < raw_brier:
-            # Refit on all matured cross-fitted predictions only after the
-            # untouched chronological holdout has demonstrated improvement.
-            raw_all = _safe_probability(l3, crossfit_l2).reshape(-1, 1)
-            logit_all = np.log(np.clip(raw_all, EPS, 1-EPS) /
-                               (1-np.clip(raw_all, EPS, 1-EPS)))
-            calibrator = LogisticRegression(C=0.08, max_iter=1000)
-            calibrator.fit(logit_all, crossfit_y)
-            gate = float(len(crossfit_y) / (len(crossfit_y) + 120.0))
-            status = "gated_residual_calibration_holdout_improved"
+    if split1 >= 40 and split2 - split1 >= 25 and n_meta - split2 >= 25:
+        first_mask = (crossfit_ends[:split1] < crossfit_times[split1])
+        first_idx = np.flatnonzero(first_mask)
+        middle_mask = (crossfit_ends[split1:split2] < crossfit_times[split2])
+        middle_idx = np.flatnonzero(middle_mask) + split1
+        holdout_idx = np.arange(split2, n_meta)
+        if (len(first_idx) >= 35 and len(middle_idx) >= 20
+                and len(holdout_idx) >= 25
+                and len(np.unique(crossfit_y[first_idx])) == 2
+                and len(np.unique(crossfit_y[middle_idx])) == 2
+                and len(np.unique(crossfit_y[holdout_idx])) == 2):
+            l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
+            l3_pre.fit(crossfit_l2[first_idx], crossfit_y[first_idx])
+            middle_raw = _safe_probability(l3_pre, crossfit_l2[middle_idx]).reshape(-1, 1)
+            holdout_raw = _safe_probability(l3_pre, crossfit_l2[holdout_idx]).reshape(-1, 1)
+            middle_logit = np.log(np.clip(middle_raw, EPS, 1-EPS) /
+                                  (1-np.clip(middle_raw, EPS, 1-EPS)))
+            holdout_logit = np.log(np.clip(holdout_raw, EPS, 1-EPS) /
+                                   (1-np.clip(holdout_raw, EPS, 1-EPS)))
+            candidate = LogisticRegression(C=0.08, max_iter=1000)
+            candidate.fit(middle_logit, crossfit_y[middle_idx])
+            holdout_cal = _safe_probability(candidate, holdout_logit)
+            raw_brier = brier_score_loss(crossfit_y[holdout_idx], holdout_raw.ravel())
+            cal_brier = float(brier_score_loss(crossfit_y[holdout_idx], holdout_cal))
+            cal_logloss = float(log_loss(crossfit_y[holdout_idx], holdout_cal, labels=[0, 1]))
+            cal_sample_count = int(len(holdout_cal))
+            if cal_brier + 1e-5 < raw_brier:
+                # Refit the residual map on the matured middle segment only.
+                calibrator = candidate
+                gate = float(len(middle_idx) / (len(middle_idx) + 120.0))
+                status = "purged_three_way_gated_calibration_holdout_improved"
     return {"mode": "multi_layer_stack", "l2": None, "l3": l3,
             "calibrator": calibrator, "calibration_gate": gate,
             "calibration_status": status, "calibrated_validation_brier": cal_brier,

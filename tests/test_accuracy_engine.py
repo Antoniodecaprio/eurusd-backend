@@ -826,3 +826,52 @@ def test_moving_block_quantile_skill_marks_short_holdout_unscored():
     )
     assert report["status"] == "insufficient_samples_for_overlapping_horizon_bootstrap"
     assert report["lower_95"] is None
+
+
+
+def test_moving_block_qlike_skill_confirms_strictly_better_candidate():
+    realized = np.exp(np.linspace(-0.2, 0.2, 120))
+    candidate = realized.copy()
+    baseline = realized * 2.0
+    report = ae._moving_block_qlike_skill(
+        realized, candidate, baseline, block_length=4, n_bootstrap=300
+    )
+    assert report["status"] == "ok"
+    assert report["skill"] > 0.99
+    assert report["lower_95"] > 0.99
+    assert report["probability_positive_skill"] == 1.0
+
+
+def test_moving_block_qlike_skill_marks_too_few_origins_unscored():
+    values = np.ones(3)
+    report = ae._moving_block_qlike_skill(
+        values, values, values * 2.0, block_length=4, n_bootstrap=100
+    )
+    assert report["status"] == "insufficient_samples_for_block_bootstrap"
+    assert report["skill"] is None
+
+
+def test_sealed_holdout_volatility_requires_development_selected_challenger():
+    index = pd.date_range("2026-01-01", periods=72 * 40, freq="h", tz="UTC")
+    holdout = pd.DataFrame({
+        "realized_future_variance": np.ones(len(index)),
+    }, index=index)
+    report = ae._sealed_holdout_volatility_report(
+        pd.DataFrame({"Close": np.ones(len(index))}, index=index),
+        holdout, "ewma", horizon=72, min_forecasts=30,
+    )
+    assert report["status"] == "no_development_selected_challenger"
+    assert report["holdout_used_for_model_selection"] is False
+
+
+def test_sealed_holdout_volatility_refuses_underpowered_holdout():
+    index = pd.date_range("2026-01-01", periods=72 * 10, freq="h", tz="UTC")
+    holdout = pd.DataFrame({
+        "realized_future_variance": np.ones(len(index)),
+    }, index=index)
+    report = ae._sealed_holdout_volatility_report(
+        pd.DataFrame({"Close": np.ones(len(index))}, index=index),
+        holdout, "har_rv", horizon=72, min_forecasts=30,
+    )
+    assert report["status"] == "insufficient_holdout_origins"
+    assert report["candidate_beats_ewma"] is False

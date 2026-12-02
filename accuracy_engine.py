@@ -18,6 +18,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
+from scipy.special import logsumexp
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, LinearRegression
 from sklearn.metrics import brier_score_loss
@@ -130,6 +131,103 @@ def markov_regime_state(returns: pd.Series) -> dict:
     except Exception as exc:
         LOG.info("Markov regime diagnostic unavailable: %s", exc)
         return {"status": "fit_failed", "high_vol_probability": None}
+
+
+
+def hmm_regime_state(returns: pd.Series, max_iter: int = 60) -> dict:
+    """Fit a two-state Gaussian HMM to log absolute returns and return filtered state.
+
+    The observation is log(|r|), robustly standardized and clipped. Baum-Welch
+    estimates emissions/transitions; the final probability is forward-filtered
+    only. This is a diagnostic, not a trade gate or a supervised feature.
+    """
+    r = pd.Series(returns).replace([np.inf, -np.inf], np.nan).dropna().astype(float)
+    r = r.tail(24 * 365 * 3)
+    if len(r) < 24 * 30:
+        return {"status": "insufficient_history", "high_vol_probability": None}
+    obs = np.log(np.maximum(np.abs(r.to_numpy()), 1e-10))
+    center = float(np.median(obs))
+    scale = float(1.4826 * np.median(np.abs(obs - center)))
+    if not np.isfinite(scale) or scale < 1e-6:
+        scale = float(np.std(obs))
+    if not np.isfinite(scale) or scale < 1e-6:
+        return {"status": "degenerate_observations", "high_vol_probability": None}
+    z = np.clip((obs - center) / scale, -8.0, 8.0)
+    n = len(z)
+    means = np.array([np.quantile(z, 0.30), np.quantile(z, 0.80)], dtype=float)
+    variances = np.full(2, max(float(np.var(z)) * 0.5, 0.10))
+    transition = np.array([[0.97, 0.03], [0.03, 0.97]], dtype=float)
+    initial = np.array([0.5, 0.5], dtype=float)
+    tiny = 1e-12
+
+    def emissions():
+        v = np.maximum(variances, 1e-3)
+        return -0.5 * (np.log(2.0 * np.pi * v)[None, :]
+                       + (z[:, None] - means[None, :]) ** 2 / v[None, :])
+
+    try:
+        previous_ll = -np.inf
+        for _ in range(max(1, min(int(max_iter), 100))):
+            log_emit = emissions()
+            log_a = np.log(np.maximum(transition, tiny))
+            log_alpha = np.empty((n, 2), dtype=float)
+            log_alpha[0] = np.log(np.maximum(initial, tiny)) + log_emit[0]
+            for i in range(1, n):
+                log_alpha[i] = log_emit[i] + logsumexp(
+                    log_alpha[i - 1][:, None] + log_a, axis=0
+                )
+            log_likelihood = float(logsumexp(log_alpha[-1]))
+            log_beta = np.zeros((n, 2), dtype=float)
+            for i in range(n - 2, -1, -1):
+                log_beta[i] = logsumexp(
+                    log_a + log_emit[i + 1][None, :] + log_beta[i + 1][None, :],
+                    axis=1
+                )
+            log_gamma = log_alpha + log_beta
+            log_gamma -= logsumexp(log_gamma, axis=1)[:, None]
+            gamma = np.exp(log_gamma)
+            xi_sum = np.zeros((2, 2), dtype=float)
+            for i in range(n - 1):
+                log_xi = (log_alpha[i][:, None] + log_a
+                          + log_emit[i + 1][None, :] + log_beta[i + 1][None, :]
+                          - log_likelihood)
+                xi_sum += np.exp(log_xi)
+            initial = np.maximum(gamma[0], tiny)
+            initial /= initial.sum()
+            transition = xi_sum / np.maximum(xi_sum.sum(axis=1, keepdims=True), tiny)
+            weights = np.maximum(gamma.sum(axis=0), tiny)
+            means = (gamma * z[:, None]).sum(axis=0) / weights
+            variances = (gamma * (z[:, None] - means[None, :]) ** 2).sum(axis=0) / weights
+            variances = np.maximum(variances, 1e-3)
+            if abs(log_likelihood - previous_ll) < 1e-5:
+                break
+            previous_ll = log_likelihood
+
+        # Re-filter with final parameters; no smoothed probability is exposed.
+        log_emit = emissions()
+        log_a = np.log(np.maximum(transition, tiny))
+        log_alpha = np.empty((n, 2), dtype=float)
+        log_alpha[0] = np.log(np.maximum(initial, tiny)) + log_emit[0]
+        for i in range(1, n):
+            log_alpha[i] = log_emit[i] + logsumexp(
+                log_alpha[i - 1][:, None] + log_a, axis=0
+            )
+        filtered = np.exp(log_alpha[-1] - logsumexp(log_alpha[-1]))
+        high_state = int(np.argmax(means))
+        return {
+            "status": "available",
+            "high_vol_probability": float(np.clip(filtered[high_state], 0.0, 1.0)),
+            "state_means_standardized_log_abs_return": means.tolist(),
+            "state_variances": variances.tolist(),
+            "transition_matrix": transition.tolist(),
+            "high_state_persistence": float(np.clip(transition[high_state, high_state], 0.0, 1.0)),
+            "observations": int(n),
+            "method": "two_state_gaussian_hmm_baum_welch_forward_filter",
+        }
+    except (FloatingPointError, ValueError, np.linalg.LinAlgError) as exc:
+        LOG.info("HMM regime diagnostic unavailable: %s", exc)
+        return {"status": "fit_failed", "high_vol_probability": None}
+
 
 
 def ewma_variance(returns, lam: float = 0.94) -> float:

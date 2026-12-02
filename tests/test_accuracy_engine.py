@@ -488,3 +488,20 @@ def test_hmm_next_hour_exceedance_probability_is_bounded():
     assert probability is not None
     assert np.isfinite(probability)
     assert 0.0 <= probability <= 1.0
+
+
+def test_qlike_dm_loss_vector_matches_reported_qlike():
+    realized = np.array([1.0, 4.0, 2.0, 8.0])
+    forecast = np.array([2.0, 3.0, 1.5, 6.0])
+    losses = ae._qlike_loss_vector(realized, forecast)
+    expected = realized / forecast - np.log(realized / forecast) - 1.0
+    np.testing.assert_allclose(losses, expected)
+    assert np.isclose(float(np.mean(losses)), ae._qlike(realized, forecast))
+
+
+def test_qlike_rejects_misaligned_realized_and_forecast_arrays():
+    try:
+        ae._qlike_loss_vector([1.0, 2.0], [1.0])
+        assert False, "misaligned variance arrays must be rejected"
+    except ValueError:
+        pass

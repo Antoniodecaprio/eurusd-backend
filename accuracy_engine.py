@@ -95,8 +95,9 @@ def ewma_variance(returns, lam: float = 0.94) -> float:
     r = r[np.isfinite(r)]
     if len(r) < 20:
         raise ValueError("At least 20 finite returns are required for EWMA volatility.")
-    var = float(np.var(r[:min(50, len(r))], ddof=1))
-    for value in r:
+    warmup = min(50, len(r))
+    var = float(np.var(r[:warmup], ddof=1))
+    for value in r[warmup:]:
         var = lam * var + (1.0 - lam) * float(value * value)
     return max(var, EPS)
 
@@ -353,7 +354,11 @@ def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
     x["significant_direction"] = np.where(
         future.abs() > neutral_vol_fraction * sigma, (future > 0).astype(float), np.nan
     )
-    x["realized_future_variance"] = logret.pow(2).shift(-1).rolling(horizon).sum().shift(-(horizon - 1))
+    # At origin t, sum exactly the next horizon returns: r[t+1] ... r[t+h].
+    future_r2 = logret.pow(2).shift(-1)
+    x["realized_future_variance"] = (
+        future_r2.iloc[::-1].rolling(horizon, min_periods=horizon).sum().iloc[::-1]
+    )
     x["target_end_time"] = pd.Series(x.index, index=x.index).shift(-horizon)
     return x.replace([np.inf, -np.inf], np.nan)
 
@@ -369,8 +374,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     if len(folds) < 2:
         raise ValueError("Not enough matured H1 history for at least two purged folds.")
     ys, ps, bases, qys, qpreds = [], [], [], [], []
-    volatility_realized = {name: [] for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
-    volatility_forecasts = {name: [] for name in volatility_realized}
+    volatility_realized = {name: {} for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
+    volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
     for train, test in folds:
         split = max(50, int(len(train) * 0.80))
@@ -413,8 +418,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                 candidates = volatility_candidates(r, horizon=horizon)
                 realized = float(data.loc[ts, "realized_future_variance"])
                 for name, forecast in candidates.items():
-                    volatility_realized[name].append(realized)
-                    volatility_forecasts[name].append(forecast)
+                    volatility_realized[name][ts] = realized
+                    volatility_forecasts[name][ts] = forecast
         pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
                     for i, q in enumerate(QUANTILES)}
         normal_baseline = np.column_stack([norm.ppf(q) * np.ones(len(test)) for q in QUANTILES])
@@ -442,7 +447,19 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     y, p = np.asarray(ys), np.asarray(ps)
     pooled_base = float(np.mean(bases))
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
-    volatility_scores = {name: _qlike(vals, volatility_forecasts[name]) for name, vals in volatility_realized.items() if vals}
+    # Compare all candidates on the exact same forecast origins. GARCH fits
+    # can fail at individual origins; unmatched rows must not bias comparisons.
+    common_origins = set(volatility_realized["ewma"])
+    for name in volatility_realized:
+        common_origins &= set(volatility_realized[name])
+    common_origins = sorted(common_origins)
+    volatility_scores = {
+        name: _qlike(
+            [volatility_realized[name][ts] for ts in common_origins],
+            [volatility_forecasts[name][ts] for ts in common_origins],
+        )
+        for name in volatility_realized if common_origins
+    }
     ewma_score = volatility_scores.get("ewma")
     best_volatility = min(volatility_scores, key=volatility_scores.get) if volatility_scores else None
     candidate_vol_beats_ewma = bool(
@@ -475,14 +492,13 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "volatility_qlike": volatility_scores,
         "volatility_dm_tests_vs_ewma": {
             name: _dm_test(
-                np.log(np.maximum(volatility_realized["ewma"], EPS))
-                + np.asarray(volatility_realized["ewma"]) / np.maximum(volatility_forecasts["ewma"], EPS),
-                np.log(np.maximum(volatility_realized[name], EPS))
-                + np.asarray(volatility_realized[name]) / np.maximum(volatility_forecasts[name], EPS),
+                np.log(np.maximum([volatility_forecast_realized for volatility_forecast_realized in [volatility_realized["ewma"][ts] for ts in common_origins]], EPS))
+                + np.asarray([volatility_realized["ewma"][ts] for ts in common_origins]) / np.maximum([volatility_forecasts["ewma"][ts] for ts in common_origins], EPS),
+                np.log(np.maximum([volatility_realized[name][ts] for ts in common_origins], EPS))
+                + np.asarray([volatility_realized[name][ts] for ts in common_origins]) / np.maximum([volatility_forecasts[name][ts] for ts in common_origins], EPS),
             )
             for name in volatility_realized if name != "ewma"
-            and len(volatility_realized[name]) == len(volatility_realized["ewma"])
-            and len(volatility_realized[name]) >= 100
+            and len(common_origins) >= 100
         },
         "best_volatility_candidate": best_volatility,
         "volatility_beats_ewma": bool(best_volatility and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),

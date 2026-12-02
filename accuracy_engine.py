@@ -228,9 +228,14 @@ def _distribution_p_up(q):
         order = np.argsort(row)
         vals, ps = row[order], probs[order]
         if vals[0] >= 0:
-            out.append(0.5 if vals[0] == 0 else 0.5 * (0.05 / max(abs(vals[0]), EPS)))
+            # Zero lies below the 5th percentile: extrapolate only from the
+            # lower-tail slope and never manufacture a probability above 5%.
+            slope = (ps[1] - ps[0]) / max(vals[1] - vals[0], EPS)
+            out.append(float(np.clip(ps[0] + slope * (0.0 - vals[0]), 0.01, 0.05)))
         elif vals[-1] <= 0:
-            out.append(0.5 + 0.5 * (0.05 / max(abs(vals[-1]), EPS)))
+            # Zero lies above the 95th percentile: symmetric upper-tail rule.
+            slope = (ps[-1] - ps[-2]) / max(vals[-1] - vals[-2], EPS)
+            out.append(float(np.clip(ps[-1] + slope * (0.0 - vals[-1]), 0.95, 0.99)))
         else:
             out.append(float(np.interp(0.0, vals, ps)))
     return np.clip(np.asarray(out), 0.05, 0.95)
@@ -329,6 +334,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         qadj50 = _conformal_adjustment(cal["scaled_return"].to_numpy(),
                                       qcal[:, [1, 3]], 0.50) if False else 0.0
         direction_models = _fit_direction_models(fit[features], fit["direction"].astype(int))
+        sig_fit = fit.dropna(subset=["significant_direction"])
+        sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
+                      if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
         pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(direction_models[0], cal[features]) + 0.25 * _prob(direction_models[1], cal[features])
         base = float(cal["direction"].mean())
         shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
@@ -336,6 +344,14 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         pdist = _distribution_p_up(qtest)
         ptest = 0.5 * pdist + 0.25 * _prob(direction_models[0], test[features]) + 0.25 * _prob(direction_models[1], test[features])
         ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
+        sig_test = test.dropna(subset=["significant_direction"])
+        if sig_models is not None and len(sig_test) and sig_test["significant_direction"].nunique() == 2:
+            psig = 0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_test[features])) + 0.25 * _prob(sig_models[0], sig_test[features]) + 0.25 * _prob(sig_models[1], sig_test[features])
+            sig_base = float(sig_fit["significant_direction"].mean())
+            sig_lambda = _best_shrinkage(sig_fit["significant_direction"].astype(int).to_numpy(), psig[:len(sig_fit)] if len(psig) == len(sig_fit) else psig, sig_base) if False else 0.0
+            sig_brier = float(brier_score_loss(sig_test["significant_direction"].astype(int), psig))
+        else:
+            sig_base, sig_brier, sig_lambda = None, None, None
         ytest = test["direction"].astype(int).to_numpy()
         model_bs, base_bs, bss = _brier_skill(ytest, ptest, base)
         # Volatility forecast candidates are evaluated at each test origin.
@@ -362,6 +378,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "pinball_loss": pinballs, "coverage_90": coverage90,
             "volatility_qlike": {name: _qlike(volatility_realized[name], volatility_forecasts[name]) for name in volatility_realized if volatility_realized[name]},
             "shrinkage_lambda": shrink,
+            "significant_move_sample_count": int(len(sig_test)),
+            "significant_move_brier_score": sig_brier,
+            "significant_move_base_rate": sig_base,
         })
     if len(fold_results) < 2:
         raise ValueError("At least two valid calibration/test folds are required.")
@@ -410,6 +429,9 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     qcal = _quantile_predict(qmodels, cal[list(FEATURES)])
     qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
     dmodels = _fit_direction_models(fit[list(FEATURES)], fit["direction"].astype(int))
+    sig_fit = fit.dropna(subset=["significant_direction"])
+    sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))
+                  if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
     pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(dmodels[0], cal[list(FEATURES)]) + 0.25 * _prob(dmodels[1], cal[list(FEATURES)])
     base = float(cal["direction"].mean())
     shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
@@ -417,6 +439,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "schema_version": 1, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "features": list(FEATURES),
         "quantile_models": qmodels, "direction_models": dmodels,
+        "significant_direction_models": sig_models,
+        "significant_move_base_rate": float(sig_fit["significant_direction"].mean()) if sig_models is not None else None,
         "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
         "validation": metrics, "promotion_passed": bool(
             metrics["promotion_gates"]["direction_bss_nonnegative"]
@@ -476,6 +500,15 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
         "expected_volatility_72h": float(sigma),
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
         "validation": artifact.get("validation", {}),
-        "significant_move_probability": None,
-        "significant_move_note": "Not estimated; unconditional rise probability is kept separate from noise-filtered direction.",
+        "significant_move_probability": (
+            float(_prob(artifact["significant_direction_models"][0], x)[0] * 0.5
+                  + _prob(artifact["significant_direction_models"][1], x)[0] * 0.5)
+            if artifact.get("significant_direction_models") is not None else None
+        ),
+        "significant_move_base_rate": artifact.get("significant_move_base_rate"),
+        "significant_move_note": (
+            "Conditional probability of an up move given an absolute return above 0.10 predicted volatility."
+            if artifact.get("significant_direction_models") is not None
+            else "Insufficient two-class significant-move history; not estimated."
+        ),
     }

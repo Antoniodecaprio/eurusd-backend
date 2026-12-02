@@ -155,6 +155,12 @@ def test_default_feature_ablation_groups_only_name_current_model_inputs():
         "rsi_extreme_high", "range_spike", "net_sweep",
         "near_swing_high", "near_swing_low", "trend_direction", "z_score",
     }
-    assert all(set(excluded).issubset(live_features) for excluded in groups.values())
+    # DXY columns are optional model inputs only when the feed passes
+    # freshness/coverage checks; they are not part of EUR/USD-only mode.
+    optional_live_features = {"dxy_ret_1h", "dxy_corr"}
+    assert all(
+        set(excluded).issubset(live_features | optional_live_features)
+        for excluded in groups.values()
+    )
     assert not any({"atr", "adx", "plus_di", "minus_di"} & set(v)
                    for v in groups.values())

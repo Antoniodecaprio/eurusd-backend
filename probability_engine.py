@@ -15,7 +15,7 @@ import pandas as pd
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -231,7 +231,9 @@ def _fit_stack_and_calibrator(base_oof, names):
             "calibrator": calibrator, "calibration_gate": gate,
             "calibration_status": status, "calibrated_validation_brier": cal_brier,
             "calibrated_validation_log_loss": cal_logloss,
-            "calibrated_validation_sample_count": cal_sample_count}
+            "calibrated_validation_sample_count": cal_sample_count,
+            "calibration_evaluation_status": "evaluated_improved" if calibrator is not None else ("evaluated_not_improved" if cal_sample_count > 0 else "not_evaluable"),
+            "calibration_evaluation_reason": None if cal_sample_count > 0 else "insufficient_chronological_holdout_samples_or_class_diversity"}
 
 
 def _stack_predict(bank, stack):
@@ -307,24 +309,115 @@ def _drift_gate(X_train, x_live):
     return float(np.exp(-max(0.0, drift - 2.5) / 2.0)), drift
 
 
-def _metric_bundle(y_true, probabilities, baseline_probabilities):
-    y = np.asarray(y_true, dtype=int)
-    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1-EPS)
-    b = np.clip(np.asarray(baseline_probabilities, dtype=float), EPS, 1-EPS)
+def _metric_bundle(y_true, probabilities, baseline_probabilities, n_bins=10):
+    """Return proper scores plus diagnostics; missing evaluations are never zero."""
+    y_raw = np.asarray(y_true, dtype=float).reshape(-1)
+    p_raw = np.asarray(probabilities, dtype=float).reshape(-1)
+    b_raw = np.asarray(baseline_probabilities, dtype=float).reshape(-1)
+
+    if not (len(y_raw) == len(p_raw) == len(b_raw)):
+        raise ValueError("Metric inputs must have identical lengths.")
+
+    if len(y_raw) == 0:
+        return {
+            "status": "not_evaluable",
+            "reason": "no_validation_observations",
+            "sample_count": 0,
+            "excluded_count": 0,
+            "brier_score": None,
+            "baseline_brier_score": None,
+            "brier_skill_score": None,
+            "log_loss": None,
+            "baseline_log_loss": None,
+            "accuracy": None,
+            "precision": None,
+            "recall": None,
+            "roc_auc": None,
+            "actual_up_rate": None,
+            "predicted_up_rate": None,
+            "mean_predicted_probability": None,
+            "predicted_probability_std": None,
+            "calibration_gap": None,
+            "confusion_matrix": None,
+            "calibration_bins": [],
+        }
+
+    valid = np.isfinite(y_raw) & np.isfinite(p_raw) & np.isfinite(b_raw)
+    excluded_count = int(len(y_raw) - valid.sum())
+    if not valid.any():
+        result = _metric_bundle([], [], [], n_bins=n_bins)
+        result["excluded_count"] = excluded_count
+        result["reason"] = "no_finite_aligned_observations"
+        return result
+
+    y_float = y_raw[valid]
+    if not np.isin(y_float, [0.0, 1.0]).all():
+        raise ValueError("Binary evaluation labels must contain only 0 and 1.")
+
+    y = y_float.astype(int)
+    p = np.clip(p_raw[valid], EPS, 1.0 - EPS)
+    b = np.clip(b_raw[valid], EPS, 1.0 - EPS)
+
     bs = float(brier_score_loss(y, p))
     base_bs = float(brier_score_loss(y, b))
     ll = float(log_loss(y, p, labels=[0, 1]))
     base_ll = float(log_loss(y, b, labels=[0, 1]))
+
+    predicted = (p >= 0.5).astype(int)
+    tn = int(np.sum((y == 0) & (predicted == 0)))
+    fp = int(np.sum((y == 0) & (predicted == 1)))
+    fn = int(np.sum((y == 1) & (predicted == 0)))
+    tp = int(np.sum((y == 1) & (predicted == 1)))
+
+    actual_up_rate = float(np.mean(y))
+    mean_probability = float(np.mean(p))
+    calibration_bins = []
+    edges = np.linspace(0.0, 1.0, max(2, int(n_bins)) + 1)
+    for i in range(len(edges) - 1):
+        lower, upper = float(edges[i]), float(edges[i + 1])
+        in_bin = (p >= lower) & ((p <= upper) if i == len(edges) - 2 else (p < upper))
+        count = int(in_bin.sum())
+        if count:
+            calibration_bins.append({
+                "lower": lower,
+                "upper": upper,
+                "count": count,
+                "mean_predicted_probability": float(np.mean(p[in_bin])),
+                "observed_up_rate": float(np.mean(y[in_bin])),
+            })
+
+    try:
+        auc = float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else None
+    except Exception:
+        auc = None
+
     return {
+        "status": "evaluated",
+        "reason": None,
+        "sample_count": int(len(y)),
+        "excluded_count": excluded_count,
         "brier_score": bs,
         "baseline_brier_score": base_bs,
         "brier_skill_score": float(1.0 - bs / base_bs) if base_bs > 0 else None,
         "log_loss": ll,
         "baseline_log_loss": base_ll,
-        "accuracy": float(np.mean((p >= 0.5) == y)),
-        "sample_count": int(len(y)),
+        "accuracy": float(np.mean(predicted == y)),
+        "precision": float(tp / (tp + fp)) if (tp + fp) else 0.0,
+        "recall": float(tp / (tp + fn)) if (tp + fn) else 0.0,
+        "roc_auc": auc,
+        "actual_up_rate": actual_up_rate,
+        "predicted_up_rate": float(np.mean(predicted)),
+        "mean_predicted_probability": mean_probability,
+        "predicted_probability_std": float(np.std(p)),
+        "calibration_gap": float(mean_probability - actual_up_rate),
+        "confusion_matrix": {
+            "true_negative": tn,
+            "false_positive": fp,
+            "false_negative": fn,
+            "true_positive": tp,
+        },
+        "calibration_bins": calibration_bins,
     }
-
 
 def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
                                    n_bootstrap=1000, seed=20261202):
@@ -363,6 +456,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
     fold_scores = []
     legacy_fold_scores = []
+    fold_diagnostics = []
     base_live_probs = {}
     calibration_holdout_scores = []
     for train, test in outer_folds:
@@ -414,6 +508,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
 
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
+        fold_diagnostics.append({
+            "fold": int(len(fold_diagnostics) + 1),
+            "test_start": str(test.index[0]),
+            "test_end": str(test.index[-1]),
+            "training_up_prevalence": prior,
+            "model": new_fold,
+            "legacy_50_50_xgb_rf": old_fold,
+        })
         fold_scores.append(float(new_fold["brier_skill_score"]))
         legacy_fold_scores.append(float(old_fold["brier_skill_score"]))
         y_oof.extend(y_test.tolist())
@@ -443,6 +545,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     comparison = {
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
+        "pooled_diagnostics": new_metrics,
+        "fold_diagnostics": fold_diagnostics,
         "legacy_50_50_xgb_rf": legacy_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
@@ -510,6 +614,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "calibrated_validation_sample_count": int(
             stack.get("calibrated_validation_sample_count", 0)
         ),
+        "calibration_evaluation_status": stack.get("calibration_evaluation_status", "not_evaluable"),
+        "calibration_evaluation_reason": stack.get("calibration_evaluation_reason"),
         "ensemble_model_names": names,
         "model_weights": {name: 1.0 / len(names) for name in names},
         "calibration_gate": float(stack.get("calibration_gate", 0.0) * drift_gate),

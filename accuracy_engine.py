@@ -1622,13 +1622,24 @@ def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
 def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:
     """Evaluate first; rejected candidates must never overwrite a live artifact."""
     data_manifest = _training_data_manifest(ohlc, source_metadata)
-    metrics = evaluate_accuracy_engine(ohlc, horizon=horizon)
-    data = _supervised(ohlc, horizon=horizon).dropna(
+    ordered_ohlc = ohlc.sort_index().copy()
+    data = _supervised(ordered_ohlc, horizon=horizon).dropna(
         subset=list(FEATURES) + ["scaled_return", "direction", "target_end_time"]
     )
     fit, cal, holdout = _chronological_development_holdout(
         data, horizon=horizon, holdout_fraction=0.20, min_holdout=100
     )
+    holdout_start = pd.to_datetime(holdout.index[0], utc=True)
+    development_ohlc = ordered_ohlc.loc[
+        pd.to_datetime(ordered_ohlc.index, utc=True) < holdout_start
+    ].copy()
+    # Even the walk-forward research report is restricted to development data.
+    # The final block is scored separately below and never enters fold diagnostics.
+    metrics = evaluate_accuracy_engine(development_ohlc, horizon=horizon)
+    metrics["walk_forward_evaluation_period"] = {
+        "development_only": True,
+        "end_before_holdout_start_utc": holdout_start.isoformat(),
+    }
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
     blend_cal, conformal_cal, shrink_cal = _three_way_calibration_blocks(
         cal, horizon=horizon, min_block=30

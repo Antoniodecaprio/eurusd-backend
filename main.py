@@ -1580,6 +1580,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_brier_score": calibrated_validation_brier,
             "calibrated_validation_log_loss": calibrated_validation_log_loss,
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
+            "calibration_evaluation_status": probability_metrics.get(
+                "calibration_evaluation_status",
+                "evaluated" if calibrated_validation_sample_count > 0
+                else "not_evaluable_no_heldout_calibration_observations",
+            ),
+            "probability_engine_timing_ms": probability_metrics.get("engine_timing_ms"),
             "calibration_gate": float(probability_metrics["calibration_gate"]),
             "probability_engine_cache_hit": probability_engine_cache_hit,
             "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),

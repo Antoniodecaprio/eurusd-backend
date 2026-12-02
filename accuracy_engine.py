@@ -650,11 +650,26 @@ def _moving_block_quantile_skill(actual, candidate_quantiles, baseline_quantiles
         base_loss = mean_pinball(y[idx], baseline[idx])
         model_loss = mean_pinball(y[idx], candidate[idx])
         skills[i] = (base_loss - model_loss) / max(base_loss, EPS)
+    per_quantile = {}
+    for i, q in enumerate(QUANTILES):
+        candidate_q_loss = _pinball(y, candidate[:, i], q)
+        baseline_q_loss = _pinball(y, baseline[:, i], q)
+        per_quantile[str(q)] = {
+            "candidate_pinball": candidate_q_loss,
+            "normal_baseline_pinball": baseline_q_loss,
+            "skill": (
+                float(1.0 - candidate_q_loss / baseline_q_loss)
+                if baseline_q_loss > 0 else None
+            ),
+        }
     return {
         "status": "ok", "sample_count": int(len(y)),
         "block_length": int(block_length), "bootstrap_replicates": int(n_bootstrap),
         "candidate_mean_pinball": candidate_loss,
         "normal_baseline_mean_pinball": baseline_loss,
+        "per_quantile": per_quantile,
+        "candidate_crps": _quantile_crps(y, candidate),
+        "normal_baseline_crps": _quantile_crps(y, baseline),
         "skill": float(point_skill),
         "lower_95": float(np.quantile(skills, 0.025)),
         "upper_95": float(np.quantile(skills, 0.975)),

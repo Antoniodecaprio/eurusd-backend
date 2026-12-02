@@ -375,6 +375,22 @@ async def entry_price_monitor():
                         os.remove(ENTRY_STATE_FILE)
                     setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
+                # Entry alerts are valid only while the H1 candle that produced the
+                # setup remains recent. This prevents a persisted Render file from
+                # triggering alerts days after its source data became stale.
+                setup_candle_time = pd.to_datetime(
+                    setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
+                )
+                setup_age_minutes = (
+                    (pd.Timestamp.now(tz="UTC") - setup_candle_time).total_seconds() / 60.0
+                    if not pd.isna(setup_candle_time) else float("inf")
+                )
+                if not np.isfinite(setup_age_minutes) or setup_age_minutes > 135:
+                    logger.info("Discarding entry setup because its source H1 candle is stale or missing")
+                    if os.path.exists(ENTRY_STATE_FILE):
+                        os.remove(ENTRY_STATE_FILE)
+                    setup = None
+            if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):
                     direction = setup["signal"]
@@ -969,6 +985,46 @@ def get_forecast(req: ForecastRequest):
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
 
+def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
+    """Normalize and validate completed H1 EUR/USD candles before model use."""
+    if frame is None or frame.empty:
+        raise ValueError(f"{source}: empty candle response")
+    data = frame.copy()
+    data.columns = [str(c).strip().title() for c in data.columns]
+    required = ["Open", "High", "Low", "Close"]
+    if any(c not in data.columns for c in required):
+        raise ValueError(f"{source}: missing OHLC columns")
+    index = pd.to_datetime(data.index, utc=True, errors="coerce")
+    data.index = index
+    data = data[~data.index.isna()].sort_index()
+    for col in required:
+        data[col] = pd.to_numeric(data[col], errors="coerce")
+    data = data[~data.index.duplicated(keep="last")]
+    data = data.dropna(subset=required)
+    valid = (
+        (data[required] > 0).all(axis=1)
+        & (data["High"] >= data[["Open", "Close", "Low"]].max(axis=1))
+        & (data["Low"] <= data[["Open", "Close", "High"]].min(axis=1))
+    )
+    data = data.loc[valid]
+    now = pd.Timestamp.now(tz="UTC") if now_utc is None else pd.Timestamp(now_utc)
+    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+    hour_start = now.floor("h")
+    # Provider timestamps represent candle opening times. Exclude the still-forming hour.
+    data = data.loc[data.index < hour_start].copy()
+    if len(data) < min_rows:
+        raise ValueError(f"{source}: only {len(data)} valid completed candles; need {min_rows}")
+    last_candle_time = data.index[-1]
+    age_minutes = (now - last_candle_time).total_seconds() / 60.0
+    if not np.isfinite(age_minutes) or age_minutes < 45 or age_minutes > max_age_minutes:
+        raise ValueError(f"{source}: latest completed H1 candle is stale or timestamp-invalid ({age_minutes:.1f} minutes old)")
+    return data, {
+        "source": source,
+        "last_candle_timestamp_utc": last_candle_time.isoformat(),
+        "candle_age_minutes": round(age_minutes, 1),
+        "valid_completed_candles": int(len(data)),
+    }
+
 @app.post("/short_term_forecast")
 def get_short_term_forecast(req: ShortTermRequest):
     request_started = time.perf_counter()
@@ -1005,54 +1061,53 @@ def get_short_term_forecast(req: ShortTermRequest):
             "reason": calendar_state["reason"],
         }
 
-        # 3. Data Fetch
+        # 3. Fetch and quality-gate EUR/USD H1 data.
         df_eur = pd.DataFrame()
         df_dxy = pd.DataFrame()
+        candle_meta = {"source": "unavailable", "last_candle_timestamp_utc": None,
+                       "candle_age_minutes": None, "valid_completed_candles": 0}
+        data_source_errors = []
+        now_utc = pd.Timestamp.now(tz="UTC")
 
+        # Twelve Data is preferred, but row count alone is never evidence of freshness.
         if TWELVE_DATA_KEY:
             try:
-                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=1000&apikey={TWELVE_DATA_KEY}"
-                response = requests.get(url, timeout=5).json()
-                if 'values' in response:
-                    df_eur = pd.DataFrame(response['values'])
-                    df_eur['datetime'] = pd.to_datetime(df_eur['datetime'], utc=True)
-                    df_eur = df_eur.set_index('datetime').sort_index()
-                    for col in ['open', 'high', 'low', 'close']:
-                        if col in df_eur.columns:
-                            df_eur[col] = pd.to_numeric(df_eur[col])
-                    df_eur = df_eur.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close'})
-            except Exception:
-                pass
+                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=1000&timezone=UTC&apikey={TWELVE_DATA_KEY}"
+                response = requests.get(url, timeout=8)
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload, dict) or "values" not in payload:
+                    raise ValueError(str(payload.get("message", "Twelve Data returned no values"))[:180])
+                candidate = pd.DataFrame(payload["values"])
+                candidate["datetime"] = pd.to_datetime(candidate["datetime"], utc=True, errors="coerce")
+                candidate = candidate.set_index("datetime")
+                candidate = candidate.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"})
+                df_eur, candle_meta = validate_hourly_ohlc(candidate, "Twelve Data", now_utc)
+            except Exception as exc:
+                data_source_errors.append(f"Twelve Data: {str(exc)[:180]}")
+                logger.warning("Twelve Data candle validation failed: %s", exc)
+
+        # Free Yahoo EUR/USD fallback is used only after the same freshness and OHLC checks.
+        if df_eur.empty:
+            try:
+                candidate = yf.Ticker("EURUSD=X").history(period="90d", interval="1h", timeout=8)
+                df_eur, candle_meta = validate_hourly_ohlc(candidate, "Yahoo Finance EURUSD=X", now_utc)
+            except Exception as exc:
+                data_source_errors.append(f"Yahoo Finance: {str(exc)[:180]}")
+                logger.warning("Yahoo EUR/USD candle validation failed: %s", exc)
+
+        if df_eur.empty:
+            raise ValueError("No fresh, valid completed EUR/USD H1 feed. " + " | ".join(data_source_errors))
 
         try:
-            df_dxy = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1h", timeout=5)
+            df_dxy = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1h", timeout=8)
             if not df_dxy.empty:
-                df_dxy.index = df_dxy.index.tz_convert('UTC') if df_dxy.index.tz else df_dxy.index.tz_localize('UTC')
-        except Exception:
-            pass
+                df_dxy.index = pd.to_datetime(df_dxy.index, utc=True)
+        except Exception as exc:
+            logger.warning("DXY context unavailable; EUR/USD-only model will be used: %s", exc)
+            df_dxy = pd.DataFrame()
 
-        if df_eur.empty or len(df_eur) < 200:
-            try:
-                df_eur = yf.Ticker("EURUSD=X").history(period="90d", interval="1h", timeout=5)
-                if not df_eur.empty:
-                    df_eur.index = df_eur.index.tz_convert('UTC') if df_eur.index.tz else df_eur.index.tz_localize('UTC')
-            except Exception:
-                pass
-
-        if df_eur.empty or len(df_eur) < 200:
-            raise ValueError("Data unavailable for EUR")
-
-        now_utc = pd.Timestamp.now(tz="UTC")
-        current_hour_start = now_utc.floor("h")
-
-        df_eur = df_eur[
-            df_eur.index < current_hour_start
-        ].copy()
-
-        if len(df_eur) < 200:
-            raise ValueError("Insufficient completed hourly EUR/USD candles.")
-
-        current_price = float(df_eur['Close'].iloc[-1])
+        current_price = float(df_eur["Close"].iloc[-1])
         biquote_quote = fetch_biquote_quote()
         live_bid = biquote_quote.get("bid") if biquote_quote.get("available") else None
         live_ask = biquote_quote.get("ask") if biquote_quote.get("available") else None
@@ -1457,6 +1512,8 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "prep_alerted": False,
                 "entry_alerted": False,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc"),
+                "candle_source": candle_meta.get("source"),
                 "monitor_status": "watching"
             }
             previous_setup = load_active_entry_setup()
@@ -1535,6 +1592,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             "resistance_reference": entry_levels.get("resistance_reference"),
             "live_bid": live_bid,
             "live_ask": live_ask,
+            "candle_source": candle_meta.get("source"),
+            "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc"),
+            "candle_age_minutes": candle_meta.get("candle_age_minutes"),
+            "valid_completed_candles": candle_meta.get("valid_completed_candles", 0),
+            "biquote_timestamp_utc": biquote_quote.get("timestamp_utc") if biquote_quote.get("available") else None,
+            "biquote_age_seconds": biquote_quote.get("age_seconds") if biquote_quote.get("available") else None,
+            "data_source_errors": data_source_errors,
             "feed_consistency": feed_consistency,
             "feed_discrepancy_pips": feed_discrepancy_pips,
             "feed_tolerance_pips": feed_tolerance_pips,

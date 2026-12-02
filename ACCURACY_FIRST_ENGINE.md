@@ -4,7 +4,7 @@ This branch adds a separate 72-hour research engine alongside the existing v4.4 
 
 ## Added components
 
-- `accuracy_engine.py`: causal H1 feature builder; unconditional 72-hour return target; separate neutral-move-filtered target; purged walk-forward evaluation; EWMA/HAR-RV/Student-t GARCH/GJR-GARCH volatility challengers; quantile regression; chronological conformal interval widening; separate direction classifiers; probability shrinkage; Brier skill, pinball, approximate CRPS, QLIKE, reliability/PIT, and paired volatility loss diagnostics.
+- `accuracy_engine.py`: causal H1 feature builder; unconditional 72-hour return target; separate neutral-move-filtered direction target; purged walk-forward evaluation; EWMA/HAR-RV/Student-t GARCH/GJR-GARCH volatility challengers; quantile regression; chronological conformal interval calibration; separate direction classifiers; probability shrinkage; Brier skill, pinball, approximate CRPS, QLIKE, reliability/PIT, and paired volatility loss diagnostics.
 - `train_accuracy_engine.py`: offline artifact training CLI. No model fitting is added to the request path.
 - `tests/test_accuracy_engine.py`: tests for causal features, quantile ordering, probability bounds, shrinkage, volatility baseline and label purging.
 - `main.py`: optional artifact load/predict path in `/short_term_forecast`. It returns `accuracy_engine_status` and `accuracy_first` separately; it does not change the legacy probability or signal.

@@ -1048,6 +1048,7 @@ def evaluate_regime_challengers(
     max_origins: int = 24,
     min_history: int = 24 * 30,
     event_quantile: float = 0.80,
+    history_hours: int = 24 * 365,
 ) -> dict:
     """Chronological one-hour volatility-event experiment for regime diagnostics.
 
@@ -1057,8 +1058,8 @@ def evaluate_regime_challengers(
     return. A rolling empirical event rate is the mandatory base-rate benchmark.
     This experiment is distinct from the 72h EUR/USD direction forecast.
     """
-    if step_hours < 1 or max_origins < 1 or min_history < 100:
-        raise ValueError("step_hours/max_origins/min_history are invalid.")
+    if step_hours < 1 or max_origins < 1 or min_history < 100 or history_hours < min_history:
+        raise ValueError("step_hours/max_origins/min_history/history_hours are invalid.")
     if not 0.5 < event_quantile < 1.0:
         raise ValueError("event_quantile must be between 0.5 and 1.0.")
     close = pd.to_numeric(ohlc.sort_index()["Close"], errors="coerce")
@@ -1070,7 +1071,9 @@ def evaluate_regime_challengers(
     rows = {"markov": [], "hmm": [], "baseline": []}
     skipped = {"markov": 0, "hmm": 0}
     for end in origins:
-        history = returns.iloc[:end]
+        # Fixed rolling estimation window caps latent-state fit cost and keeps
+        # the benchmark comparable across forecast origins.
+        history = returns.iloc[max(0, end - history_hours):end]
         threshold = float(history.abs().quantile(event_quantile))
         if not np.isfinite(threshold) or threshold <= 0:
             skipped["markov"] += 1
@@ -1129,6 +1132,7 @@ def evaluate_regime_challengers(
         "target": "next_H1_absolute_return_exceeds_trailing_quantile",
         "event_quantile": float(event_quantile),
         "step_hours": int(step_hours),
+        "history_hours": int(history_hours),
         "forecast_origins": int(len(origins)),
         "skipped": skipped,
         "models": {

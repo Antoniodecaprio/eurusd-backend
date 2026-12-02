@@ -430,6 +430,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                     volatility_forecasts[name][ts] = forecast
                     fold_vol_realized[name][ts] = realized
                     fold_vol_forecasts[name][ts] = forecast
+        fold_paired_qlike = {}
+        ewma_fold_origins = set(fold_vol_realized["ewma"])
+        for vol_name in fold_vol_realized:
+            if vol_name == "ewma":
+                continue
+            paired_fold_origins = sorted(ewma_fold_origins & set(fold_vol_realized[vol_name]))
+            if paired_fold_origins:
+                fold_paired_qlike[vol_name] = {
+                    "ewma": _qlike(
+                        [fold_vol_realized["ewma"][ts] for ts in paired_fold_origins],
+                        [fold_vol_forecasts["ewma"][ts] for ts in paired_fold_origins],
+                    ),
+                    "candidate": _qlike(
+                        [fold_vol_realized[vol_name][ts] for ts in paired_fold_origins],
+                        [fold_vol_forecasts[vol_name][ts] for ts in paired_fold_origins],
+                    ),
+                    "sample_count": len(paired_fold_origins),
+                }
         pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
                     for i, q in enumerate(QUANTILES)}
         normal_baseline = np.column_stack([norm.ppf(q) * np.ones(len(test)) for q in QUANTILES])
@@ -447,12 +465,12 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "crps": _quantile_crps(test["scaled_return"].to_numpy(), qtest),
             "coverage_90": coverage90,
             "volatility_qlike": {
-                name: _qlike(
-                    [fold_vol_realized[name][ts] for ts in sorted(fold_vol_realized[name])],
-                    [fold_vol_forecasts[name][ts] for ts in sorted(fold_vol_forecasts[name])],
-                )
-                for name in fold_vol_realized if fold_vol_realized[name]
+                "ewma": _qlike(
+                    [fold_vol_realized["ewma"][ts] for ts in sorted(fold_vol_realized["ewma"])],
+                    [fold_vol_forecasts["ewma"][ts] for ts in sorted(fold_vol_forecasts["ewma"])],
+                ) if fold_vol_realized["ewma"] else None,
             },
+            "volatility_paired_qlike": fold_paired_qlike,
             "shrinkage_lambda": shrink,
             "significant_move_sample_count": int(len(sig_test)),
             "significant_move_brier_score": sig_brier,
@@ -492,10 +510,10 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         wins = 0
         evaluated = 0
         for fold in fold_results:
-            scores = fold.get("volatility_qlike", {})
-            if name in scores and "ewma" in scores:
+            scores = fold.get("volatility_paired_qlike", {}).get(name)
+            if scores is not None:
                 evaluated += 1
-                wins += int(scores[name] < scores["ewma"])
+                wins += int(scores["candidate"] < scores["ewma"])
         fold_volatility_wins[name] = {
             "wins": wins, "evaluated_folds": evaluated,
             "wins_majority": bool(evaluated > 0 and wins > evaluated / 2),

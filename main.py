@@ -1469,6 +1469,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "covariate_drift_gate": float(probability_metrics["covariate_drift_gate"]),
             "ensemble_model_names": probability_metrics["ensemble_model_names"],
             "stacking_method": "two_level_regularized_chronological_stack",
+            "model_comparison": probability_metrics["model_comparison"],
             "buy_price": buy_price,
             "sell_price": sell_price,
             "execution_entry_price": execution_entry_price,

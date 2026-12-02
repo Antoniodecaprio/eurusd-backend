@@ -1298,8 +1298,13 @@ def _training_data_manifest(ohlc: pd.DataFrame, source_metadata: dict | None = N
 
 
 
+def _artifact_destination(output_path: str, promotion_passed: bool) -> str:
+    """Keep rejected research artifacts away from the configured live artifact path."""
+    return output_path if promotion_passed else output_path + ".rejected"
+
+
 def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:
-    """Evaluate first; fit a final chronological calibration artifact only if viable."""
+    """Evaluate first; rejected candidates must never overwrite a live artifact."""
     data_manifest = _training_data_manifest(ohlc, source_metadata)
     metrics = evaluate_accuracy_engine(ohlc, horizon=horizon)
     data = _supervised(ohlc, horizon=horizon).dropna(
@@ -1400,13 +1405,19 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
             and metrics["promotion_gates"]["volatility_candidate_has_dm_evidence"]
         ),
     }
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    joblib.dump(artifact, output_path, compress=3)
-    with open(output_path + ".json", "w", encoding="utf-8") as f:
+    # A rejected candidate is useful for research, but it must never replace
+    # the configured live artifact. The CLI exits non-zero after reporting it.
+    destination = _artifact_destination(output_path, artifact["promotion_passed"])
+    os.makedirs(os.path.dirname(destination) or ".", exist_ok=True)
+    joblib.dump(artifact, destination, compress=3)
+    with open(destination + ".json", "w", encoding="utf-8") as f:
         json.dump({k: v for k, v in artifact.items() if k not in ("quantile_models", "direction_models", "significant_direction_models")},
                   f, indent=2, default=str)
-    return {k: v for k, v in artifact.items()
-            if k not in ("quantile_models", "direction_models", "significant_direction_models")}
+    result = {k: v for k, v in artifact.items()
+              if k not in ("quantile_models", "direction_models", "significant_direction_models")}
+    result["artifact_saved_to"] = destination
+    result["deployable_artifact_written"] = bool(artifact["promotion_passed"])
+    return result
 
 
 def load_artifact(path: str):

@@ -79,7 +79,7 @@ Before training or running a tournament, audit the downloaded CSV and its SHA-25
 python audit_eurusd_h1.py --input completed_eurusd_h1.csv --output eurusd_h1_audit.json
 ```
 
-The audit checks timestamps, duplicates, OHLC validity, short intraday gaps, large hourly-return outliers and the acquisition-manifest hash. It reports long closures separately rather than treating weekends/holidays as missing candles. It never interpolates or repairs the history. A failed audit exits non-zero; inspect warnings and resolve suspicious gaps or outliers before training.
+The audit checks timestamps, duplicates, OHLC validity, short intraday gaps, large hourly-return outliers and the acquisition-manifest hash. It reports long closures separately rather than treating weekends/holidays as missing candles. It never interpolates or repairs the history. Both the training CLI and regime-tournament CLI now run this audit automatically and refuse to proceed when it fails; inspect warnings and resolve suspicious gaps or outliers before training.
 
 ## Historical H1 data acquisition
 

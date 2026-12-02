@@ -516,8 +516,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             "model": new_fold,
             "legacy_50_50_xgb_rf": old_fold,
         })
-        fold_scores.append(float(new_fold["brier_skill_score"]))
-        legacy_fold_scores.append(float(old_fold["brier_skill_score"]))
+        fold_scores.append(
+            float(new_fold["brier_skill_score"])
+            if new_fold["brier_skill_score"] is not None else None
+        )
+        legacy_fold_scores.append(
+            float(old_fold["brier_skill_score"])
+            if old_fold["brier_skill_score"] is not None else None
+        )
         y_oof.extend(y_test.tolist())
         pred_oof.extend(np.asarray(p_test).tolist())
         legacy_oof.extend(np.asarray(legacy_p).tolist())
@@ -562,8 +568,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "log_loss_improvement": float(
             legacy_metrics["log_loss"] - new_metrics["log_loss"]
         ),
-        "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
-        "fold_bss_new": [float(v) for v in fold_scores],
+        "fold_bss_legacy": legacy_fold_scores,
+        "fold_bss_new": fold_scores,
         "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
             y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
         ),
@@ -604,9 +610,15 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "brier_skill_score": bss,
         "validation_sample_count": int(len(y_arr)),
         "validation_fold_count": int(len(fold_scores)),
-        "validation_folds_bss": [float(v) for v in fold_scores],
-        "validation_folds_bss_mean": float(np.mean(fold_scores)) if fold_scores else None,
-        "validation_folds_bss_std": float(np.std(fold_scores)) if fold_scores else None,
+        "validation_folds_bss": fold_scores,
+        "validation_folds_bss_mean": (
+            float(np.mean([v for v in fold_scores if v is not None]))
+            if any(v is not None for v in fold_scores) else None
+        ),
+        "validation_folds_bss_std": (
+            float(np.std([v for v in fold_scores if v is not None]))
+            if any(v is not None for v in fold_scores) else None
+        ),
         "probability_calibration": stack["calibration_status"],
         "calibration_oof_sample_count": int(len(final_inner)),
         "calibrated_validation_brier_score": stack.get("calibrated_validation_brier"),

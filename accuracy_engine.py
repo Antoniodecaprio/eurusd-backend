@@ -234,13 +234,12 @@ def _distribution_p_up(q):
         order = np.argsort(row)
         vals, ps = row[order], probs[order]
         if vals[0] >= 0:
-            # Even the 5th percentile is above zero: rise probability is high.
-            slope = (ps[1] - ps[0]) / max(vals[1] - vals[0], EPS)
-            out.append(float(np.clip(ps[0] + slope * (0.0 - vals[0]), 0.95, 0.99)))
+            # All fitted quantiles are above zero: P(return > 0) is high.
+            # Do not extrapolate a tail probability beyond observed quantiles.
+            out.append(0.95)
         elif vals[-1] <= 0:
-            # Even the 95th percentile is below zero: rise probability is low.
-            slope = (ps[-1] - ps[-2]) / max(vals[-1] - vals[-2], EPS)
-            out.append(float(np.clip(ps[-1] + slope * (0.0 - vals[-1]), 0.01, 0.05)))
+            # All fitted quantiles are below zero: P(return > 0) is low.
+            out.append(0.05)
         else:
             out.append(float(np.interp(0.0, vals, ps)))
     return np.clip(np.asarray(out), 0.05, 0.95)
@@ -388,6 +387,8 @@ def _dm_test(loss_a, loss_b, max_lag=71):
 
 
 def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
+    # Keep feature and target rows aligned even if a caller supplies unsorted bars.
+    ohlc = ohlc.sort_index().copy()
     x = build_features(ohlc)
     close = pd.to_numeric(ohlc["Close"], errors="coerce")
     logret = np.log(close).diff()

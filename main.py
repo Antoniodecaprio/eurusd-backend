@@ -219,8 +219,8 @@ def adapt_for_flutter(data: dict) -> dict:
         'adx_value', 'plus_di', 'minus_di', 'last_rsi', 'dxy_correlation',
         'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
         'reference_price', 'reference_discrepancy_pct', 'buy_price', 'sell_price',
-        'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
-        'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
+        'execution_entry_price', 'raw_probability_up',
+        'feed_discrepancy_pips', 'feed_tolerance_pips',
         'processing_time_ms', 'recommended_position_size_pct', 'live_bid', 'live_ask',
         'entry_buffer_pips', 'support_reference', 'resistance_reference'
     ]
@@ -234,6 +234,17 @@ def adapt_for_flutter(data: dict) -> dict:
             valid = False
         safe_data[key] = float(value) if valid else 0.0
         safe_data[f"{key}_available"] = bool(valid)
+
+    # Calibration scores are nullable by design: an unevaluable score must
+    # remain JSON null, never a synthetic 0.0 that looks like perfect accuracy.
+    for key in ("calibrated_validation_brier_score", "calibrated_validation_log_loss"):
+        value = safe_data.get(key)
+        try:
+            available = value is not None and bool(np.isfinite(float(value)))
+        except (TypeError, ValueError, OverflowError):
+            available = False
+        safe_data[key] = float(value) if available else None
+        safe_data[f"{key}_available"] = bool(available)
 
     # Explicit semantic flags take precedence over numeric sentinel values.
     if safe_data.get("signal") not in ("BUY", "SELL"):
@@ -1580,6 +1591,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_brier_score": calibrated_validation_brier,
             "calibrated_validation_log_loss": calibrated_validation_log_loss,
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
+            "calibration_evaluation_status": probability_metrics.get("calibration_evaluation_status", "not_evaluable"),
+            "calibration_evaluation_reason": probability_metrics.get("calibration_evaluation_reason"),
             "calibration_gate": float(probability_metrics["calibration_gate"]),
             "probability_engine_cache_hit": probability_engine_cache_hit,
             "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),
@@ -1734,6 +1747,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_brier_score": None,
             "calibrated_validation_log_loss": None,
             "calibrated_validation_sample_count": 0,
+            "calibration_evaluation_status": "not_evaluable",
+            "calibration_evaluation_reason": "forecast_calculation_degraded",
             "macro_bias": "Unavailable", "whale_trap_detected": False,
             "event_risk": "UNKNOWN", "dxy_available": False, "dxy_correlation": None,
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,

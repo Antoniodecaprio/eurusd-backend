@@ -114,6 +114,22 @@ def _propagate_markov_regime_probability(transition, filtered):
 
 
 
+
+def _normal_absolute_tail_probability(threshold, means, variances):
+    """P(|X| > threshold) for a Gaussian mixture with supplied state weights."""
+    threshold = float(threshold)
+    means = np.asarray(means, dtype=float).reshape(-1)
+    variances = np.asarray(variances, dtype=float).reshape(-1)
+    if (not np.isfinite(threshold) or threshold <= 0 or len(means) != len(variances)
+            or not np.isfinite(means).all() or not np.isfinite(variances).all()
+            or np.any(variances <= 0)):
+        raise ValueError("Invalid Gaussian-mixture tail parameters.")
+    upper = norm.sf((threshold - means) / np.sqrt(variances))
+    lower = norm.cdf((-threshold - means) / np.sqrt(variances))
+    return np.clip(upper + lower, 0.0, 1.0)
+
+
+
 def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | None = None) -> dict:
     """Estimate the current high-volatility regime with a filtered 2-state model.
 
@@ -154,12 +170,15 @@ def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | N
                 np.clip(next_probability[high_state], 0.0, 1.0)
             ),
             "next_period_exceedance_probability": (
-                float(np.clip(np.sum(
-                    next_probability * 2.0 * norm.sf(
-                        float(absolute_return_threshold) * 10000.0
-                        / np.sqrt(np.maximum(variance_params, EPS))
-                    )
-                ), 0.0, 1.0))
+                float(np.dot(
+                    next_probability,
+                    _normal_absolute_tail_probability(
+                        float(absolute_return_threshold) * 10000.0,
+                        np.full(2, float(fit.params["const"]))
+                        if "const" in fit.param_names else np.zeros(2),
+                        variance_params,
+                    ),
+                ))
                 if absolute_return_threshold is not None
                 and float(absolute_return_threshold) > 0 else None
             ),

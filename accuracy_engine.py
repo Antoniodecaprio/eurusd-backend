@@ -1044,35 +1044,36 @@ def evaluate_regime_challengers(
             history, absolute_return_threshold=threshold
         )
         if markov.get("status") == "available" and markov.get("next_period_exceedance_probability") is not None:
-            rows["markov"].append((actual, markov["next_period_exceedance_probability"]))
+            rows["markov"].append((actual, markov["next_period_exceedance_probability"], base_probability))
         else:
             skipped["markov"] += 1
         hmm = hmm_regime_state(
             history, absolute_return_threshold=threshold
         )
         if hmm.get("status") == "available" and hmm.get("next_period_exceedance_probability") is not None:
-            rows["hmm"].append((actual, hmm["next_period_exceedance_probability"]))
+            rows["hmm"].append((actual, hmm["next_period_exceedance_probability"], base_probability))
         else:
             skipped["hmm"] += 1
 
-    def score(items):
+    def score(items, paired_baseline=False):
         if not items:
             return {"status": "no_valid_predictions", "sample_count": 0}
         y = np.asarray([item[0] for item in items], dtype=int)
         p = np.clip(np.asarray([item[1] for item in items], dtype=float), EPS, 1.0 - EPS)
-        base_rate = float(np.mean(y))
-        baseline_p = np.full(len(y), base_rate, dtype=float)
+        if paired_baseline:
+            baseline_p = np.clip(np.asarray([item[2] for item in items], dtype=float), EPS, 1.0 - EPS)
+        else:
+            baseline_p = p
         model_brier = float(brier_score_loss(y, p))
         baseline_brier = float(brier_score_loss(y, baseline_p))
         model_logloss = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
         baseline_logloss = float(-np.mean(
-            y * np.log(np.clip(baseline_p, EPS, 1-EPS))
-            + (1-y) * np.log(np.clip(1-baseline_p, EPS, 1-EPS))
+            y * np.log(baseline_p) + (1-y) * np.log(1-baseline_p)
         ))
         return {
             "status": "scored",
             "sample_count": int(len(y)),
-            "event_rate": base_rate,
+            "event_rate": float(np.mean(y)),
             "brier": model_brier,
             "baseline_brier": baseline_brier,
             "brier_skill": float((baseline_brier-model_brier) / max(baseline_brier, EPS)),
@@ -1080,6 +1081,8 @@ def evaluate_regime_challengers(
             "baseline_log_loss": baseline_logloss,
             "log_loss_skill": float((baseline_logloss-model_logloss) / max(baseline_logloss, EPS)),
             "reliability_bins": _reliability_bins(y, p),
+            "baseline_probability_mean": float(np.mean(baseline_p)),
+            "baseline_method": "origin_specific_rolling_empirical_event_rate" if paired_baseline else "same_probability_reference",
         }
 
     return {
@@ -1090,8 +1093,8 @@ def evaluate_regime_challengers(
         "forecast_origins": int(len(origins)),
         "skipped": skipped,
         "models": {
-            "markov": score(rows["markov"]),
-            "hmm": score(rows["hmm"]),
+            "markov": score(rows["markov"], paired_baseline=True),
+            "hmm": score(rows["hmm"], paired_baseline=True),
             "empirical_base_rate": score(rows["baseline"]),
         },
         "interpretation": (

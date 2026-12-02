@@ -740,3 +740,33 @@ def test_temporal_stability_report_rejects_invalid_configuration():
             assert False, "invalid temporal stability configuration must fail"
         except ValueError:
             pass
+
+
+def test_chronological_development_holdout_purges_all_cross_boundary_labels():
+    index = pd.date_range("2020-01-01", periods=2400, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "target_end_time": index + pd.Timedelta(hours=72),
+        "direction": np.arange(len(index)) % 2,
+        "scaled_return": np.zeros(len(index)),
+    }, index=index)
+    fit, calibration, holdout = ae._chronological_development_holdout(
+        frame, horizon=72, holdout_fraction=0.20, min_holdout=100
+    )
+    assert len(holdout) >= 100
+    assert fit.index.max() < calibration.index.min() < holdout.index.min()
+    assert (fit["target_end_time"] < calibration.index.min()).all()
+    assert (calibration["target_end_time"] < holdout.index.min()).all()
+    assert not set(holdout.index).intersection(fit.index)
+    assert not set(holdout.index).intersection(calibration.index)
+
+
+def test_chronological_development_holdout_rejects_small_or_invalid_data():
+    index = pd.date_range("2020-01-01", periods=500, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "target_end_time": index + pd.Timedelta(hours=72),
+    }, index=index)
+    try:
+        ae._chronological_development_holdout(frame)
+        assert False, "small dataset must not be represented as a sealed holdout"
+    except ValueError:
+        pass

@@ -608,6 +608,61 @@ def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
     }
 
 
+
+def _moving_block_quantile_skill(actual, candidate_quantiles, baseline_quantiles,
+                                  block_length=72, n_bootstrap=2000, seed=20261203):
+    """Paired moving-block bootstrap for mean pinball skill vs a fixed benchmark."""
+    y = np.asarray(actual, dtype=float).reshape(-1)
+    candidate = np.asarray(candidate_quantiles, dtype=float)
+    baseline = np.asarray(baseline_quantiles, dtype=float)
+    if (candidate.shape != baseline.shape or candidate.ndim != 2
+            or candidate.shape[0] != len(y)
+            or candidate.shape[1] != len(QUANTILES)):
+        raise ValueError("Quantile predictions must align with targets and the quantile grid.")
+    if not (np.isfinite(y).all() and np.isfinite(candidate).all()
+            and np.isfinite(baseline).all()):
+        raise ValueError("Quantile bootstrap inputs must be finite.")
+    if len(y) < block_length:
+        return {
+            "status": "insufficient_samples_for_overlapping_horizon_bootstrap",
+            "sample_count": int(len(y)), "block_length": int(block_length),
+            "lower_95": None, "upper_95": None,
+            "probability_positive_skill": None, "mean_skill": None,
+        }
+    def mean_pinball(target, prediction):
+        losses = [
+            _pinball(target, prediction[:, i], q)
+            for i, q in enumerate(QUANTILES)
+        ]
+        return float(np.mean(losses))
+    candidate_loss = mean_pinball(y, candidate)
+    baseline_loss = mean_pinball(y, baseline)
+    point_skill = (baseline_loss - candidate_loss) / max(baseline_loss, EPS)
+    rng = np.random.default_rng(seed)
+    starts = np.arange(0, len(y) - block_length + 1)
+    n_blocks = int(np.ceil(len(y) / block_length))
+    skills = np.empty(n_bootstrap, dtype=float)
+    for i in range(n_bootstrap):
+        chosen = rng.choice(starts, size=n_blocks, replace=True)
+        idx = np.concatenate([
+            np.arange(start, start + block_length) for start in chosen
+        ])[:len(y)]
+        base_loss = mean_pinball(y[idx], baseline[idx])
+        model_loss = mean_pinball(y[idx], candidate[idx])
+        skills[i] = (base_loss - model_loss) / max(base_loss, EPS)
+    return {
+        "status": "ok", "sample_count": int(len(y)),
+        "block_length": int(block_length), "bootstrap_replicates": int(n_bootstrap),
+        "candidate_mean_pinball": candidate_loss,
+        "normal_baseline_mean_pinball": baseline_loss,
+        "skill": float(point_skill),
+        "lower_95": float(np.quantile(skills, 0.025)),
+        "upper_95": float(np.quantile(skills, 0.975)),
+        "probability_positive_skill": float(np.mean(skills > 0.0)),
+        "mean_skill": float(np.mean(skills)),
+    }
+
+
 def _qlike_loss_vector(realized, forecast):
     """Per-observation canonical QLIKE loss for positive realized/forecast variance."""
     r = np.maximum(np.asarray(realized, dtype=float), EPS)
@@ -1685,16 +1740,38 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
         holdout_y, holdout_probability, base, holdout.index[0], holdout.index[-1],
         horizon=horizon,
     )
+    holdout_actual = holdout["scaled_return"].to_numpy(dtype=float)
     holdout_pinball = {
-        str(q): _pinball(holdout["scaled_return"].to_numpy(), holdout_q[:, i], q)
+        str(q): _pinball(holdout_actual, holdout_q[:, i], q)
         for i, q in enumerate(QUANTILES)
     }
+    holdout_normal_q = np.tile(
+        norm.ppf(np.asarray(QUANTILES, dtype=float)), (len(holdout), 1)
+    )
+    holdout_normal_pinball = {
+        str(q): _pinball(holdout_actual, holdout_normal_q[:, i], q)
+        for i, q in enumerate(QUANTILES)
+    }
+    holdout_quantile_skill = _moving_block_quantile_skill(
+        holdout_actual, holdout_q, holdout_normal_q,
+        block_length=horizon, n_bootstrap=2000,
+    )
     holdout_coverage90 = float(np.mean(
         (holdout["scaled_return"].to_numpy() >= holdout_q[:, 0] - qadj90)
         & (holdout["scaled_return"].to_numpy() <= holdout_q[:, -1] + qadj90)
     ))
     sealed_holdout.update({
         "quantile_pinball_loss": holdout_pinball,
+        "normal_baseline_quantile_pinball_loss": holdout_normal_pinball,
+        "quantile_pinball_skill_vs_normal": holdout_quantile_skill,
+        "quantile_pinball_beats_normal": bool(
+            holdout_quantile_skill.get("status") == "ok"
+            and holdout_quantile_skill.get("skill") is not None
+            and holdout_quantile_skill["skill"] > 0.0
+            and holdout_quantile_skill.get("lower_95") is not None
+            and holdout_quantile_skill["lower_95"] > 0.0
+            and holdout_quantile_skill.get("probability_positive_skill", 0.0) >= 0.95
+        ),
         "coverage_90": holdout_coverage90,
         "conformal_adjustment": float(qadj90),
         "fit_end_utc": pd.Timestamp(fit.index[-1]).isoformat(),
@@ -1712,6 +1789,9 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
         and sealed_holdout["brier_skill_uncertainty"].get("lower_95") is not None
         and sealed_holdout["brier_skill_uncertainty"]["lower_95"] > 0.0
         and sealed_holdout["brier_skill_uncertainty"].get("probability_positive_skill", 0.0) >= 0.95
+    )
+    metrics["promotion_gates"]["sealed_holdout_quantiles_beat_normal"] = bool(
+        sealed_holdout["quantile_pinball_beats_normal"]
     )
     sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
     sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
@@ -1770,6 +1850,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
             and metrics["promotion_gates"]["volatility_candidate_beats_ewma"]
             and metrics["promotion_gates"]["volatility_candidate_has_dm_evidence"]
             and metrics["promotion_gates"]["sealed_holdout_nonnegative_skill"]
+            and metrics["promotion_gates"]["sealed_holdout_quantiles_beat_normal"]
         ),
     }
     # A rejected candidate is useful for research, but it must never replace

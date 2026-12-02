@@ -491,6 +491,41 @@ def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
     return x.replace([np.inf, -np.inf], np.nan)
 
 
+def _three_way_calibration_blocks(cal: pd.DataFrame, horizon: int = 72,
+                                   min_block: int = 30):
+    """Chronological blend/conformal/shrinkage blocks with horizon embargoes.
+
+    Label windows in adjacent blocks must have matured before the next block
+    starts. A row-count embargo is applied, then target_end_time is checked as
+    a second safeguard for missing/irregular H1 timestamps.
+    """
+    if horizon < 1 or min_block < 1:
+        raise ValueError("horizon and min_block must be positive.")
+    usable = len(cal) - 2 * horizon
+    block_size = usable // 3
+    if block_size < min_block:
+        raise ValueError(
+            f"Need at least {3 * min_block + 2 * horizon} calibration rows "
+            "for three blocks with non-overlapping target horizons."
+        )
+    b1 = cal.iloc[:block_size].copy()
+    c_start = block_size + horizon
+    c_end = c_start + block_size
+    b2 = cal.iloc[c_start:c_end].copy()
+    s_start = c_end + horizon
+    b3 = cal.iloc[s_start:].copy()
+    if len(b2) < min_block or len(b3) < min_block:
+        raise ValueError("Embargoed calibration blocks are too small.")
+    if "target_end_time" in cal.columns:
+        b1 = b1.loc[pd.to_datetime(b1["target_end_time"], utc=True) <
+                    pd.to_datetime(b2.index[0], utc=True)]
+        b2 = b2.loc[pd.to_datetime(b2["target_end_time"], utc=True) <
+                    pd.to_datetime(b3.index[0], utc=True)]
+    if min(len(b1), len(b2), len(b3)) < min_block:
+        raise ValueError("Maturity checks leave an undersized calibration block.")
+    return b1, b2, b3
+
+
 def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                              n_splits: int = 3) -> dict:
     """Purged OOS evaluation. No fitted object or score is reused across folds."""
@@ -513,13 +548,13 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # Purge fit rows whose 72h outcome would not yet be known at the
         # first calibration origin. The calibration block is never in-sample.
         fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-        if len(cal) < 90 or len(fit) < 100 or fit["direction"].nunique() < 2:
+        if len(fit) < 100 or fit["direction"].nunique() < 2:
             continue
-        calibration_third = len(cal) // 3
-        blend_cal = cal.iloc[:calibration_third].copy()
-        conformal_cal = cal.iloc[calibration_third:2 * calibration_third].copy()
-        shrink_cal = cal.iloc[2 * calibration_third:].copy()
-        if min(len(blend_cal), len(conformal_cal), len(shrink_cal)) < 30:
+        try:
+            blend_cal, conformal_cal, shrink_cal = _three_way_calibration_blocks(
+                cal, horizon=horizon, min_block=30
+            )
+        except ValueError:
             continue
         features = list(FEATURES)
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
@@ -794,15 +829,12 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     # Final artifact calibration must be strictly out of sample: all labels
     # used to fit candidate models must have matured before calibration starts.
     fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-    if len(fit) < 500 or len(cal) < 90:
-        raise ValueError("Final fit/calibration split is too small for three independent calibration blocks.")
+    if len(fit) < 500:
+        raise ValueError("Final model-fitting history is too small.")
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
-    calibration_third = len(cal) // 3
-    blend_cal = cal.iloc[:calibration_third].copy()
-    conformal_cal = cal.iloc[calibration_third:2 * calibration_third].copy()
-    shrink_cal = cal.iloc[2 * calibration_third:].copy()
-    if min(len(blend_cal), len(conformal_cal), len(shrink_cal)) < 30:
-        raise ValueError("Separate blend, conformal and shrinkage calibration blocks are too small.")
+    blend_cal, conformal_cal, shrink_cal = _three_way_calibration_blocks(
+        cal, horizon=horizon, min_block=30
+    )
     qconformal = _quantile_predict(qmodels, conformal_cal[list(FEATURES)])
     qadj90 = max(0.0, _conformal_adjustment(
         conformal_cal["scaled_return"].to_numpy(), qconformal, 0.90

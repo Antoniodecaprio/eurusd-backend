@@ -379,8 +379,11 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     fold_results = []
     for train, test in folds:
         split = max(50, int(len(train) * 0.80))
-        fit, cal = train.iloc[:split], train.iloc[split:]
-        if len(cal) < 30 or fit["direction"].nunique() < 2:
+        fit, cal = train.iloc[:split].copy(), train.iloc[split:].copy()
+        # Purge fit rows whose 72h outcome would not yet be known at the
+        # first calibration origin. The calibration block is never in-sample.
+        fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
+        if len(cal) < 30 or len(fit) < 100 or fit["direction"].nunique() < 2:
             continue
         features = list(FEATURES)
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
@@ -537,7 +540,10 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         subset=list(FEATURES) + ["scaled_return", "direction", "target_end_time"]
     )
     split = int(len(data) * 0.80)
-    fit, cal = data.iloc[:split], data.iloc[split:]
+    fit, cal = data.iloc[:split].copy(), data.iloc[split:].copy()
+    # Final artifact calibration must be strictly out of sample: all labels
+    # used to fit candidate models must have matured before calibration starts.
+    fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
     if len(fit) < 500 or len(cal) < 50:
         raise ValueError("Final fit/calibration split is too small.")
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])

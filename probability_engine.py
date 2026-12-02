@@ -16,7 +16,7 @@ import pandas as pd
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -355,6 +355,13 @@ def _metric_bundle(y_true, probabilities, baseline_probabilities):
     fp = int(np.sum(predicted_positive & ~actual_positive))
     tn = int(np.sum(~predicted_positive & ~actual_positive))
     fn = int(np.sum(~predicted_positive & actual_positive))
+    try:
+        auc = float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else None
+    except Exception:
+        auc = None
+    precision = float(tp / (tp + fp)) if (tp + fp) else 0.0
+    recall = float(tp / (tp + fn)) if (tp + fn) else 0.0
+    specificity = float(tn / (tn + fp)) if (tn + fp) else 0.0
     return {
         "brier_score": bs,
         "baseline_brier_score": base_bs,
@@ -366,6 +373,11 @@ def _metric_bundle(y_true, probabilities, baseline_probabilities):
         "predicted_positive_rate": float(np.mean(predicted)),
         "mean_predicted_probability": float(np.mean(p)),
         "probability_std": float(np.std(p)),
+        "roc_auc": auc,
+        "precision_up": precision,
+        "recall_up": recall,
+        "specificity_down": specificity,
+        "balanced_accuracy": float((recall + specificity) / 2.0),
         "confusion_matrix": {"true_positive": tp, "false_positive": fp,
                              "true_negative": tn, "false_negative": fn},
         "sample_count": int(len(y)),

@@ -70,18 +70,23 @@ def build_features(ohlc: pd.DataFrame) -> pd.DataFrame:
     x["session_new_york"] = ((hour >= 12) & (hour < 21)).astype(float)
     # Context is optional. Missing context is represented explicitly by zero plus
     # availability columns rather than silently fabricating market information.
-    if "dxy_ret_1h" in x:
-        dxy_returns = pd.to_numeric(x["dxy_ret_1h"], errors="coerce")
-        x["dxy_available"] = dxy_returns.notna().astype(float)
-        x["dxy_ret_1h"] = dxy_returns.fillna(0.0)
-    elif "Close_DXY" in x:
+    if "Close_DXY" in x:
+        # Prefer aligned closes and calculate log returns consistently with EUR/USD.
         dxy_close = pd.to_numeric(x["Close_DXY"], errors="coerce").where(lambda v: v > 0)
         dxy_returns = np.log(dxy_close).diff()
-        x["dxy_available"] = dxy_returns.notna().astype(float)
-        x["dxy_ret_1h"] = dxy_returns.fillna(0.0)
+        inferred_available = dxy_returns.notna().astype(float)
+    elif "dxy_ret_1h" in x:
+        dxy_returns = pd.to_numeric(x["dxy_ret_1h"], errors="coerce")
+        inferred_available = dxy_returns.notna().astype(float)
     else:
-        x["dxy_ret_1h"] = 0.0
-        x["dxy_available"] = 0.0
+        dxy_returns = pd.Series(np.nan, index=x.index, dtype=float)
+        inferred_available = pd.Series(0.0, index=x.index, dtype=float)
+    if "dxy_available" in x:
+        explicit_available = pd.to_numeric(x["dxy_available"], errors="coerce").fillna(0.0)
+        x["dxy_available"] = explicit_available.clip(0.0, 1.0) * inferred_available
+    else:
+        x["dxy_available"] = inferred_available
+    x["dxy_ret_1h"] = dxy_returns.where(x["dxy_available"] > 0, 0.0).fillna(0.0)
     # Fast causal volatility-state proxy used as a generic feature. It is not
     # represented as a Markov-switching probability. The separate Markov model
     # is exposed as a current-state diagnostic only (see markov_regime_state).

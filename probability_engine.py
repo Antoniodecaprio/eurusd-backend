@@ -527,6 +527,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
                 ),
                 "fold_count": int(values["folds"]),
                 "same_candidate_oos_samples": True,
+                "covers_all_outer_folds": int(values["folds"]) == len(fold_scores),
             }
             for name, values in candidate_oof.items()
             if len(values["y"]) >= 40

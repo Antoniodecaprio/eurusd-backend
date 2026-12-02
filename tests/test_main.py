@@ -168,6 +168,40 @@ def test_hourly_feed_validator_rejects_invalid_ohlc_rows():
         assert "valid completed candles" in str(exc)
 
 
+
+def test_purged_walk_forward_folds_preserve_two_folds_after_72h_embargo():
+    n = 999
+    idx = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "target": np.tile([0, 1], n // 2) if n % 2 == 0 else np.resize([0, 1], n),
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+
+    folds = main.purged_walk_forward_folds(
+        frame, n_folds=2, min_train=350, min_test=100
+    )
+
+    assert len(folds) == 2
+    for train_fold, test_fold in folds:
+        assert len(train_fold) >= 350
+        assert train_fold["target_end_time"].max() < test_fold.index[0]
+        assert train_fold.index.max() < test_fold.index[0]
+    assert folds[0][1].index.max() < folds[1][1].index.min()
+
+
+def test_purged_walk_forward_folds_fail_closed_when_history_cannot_support_embargo():
+    n = 500
+    idx = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "target": np.resize([0, 1], n),
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+
+    folds = main.purged_walk_forward_folds(
+        frame, n_folds=2, min_train=350, min_test=100
+    )
+    assert folds == []
+
 def test_probability_engine_cache_reuses_only_identical_completed_data(monkeypatch):
     frame = synthetic_ohlc(180)
     frame["target"] = np.tile([0, 1], 90)

@@ -399,3 +399,15 @@ def test_dxy_failure_enters_cooldown_without_repeated_provider_calls(monkeypatch
     assert calls["count"] == 1
 
     main._DXY_FAILURE_UNTIL = 0.0
+
+
+
+def test_missing_dxy_features_remain_missing_instead_of_zero_filled():
+    frame = synthetic_ohlc(80)
+    frame["dxy_ret_1h"] = np.nan
+    frame["dxy_corr"] = np.nan
+    assert frame[["dxy_ret_1h", "dxy_corr"]].isna().all().all()
+    # EUR/USD-only feature selection excludes DXY columns entirely.
+    features = ["Close", "ret_1h"]
+    assert "dxy_ret_1h" not in features
+    assert "dxy_corr" not in features

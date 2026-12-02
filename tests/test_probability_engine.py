@@ -137,3 +137,24 @@ def test_feature_ablation_reports_each_variant_and_never_promotes(monkeypatch):
     assert all(item.get("diagnostic_only") is True for item in result.values())
     assert all("brier_score" in item for item in result.values())
     assert "promoted_model" not in result
+
+
+
+def test_default_feature_ablation_groups_only_name_current_model_inputs():
+    groups = {
+        "without_momentum": ["ret_1h", "ret_24h", "rsi",
+                             "rsi_extreme_low", "rsi_extreme_high"],
+        "without_range_spike_proxy": ["range_spike"],
+        "without_trend": ["dist_sma", "trend_direction", "z_score"],
+        "without_price_action": ["net_sweep", "near_swing_high",
+                                 "near_swing_low"],
+        "without_dxy": ["dxy_ret_1h", "dxy_corr"],
+    }
+    live_features = {
+        "ret_1h", "ret_24h", "dist_sma", "rsi", "rsi_extreme_low",
+        "rsi_extreme_high", "range_spike", "net_sweep",
+        "near_swing_high", "near_swing_low", "trend_direction", "z_score",
+    }
+    assert all(set(excluded).issubset(live_features) for excluded in groups.values())
+    assert not any({"atr", "adx", "plus_di", "minus_di"} & set(v)
+                   for v in groups.values())

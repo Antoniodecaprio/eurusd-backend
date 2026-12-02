@@ -669,6 +669,38 @@ def test_shock_stability_report_separates_shock_and_non_shock_origins():
     assert small["groups"]["shock_origin"]["status"] == "insufficient_sample"
 
 
+def test_shock_sensitivity_report_runs_predeclared_causal_definitions():
+    frame = synthetic_ohlc(24 * 100)
+    # Use the final 60 completed hourly origins, where every lookback has matured.
+    records = []
+    for i, ts in enumerate(frame.index[-60:]):
+        records.append({
+            "timestamp": str(ts), "actual": i % 2,
+            "probability": 0.5, "baseline": 0.5,
+        })
+    result = ae._shock_sensitivity_report(frame, records, min_samples=5)
+    assert result["definitions_tested"] == 9
+    assert set(result["definitions"]) == {
+        f"{days}d_q{quantile:g}"
+        for days in (7, 30, 60) for quantile in (0.95, 0.975, 0.99)
+    }
+    for item in result["definitions"].values():
+        assert item["threshold_method"] == (
+            "rolling_quantile_of_absolute_H1_log_returns_shifted_one_bar"
+        )
+        assert item["groups"]["shock_origin"]["sample_count"] <= len(records)
+        assert item["groups"]["non_shock_origin"]["sample_count"] <= len(records)
+
+
+def test_shock_sensitivity_report_rejects_invalid_minimum_sample_count():
+    frame = synthetic_ohlc(24 * 20)
+    try:
+        ae._shock_sensitivity_report(frame, [], min_samples=0)
+        assert False, "minimum sample count must be positive"
+    except ValueError:
+        pass
+
+
 def test_temporal_stability_report_detects_chronological_score_deterioration():
     records = []
     for i in range(8):

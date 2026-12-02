@@ -54,7 +54,7 @@ The 72-hour evaluator also divides its out-of-sample predictions into chronologi
 
 - Direction: Brier skill must be non-negative on purged out-of-sample windows.
 - Distribution: 90% interval coverage must be in the 87–93% range; quantile pinball loss must beat the normal/EWMA-style baseline.
-- Volatility: at least one non-EWMA candidate must beat EWMA QLIKE on paired forecast origins.
+- Volatility: a candidate must beat EWMA QLIKE on paired development origins, show development DM evidence, and then independently beat EWMA on the sealed final holdout.
 - No directional edge: shrinkage should approach zero and the forecast should remain near the base rate.
 
 The current implementation is a challenger framework, not evidence that EUR/USD forecasts are now more accurate. A 72-hour direction edge must be demonstrated on unseen data; it must not be assumed.
@@ -135,6 +135,16 @@ pinball loss, with a positive lower 95% 72-observation moving-block-bootstrap bo
 and at least 95% positive-skill replicates. Both gates apply in addition to the
 existing development-only walk-forward promotion gates. Bootstrap blocks are 72 observations
 to respect the overlapping three-day target horizon.
+
+The volatility challenger is selected using development walk-forward results only.
+That selected candidate is then evaluated on non-overlapping origins in the final
+holdout, with each forecast generated only from history available at its origin.
+The final comparison uses paired QLIKE and a moving-block bootstrap over four
+consecutive forecast origins; at least 30 valid holdout forecasts are required.
+The holdout comparison is confirmation only and cannot select a different
+challenger. If the holdout is too short, the volatility gate remains false and
+the artifact is not promoted. EWMA is scored on exactly the same origins as the
+selected candidate.
 
 This is a single final historical test, not proof of future profitability. Repeatedly
 changing the model after inspecting this score turns the holdout into development

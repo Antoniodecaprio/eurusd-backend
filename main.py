@@ -985,8 +985,6 @@ def get_forecast(req: ForecastRequest):
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
 
-@app.post("/short_term_forecast")
-
 def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
     """Normalize and validate completed H1 EUR/USD candles before model use."""
     if frame is None or frame.empty:
@@ -1027,6 +1025,7 @@ def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_r
         "valid_completed_candles": int(len(data)),
     }
 
+@app.post("/short_term_forecast")
 def get_short_term_forecast(req: ShortTermRequest):
     request_started = time.perf_counter()
     try:

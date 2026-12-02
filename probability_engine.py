@@ -352,7 +352,12 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         base_oof.extend([calibration_status] * len(y_test))
 
     if len(y_oof) < 100 or len(np.unique(y_oof)) < 2:
-        raise ValueError("Insufficient leakage-free out-of-sample predictions for probability validation.")
+        raise ValueError("Insufficient leakage-free stacked out-of-sample predictions for probability validation.")
+    if len(fold_scores) != len(outer_folds):
+        raise ValueError(
+            f"Only {len(fold_scores)}/{len(outer_folds)} outer folds supported the full stack; "
+            "extend the validated history before scoring this architecture."
+        )
     y_arr = np.asarray(y_oof, dtype=int)
     p_arr = np.asarray(pred_oof, dtype=float)
     b_arr = np.asarray(baseline_oof, dtype=float)

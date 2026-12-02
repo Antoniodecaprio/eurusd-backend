@@ -214,9 +214,15 @@ def hmm_regime_state(returns: pd.Series, max_iter: int = 60) -> dict:
             )
         filtered = np.exp(log_alpha[-1] - logsumexp(log_alpha[-1]))
         high_state = int(np.argmax(means))
+        # One-step-ahead state probability: filtered posterior at t propagated
+        # through the row-stochastic transition matrix to t+1.
+        next_state_probability = filtered @ transition
         return {
             "status": "available",
             "high_vol_probability": float(np.clip(filtered[high_state], 0.0, 1.0)),
+            "next_period_high_vol_probability": float(
+                np.clip(next_state_probability[high_state], 0.0, 1.0)
+            ),
             "state_means_standardized_log_abs_return": means.tolist(),
             "state_variances": variances.tolist(),
             "transition_matrix": transition.tolist(),

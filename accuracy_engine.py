@@ -555,25 +555,29 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         ptest = test_components @ blend_weights
         ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
         sig_test = test.dropna(subset=["significant_direction"])
-        sig_cal = cal.dropna(subset=["significant_direction"])
-        if (sig_models is not None and len(sig_cal) >= 30
-                and sig_cal["significant_direction"].nunique() == 2
-                and len(sig_test) and sig_test["significant_direction"].nunique() == 2):
-            # These classifiers are trained on the conditional significant-move
-            # target. Do not blend in unconditional P(up), which estimates a
-            # different event and would contaminate conditional calibration.
-            sig_cal_components = np.column_stack([
-                _prob(sig_models[0], sig_cal[features]),
-                _prob(sig_models[1], sig_cal[features]),
+        sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
+        sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
+        if (sig_models is not None and len(sig_blend_cal) >= 30
+                and len(sig_shrink_cal) >= 30 and len(sig_test)
+                and sig_blend_cal["significant_direction"].nunique() == 2
+                and sig_shrink_cal["significant_direction"].nunique() == 2
+                and sig_test["significant_direction"].nunique() == 2):
+            sig_blend_components = np.column_stack([
+                _prob(sig_models[0], sig_blend_cal[features]),
+                _prob(sig_models[1], sig_blend_cal[features]),
             ])
             sig_blend_weights = _fit_blend_weights(
-                sig_cal["significant_direction"].astype(int).to_numpy(),
-                sig_cal_components,
+                sig_blend_cal["significant_direction"].astype(int).to_numpy(),
+                sig_blend_components,
             )
-            psig_cal = sig_cal_components @ sig_blend_weights
-            sig_base = float(sig_cal["significant_direction"].mean())
+            sig_shrink_components = np.column_stack([
+                _prob(sig_models[0], sig_shrink_cal[features]),
+                _prob(sig_models[1], sig_shrink_cal[features]),
+            ])
+            psig_cal = sig_shrink_components @ sig_blend_weights
+            sig_base = float(sig_shrink_cal["significant_direction"].mean())
             sig_lambda = _best_shrinkage(
-                sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
+                sig_shrink_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
             )
             sig_test_components = np.column_stack([
                 _prob(sig_models[0], sig_test[features]),
@@ -648,6 +652,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "significant_move_sample_count": int(len(sig_test)),
             "significant_move_brier_score": sig_brier,
             "significant_move_base_rate": sig_base,
+            "significant_move_shrinkage_lambda": sig_lambda,
         })
     if len(fold_results) < 2:
         raise ValueError("At least two valid calibration/test folds are required.")
@@ -794,6 +799,29 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     sig_fit = fit.dropna(subset=["significant_direction"])
     sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))
                   if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
+    calibration_mid = len(cal) // 2
+    blend_cal = cal.iloc[:calibration_mid].copy()
+    shrink_cal = cal.iloc[calibration_mid:].copy()
+    if len(blend_cal) < 30 or len(shrink_cal) < 30:
+        raise ValueError("Separate blend-weight and shrinkage calibration blocks are too small.")
+    blend_components = np.column_stack([
+        _distribution_p_up(_quantile_predict(qmodels, blend_cal[list(FEATURES)])),
+        _prob(dmodels[0], blend_cal[list(FEATURES)]),
+        _prob(dmodels[1], blend_cal[list(FEATURES)]),
+    ])
+    blend_weights = _fit_blend_weights(
+        blend_cal["direction"].astype(int).to_numpy(), blend_components
+    )
+    shrink_components = np.column_stack([
+        _distribution_p_up(_quantile_predict(qmodels, shrink_cal[list(FEATURES)])),
+        _prob(dmodels[0], shrink_cal[list(FEATURES)]),
+        _prob(dmodels[1], shrink_cal[list(FEATURES)]),
+    ])
+    p_shrink_cal = shrink_components @ blend_weights
+    base = float(shrink_cal["direction"].mean())
+    shrink = _best_shrinkage(
+        shrink_cal["direction"].astype(int).to_numpy(), p_shrink_cal, base
+    )
     sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
     sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
     sig_base = None
@@ -820,37 +848,10 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         sig_shrink = _best_shrinkage(
             sig_shrink_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
         )
-    calibration_components = np.column_stack([
-        _distribution_p_up(qcal),
-        _prob(dmodels[0], cal[list(FEATURES)]),
-        _prob(dmodels[1], cal[list(FEATURES)]),
-    ])
-    calibration_mid = len(cal) // 2
-    blend_cal = cal.iloc[:calibration_mid].copy()
-    shrink_cal = cal.iloc[calibration_mid:].copy()
-    if len(blend_cal) < 30 or len(shrink_cal) < 30:
-        raise ValueError("Separate blend-weight and shrinkage calibration blocks are too small.")
-    blend_components = np.column_stack([
-        _distribution_p_up(_quantile_predict(qmodels, blend_cal[list(FEATURES)])),
-        _prob(dmodels[0], blend_cal[list(FEATURES)]),
-        _prob(dmodels[1], blend_cal[list(FEATURES)]),
-    ])
-    blend_weights = _fit_blend_weights(
-        blend_cal["direction"].astype(int).to_numpy(), blend_components
-    )
-    shrink_components = np.column_stack([
-        _distribution_p_up(_quantile_predict(qmodels, shrink_cal[list(FEATURES)])),
-        _prob(dmodels[0], shrink_cal[list(FEATURES)]),
-        _prob(dmodels[1], shrink_cal[list(FEATURES)]),
-    ])
-    p_shrink_cal = shrink_components @ blend_weights
-    base = float(shrink_cal["direction"].mean())
-    shrink = _best_shrinkage(
-        shrink_cal["direction"].astype(int).to_numpy(), p_shrink_cal, base
-    )
     artifact = {
         "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
-        "horizon_hours": int(horizon), "features": list(FEATURES),
+        "horizon_hours": int(horizon), "horizon_definition": "72 completed H1 bars (approximately three trading days)",
+        "features": list(FEATURES),
         "quantile_models": qmodels, "direction_models": dmodels,
         "significant_direction_models": sig_models,
         "significant_move_base_rate": sig_base,
@@ -941,6 +942,7 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
             and artifact.get("significant_move_base_rate") is not None else None
         ),
         "significant_move_base_rate": artifact.get("significant_move_base_rate"),
+        "horizon_definition": artifact.get("horizon_definition", "72 completed H1 bars"),
         "significant_move_note": (
             "Conditional probability of an up move given an absolute return above 0.10 predicted volatility."
             if artifact.get("significant_direction_models") is not None

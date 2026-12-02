@@ -607,12 +607,20 @@ def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
     }
 
 
-def _qlike(realized, forecast):
-    """Canonical QLIKE loss for positive realized and forecast variance."""
+def _qlike_loss_vector(realized, forecast):
+    """Per-observation canonical QLIKE loss for positive realized/forecast variance."""
     r = np.maximum(np.asarray(realized, dtype=float), EPS)
     f = np.maximum(np.asarray(forecast, dtype=float), EPS)
+    if r.shape != f.shape:
+        raise ValueError("Realized and forecast variance arrays must have identical shapes.")
     ratio = r / f
-    return float(np.mean(ratio - np.log(ratio) - 1.0))
+    return ratio - np.log(ratio) - 1.0
+
+
+def _qlike(realized, forecast):
+    """Mean canonical QLIKE loss for positive realized and forecast variance."""
+    losses = _qlike_loss_vector(realized, forecast)
+    return float(np.mean(losses))
 
 
 def _quantile_crps(y, quantile_predictions):
@@ -966,11 +974,11 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "ewma_qlike_same_origins": _qlike(ewma_realized, ewma_forecast),
             "sample_count": len(paired),
         }
-        candidate_loss = np.log(np.maximum(realized, EPS)) + realized / np.maximum(candidate, EPS)
-        ewma_loss = np.log(np.maximum(ewma_realized, EPS)) + ewma_realized / np.maximum(ewma_forecast, EPS)
-        # Origins are sampled every 72 H1 bars, so 72h target windows do not
-        # overlap. A zero-lag DM comparison avoids pretending to have extra
-        # independent observations from overlapping forecast horizons.
+        candidate_loss = _qlike_loss_vector(realized, candidate)
+        ewma_loss = _qlike_loss_vector(ewma_realized, ewma_forecast)
+        # Use the exact same per-observation QLIKE loss as the headline score.
+        # Origins are sampled every horizon bars, so target windows do not
+        # overlap; a zero-lag DM comparison avoids inventing serial independence.
         volatility_dm[name] = _dm_test(ewma_loss, candidate_loss, max_lag=0)
         wins = 0
         evaluated = 0

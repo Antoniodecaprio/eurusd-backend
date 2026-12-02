@@ -82,42 +82,49 @@ def build_features(ohlc: pd.DataFrame) -> pd.DataFrame:
     else:
         x["dxy_ret_1h"] = 0.0
         x["dxy_available"] = 0.0
-    # Causal Markov-switching volatility regime feature. The filtered
-    # probability is used, never the smoothed probability (which sees the future).
-    # Fit only on the historical volatility series available at each origin.
-    x["regime_high_vol_probability"] = 0.5
+    # Fast causal volatility-state proxy used as a generic feature. It is not
+    # represented as a Markov-switching probability. The separate Markov model
+    # is exposed as a current-state diagnostic only (see markov_regime_state).
+    vol = x["rv_24h"]
+    rolling_q = vol.rolling(24 * 30, min_periods=24 * 7).quantile(0.70)
+    x["regime_high_vol_probability"] = (vol > rolling_q).astype(float)
+    x.loc[rolling_q.isna(), "regime_high_vol_probability"] = 0.5
+    return x
+
+
+def markov_regime_state(returns: pd.Series) -> dict:
+    """Estimate the current high-volatility regime with a filtered 2-state model.
+
+    This is a current-origin diagnostic, not a historical training feature.
+    Parameters are estimated only from the supplied history available now;
+    filtered probabilities are used, never smoothed probabilities.
+    """
+    r = pd.Series(returns).dropna().astype(float)
+    r = r.tail(24 * 365 * 3)
+    if len(r) < 24 * 30:
+        return {"status": "insufficient_history", "high_vol_probability": None}
     try:
         from statsmodels.tsa.regime_switching.markov_regression import MarkovRegression
-        log_rv = np.log(x["rv_24h"].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
-        # Bound the feature cost; a rolling fit is intentionally limited to the
-        # most recent 18 months of hourly observations.
-        for pos in range(24 * 30 * 18, len(x), 24):
-            start = max(0, pos - 24 * 30 * 18)
-            window = log_rv.iloc[start:pos].dropna()
-            if len(window) < 24 * 30:
-                continue
-            try:
-                model = MarkovRegression(
-                    window, k_regimes=2, trend="c", switching_variance=True
-                )
-                fit = model.fit(disp=False, maxiter=100, search_reps=0)
-                filtered = np.asarray(fit.filtered_marginal_probabilities)
-                # Define high-volatility state by its fitted variance, not
-                # arbitrary regime index ordering.
-                state_variances = np.asarray(fit.params)[-2:]
-                high_state = int(np.argmax(state_variances))
-                x.iloc[pos, x.columns.get_loc("regime_high_vol_probability")] = float(
-                    filtered[-1, high_state]
-                )
-            except Exception as regime_exc:
-                LOG.debug("Markov regime fit unavailable at %s: %s", x.index[pos], regime_exc)
-                continue
-        # Carry the most recently available filtered probability forward
-        # between the daily refits; never backfill from a future fit.
-        x["regime_high_vol_probability"] = x["regime_high_vol_probability"].replace(0.5, np.nan).ffill().fillna(0.5)
-    except Exception as regime_exc:
-        LOG.info("Markov regime feature unavailable; neutral prior retained: %s", regime_exc)
-    return x
+        model = MarkovRegression(r * 10000.0, k_regimes=2, trend="c",
+                                 switching_variance=True)
+        fit = model.fit(disp=False, maxiter=100, search_reps=0)
+        probabilities = np.asarray(fit.filtered_marginal_probabilities)
+        variance_params = [
+            float(fit.params[name]) for name in fit.param_names if "sigma2" in name
+        ]
+        if probabilities.ndim != 2 or probabilities.shape[1] != 2 or len(variance_params) != 2:
+            return {"status": "model_output_unavailable", "high_vol_probability": None}
+        high_state = int(np.argmax(variance_params))
+        return {
+            "status": "available",
+            "high_vol_probability": float(np.clip(probabilities[-1, high_state], 0.0, 1.0)),
+            "state_variances": variance_params,
+            "observations": int(len(r)),
+            "method": "two_state_markov_regression_filtered_probability",
+        }
+    except Exception as exc:
+        LOG.info("Markov regime diagnostic unavailable: %s", exc)
+        return {"status": "fit_failed", "high_vol_probability": None}
 
 
 def ewma_variance(returns, lam: float = 0.94) -> float:
@@ -520,7 +527,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         for j, ts in enumerate(test.index):
             history = ohlc.loc[:ts, "Close"].astype(float)
             r = np.log(history).diff().dropna()
-            if j % 24 == 0:
+            if j % 72 == 0:
                 candidates = volatility_candidates(r, horizon=horizon)
                 realized = float(data.loc[ts, "realized_future_variance"])
                 for name, forecast in candidates.items():
@@ -605,9 +612,10 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         }
         candidate_loss = np.log(np.maximum(realized, EPS)) + realized / np.maximum(candidate, EPS)
         ewma_loss = np.log(np.maximum(ewma_realized, EPS)) + ewma_realized / np.maximum(ewma_forecast, EPS)
-        # Origins are sampled every 24 H1 bars; a 72h target overlaps about
-        # three daily observations, so use a 2-lag HAC correction.
-        volatility_dm[name] = _dm_test(ewma_loss, candidate_loss, max_lag=2)
+        # Origins are sampled every 72 H1 bars, so 72h target windows do not
+        # overlap. A zero-lag DM comparison avoids pretending to have extra
+        # independent observations from overlapping forecast horizons.
+        volatility_dm[name] = _dm_test(ewma_loss, candidate_loss, max_lag=0)
         wins = 0
         evaluated = 0
         for fold in fold_results:

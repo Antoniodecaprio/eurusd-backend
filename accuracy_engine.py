@@ -1556,6 +1556,65 @@ def _artifact_destination(output_path: str, promotion_passed: bool) -> str:
     return f"{root}.rejected{extension}" if extension else output_path + ".rejected"
 
 
+
+def _chronological_development_holdout(data: pd.DataFrame, horizon: int = 72,
+                                      holdout_fraction: float = 0.20,
+                                      min_holdout: int = 100):
+    """Create a sealed final chronological holdout with label-maturity purges."""
+    if horizon < 1 or not 0.05 <= holdout_fraction <= 0.40 or min_holdout < 1:
+        raise ValueError("Invalid final holdout configuration.")
+    if not isinstance(data.index, pd.DatetimeIndex) or not data.index.is_monotonic_increasing:
+        raise ValueError("Holdout data must have a chronological DatetimeIndex.")
+    if "target_end_time" not in data:
+        raise ValueError("Holdout data requires target_end_time.")
+    split = int(len(data) * (1.0 - holdout_fraction))
+    development, holdout = data.iloc[:split].copy(), data.iloc[split:].copy()
+    if len(holdout) < min_holdout or len(development) < 1000:
+        raise ValueError("Insufficient history for a sealed chronological holdout.")
+    holdout_start = pd.to_datetime(holdout.index[0], utc=True)
+    development = development.loc[
+        pd.to_datetime(development["target_end_time"], utc=True) < holdout_start
+    ]
+    fit_split = int(len(development) * 0.70)
+    fit, calibration = development.iloc[:fit_split].copy(), development.iloc[fit_split:].copy()
+    if calibration.empty:
+        raise ValueError("Development calibration block is empty.")
+    calibration_start = pd.to_datetime(calibration.index[0], utc=True)
+    fit = fit.loc[
+        pd.to_datetime(fit["target_end_time"], utc=True) < calibration_start
+    ]
+    if len(fit) < 500 or len(calibration) < (3 * 30 + 2 * horizon):
+        raise ValueError("Insufficient matured development data for fitting and calibration.")
+    if not (pd.to_datetime(fit["target_end_time"], utc=True) < calibration_start).all():
+        raise AssertionError("Fit labels overlap the calibration block.")
+    if not (pd.to_datetime(development["target_end_time"], utc=True) < holdout_start).all():
+        raise AssertionError("Development labels overlap the sealed holdout.")
+    return fit, calibration, holdout
+
+
+def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
+                                     start, end) -> dict:
+    """Score a frozen model once on a final chronological block."""
+    y = np.asarray(y, dtype=int)
+    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1.0 - EPS)
+    if len(y) != len(p) or len(y) == 0:
+        raise ValueError("Sealed holdout labels and predictions must be non-empty and aligned.")
+    baseline = np.full(len(y), float(baseline_probability), dtype=float)
+    model_brier, baseline_brier, skill = _brier_skill(y, p, baseline)
+    return {
+        "status": "scored", "sample_count": int(len(y)),
+        "start_utc": pd.Timestamp(start).isoformat(),
+        "end_utc": pd.Timestamp(end).isoformat(),
+        "brier_score": model_brier, "baseline_brier_score": baseline_brier,
+        "brier_skill_score": skill,
+        "log_loss": float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p))),
+        "event_rate_up": float(np.mean(y)), "mean_probability_up": float(np.mean(p)),
+        "baseline_probability": float(baseline_probability),
+        "model_refit_during_holdout": False,
+        "used_for_model_selection_or_calibration": False,
+    }
+
+
 def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:
     """Evaluate first; rejected candidates must never overwrite a live artifact."""
     data_manifest = _training_data_manifest(ohlc, source_metadata)
@@ -1563,13 +1622,9 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
     data = _supervised(ohlc, horizon=horizon).dropna(
         subset=list(FEATURES) + ["scaled_return", "direction", "target_end_time"]
     )
-    split = int(len(data) * 0.80)
-    fit, cal = data.iloc[:split].copy(), data.iloc[split:].copy()
-    # Final artifact calibration must be strictly out of sample: all labels
-    # used to fit candidate models must have matured before calibration starts.
-    fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-    if len(fit) < 500:
-        raise ValueError("Final model-fitting history is too small.")
+    fit, cal, holdout = _chronological_development_holdout(
+        data, horizon=horizon, holdout_fraction=0.20, min_holdout=100
+    )
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
     blend_cal, conformal_cal, shrink_cal = _three_way_calibration_blocks(
         cal, horizon=horizon, min_block=30
@@ -1599,6 +1654,45 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
     base = float(shrink_cal["direction"].mean())
     shrink = _best_shrinkage(
         shrink_cal["direction"].astype(int).to_numpy(), p_shrink_cal, base
+    )
+    # Score the sealed final block with frozen fit/calibration objects.
+    holdout_q = _quantile_predict(qmodels, holdout[list(FEATURES)])
+    holdout_components = np.column_stack([
+        _distribution_p_up(holdout_q),
+        _prob(dmodels[0], holdout[list(FEATURES)]),
+        _prob(dmodels[1], holdout[list(FEATURES)]),
+    ])
+    holdout_probability = np.clip(
+        base + shrink * (holdout_components @ blend_weights - base), EPS, 1.0 - EPS
+    )
+    holdout_y = holdout["direction"].astype(int).to_numpy()
+    sealed_holdout = _sealed_holdout_direction_report(
+        holdout_y, holdout_probability, base, holdout.index[0], holdout.index[-1]
+    )
+    holdout_pinball = {
+        str(q): _pinball(holdout["scaled_return"].to_numpy(), holdout_q[:, i], q)
+        for i, q in enumerate(QUANTILES)
+    }
+    holdout_coverage90 = float(np.mean(
+        (holdout["scaled_return"].to_numpy() >= holdout_q[:, 0] - qadj90)
+        & (holdout["scaled_return"].to_numpy() <= holdout_q[:, -1] + qadj90)
+    ))
+    sealed_holdout.update({
+        "quantile_pinball_loss": holdout_pinball,
+        "coverage_90": holdout_coverage90,
+        "conformal_adjustment": float(qadj90),
+        "fit_end_utc": pd.Timestamp(fit.index[-1]).isoformat(),
+        "calibration_start_utc": pd.Timestamp(cal.index[0]).isoformat(),
+        "calibration_end_utc": pd.Timestamp(cal.index[-1]).isoformat(),
+        "holdout_start_utc": pd.Timestamp(holdout.index[0]).isoformat(),
+        "embargo_hours": int(horizon),
+        "interpretation": "One chronological final test block; model and calibration remain frozen throughout.",
+    })
+    metrics["sealed_final_holdout"] = sealed_holdout
+    metrics.setdefault("promotion_gates", {})["sealed_holdout_nonnegative_skill"] = bool(
+        sealed_holdout["sample_count"] >= 100
+        and sealed_holdout["brier_skill_score"] is not None
+        and sealed_holdout["brier_skill_score"] >= 0.0
     )
     sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
     sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
@@ -1656,6 +1750,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
             and metrics["promotion_gates"]["quantile_pinball_beats_normal"]
             and metrics["promotion_gates"]["volatility_candidate_beats_ewma"]
             and metrics["promotion_gates"]["volatility_candidate_has_dm_evidence"]
+            and metrics["promotion_gates"]["sealed_holdout_nonnegative_skill"]
         ),
     }
     # A rejected candidate is useful for research, but it must never replace

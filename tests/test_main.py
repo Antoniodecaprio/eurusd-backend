@@ -166,3 +166,145 @@ def test_hourly_feed_validator_rejects_invalid_ohlc_rows():
         assert False, "corrupt OHLC data must be rejected"
     except ValueError as exc:
         assert "valid completed candles" in str(exc)
+
+
+def test_probability_engine_cache_reuses_only_identical_completed_data(monkeypatch):
+    frame = synthetic_ohlc(180)
+    frame["target"] = np.tile([0, 1], 90)
+    frame["target_end_time"] = frame.index + pd.Timedelta(hours=72)
+    features = ["Close"]
+    live = frame[features].iloc[-1:].copy()
+    calls = {"count": 0}
+
+    def fake_engine(df_train, features, x_live, outer_folds):
+        calls["count"] += 1
+        return {"probability_up": 0.61, "nested": {"samples": len(df_train)}}
+
+    monkeypatch.setattr(main, "run_probability_engine", fake_engine)
+    main._PROBABILITY_CACHE.clear()
+    folds = [(frame.iloc[:100], frame.iloc[100:120])]
+
+    first, first_hit = main.run_probability_engine_cached(
+        frame, features, live, folds, forecast_days=3
+    )
+    assert first_hit is False
+    first["nested"]["samples"] = -1
+
+    second, second_hit = main.run_probability_engine_cached(
+        frame, features, live, folds, forecast_days=3
+    )
+    assert second_hit is True
+    assert second["nested"]["samples"] == len(frame)
+    assert calls["count"] == 1
+
+    changed = frame.copy()
+    changed.iloc[-1, changed.columns.get_loc("Close")] += 0.0001
+    changed_live = changed[features].iloc[-1:].copy()
+    third, third_hit = main.run_probability_engine_cached(
+        changed, features, changed_live, folds, forecast_days=3
+    )
+    assert third_hit is False
+    assert calls["count"] == 2
+
+
+def test_runtime_indicator_and_signal_inputs_are_assigned_before_use():
+    source = Path(main.__file__).read_text()
+    required_assignments = [
+        'current_rsi = _finite_last("rsi")',
+        'current_plus_di = _finite_last("plus_di")',
+        'current_minus_di = _finite_last("minus_di")',
+        'current_trend = int(df["trend_direction"].iloc[-1])',
+        'current_z = _finite_last("z_score")',
+        'adx_is_rising = bool(df["adx_rising"].iloc[-1])',
+        'expected_move = current_atr * np.sqrt(float(periods_ahead))',
+    ]
+    for assignment in required_assignments:
+        assert assignment in source
+
+
+def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypatch):
+    now = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
+    idx = pd.date_range(end=now, periods=1200, freq="h")
+    t = np.arange(len(idx), dtype=float)
+    close = 1.08 + 0.00025 * np.sin(t / 7.0) + 0.0000003 * t
+    candles = pd.DataFrame({
+        "Open": close - 0.00003,
+        "High": close + 0.00045,
+        "Low": close - 0.00045,
+        "Close": close,
+    }, index=idx)
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            return candles.copy() if self.symbol == "EURUSD=X" else pd.DataFrame()
+
+    monkeypatch.setattr(main, "TWELVE_DATA_KEY", None)
+    monkeypatch.setattr(main.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(
+        main, "validate_hourly_ohlc",
+        lambda frame, source, now_utc=None: (
+            candles.copy(),
+            {
+                "source": "test-feed",
+                "last_candle_timestamp_utc": candles.index[-1].isoformat(),
+                "candle_age_minutes": 60.0,
+                "valid_completed_candles": len(candles),
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        main, "fetch_biquote_quote",
+        lambda: {"available": False, "source": "BiQuote"},
+    )
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(main, "save_journal_record", lambda record: None)
+    monkeypatch.setattr(main, "get_last_signal", lambda: "HOLD")
+    monkeypatch.setattr(main, "send_telegram_alert", lambda message: None)
+
+    metrics = {
+        "probability_up": 0.52,
+        "raw_probability_up": 0.52,
+        "xgb_probability": 0.51,
+        "rf_probability": 0.53,
+        "model_disagreement": 0.02,
+        "validation_brier_score": 0.24,
+        "baseline_brier_score": 0.25,
+        "brier_skill_score": 0.04,
+        "validation_accuracy": 0.55,
+        "baseline_accuracy": 0.50,
+        "validation_sample_count": 200,
+        "validation_fold_count": 2,
+        "validation_folds_bss": [0.02, 0.03],
+        "validation_folds_bss_mean": 0.025,
+        "validation_folds_bss_std": 0.005,
+        "probability_calibration": "test_identity",
+        "calibration_oof_sample_count": 150,
+        "calibrated_validation_brier_score": None,
+        "calibrated_validation_log_loss": None,
+        "calibrated_validation_sample_count": 0,
+        "calibration_gate": 0.0,
+        "covariate_drift_score": 0.0,
+        "covariate_drift_gate": 1.0,
+        "ensemble_model_names": ["xgb", "rf"],
+        "model_comparison": {"same_oos_samples": True, "sample_count": 200},
+        "model_weights": {"xgb": 0.5, "rf": 0.5},
+        "target_up_rate": 0.5,
+    }
+    monkeypatch.setattr(
+        main, "run_probability_engine_cached",
+        lambda **kwargs: (metrics, False),
+    )
+
+    response = client.post("/short_term_forecast", json={"forecast_days": 3})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["data"]["current_price"] > 0
+    assert payload["data"]["last_rsi_available"] is True
+    assert payload["data"]["atr_value_available"] is True
+    assert payload["data"]["probability_engine_cache_hit"] is False
+    assert payload["data"]["signal"] == "HOLD"
+    assert payload["data"]["response_state"] == "quote_unavailable"

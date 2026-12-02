@@ -13,6 +13,9 @@ from sklearn.metrics import brier_score_loss, accuracy_score, log_loss
 import yfinance as yf
 import xgboost as xgb
 import os
+import copy
+import hashlib
+import threading
 import requests
 import warnings
 import datetime
@@ -59,6 +62,44 @@ STATE_FILE = "last_signal_state.json"
 ENTRY_STATE_FILE = "active_entry_setup.json"
 # Minimum expected movement required before considering an entry (1.5 EUR/USD pips).
 SPREAD_PIPS = 1.5 / 10000.0
+
+# Cache only deterministic model outputs for byte-identical completed-candle
+# inputs. This avoids retraining the same nested ensemble on every FlutterFlow
+# refresh without changing training, validation, probabilities, or thresholds.
+_PROBABILITY_CACHE = {}
+_PROBABILITY_CACHE_LOCK = threading.Lock()
+_PROBABILITY_CACHE_MAX_ITEMS = 6
+
+
+def _probability_cache_key(df_train, features, x_live, forecast_days):
+    columns = list(features) + ["target", "target_end_time"]
+    digest = hashlib.sha256()
+    digest.update(str(int(forecast_days)).encode("utf-8"))
+    digest.update("|".join(features).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(
+        df_train[columns], index=True
+    ).to_numpy(dtype="uint64").tobytes())
+    digest.update(pd.util.hash_pandas_object(
+        x_live[features], index=True
+    ).to_numpy(dtype="uint64").tobytes())
+    return digest.hexdigest()
+
+
+def run_probability_engine_cached(df_train, features, x_live, outer_folds, forecast_days):
+    """Reuse exact-input model results; never reuse across changed candle data."""
+    key = _probability_cache_key(df_train, features, x_live, forecast_days)
+    with _PROBABILITY_CACHE_LOCK:
+        cached = _PROBABILITY_CACHE.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached), True
+
+    result = run_probability_engine(df_train, features, x_live, outer_folds)
+    with _PROBABILITY_CACHE_LOCK:
+        _PROBABILITY_CACHE[key] = copy.deepcopy(result)
+        while len(_PROBABILITY_CACHE) > _PROBABILITY_CACHE_MAX_ITEMS:
+            oldest_key = next(iter(_PROBABILITY_CACHE))
+            _PROBABILITY_CACHE.pop(oldest_key, None)
+    return result, False
 
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
@@ -1242,6 +1283,23 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['atr'] = calculate_true_wilder_atr(df, window=14)
         df['adx'], df['plus_di'], df['minus_di'], df['adx_rising'] = calculate_true_wilder_adx(df)
 
+        # Materialize every live indicator once. These values are also used by
+        # the response serializer and signal filters; keeping them together
+        # prevents runtime NameErrors from undeclared locals.
+        def _finite_last(column):
+            value = df[column].iloc[-1]
+            return float(value) if pd.notna(value) and np.isfinite(float(value)) else None
+
+        current_rsi = _finite_last("rsi")
+        current_plus_di = _finite_last("plus_di")
+        current_minus_di = _finite_last("minus_di")
+        current_trend = int(df["trend_direction"].iloc[-1])
+        current_z = _finite_last("z_score")
+        adx_is_rising = bool(df["adx_rising"].iloc[-1])
+
+        if current_z is None:
+            raise ValueError("Latest H1 z-score is unavailable.")
+
         # Preserve the latest completed H1 ATR for entry levels and TP/SL.
         atr_latest = df['atr'].iloc[-1]
         if pd.isna(atr_latest) or not np.isfinite(float(atr_latest)) or float(atr_latest) <= 0:
@@ -1325,11 +1383,12 @@ def get_short_term_forecast(req: ShortTermRequest):
         if not folds:
             raise ValueError("Insufficient data to construct purged walk-forward folds.")
 
-        probability_metrics = run_probability_engine(
+        probability_metrics, probability_engine_cache_hit = run_probability_engine_cached(
             df_train=df_train,
             features=features,
             x_live=X_live,
             outer_folds=folds,
+            forecast_days=req.forecast_days,
         )
         p_up_pure = float(probability_metrics["probability_up"])
         p_up_raw = float(probability_metrics["raw_probability_up"])
@@ -1370,6 +1429,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             float(biquote_quote.get("spread_pips", 0.0) or 0.0) / 10000.0
             if biquote_quote.get("available") else SPREAD_PIPS
         )
+        # A transparent conviction-weighted ATR proxy is used only as a
+        # transaction-cost gate, not presented as a calibrated price target.
+        expected_move = current_atr * np.sqrt(float(periods_ahead))
         if (validation_pass and feed_consistency and biquote_quote.get("available")
                 and market_regime != "Unknown" and calendar_available
                 and not blocking_window_active
@@ -1492,6 +1554,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_log_loss": calibrated_validation_log_loss,
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
             "calibration_gate": float(probability_metrics["calibration_gate"]),
+            "probability_engine_cache_hit": probability_engine_cache_hit,
             "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),
             "covariate_drift_gate": float(probability_metrics["covariate_drift_gate"]),
             "ensemble_model_names": probability_metrics["ensemble_model_names"],
@@ -1591,6 +1654,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
             "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",
+            "probability_engine_cache_hit": probability_engine_cache_hit,
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1),
             "response_state": (
                 "validation_failed" if not validation_pass else

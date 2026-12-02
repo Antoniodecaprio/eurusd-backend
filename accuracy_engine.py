@@ -1465,6 +1465,8 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
         "interval_90_log_return": [float(qret[0]), float(qret[-1])],
         "expected_volatility_72h": float(sigma),
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
+        "artifact_created_at": artifact.get("created_at"),
+        "training_data_manifest": artifact.get("training_data_manifest", {}),
         "validation": artifact.get("validation", {}),
         "significant_move_probability": (
             float(np.clip(

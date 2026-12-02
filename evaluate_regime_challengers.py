@@ -9,6 +9,7 @@ import logging
 import pandas as pd
 
 from accuracy_engine import evaluate_regime_challengers
+from audit_eurusd_h1 import audit_csv
 
 logging.basicConfig(level=logging.INFO)
 
@@ -25,6 +26,11 @@ def main():
     parser.add_argument("--event-quantile", type=float, default=0.80)
     args = parser.parse_args()
 
+    audit = audit_csv(args.input)
+    print("Historical data audit:")
+    print(json.dumps(audit, indent=2, allow_nan=False))
+    if audit["status"] == "failed":
+        raise SystemExit("Historical data audit failed; refusing to evaluate.")
     frame = pd.read_csv(args.input)
     if "datetime" not in frame.columns:
         raise SystemExit("CSV must contain a datetime column.")

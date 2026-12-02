@@ -369,3 +369,30 @@ def test_normal_absolute_tail_probability_rejects_invalid_variance():
         assert False, "non-positive variance must be rejected"
     except ValueError:
         pass
+
+
+
+def test_extract_markov_state_parameters_uses_model_param_names():
+    from types import SimpleNamespace
+    fake_fit = SimpleNamespace(
+        model=SimpleNamespace(param_names=[
+            "p[0->0]", "p[1->0]", "const[0]", "const[1]", "sigma2[0]", "sigma2[1]"
+        ]),
+        params=pd.Series([0.98, 0.04, 0.12, -0.08, 2.0, 9.0]),
+    )
+    means, variances = ae._extract_markov_state_parameters(fake_fit)
+    np.testing.assert_allclose(means, [0.12, -0.08])
+    np.testing.assert_allclose(variances, [2.0, 9.0])
+
+
+def test_extract_markov_state_parameters_rejects_missing_state_variance():
+    from types import SimpleNamespace
+    fake_fit = SimpleNamespace(
+        model=SimpleNamespace(param_names=["const[0]", "const[1]", "sigma2[0]"]),
+        params=pd.Series([0.1, -0.1, 2.0]),
+    )
+    try:
+        ae._extract_markov_state_parameters(fake_fit)
+        assert False, "missing state variance must fail closed"
+    except ValueError:
+        pass

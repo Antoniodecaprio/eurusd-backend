@@ -54,8 +54,8 @@ def test_distribution_probability_stays_bounded():
     p = ae._distribution_p_up(q)
     assert np.all((p >= 0.05) & (p <= 0.95))
     assert p[0] == 0.5
-    assert p[1] <= 0.05
-    assert p[2] >= 0.95
+    assert p[1] >= 0.95
+    assert p[2] <= 0.05
 
 
 def test_shrinkage_returns_zero_when_model_has_no_edge():

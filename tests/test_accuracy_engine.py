@@ -505,3 +505,31 @@ def test_qlike_rejects_misaligned_realized_and_forecast_arrays():
         assert False, "misaligned variance arrays must be rejected"
     except ValueError:
         pass
+
+
+def test_training_data_manifest_fingerprints_bars_and_source_lineage():
+    frame = synthetic_ohlc(240)
+    metadata = ae._training_data_manifest(
+        frame,
+        {
+            "source_label": "Twelve Data",
+            "provenance_note": "Direct H1 OHLC export; no BiQuote backfill",
+            "independence_verified": False,
+        },
+    )
+    assert metadata["timeframe"] == "H1"
+    assert metadata["rows"] == len(frame)
+    assert len(metadata["ohlc_sha256"]) == 64
+    assert metadata["source_label"] == "Twelve Data"
+    assert metadata["independence_verified"] is False
+    assert "BiQuote" in metadata["independence_policy"]
+
+
+def test_training_data_manifest_rejects_invalid_ohlc_ranges():
+    frame = synthetic_ohlc(240)
+    frame.iloc[10, frame.columns.get_loc("High")] = 0.5
+    try:
+        ae._training_data_manifest(frame)
+        assert False, "invalid high/low geometry must be rejected"
+    except ValueError:
+        pass

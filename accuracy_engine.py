@@ -384,6 +384,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
     for train, test in folds:
+        fold_vol_realized = {name: {} for name in volatility_realized}
+        fold_vol_forecasts = {name: {} for name in volatility_forecasts}
         split = max(50, int(len(train) * 0.80))
         fit, cal = train.iloc[:split].copy(), train.iloc[split:].copy()
         # Purge fit rows whose 72h outcome would not yet be known at the
@@ -420,12 +422,14 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         for j, ts in enumerate(test.index):
             history = ohlc.loc[:ts, "Close"].astype(float)
             r = np.log(history).diff().dropna()
-            if j % 6 == 0:
+            if j % 24 == 0:
                 candidates = volatility_candidates(r, horizon=horizon)
                 realized = float(data.loc[ts, "realized_future_variance"])
                 for name, forecast in candidates.items():
                     volatility_realized[name][ts] = realized
                     volatility_forecasts[name][ts] = forecast
+                    fold_vol_realized[name][ts] = realized
+                    fold_vol_forecasts[name][ts] = forecast
         pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
                     for i, q in enumerate(QUANTILES)}
         normal_baseline = np.column_stack([norm.ppf(q) * np.ones(len(test)) for q in QUANTILES])
@@ -442,7 +446,13 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "pinball_loss": pinballs, "normal_baseline_pinball_loss": normal_pinballs,
             "crps": _quantile_crps(test["scaled_return"].to_numpy(), qtest),
             "coverage_90": coverage90,
-            "volatility_qlike": {name: _qlike(volatility_realized[name], volatility_forecasts[name]) for name in volatility_realized if volatility_realized[name]},
+            "volatility_qlike": {
+                name: _qlike(
+                    [fold_vol_realized[name][ts] for ts in sorted(fold_vol_realized[name])],
+                    [fold_vol_forecasts[name][ts] for ts in sorted(fold_vol_forecasts[name])],
+                )
+                for name in fold_vol_realized if fold_vol_realized[name]
+            },
             "shrinkage_lambda": shrink,
             "significant_move_sample_count": int(len(sig_test)),
             "significant_move_brier_score": sig_brier,
@@ -455,16 +465,14 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     # observation; a pooled single prior would subtly change the benchmark.
     pooled_base = np.asarray(bases, dtype=float)
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
-    # Pair each challenger against EWMA on the exact same forecast origins.
-    # This tolerates occasional GARCH convergence failures without comparing
-    # different market regimes or discarding the entire volatility evaluation.
+    # Pair each challenger against EWMA on identical forecast origins.
     paired_volatility = {}
     volatility_dm = {}
-    ewma_origins = set(volatility_realized["ewma"])
+    fold_volatility_wins = {}
     for name in volatility_realized:
         if name == "ewma":
             continue
-        paired = sorted(ewma_origins & set(volatility_realized[name]))
+        paired = sorted(set(volatility_realized["ewma"]) & set(volatility_realized[name]))
         if not paired:
             continue
         realized = np.asarray([volatility_realized[name][ts] for ts in paired], dtype=float)
@@ -479,18 +487,33 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         candidate_loss = np.log(np.maximum(realized, EPS)) + realized / np.maximum(candidate, EPS)
         ewma_loss = np.log(np.maximum(ewma_realized, EPS)) + ewma_realized / np.maximum(ewma_forecast, EPS)
         volatility_dm[name] = _dm_test(ewma_loss, candidate_loss)
-    volatility_scores = {"ewma": _qlike(
-        [volatility_realized["ewma"][ts] for ts in sorted(ewma_origins)],
-        [volatility_forecasts["ewma"][ts] for ts in sorted(ewma_origins)],
-    )} if ewma_origins else {}
-    for name, scores in paired_volatility.items():
-        volatility_scores[name] = scores["candidate_qlike"]
-    best_volatility = min(volatility_scores, key=volatility_scores.get) if volatility_scores else None
-    ewma_score = volatility_scores.get("ewma")
+        wins = 0
+        evaluated = 0
+        for fold in fold_results:
+            scores = fold.get("volatility_qlike", {})
+            if name in scores and "ewma" in scores:
+                evaluated += 1
+                wins += int(scores[name] < scores["ewma"])
+        fold_volatility_wins[name] = {
+            "wins": wins, "evaluated_folds": evaluated,
+            "wins_majority": bool(evaluated > 0 and wins > evaluated / 2),
+        }
+    ewma_origins = sorted(volatility_realized["ewma"])
+    ewma_score = _qlike(
+        [volatility_realized["ewma"][ts] for ts in ewma_origins],
+        [volatility_forecasts["ewma"][ts] for ts in ewma_origins],
+    ) if ewma_origins else None
+    candidate_names = list(paired_volatility)
+    best_volatility = (
+        max(candidate_names, key=lambda name:
+            paired_volatility[name]["ewma_qlike_same_origins"] - paired_volatility[name]["candidate_qlike"])
+        if candidate_names else "ewma" if ewma_score is not None else None
+    )
     candidate_vol_beats_ewma = bool(
-        best_volatility and best_volatility != "ewma" and ewma_score is not None
-        and paired_volatility.get(best_volatility, {}).get("candidate_qlike", float("inf"))
-        < paired_volatility.get(best_volatility, {}).get("ewma_qlike_same_origins", float("inf"))
+        best_volatility and best_volatility != "ewma"
+        and paired_volatility[best_volatility]["candidate_qlike"]
+        < paired_volatility[best_volatility]["ewma_qlike_same_origins"]
+        and fold_volatility_wins.get(best_volatility, {}).get("wins_majority", False)
     )
     candidate_pinball = {
         str(q): _pinball(np.asarray(qys), np.asarray(qpreds)[:, i], q)
@@ -515,8 +538,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "coverage_90": float(np.mean([
             f["coverage_90"] for f in fold_results
         ])),
-        "volatility_qlike": volatility_scores,
+        "volatility_qlike": {"ewma_full_origins": ewma_score},
         "volatility_paired_comparisons": paired_volatility,
+        "volatility_fold_wins": fold_volatility_wins,
         "volatility_dm_tests_vs_ewma": volatility_dm,
         "best_volatility_candidate": best_volatility,
         "volatility_beats_ewma": bool(best_volatility and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
@@ -573,6 +597,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
             and metrics["promotion_gates"]["coverage_90_87_to_93"]
             and metrics["promotion_gates"]["quantile_pinball_beats_normal"]
             and metrics["promotion_gates"]["volatility_candidate_beats_ewma"]
+            and metrics["promotion_gates"]["volatility_candidate_has_dm_evidence"]
         ),
     }
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)

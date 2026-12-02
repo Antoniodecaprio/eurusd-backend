@@ -160,7 +160,7 @@ def test_hourly_feed_validator_rejects_invalid_ohlc_rows():
     now = pd.Timestamp("2026-12-02T12:35:00Z")
     frame = synthetic_ohlc(240)
     frame.index = pd.date_range(end="2026-12-02T11:00:00Z", periods=240, freq="h")
-    frame.iloc[-1, frame.columns.get_loc("High")] = 0.5
+    frame.iloc[-45:, frame.columns.get_loc("High")] = 0.5
     try:
         main.validate_hourly_ohlc(frame, "corrupt-feed", now_utc=now)
         assert False, "corrupt OHLC data must be rejected"

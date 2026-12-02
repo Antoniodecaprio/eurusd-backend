@@ -464,20 +464,29 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             + 0.5 * _safe_probability(legacy_rf, test[features])
         )
 
-        for candidate_name, candidate_probability in bank_test.items():
-            candidate_oof.setdefault(candidate_name, []).extend(
-                np.asarray(candidate_probability, dtype=float).tolist()
-            )
+        fold_candidates = dict(bank_test)
         if challenger is not None:
-            for candidate_name, candidate_probability in challenger.items():
-                candidate_oof.setdefault(candidate_name, []).extend(
-                    np.asarray(candidate_probability, dtype=float).tolist()
-                )
+            fold_candidates.update(challenger)
+        for candidate_name, candidate_probability in fold_candidates.items():
+            candidate_probability = np.asarray(candidate_probability, dtype=float)
+            entry = candidate_oof.setdefault(
+                candidate_name, {"y": [], "p": [], "baseline": [], "folds": 0}
+            )
+            entry["y"].extend(y_test.tolist())
+            entry["p"].extend(candidate_probability.tolist())
+            entry["baseline"].extend(baseline.tolist())
+            entry["folds"] += 1
+            if candidate_name.startswith("simple_"):
                 for shrinkage in (0.70, 0.80, 0.90):
-                    shrunk = (shrinkage * np.asarray(candidate_probability, dtype=float)
-                              + (1.0 - shrinkage) * prior)
+                    shrunk = shrinkage * candidate_probability + (1.0 - shrinkage) * prior
                     key = f"{candidate_name}_shrink_{shrinkage:.2f}"
-                    candidate_oof.setdefault(key, []).extend(shrunk.tolist())
+                    shrink_entry = candidate_oof.setdefault(
+                        key, {"y": [], "p": [], "baseline": [], "folds": 0}
+                    )
+                    shrink_entry["y"].extend(y_test.tolist())
+                    shrink_entry["p"].extend(shrunk.tolist())
+                    shrink_entry["baseline"].extend(baseline.tolist())
+                    shrink_entry["folds"] += 1
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
@@ -510,9 +519,18 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
         "candidate_models": {
-            name: _metric_bundle(y_arr, np.asarray(values, dtype=float), b_arr)
+            name: {
+                **_metric_bundle(
+                    np.asarray(values["y"], dtype=int),
+                    np.asarray(values["p"], dtype=float),
+                    np.asarray(values["baseline"], dtype=float),
+                ),
+                "fold_count": int(values["folds"]),
+                "same_candidate_oos_samples": True,
+            }
             for name, values in candidate_oof.items()
-            if len(values) == len(y_arr)
+            if len(values["y"]) >= 40
+            and len(values["y"]) == len(values["p"]) == len(values["baseline"])
         },
         "candidate_models_note": (
             "Shadow-only chronological OOS comparisons; shrinkage lambdas are "

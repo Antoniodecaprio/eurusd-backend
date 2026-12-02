@@ -801,6 +801,8 @@ def test_moving_block_quantile_skill_detects_tighter_true_distribution():
     assert report["skill"] > 0.0
     assert report["lower_95"] > 0.0
     assert report["probability_positive_skill"] >= 0.95
+    assert set(report["per_quantile"]) == {str(q) for q in ae.QUANTILES}
+    assert report["candidate_crps"] < report["normal_baseline_crps"]
 
 
 def test_moving_block_quantile_skill_rejects_overdispersed_candidate():

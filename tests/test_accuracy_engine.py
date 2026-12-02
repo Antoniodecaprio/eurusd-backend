@@ -177,3 +177,27 @@ def test_markov_regime_diagnostic_fails_closed_without_history():
     result = ae.markov_regime_state(pd.Series(np.zeros(100)))
     assert result["status"] == "insufficient_history"
     assert result["high_vol_probability"] is None
+
+
+
+def test_three_way_calibration_blocks_embargo_overlapping_targets():
+    idx = pd.date_range("2024-01-01", periods=500, freq="h", tz="UTC")
+    frame = pd.DataFrame(index=idx)
+    frame["target_end_time"] = pd.Series(idx, index=idx).shift(-72)
+    blend, conformal, shrink = ae._three_way_calibration_blocks(
+        frame, horizon=72, min_block=30
+    )
+    assert len(blend) >= 30
+    assert len(conformal) >= 30
+    assert len(shrink) >= 30
+    assert pd.to_datetime(blend["target_end_time"], utc=True).max() < conformal.index[0]
+    assert pd.to_datetime(conformal["target_end_time"], utc=True).max() < shrink.index[0]
+
+
+def test_three_way_calibration_blocks_reject_insufficient_history():
+    frame = pd.DataFrame(index=pd.date_range("2024-01-01", periods=200, freq="h", tz="UTC"))
+    try:
+        ae._three_way_calibration_blocks(frame, horizon=72, min_block=30)
+        assert False, "small calibration sets must fail closed"
+    except ValueError:
+        pass

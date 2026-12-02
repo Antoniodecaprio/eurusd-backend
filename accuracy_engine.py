@@ -286,6 +286,40 @@ def _distribution_p_up(q):
     return np.clip(np.asarray(out), 0.05, 0.95)
 
 
+def _fit_blend_weights(y, prediction_matrix, regularization=0.02, step=0.05):
+    """Fit non-negative simplex weights on a chronological calibration block.
+
+    A small quadratic penalty toward equal weights reduces calibration-block
+    overfit. The held-out test block is never used to choose weights.
+    """
+    y = np.asarray(y, dtype=int)
+    matrix = np.asarray(prediction_matrix, dtype=float)
+    if matrix.ndim != 2 or matrix.shape[0] != len(y) or matrix.shape[1] < 2:
+        raise ValueError("Prediction matrix must be n_samples by n_models.")
+    if not np.isfinite(matrix).all():
+        raise ValueError("Blend predictions must be finite.")
+    n_models = matrix.shape[1]
+    equal = np.full(n_models, 1.0 / n_models)
+    best_weights, best_score = equal, float("inf")
+    units = int(round(1.0 / step))
+    if abs(units * step - 1.0) > 1e-9:
+        raise ValueError("Blend grid step must divide 1 exactly.")
+    # Enumerate simplex grid; for three models at 0.05 this is 231 candidates.
+    def visit(prefix, remaining, depth):
+        nonlocal best_weights, best_score
+        if depth == n_models - 1:
+            weights = np.asarray(prefix + [remaining * step], dtype=float)
+            p = np.clip(matrix @ weights, EPS, 1.0 - EPS)
+            score = brier_score_loss(y, p) + regularization * float(np.sum((weights - equal) ** 2))
+            if score < best_score:
+                best_score, best_weights = score, weights
+            return
+        for value in range(remaining + 1):
+            visit(prefix + [value * step], remaining - value, depth + 1)
+    visit([], units, 0)
+    return best_weights.astype(float)
+
+
 def _best_shrinkage(y, p, base_rate):
     # Choose lambda on a separate chronological calibration block; regularized
     # toward zero so small calibration samples cannot create an exaggerated edge.
@@ -489,12 +523,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         sig_fit = fit.dropna(subset=["significant_direction"])
         sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
                       if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
-        pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(direction_models[0], cal[features]) + 0.25 * _prob(direction_models[1], cal[features])
+        direction_calibration_components = np.column_stack([
+            _distribution_p_up(qcal),
+            _prob(direction_models[0], cal[features]),
+            _prob(direction_models[1], cal[features]),
+        ])
+        blend_weights = _fit_blend_weights(
+            cal["direction"].astype(int).to_numpy(), direction_calibration_components
+        )
+        pcal = direction_calibration_components @ blend_weights
         base = float(cal["direction"].mean())
         shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
         qtest = _quantile_predict(qmodels, test[features])
         pdist = _distribution_p_up(qtest)
-        ptest = 0.5 * pdist + 0.25 * _prob(direction_models[0], test[features]) + 0.25 * _prob(direction_models[1], test[features])
+        test_components = np.column_stack([
+            pdist, _prob(direction_models[0], test[features]),
+            _prob(direction_models[1], test[features]),
+        ])
+        ptest = test_components @ blend_weights
         ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
         sig_test = test.dropna(subset=["significant_direction"])
         sig_cal = cal.dropna(subset=["significant_direction"])
@@ -504,22 +550,28 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             # These classifiers are trained on the conditional significant-move
             # target. Do not blend in unconditional P(up), which estimates a
             # different event and would contaminate conditional calibration.
-            psig_cal = (
-                0.5 * _prob(sig_models[0], sig_cal[features])
-                + 0.5 * _prob(sig_models[1], sig_cal[features])
+            sig_cal_components = np.column_stack([
+                _prob(sig_models[0], sig_cal[features]),
+                _prob(sig_models[1], sig_cal[features]),
+            ])
+            sig_blend_weights = _fit_blend_weights(
+                sig_cal["significant_direction"].astype(int).to_numpy(),
+                sig_cal_components,
             )
+            psig_cal = sig_cal_components @ sig_blend_weights
             sig_base = float(sig_cal["significant_direction"].mean())
             sig_lambda = _best_shrinkage(
                 sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
             )
-            psig = (
-                0.5 * _prob(sig_models[0], sig_test[features])
-                + 0.5 * _prob(sig_models[1], sig_test[features])
-            )
+            sig_test_components = np.column_stack([
+                _prob(sig_models[0], sig_test[features]),
+                _prob(sig_models[1], sig_test[features]),
+            ])
+            psig = sig_test_components @ sig_blend_weights
             psig = np.clip(sig_base + sig_lambda * (psig - sig_base), EPS, 1 - EPS)
             sig_brier = float(brier_score_loss(sig_test["significant_direction"].astype(int), psig))
         else:
-            sig_base, sig_brier, sig_lambda = None, None, None
+            sig_base, sig_brier, sig_lambda, sig_blend_weights = None, None, None, None
         ytest = test["direction"].astype(int).to_numpy()
         model_bs, base_bs, bss = _brier_skill(ytest, ptest, base)
         # Volatility forecast candidates are evaluated at each test origin.
@@ -577,6 +629,10 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             },
             "volatility_paired_qlike": fold_paired_qlike,
             "shrinkage_lambda": shrink,
+            "blend_weights": blend_weights.tolist(),
+            "significant_move_blend_weights": (
+                sig_blend_weights.tolist() if sig_blend_weights is not None else None
+            ),
             "significant_move_sample_count": int(len(sig_test)),
             "significant_move_brier_score": sig_brier,
             "significant_move_base_rate": sig_base,
@@ -731,24 +787,42 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     sig_shrink = 0.0
     if (sig_models is not None and len(sig_cal) >= 30
             and sig_cal["significant_direction"].nunique() == 2):
-        psig_cal = (
-            0.5 * _prob(sig_models[0], sig_cal[list(FEATURES)])
-            + 0.5 * _prob(sig_models[1], sig_cal[list(FEATURES)])
+        sig_cal_components = np.column_stack([
+            _prob(sig_models[0], sig_cal[list(FEATURES)]),
+            _prob(sig_models[1], sig_cal[list(FEATURES)]),
+        ])
+        sig_blend_weights = _fit_blend_weights(
+            sig_cal["significant_direction"].astype(int).to_numpy(),
+            sig_cal_components,
         )
         sig_base = float(sig_cal["significant_direction"].mean())
+        psig_cal = sig_cal_components @ sig_blend_weights
         sig_shrink = _best_shrinkage(
             sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
         )
-    pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(dmodels[0], cal[list(FEATURES)]) + 0.25 * _prob(dmodels[1], cal[list(FEATURES)])
+    calibration_components = np.column_stack([
+        _distribution_p_up(qcal),
+        _prob(dmodels[0], cal[list(FEATURES)]),
+        _prob(dmodels[1], cal[list(FEATURES)]),
+    ])
+    blend_weights = _fit_blend_weights(
+        cal["direction"].astype(int).to_numpy(), calibration_components
+    )
+    pcal = calibration_components @ blend_weights
     base = float(cal["direction"].mean())
     shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
     artifact = {
-        "schema_version": 2, "created_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "features": list(FEATURES),
         "quantile_models": qmodels, "direction_models": dmodels,
         "significant_direction_models": sig_models,
         "significant_move_base_rate": sig_base,
         "significant_move_shrinkage_lambda": float(sig_shrink),
+        "significant_move_blend_weights": (
+            sig_blend_weights.tolist() if sig_models is not None and sig_base is not None
+            else None
+        ),
+        "blend_weights": blend_weights.tolist(),
         "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
         "validation": metrics, "promotion_passed": bool(
             metrics["promotion_gates"]["direction_bss_nonnegative"]
@@ -772,7 +846,7 @@ def load_artifact(path: str):
         return None
     try:
         artifact = joblib.load(path)
-        if artifact.get("schema_version") != 2:
+        if artifact.get("schema_version") != 3:
             return None
         return artifact
     except Exception:
@@ -796,7 +870,8 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
     pdist = float(_distribution_p_up(q.reshape(1, -1))[0])
     p1 = float(_prob(artifact["direction_models"][0], x)[0])
     p2 = float(_prob(artifact["direction_models"][1], x)[0])
-    raw = 0.5 * pdist + 0.25 * p1 + 0.25 * p2
+    weights = np.asarray(artifact.get("blend_weights", [1 / 3, 1 / 3, 1 / 3]), dtype=float)
+    raw = float(np.dot(weights, np.asarray([pdist, p1, p2], dtype=float)))
     base = float(artifact["base_rate"])
     lam = float(artifact["shrinkage_lambda"])
     p_up = float(np.clip(base + lam * (raw - base), EPS, 1 - EPS))
@@ -816,9 +891,13 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
             float(np.clip(
                 float(artifact.get("significant_move_base_rate") or 0.5)
                 + float(artifact.get("significant_move_shrinkage_lambda", 0.0)) * (
-                    0.5 * _prob(artifact["significant_direction_models"][0], x)[0]
-                    + 0.5 * _prob(artifact["significant_direction_models"][1], x)[0]
-                    - float(artifact.get("significant_move_base_rate") or 0.5)
+                    float(np.dot(
+                        np.asarray(artifact.get("significant_move_blend_weights", [0.5, 0.5])),
+                        np.asarray([
+                            _prob(artifact["significant_direction_models"][0], x)[0],
+                            _prob(artifact["significant_direction_models"][1], x)[0],
+                        ]),
+                    )) - float(artifact.get("significant_move_base_rate") or 0.5)
                 ), EPS, 1.0 - EPS
             ))
             if artifact.get("significant_direction_models") is not None

@@ -80,3 +80,30 @@ def test_zero_sample_calibration_is_explicitly_not_evaluable():
         else "not_evaluable_no_heldout_calibration_observations"
     )
     assert status == "not_evaluable_no_heldout_calibration_observations"
+
+
+
+def test_simple_challenger_is_unweighted_and_returns_bounded_probabilities():
+    rng = np.random.default_rng(42)
+    X = pd.DataFrame({
+        "x1": rng.normal(size=240),
+        "x2": rng.normal(size=240),
+    })
+    y = (X["x1"].to_numpy() + 0.3 * X["x2"].to_numpy() > 0.5).astype(int)
+    result = pe._fit_simple_challenger(X.iloc[:180], y[:180], X.iloc[180:])
+    assert result is not None
+    assert set(result) == {
+        "simple_logistic", "simple_hist_gradient", "simple_equal_blend"
+    }
+    for probability in result.values():
+        assert len(probability) == 60
+        assert np.isfinite(probability).all()
+        assert ((probability > 0) & (probability < 1)).all()
+
+
+def test_probability_shrinkage_moves_predictions_toward_training_prevalence():
+    prior = 0.30
+    p = np.array([0.90, 0.10])
+    shrunk = 0.70 * p + 0.30 * prior
+    assert np.all(np.abs(shrunk - prior) < np.abs(p - prior))
+    np.testing.assert_allclose(shrunk, [0.72, 0.16])

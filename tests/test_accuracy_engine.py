@@ -625,3 +625,44 @@ def test_regime_stability_report_keeps_uninitialized_volatility_unclassified():
     assert result["groups"]["unclassified_volatility"]["sample_count"] == 35
     assert result["groups"]["high_volatility"]["sample_count"] == 0
     assert result["groups"]["low_volatility"]["sample_count"] == 0
+
+
+def test_temporal_stability_report_detects_chronological_score_deterioration():
+    records = []
+    for i in range(8):
+        actual = i % 2
+        if i < 4:
+            probability = 0.9 if actual else 0.1
+        else:
+            probability = 0.1 if actual else 0.9
+        records.append({
+            "timestamp": (pd.Timestamp("2026-01-01", tz="UTC") + pd.Timedelta(hours=i)).isoformat(),
+            "actual": actual, "probability": probability, "baseline": 0.5,
+        })
+    result = ae._temporal_stability_report(records[::-1], windows=2, min_samples=4)
+    assert result["status"] == "available"
+    assert result["windows"][0]["start"] < result["windows"][1]["start"]
+    assert result["first_to_last_drift"]["score_deteriorated"] is True
+    assert result["first_to_last_drift"]["skill_deteriorated"] is True
+    assert result["windows"][0]["brier_skill_score"] > 0
+    assert result["windows"][1]["brier_skill_score"] < 0
+
+
+def test_temporal_stability_report_flags_underpowered_windows():
+    records = [{
+        "timestamp": (pd.Timestamp("2026-02-01", tz="UTC") + pd.Timedelta(hours=i)).isoformat(),
+        "actual": i % 2, "probability": 0.5, "baseline": 0.5,
+    } for i in range(6)]
+    result = ae._temporal_stability_report(records, windows=3, min_samples=3)
+    assert result["status"] == "insufficient_temporal_samples"
+    assert all(row["status"] == "insufficient_sample" for row in result["windows"])
+    assert result["first_to_last_drift"] is None
+
+
+def test_temporal_stability_report_rejects_invalid_configuration():
+    for windows, minimum in ((1, 30), (4, 0)):
+        try:
+            ae._temporal_stability_report([], windows=windows, min_samples=minimum)
+            assert False, "invalid temporal stability configuration must fail"
+        except ValueError:
+            pass

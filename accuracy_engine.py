@@ -367,6 +367,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                     volatility_forecasts[name].append(forecast)
         pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
                     for i, q in enumerate(QUANTILES)}
+        normal_baseline = np.column_stack([norm.ppf(q) * np.ones(len(test)) for q in QUANTILES])
+        normal_pinballs = {str(q): _pinball(test["scaled_return"], normal_baseline[:, i], q)
+                           for i, q in enumerate(QUANTILES)}
         coverage90 = float(np.mean((test["scaled_return"].to_numpy() >= qtest[:, 0] - qadj90)
                                    & (test["scaled_return"].to_numpy() <= qtest[:, -1] + qadj90)))
         ys.extend(ytest.tolist()); ps.extend(ptest.tolist())
@@ -375,7 +378,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         fold_results.append({
             "sample_count": len(test), "brier_score": model_bs,
             "baseline_brier_score": base_bs, "brier_skill_score": bss,
-            "pinball_loss": pinballs, "coverage_90": coverage90,
+            "pinball_loss": pinballs, "normal_baseline_pinball_loss": normal_pinballs,
+            "coverage_90": coverage90,
             "volatility_qlike": {name: _qlike(volatility_realized[name], volatility_forecasts[name]) for name in volatility_realized if volatility_realized[name]},
             "shrinkage_lambda": shrink,
             "significant_move_sample_count": int(len(sig_test)),
@@ -390,13 +394,27 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     volatility_scores = {name: _qlike(vals, volatility_forecasts[name]) for name, vals in volatility_realized.items() if vals}
     ewma_score = volatility_scores.get("ewma")
     best_volatility = min(volatility_scores, key=volatility_scores.get) if volatility_scores else None
+    candidate_vol_beats_ewma = bool(
+        best_volatility and best_volatility != "ewma" and ewma_score is not None
+        and volatility_scores[best_volatility] < ewma_score
+    )
+    candidate_pinball = {
+        str(q): _pinball(np.asarray(qys), np.asarray(qpreds)[:, i], q)
+        for i, q in enumerate(QUANTILES)
+    }
+    normal_pinball = {
+        str(q): _pinball(np.asarray(qys), norm.ppf(q) * np.ones(len(qys)), q)
+        for q in QUANTILES
+    }
+    aggregate_pinball_better = float(np.mean(list(candidate_pinball.values()))) < float(np.mean(list(normal_pinball.values())))
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,
-        "pinball_loss": {str(q): _pinball(np.asarray(qys), np.asarray(qpreds)[:, i], q)
-                         for i, q in enumerate(QUANTILES)},
+        "pinball_loss": candidate_pinball,
+        "normal_baseline_pinball_loss": normal_pinball,
+        "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
         "coverage_90": float(np.mean([
             f["coverage_90"] for f in fold_results
         ])),
@@ -408,7 +426,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "direction_bss_nonnegative": bool(bss is not None and bss >= 0),
             "coverage_90_87_to_93": bool(0.87 <= np.mean([f["coverage_90"] for f in fold_results]) <= 0.93),
             "volatility_baseline_recorded": bool(ewma_score is not None),
-            "volatility_candidate_beats_ewma": bool(best_volatility and best_volatility != "ewma" and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
+            "volatility_candidate_beats_ewma": candidate_vol_beats_ewma,
+            "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
             "promote_direction": bool(bss is not None and bss >= 0),
         },
         "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",
@@ -445,6 +464,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "validation": metrics, "promotion_passed": bool(
             metrics["promotion_gates"]["direction_bss_nonnegative"]
             and metrics["promotion_gates"]["coverage_90_87_to_93"]
+            and metrics["promotion_gates"]["quantile_pinball_beats_normal"]
+            and metrics["promotion_gates"]["volatility_candidate_beats_ewma"]
         ),
     }
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)

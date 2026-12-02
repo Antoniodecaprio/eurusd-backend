@@ -583,4 +583,4 @@ def test_live_prediction_exposes_training_provenance_without_refitting():
 def test_rejected_candidate_cannot_overwrite_live_artifact_path():
     live_path = "artifacts/eurusd_72h_accuracy.joblib"
     assert ae._artifact_destination(live_path, True) == live_path
-    assert ae._artifact_destination(live_path, False) == live_path + ".rejected"
+    assert ae._artifact_destination(live_path, False) == "artifacts/eurusd_72h_accuracy.rejected.joblib"

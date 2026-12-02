@@ -4,7 +4,7 @@ This branch adds a separate 72-hour research engine alongside the existing v4.4 
 
 ## Added components
 
-- `accuracy_engine.py`: causal H1 feature builder; unconditional 72-hour return target; separate neutral-move-filtered direction target; purged walk-forward evaluation; EWMA/HAR-RV/Student-t GARCH/GJR-GARCH volatility challengers; quantile regression; chronological conformal interval calibration; separate direction classifiers; probability shrinkage; Brier skill, pinball, approximate CRPS, QLIKE, reliability/PIT, and paired volatility loss diagnostics.
+- `accuracy_engine.py`: causal H1 feature builder; unconditional 72-completed-H1-bar return target (approximately three trading days); separate neutral-move-filtered direction target; purged walk-forward evaluation; EWMA/HAR-RV/Student-t GARCH/GJR-GARCH volatility challengers; quantile regression; chronological conformal interval calibration; separately fitted non-negative ensemble weights and later probability-shrinkage calibration; Brier skill with moving-block uncertainty, pinball, approximate CRPS, QLIKE, reliability/PIT, and paired volatility loss diagnostics. A current-origin filtered Markov-switching regime diagnostic is available separately; the supervised feature remains a transparent rolling high-volatility proxy, not a Markov probability.
 - `train_accuracy_engine.py`: offline artifact training CLI. No model fitting is added to the request path.
 - `tests/test_accuracy_engine.py`: tests for causal features, quantile ordering, probability bounds, shrinkage, volatility baseline and label purging.
 - `main.py`: optional artifact load/predict path in `/short_term_forecast`. It returns `accuracy_engine_status` and `accuracy_first` separately; it does not change the legacy probability or signal.
@@ -20,7 +20,7 @@ python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifac
 
 The script exits non-zero when promotion gates fail. Do not deploy an artifact merely because the file was created. Review its validation JSON and ensure all gates and sample counts are credible.
 
-Set `ACCURACY_MODEL_PATH` to the artifact path in the runtime environment. The API reloads the artifact when its file modification time changes. The challenger currently supports the 3-day request only; other horizons continue through the existing engine.
+Set `ACCURACY_MODEL_PATH` to the artifact path in the runtime environment. The API reloads the artifact when its file modification time changes. The challenger currently supports the 3-day request only, interpreted as 72 completed H1 bars (approximately three trading days); other horizons continue through the existing engine.
 
 ## Critical deployment note
 

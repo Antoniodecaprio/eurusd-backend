@@ -1301,6 +1301,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         if not dxy_available:
             df['dxy_ret_1h'] = 0.0
             df['dxy_corr'] = 0.0
+            df['dxy_available'] = 0.0
+        else:
+            df['dxy_available'] = df['dxy_ret_1h'].notna().astype(float)
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']

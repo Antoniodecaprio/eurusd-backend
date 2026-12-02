@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import io
 import json
 from statsmodels.tsa.stattools import adfuller
+from probability_engine import run_probability_engine
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -1285,166 +1286,53 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         df_train = df.dropna(subset=features + ['target']).copy()
 
-        # --- PATCH 9: PURGED WALK-FORWARD VALIDATION ---
+        # Leakage-resistant multi-layer probability engine:
+        # base learners -> two level-2 stackers -> level-3 combiner ->
+        # gated residual calibration, all evaluated chronologically.
         if len(df_train) < 250:
             raise ValueError("Insufficient historical samples for reliable validation.")
-
-        folds = purged_walk_forward_folds(df_train, n_folds=5, min_train=150, min_test=100)
+        # The nested stack needs enough history inside each outer training
+        # window to create its own purged base-model OOF predictions.
+        folds = purged_walk_forward_folds(
+            df_train, n_folds=3, min_train=500, min_test=100
+        )
         if not folds:
             raise ValueError("Insufficient data to construct purged walk-forward folds.")
 
-        oof_y_true = []
-        oof_y_pred = []
-        oof_baseline_pred = []
-        fold_bss_list = []
-
-        for train_fold, test_fold in folds:
-            fold_xgb = xgb.XGBClassifier(n_estimators=50, learning_rate=0.05, max_depth=3, objective='binary:logistic', eval_metric='logloss')
-            fold_rf = RandomForestClassifier(n_estimators=50, max_depth=4, random_state=42)
-            
-            fold_xgb.fit(train_fold[features], train_fold['target'])
-            fold_rf.fit(train_fold[features], train_fold['target'])
-
-            fold_preds = (0.5 * fold_xgb.predict_proba(test_fold[features])[:, 1] + 0.5 * fold_rf.predict_proba(test_fold[features])[:, 1])
-
-            oof_y_true.extend(test_fold['target'].astype(float).tolist())
-            oof_y_pred.extend(fold_preds.tolist())
-
-            fold_brier = float(brier_score_loss(test_fold['target'], fold_preds))
-            # Baseline is estimated only from the training data available at this
-            # fold's forecast origin; never use the full sample's future class rate.
-            fold_baseline_prob = float(train_fold['target'].mean())
-            fold_baseline_preds = np.full(len(test_fold), fold_baseline_prob)
-            oof_baseline_pred.extend(fold_baseline_preds.tolist())
-            fold_baseline_brier = float(brier_score_loss(test_fold['target'], fold_baseline_preds))
-            
-            if fold_baseline_brier > 0:
-                fold_bss_list.append(1.0 - (fold_brier / fold_baseline_brier))
-
-        oof_y_true = np.asarray(oof_y_true, dtype=float)
-        oof_y_pred = np.asarray(oof_y_pred, dtype=float)
-        val_sample_count = int(len(oof_y_true))
-
-        if len(np.unique(oof_y_true)) < 2:
-            raise ValueError("Out-of-fold targets contain a single class.")
-
-        brier = float(brier_score_loss(oof_y_true, oof_y_pred))
-        acc = float(accuracy_score(oof_y_true, (oof_y_pred > 0.5).astype(int)))
-
-        pooled_baseline_preds = np.asarray(oof_baseline_pred, dtype=float)
-        if len(pooled_baseline_preds) != len(oof_y_true):
-            raise ValueError("Out-of-fold baseline predictions are misaligned.")
-        baseline_brier = float(brier_score_loss(oof_y_true, pooled_baseline_preds))
-        baseline_acc = float(accuracy_score(oof_y_true, (pooled_baseline_preds > 0.5).astype(int)))
-
-        bss = float(1.0 - (brier / baseline_brier)) if baseline_brier > 0 else None
-        fold_bss_mean = float(np.mean(fold_bss_list)) if fold_bss_list else None
-        fold_bss_std = float(np.std(fold_bss_list)) if fold_bss_list else None
-
-        final_xgb = xgb.XGBClassifier(n_estimators=50, learning_rate=0.05, max_depth=3, objective='binary:logistic', eval_metric='logloss')
-        final_rf = RandomForestClassifier(n_estimators=50, max_depth=4, random_state=42)
-        final_xgb.fit(df_train[features], df_train['target'])
-        final_rf.fit(df_train[features], df_train['target'])
-
-        train_df = df_train
-
-        p_up_xgb = float(final_xgb.predict_proba(X_live)[0][1])
-        p_up_rf = float(final_rf.predict_proba(X_live)[0][1])
-        p_up_raw = (p_up_xgb * 0.5) + (p_up_rf * 0.5)
-        p_up_pure = p_up_raw
-        calibration_status = "not_enough_oof_samples"
-        calibration_sample_count = int(len(oof_y_true))
-        calibrated_validation_brier = None
-        calibrated_validation_log_loss = None
-        calibrated_validation_sample_count = 0
-
-        # Platt scaling: chronological split of already walk-forward OOF predictions.
-        # The tail is held out from fitting the calibration map to avoid scoring it in-sample.
-        split_at = int(len(oof_y_pred) * 0.70)
-        if (
-            len(oof_y_pred) >= 200
-            and split_at >= 100
-            and len(np.unique(oof_y_true[:split_at])) == 2
-            and len(np.unique(oof_y_true[split_at:])) == 2
-        ):
-            try:
-                calibration_model = LogisticRegression(solver="lbfgs", random_state=42)
-                calibration_model.fit(
-                    np.asarray(oof_y_pred[:split_at]).reshape(-1, 1),
-                    oof_y_true[:split_at].astype(int)
-                )
-                holdout_calibrated = calibration_model.predict_proba(
-                    np.asarray(oof_y_pred[split_at:]).reshape(-1, 1)
-                )[:, 1]
-                calibrated_validation_brier = float(
-                    brier_score_loss(oof_y_true[split_at:], holdout_calibrated)
-                )
-                raw_holdout_brier = float(
-                    brier_score_loss(oof_y_true[split_at:], oof_y_pred[split_at:])
-                )
-                calibrated_validation_log_loss = float(
-                    log_loss(oof_y_true[split_at:], np.clip(holdout_calibrated, 1e-6, 1-1e-6))
-                )
-                calibrated_validation_sample_count = int(len(holdout_calibrated))
-
-                # Apply calibration only when it improves Brier score on the
-                # untouched chronological calibration holdout.
-                if calibrated_validation_brier < raw_holdout_brier:
-                    live_calibrator = LogisticRegression(solver="lbfgs", random_state=42)
-                    live_calibrator.fit(
-                        np.asarray(oof_y_pred).reshape(-1, 1),
-                        oof_y_true.astype(int)
-                    )
-                    p_up_pure = float(live_calibrator.predict_proba(
-                        np.asarray([[p_up_raw]])
-                    )[0, 1])
-                    calibration_status = "platt_scaled_oof_holdout_brier_improved"
-                else:
-                    calibration_status = "raw_retained_calibration_not_better"
-            except Exception as calibration_error:
-                logger.warning("Probability calibration skipped: %s", calibration_error)
-                p_up_pure = p_up_raw
-                calibration_status = "raw_fallback_calibration_error"
-
-        model_disagreement = float(abs(p_up_xgb - p_up_rf))
-
-        current_atr = float(df['atr'].iloc[-1]) if not pd.isna(df['atr'].iloc[-1]) else None
-
-        if current_atr is None or not np.isfinite(current_atr) or current_atr <= 0:
-            fallback_tr = (df['High'] - df['Low']).tail(14).mean()
-            if not np.isfinite(fallback_tr) or fallback_tr <= 0:
-                raise ValueError("Invalid ATR and fallback. Forecast aborted.")
-            current_atr = fallback_tr
-
-        current_rsi = float(df['rsi'].iloc[-1]) if not pd.isna(df['rsi'].iloc[-1]) else None
-        current_trend = int(df['trend_direction'].iloc[-1]) if not pd.isna(df['trend_direction'].iloc[-1]) else 0
-        current_z = float(df['z_score'].iloc[-1]) if not pd.isna(df['z_score'].iloc[-1]) else 0.0
-        current_plus_di = float(df['plus_di'].iloc[-1]) if not pd.isna(df['plus_di'].iloc[-1]) else 0.0
-        current_minus_di = float(df['minus_di'].iloc[-1]) if not pd.isna(df['minus_di'].iloc[-1]) else 0.0
-        adx_is_rising = bool(df['adx_rising'].iloc[-1]) if not pd.isna(df['adx_rising'].iloc[-1]) else False
-
-        SPREAD_PIPS = 0.00015
-        expected_move = current_atr * 1.5
-
-        # The candle close is the last completed H1 value; BiQuote is a live snapshot.
-        # Allow normal intrahour movement using an ATR/spread-scaled tolerance.
-        quote_mid = biquote_quote.get("mid") if biquote_quote.get("available") else None
-        feed_discrepancy_pips = (abs(float(quote_mid) - current_price) * 10000.0) if quote_mid is not None else None
-        feed_tolerance_pips = max(8.0, 1.5 * current_atr * 10000.0,
-                                  4.0 * float(biquote_quote.get("spread_pips", 0.0) or 0.0))
-        feed_consistency = bool(
-            biquote_quote.get("available") and feed_discrepancy_pips is not None
-            and np.isfinite(feed_discrepancy_pips) and feed_discrepancy_pips <= feed_tolerance_pips
+        probability_metrics = run_probability_engine(
+            df_train=df_train,
+            features=features,
+            x_live=X_live,
+            outer_folds=folds,
         )
-        if not feed_consistency:
-            logger.warning("EURUSD feed mismatch: candle_close=%s quote_mid=%s discrepancy_pips=%s tolerance_pips=%s",
-                           current_price, quote_mid, feed_discrepancy_pips, feed_tolerance_pips)
-
+        p_up_pure = float(probability_metrics["probability_up"])
+        p_up_raw = float(probability_metrics["raw_probability_up"])
+        p_up_xgb = float(probability_metrics["xgb_probability"])
+        p_up_rf = float(probability_metrics["rf_probability"])
+        model_disagreement = float(probability_metrics["model_disagreement"])
+        brier = float(probability_metrics["validation_brier_score"])
+        baseline_brier = float(probability_metrics["baseline_brier_score"])
+        bss = probability_metrics["brier_skill_score"]
+        acc = float(probability_metrics["validation_accuracy"])
+        baseline_acc = float(probability_metrics["baseline_accuracy"])
+        val_sample_count = int(probability_metrics["validation_sample_count"])
+        fold_bss_list = list(probability_metrics["validation_folds_bss"])
+        fold_bss_mean = probability_metrics["validation_folds_bss_mean"]
+        fold_bss_std = probability_metrics["validation_folds_bss_std"]
+        calibration_status = probability_metrics["probability_calibration"]
+        calibration_sample_count = int(probability_metrics["calibration_oof_sample_count"])
+        calibrated_validation_brier = probability_metrics["calibrated_validation_brier_score"]
+        calibrated_validation_log_loss = probability_metrics["calibrated_validation_log_loss"]
+        calibrated_validation_sample_count = int(
+            probability_metrics["calibrated_validation_sample_count"]
+        )
+        train_df = df_train
+        # Validation is accepted only when the pooled score and chronological
+        # fold mean both beat the past-only prevalence reference.
         validation_pass = (
             bss is not None
             and bss > 0.0
             and val_sample_count >= 100
-            and len(np.unique(oof_y_true)) >= 2
             and fold_bss_mean is not None
             and fold_bss_mean > 0.0
         )
@@ -1576,6 +1464,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_brier_score": calibrated_validation_brier,
             "calibrated_validation_log_loss": calibrated_validation_log_loss,
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
+            "calibration_gate": float(probability_metrics["calibration_gate"]),
+            "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),
+            "covariate_drift_gate": float(probability_metrics["covariate_drift_gate"]),
+            "ensemble_model_names": probability_metrics["ensemble_model_names"],
+            "stacking_method": "two_level_regularized_chronological_stack",
+            "model_comparison": probability_metrics["model_comparison"],
             "buy_price": buy_price,
             "sell_price": sell_price,
             "execution_entry_price": execution_entry_price,
@@ -1618,10 +1512,15 @@ def get_short_term_forecast(req: ShortTermRequest):
             "baseline_accuracy": baseline_acc,
             "brier_skill_score": bss,
             "validation_sample_count": val_sample_count,
-            "validation_fold_count": len(folds),
+            "validation_fold_count": int(probability_metrics["validation_fold_count"]),
             "validation_folds_bss": [float(x) for x in fold_bss_list],
             "validation_folds_bss_mean": fold_bss_mean,
             "validation_folds_bss_std": fold_bss_std,
+            "ensemble_model_names": probability_metrics["ensemble_model_names"],
+            "stacking_method": "two_level_regularized_chronological_stack",
+            "calibration_gate": float(probability_metrics["calibration_gate"]),
+            "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),
+            "covariate_drift_gate": float(probability_metrics["covariate_drift_gate"]),
             "signal": signal,
             "raw_signal": raw_signal,
             "horizon_conflict": horizon_conflict,
@@ -1645,7 +1544,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "trend_direction": "Up" if current_trend == 1 else "Down" if current_trend == -1 else "Unknown",
             "estimated_zscore_half_life_hours": None,
             "recommended_position_size_pct": None,
-            "model_weights": {"xgb": 0.5, "rf": 0.5},
+            "model_weights": probability_metrics["model_weights"],
             "forecast_horizon_type": "trading_candles",
             "forecast_horizon_candles": periods_ahead,
             "forecast_horizon_requested_days": req.forecast_days,

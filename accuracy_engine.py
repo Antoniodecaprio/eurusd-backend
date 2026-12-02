@@ -804,6 +804,55 @@ def _regime_stability_report(records, min_samples: int = 30) -> dict:
     return result
 
 
+def _temporal_stability_report(records, windows: int = 4, min_samples: int = 30) -> dict:
+    """Measure chronological OOS score drift without refitting or reordering predictions."""
+    if windows < 2 or min_samples < 1:
+        raise ValueError("windows must be >= 2 and min_samples must be positive.")
+    ordered = sorted(records, key=lambda row: pd.Timestamp(row["timestamp"]))
+    if not ordered:
+        return {"status": "insufficient_temporal_samples", "windows": [],
+                "minimum_sample_count": int(min_samples)}
+    chunks = [chunk for chunk in np.array_split(np.arange(len(ordered)), min(windows, len(ordered))) if len(chunk)]
+    reports = []
+    for index, positions in enumerate(chunks):
+        selected = [ordered[int(position)] for position in positions]
+        y = np.asarray([row["actual"] for row in selected], dtype=int)
+        p = np.clip(np.asarray([row["probability"] for row in selected], dtype=float), EPS, 1.0-EPS)
+        prior = np.clip(np.asarray([row["baseline"] for row in selected], dtype=float), EPS, 1.0-EPS)
+        model_brier = float(np.mean((p-y)**2))
+        base_brier = float(np.mean((prior-y)**2))
+        model_logloss = float(-np.mean(y*np.log(p)+(1-y)*np.log(1-p)))
+        reports.append({
+            "window": int(index+1), "sample_count": int(len(selected)),
+            "start": str(ordered[int(positions[0])]["timestamp"]),
+            "end": str(ordered[int(positions[-1])]["timestamp"]),
+            "status": "scored" if len(selected) >= min_samples else "insufficient_sample",
+            "event_rate_up": float(np.mean(y)),
+            "mean_probability_up": float(np.mean(p)),
+            "brier_score": model_brier,
+            "baseline_brier_score": base_brier,
+            "brier_skill_score": float((base_brier-model_brier)/max(base_brier, EPS)),
+            "log_loss": model_logloss,
+        })
+    eligible = [item for item in reports if item["status"] == "scored"]
+    drift = None
+    if len(eligible) >= 2:
+        first, last = eligible[0], eligible[-1]
+        drift = {
+            "first_to_last_brier_change": float(last["brier_score"]-first["brier_score"]),
+            "first_to_last_brier_skill_change": float(last["brier_skill_score"]-first["brier_skill_score"]),
+            "score_deteriorated": bool(last["brier_score"] > first["brier_score"]),
+            "skill_deteriorated": bool(last["brier_skill_score"] < first["brier_skill_score"]),
+            "interpretation": "Descriptive endpoint comparison; not a statistical change-point test.",
+        }
+    return {
+        "status": "available" if eligible else "insufficient_temporal_samples",
+        "window_count": int(len(reports)), "minimum_sample_count": int(min_samples),
+        "windows": reports, "first_to_last_drift": drift,
+        "interpretation": "Chronological OOS score monitoring only; windows do not alter fitting, weights, or promotion gates.",
+    }
+
+
 def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                              n_splits: int = 3) -> dict:
     """Purged OOS evaluation. No fitted object or score is reused across folds."""
@@ -1080,9 +1129,11 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     }
     aggregate_pinball_better = float(np.mean(list(candidate_pinball.values()))) < float(np.mean(list(normal_pinball.values())))
     regime_stability = _regime_stability_report(stability_records)
+    temporal_stability = _temporal_stability_report(stability_records)
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
         "regime_stability": regime_stability,
+        "temporal_stability": temporal_stability,
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,

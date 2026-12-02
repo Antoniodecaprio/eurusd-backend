@@ -9,13 +9,14 @@ from __future__ import annotations
 import logging
 import os
 import warnings
+import time
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -86,6 +87,38 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
             # The remaining validated candidates continue independently.
             logger.warning("Probability candidate %s skipped: %s", name, exc)
     return predictions, fitted
+
+
+def _fit_simple_challenger(X_train, y_train, X_test):
+    """Unweighted, deliberately small challenger; never promoted automatically."""
+    y = np.asarray(y_train, dtype=int)
+    if len(np.unique(y)) < 2 or len(y) < 80:
+        return None
+    try:
+        logistic = make_pipeline(
+            SimpleImputer(strategy="median"),
+            StandardScaler(),
+            LogisticRegression(C=0.05, max_iter=1000, solver="lbfgs"),
+        )
+        logistic.fit(X_train, y)
+        p_logistic = _safe_probability(logistic, X_test)
+        hist = make_pipeline(
+            SimpleImputer(strategy="median"),
+            HistGradientBoostingClassifier(
+                max_iter=35, learning_rate=0.035, max_leaf_nodes=3,
+                l2_regularization=8.0, min_samples_leaf=20, random_state=2026,
+            ),
+        )
+        hist.fit(X_train, y)
+        p_hist = _safe_probability(hist, X_test)
+        return {
+            "simple_logistic": p_logistic,
+            "simple_hist_gradient": p_hist,
+            "simple_equal_blend": 0.5 * p_logistic + 0.5 * p_hist,
+        }
+    except Exception as exc:
+        logger.warning("Simple unweighted challenger skipped: %s", exc)
+        return None
 
 
 def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
@@ -315,13 +348,38 @@ def _metric_bundle(y_true, probabilities, baseline_probabilities):
     base_bs = float(brier_score_loss(y, b))
     ll = float(log_loss(y, p, labels=[0, 1]))
     base_ll = float(log_loss(y, b, labels=[0, 1]))
+    predicted = (p >= 0.5).astype(int)
+    actual_positive = (y == 1)
+    predicted_positive = (predicted == 1)
+    tp = int(np.sum(predicted_positive & actual_positive))
+    fp = int(np.sum(predicted_positive & ~actual_positive))
+    tn = int(np.sum(~predicted_positive & ~actual_positive))
+    fn = int(np.sum(~predicted_positive & actual_positive))
+    try:
+        auc = float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else None
+    except Exception:
+        auc = None
+    precision = float(tp / (tp + fp)) if (tp + fp) else 0.0
+    recall = float(tp / (tp + fn)) if (tp + fn) else 0.0
+    specificity = float(tn / (tn + fp)) if (tn + fp) else 0.0
     return {
         "brier_score": bs,
         "baseline_brier_score": base_bs,
         "brier_skill_score": float(1.0 - bs / base_bs) if base_bs > 0 else None,
         "log_loss": ll,
         "baseline_log_loss": base_ll,
-        "accuracy": float(np.mean((p >= 0.5) == y)),
+        "accuracy": float(np.mean(predicted == y)),
+        "actual_positive_rate": float(np.mean(y)),
+        "predicted_positive_rate": float(np.mean(predicted)),
+        "mean_predicted_probability": float(np.mean(p)),
+        "probability_std": float(np.std(p)),
+        "roc_auc": auc,
+        "precision_up": precision,
+        "recall_up": recall,
+        "specificity_down": specificity,
+        "balanced_accuracy": float((recall + specificity) / 2.0),
+        "confusion_matrix": {"true_positive": tp, "false_positive": fp,
+                             "true_negative": tn, "false_negative": fn},
         "sample_count": int(len(y)),
     }
 
@@ -357,14 +415,85 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
     }
 
 
+def run_feature_ablation(df_train, features, outer_folds, feature_groups=None):
+    """Offline-only ablation using equal-weight base probabilities on identical folds.
+
+    This is a diagnostic proxy, not the production stacked forecast. It never
+    runs inside the live endpoint and never changes the feature set automatically.
+    """
+    if feature_groups is None:
+        feature_groups = {
+            "without_momentum": ["ret_1h", "ret_24h", "rsi",
+                                 "rsi_extreme_low", "rsi_extreme_high"],
+            # The current live feature list contains range_spike as its
+            # volatility proxy; ATR/ADX/DI are calculated for reporting but
+            # are not currently model inputs, so do not claim to ablate them.
+            "without_range_spike_proxy": ["range_spike"],
+            "without_trend": ["dist_sma", "trend_direction", "z_score"],
+            "without_price_action": ["net_sweep", "near_swing_high",
+                                     "near_swing_low"],
+            "without_dxy": ["dxy_ret_1h", "dxy_corr"],
+        }
+    factories = _base_factories()
+    variants = {"all_features": list(features)}
+    for name, excluded in feature_groups.items():
+        reduced = [feature for feature in features if feature not in excluded]
+        if reduced:
+            variants[name] = reduced
+
+    results = {}
+    for variant, selected in variants.items():
+        y_parts, p_parts, baseline_parts = [], [], []
+        folds_used = 0
+        for train, test in outer_folds:
+            if len(train) < 80 or train["target"].nunique() < 2:
+                continue
+            bank, _ = _fit_predict_bank(
+                train[selected], train["target"].astype(int), test[selected], factories
+            )
+            if not bank:
+                continue
+            # Equal-weight only the learners that successfully produced predictions
+            # for this fold; all variant metrics disclose their actual sample count.
+            probability = np.mean(np.column_stack(list(bank.values())), axis=1)
+            y = test["target"].astype(int).to_numpy()
+            prior = float(train["target"].mean())
+            y_parts.extend(y.tolist())
+            p_parts.extend(probability.tolist())
+            baseline_parts.extend([prior] * len(y))
+            folds_used += 1
+        if len(y_parts) >= 40 and len(np.unique(y_parts)) == 2:
+            metrics = _metric_bundle(
+                np.asarray(y_parts, dtype=int),
+                np.asarray(p_parts, dtype=float),
+                np.asarray(baseline_parts, dtype=float),
+            )
+            results[variant] = {
+                **metrics,
+                "fold_count": folds_used,
+                "features": selected,
+                "diagnostic_only": True,
+            }
+        else:
+            results[variant] = {
+                "sample_count": len(y_parts),
+                "fold_count": folds_used,
+                "status": "not_evaluable_insufficient_oos_samples",
+                "features": selected,
+                "diagnostic_only": True,
+            }
+    return results
+
+
 def run_probability_engine(df_train, features, x_live, outer_folds):
     """Return leakage-resistant OOF scores and a live multi-layer probability."""
     factories = _base_factories()
     y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
     fold_scores = []
     legacy_fold_scores = []
-    base_live_probs = {}
-    calibration_holdout_scores = []
+    candidate_oof = {}
+    engine_started = time.perf_counter()
+    validation_fit_seconds = 0.0
     for train, test in outer_folds:
         inner = _base_oof(train, features, factories)
         # Do not mix fallback equal-weight predictions into the reported
@@ -375,8 +504,13 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         names = [c for c in inner.columns if c not in ("target", "target_end_time")]
         stack = _fit_stack_and_calibrator(inner, names)
         stack = _fit_full_stack(inner, names, stack)
+        fit_started = time.perf_counter()
         bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                          test[features], factories)
+        challenger = _fit_simple_challenger(
+            train[features], train["target"].astype(int), test[features]
+        )
+        validation_fit_seconds += time.perf_counter() - fit_started
         common = [n for n in names if n in bank_test]
         if len(common) < 2:
             continue
@@ -412,6 +546,29 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             + 0.5 * _safe_probability(legacy_rf, test[features])
         )
 
+        fold_candidates = dict(bank_test)
+        if challenger is not None:
+            fold_candidates.update(challenger)
+        for candidate_name, candidate_probability in fold_candidates.items():
+            candidate_probability = np.asarray(candidate_probability, dtype=float)
+            entry = candidate_oof.setdefault(
+                candidate_name, {"y": [], "p": [], "baseline": [], "folds": 0}
+            )
+            entry["y"].extend(y_test.tolist())
+            entry["p"].extend(candidate_probability.tolist())
+            entry["baseline"].extend(baseline.tolist())
+            entry["folds"] += 1
+            if candidate_name.startswith("simple_"):
+                for shrinkage in (0.70, 0.80, 0.90):
+                    shrunk = shrinkage * candidate_probability + (1.0 - shrinkage) * prior
+                    key = f"{candidate_name}_shrink_{shrinkage:.2f}"
+                    shrink_entry = candidate_oof.setdefault(
+                        key, {"y": [], "p": [], "baseline": [], "folds": 0}
+                    )
+                    shrink_entry["y"].extend(y_test.tolist())
+                    shrink_entry["p"].extend(shrunk.tolist())
+                    shrink_entry["baseline"].extend(baseline.tolist())
+                    shrink_entry["folds"] += 1
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
@@ -443,6 +600,25 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     comparison = {
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
+        "candidate_models": {
+            name: {
+                **_metric_bundle(
+                    np.asarray(values["y"], dtype=int),
+                    np.asarray(values["p"], dtype=float),
+                    np.asarray(values["baseline"], dtype=float),
+                ),
+                "fold_count": int(values["folds"]),
+                "same_candidate_oos_samples": True,
+                "covers_all_outer_folds": int(values["folds"]) == len(fold_scores),
+            }
+            for name, values in candidate_oof.items()
+            if len(values["y"]) >= 40
+            and len(values["y"]) == len(values["p"]) == len(values["baseline"])
+        },
+        "candidate_models_note": (
+            "Shadow-only chronological OOS comparisons; shrinkage lambdas are "
+            "predeclared diagnostics, not selected or applied to the live forecast."
+        ),
         "legacy_50_50_xgb_rf": legacy_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
@@ -460,12 +636,16 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         ),
         "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
         "fold_bss_new": [float(v) for v in fold_scores],
-        "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
-            y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
-        ),
+        # The 1,000-replicate bootstrap is intentionally excluded from the
+        # request path. Run _moving_block_brier_difference in offline evaluation.
+        "paired_block_bootstrap_brier_difference": {
+            "low": None, "high": None, "probability_new_better": None,
+            "method": "offline_only_not_run_during_live_forecast"
+        },
     }
 
     # Final live model: all training labels have matured by construction.
+    final_fit_started = time.perf_counter()
     final_inner = _base_oof(df_train, features, factories)
     if final_inner.empty or len(final_inner) < 40:
         raise ValueError("Insufficient inner chronological predictions to train the stack.")
@@ -483,6 +663,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
+    final_fit_seconds = time.perf_counter() - final_fit_started
 
     p_xgb = float(final_bank.get("xgb", np.array([p_live]))[0])
     p_rf = float(final_bank.get("rf", np.array([p_live]))[0])
@@ -510,6 +691,15 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "calibrated_validation_sample_count": int(
             stack.get("calibrated_validation_sample_count", 0)
         ),
+        "calibration_evaluation_status": (
+            "evaluated" if int(stack.get("calibrated_validation_sample_count", 0)) > 0
+            else "not_evaluable_no_heldout_calibration_observations"
+        ),
+        "engine_timing_ms": {
+            "outer_validation_model_fits": round(validation_fit_seconds * 1000.0, 2),
+            "final_oof_and_live_model_fits": round(final_fit_seconds * 1000.0, 2),
+            "total_probability_engine": round((time.perf_counter() - engine_started) * 1000.0, 2),
+        },
         "ensemble_model_names": names,
         "model_weights": {name: 1.0 / len(names) for name in names},
         "calibration_gate": float(stack.get("calibration_gate", 0.0) * drift_gate),

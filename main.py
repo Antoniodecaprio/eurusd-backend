@@ -70,6 +70,42 @@ _PROBABILITY_CACHE = {}
 _PROBABILITY_CACHE_LOCK = threading.Lock()
 _PROBABILITY_CACHE_MAX_ITEMS = 6
 
+# DXY is contextual, not a live execution feed. Cache the hourly history briefly
+# and apply a cooldown after provider failures to avoid repeated Yahoo throttling.
+_DXY_CACHE_LOCK = threading.Lock()
+_DXY_CACHE_TTL_SECONDS = 20 * 60
+_DXY_FAILURE_COOLDOWN_SECONDS = 5 * 60
+_DXY_CACHE_FRAME = None
+_DXY_CACHE_TIME = 0.0
+_DXY_FAILURE_UNTIL = 0.0
+
+
+def fetch_dxy_hourly_cached():
+    global _DXY_CACHE_FRAME, _DXY_CACHE_TIME, _DXY_FAILURE_UNTIL
+    now = time.monotonic()
+    with _DXY_CACHE_LOCK:
+        if (_DXY_CACHE_FRAME is not None
+                and now - _DXY_CACHE_TIME <= _DXY_CACHE_TTL_SECONDS):
+            return _DXY_CACHE_FRAME.copy(), "cached"
+        if now < _DXY_FAILURE_UNTIL:
+            return pd.DataFrame(), "cooldown_unavailable"
+        try:
+            frame = yf.Ticker("DX-Y.NYB").history(
+                period="90d", interval="1h", timeout=8
+            )
+            if frame is None or frame.empty:
+                raise ValueError("Yahoo returned empty DXY history")
+            frame = frame.copy()
+            frame.index = pd.to_datetime(frame.index, utc=True)
+            _DXY_CACHE_FRAME = frame.copy()
+            _DXY_CACHE_TIME = time.monotonic()
+            _DXY_FAILURE_UNTIL = 0.0
+            return frame, "fresh"
+        except Exception as exc:
+            _DXY_FAILURE_UNTIL = time.monotonic() + _DXY_FAILURE_COOLDOWN_SECONDS
+            logger.warning("DXY provider failed; EUR/USD-only mode for cooldown: %s", exc)
+            return pd.DataFrame(), "unavailable"
+
 
 def _probability_cache_key(df_train, features, x_live, forecast_days):
     columns = list(features) + ["target", "target_end_time"]
@@ -1170,13 +1206,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         if df_eur.empty:
             raise ValueError("No fresh, valid completed EUR/USD H1 feed. " + " | ".join(data_source_errors))
 
-        try:
-            df_dxy = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1h", timeout=8)
-            if not df_dxy.empty:
-                df_dxy.index = pd.to_datetime(df_dxy.index, utc=True)
-        except Exception as exc:
-            logger.warning("DXY context unavailable; EUR/USD-only model will be used: %s", exc)
-            df_dxy = pd.DataFrame()
+        df_dxy, dxy_fetch_status = fetch_dxy_hourly_cached()
 
         current_price = float(df_eur["Close"].iloc[-1])
         biquote_quote = fetch_biquote_quote()
@@ -1294,8 +1324,12 @@ def get_short_term_forecast(req: ShortTermRequest):
                 dxy_available = False
 
         if not dxy_available:
-            df['dxy_ret_1h'] = 0.0
-            df['dxy_corr'] = 0.0
+            # Missing DXY is not a zero-return observation. These columns are
+            # excluded from the EUR/USD-only feature set below; retain NaN so
+            # diagnostics and any future consumers cannot mistake missing data
+            # for a measured neutral DXY move.
+            df['dxy_ret_1h'] = np.nan
+            df['dxy_corr'] = np.nan
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
@@ -1580,6 +1614,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_brier_score": calibrated_validation_brier,
             "calibrated_validation_log_loss": calibrated_validation_log_loss,
             "calibrated_validation_sample_count": calibrated_validation_sample_count,
+            "calibration_evaluation_status": probability_metrics.get(
+                "calibration_evaluation_status",
+                "evaluated" if calibrated_validation_sample_count > 0
+                else "not_evaluable_no_heldout_calibration_observations",
+            ),
+            "probability_engine_timing_ms": probability_metrics.get("engine_timing_ms"),
             "calibration_gate": float(probability_metrics["calibration_gate"]),
             "probability_engine_cache_hit": probability_engine_cache_hit,
             "covariate_drift_score": float(probability_metrics["covariate_drift_score"]),
@@ -1662,6 +1702,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "whale_trap_detected": bool(df['net_sweep'].iloc[-1] != 0),
             "event_risk": event_risk,
             "dxy_available": dxy_available,
+            "dxy_fetch_status": dxy_fetch_status,
             "dxy_correlation": float(df['dxy_corr'].iloc[-1]) if dxy_available and not pd.isna(df['dxy_corr'].iloc[-1]) else None,
             "trend_direction": "Up" if current_trend == 1 else "Down" if current_trend == -1 else "Unknown",
             "estimated_zscore_half_life_hours": None,

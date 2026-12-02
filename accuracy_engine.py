@@ -320,9 +320,11 @@ def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
 
 
 def _qlike(realized, forecast):
+    """Canonical QLIKE loss for positive realized and forecast variance."""
     r = np.maximum(np.asarray(realized, dtype=float), EPS)
     f = np.maximum(np.asarray(forecast, dtype=float), EPS)
-    return float(np.mean(np.log(f) + r / f))
+    ratio = r / f
+    return float(np.mean(ratio - np.log(ratio) - 1.0))
 
 
 def _quantile_crps(y, quantile_predictions):

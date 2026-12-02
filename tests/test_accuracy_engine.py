@@ -451,3 +451,23 @@ def test_student_t_tail_probability_rejects_invalid_parameters():
             assert False, "invalid Student-t parameters must fail closed"
         except ValueError:
             pass
+
+
+def test_volatility_target_origins_do_not_overlap_across_fold_boundaries():
+    positions = [100, 171, 172, 243, 244]
+    selected = []
+    last = None
+    for position in positions:
+        if ae._is_non_overlapping_origin(position, last, horizon=72):
+            selected.append(position)
+            last = position
+    assert selected == [100, 172, 244]
+
+
+def test_non_overlapping_origin_guard_rejects_invalid_positions():
+    for position, last, horizon in ((-1, None, 72), (10, -2, 72), (10, None, 0)):
+        try:
+            ae._is_non_overlapping_origin(position, last, horizon)
+            assert False, "invalid positions/horizon must be rejected"
+        except ValueError:
+            pass

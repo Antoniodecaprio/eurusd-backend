@@ -130,6 +130,28 @@ def _normal_absolute_tail_probability(threshold, means, variances):
 
 
 
+
+def _extract_markov_state_parameters(fit):
+    """Read regime-specific means and variances across statsmodels result wrappers."""
+    names = list(fit.model.param_names)
+    values = np.asarray(fit.params, dtype=float).reshape(-1)
+    if len(names) != len(values):
+        raise ValueError("Markov parameter names and values are misaligned.")
+    params = dict(zip(names, values))
+    means, variances = [], []
+    for state in range(2):
+        mean_key = f"const[{state}]"
+        variance_key = f"sigma2[{state}]"
+        if variance_key not in params:
+            raise ValueError(f"Missing Markov variance parameter: {variance_key}")
+        means.append(float(params.get(mean_key, params.get("const", 0.0))))
+        variances.append(float(params[variance_key]))
+    if not np.isfinite(means).all() or not np.isfinite(variances).all() or np.any(np.asarray(variances) <= 0):
+        raise ValueError("Markov state parameters are invalid.")
+    return means, variances
+
+
+
 def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | None = None) -> dict:
     """Estimate the current high-volatility regime with a filtered 2-state model.
 
@@ -147,10 +169,8 @@ def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | N
                                  switching_variance=True)
         fit = model.fit(disp=False, maxiter=100, search_reps=0)
         probabilities = np.asarray(fit.filtered_marginal_probabilities)
-        variance_params = [
-            float(fit.params[name]) for name in fit.param_names if "sigma2" in name
-        ]
-        if probabilities.ndim != 2 or probabilities.shape[1] != 2 or len(variance_params) != 2:
+        mean_params, variance_params = _extract_markov_state_parameters(fit)
+        if probabilities.ndim != 2 or probabilities.shape[1] != 2:
             return {"status": "model_output_unavailable", "high_vol_probability": None}
         high_state = int(np.argmax(variance_params))
         transition_raw = np.asarray(fit.regime_transition, dtype=float)
@@ -174,8 +194,7 @@ def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | N
                     next_probability,
                     _normal_absolute_tail_probability(
                         float(absolute_return_threshold) * 10000.0,
-                        np.full(2, float(fit.params["const"]))
-                        if "const" in fit.param_names else np.zeros(2),
+                        mean_params,
                         variance_params,
                     ),
                 ))
@@ -185,6 +204,7 @@ def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | N
             "transition_matrix": transition.tolist(),
             "high_state_index": int(high_state),
             "filtered_state_probabilities": np.asarray(probabilities[-1], dtype=float).tolist(),
+            "state_means": mean_params,
             "state_variances": variance_params,
             "observations": int(len(r)),
             "method": "two_state_markov_regression_filtered_probability",

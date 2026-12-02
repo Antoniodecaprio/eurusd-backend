@@ -118,8 +118,12 @@ def main():
         api_key, args.start_date, end,
         chunk_days=args.chunk_days, sleep_seconds=args.sleep_seconds,
     )
+    output_directory = os.path.dirname(args.output)
+    if output_directory:
+        os.makedirs(output_directory, exist_ok=True)
     history.to_csv(args.output, index_label="datetime")
-    csv_sha256 = hashlib.sha256(open(args.output, "rb").read()).hexdigest()
+    with open(args.output, "rb") as csv_handle:
+        csv_sha256 = hashlib.sha256(csv_handle.read()).hexdigest()
     manifest = {
         "source_label": "Twelve Data",
         "source_endpoint": API_URL,

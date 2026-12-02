@@ -134,7 +134,7 @@ def test_moving_block_bootstrap_refuses_short_overlapping_sample():
         np.array([0, 1] * 20), np.full(40, 0.5), np.full(40, 0.5),
         block_length=72, n_bootstrap=100,
     )
-    assert result["status"] == "insufficient_samples_for_overlapping_horizon_bootstrap"
+    assert result["status"] == "insufficient_samples_for_segmented_overlapping_horizon_bootstrap"
     assert result["lower_95"] is None
 
 

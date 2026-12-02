@@ -55,3 +55,8 @@ The regime event evaluator scores the next-H1 absolute-return exceedance using t
 
 
 Implementation note: statsmodels exposes Markov parameter names through `fit.model.param_names`; the helper maps regime-specific `const[i]` and `sigma2[i]` parameters explicitly. This avoids silently treating an unavailable wrapper attribute as a model-fit failure and ensures each state's mean is used in the two-sided event probability.
+
+
+## Offline regime challenger experiment
+
+Run `python evaluate_regime_challengers.py --input completed_h1.csv` with completed hourly OHLC bars. The runner defaults to 12 weekly-spaced forecast origins and a one-year rolling estimation window to limit repeated latent-state fitting. It writes JSON results for next-H1 absolute-return exceedance probabilities, scored against the origin-specific trailing empirical event rate. This is a volatility-regime diagnostic, not a 72-hour direction forecast. Use a longer untouched evaluation period and more origins before making promotion decisions.

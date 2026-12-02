@@ -1125,13 +1125,13 @@ def evaluate_regime_challengers(
             continue
         actual = int(abs(float(returns.iloc[end])) > threshold)
         base_probability = float(np.mean(history.abs().to_numpy() > threshold))
-        rows["empirical_base_rate"].append((actual, base_probability))
+        rows["empirical_base_rate"].append((actual, base_probability, base_probability, int(end)))
 
         ewma_var_bps = ewma_variance(history.to_numpy()) * 1e8
         ewma_probability = float(_normal_absolute_tail_probability(
             threshold * 10000.0, [0.0], [ewma_var_bps]
         )[0])
-        rows["ewma_normal"].append((actual, ewma_probability, base_probability))
+        rows["ewma_normal"].append((actual, ewma_probability, base_probability, int(end)))
 
         for name, asymmetry in (("garch_t", 0), ("gjr_garch_t", 1)):
             probability = _garch_next_hour_exceedance_probability(
@@ -1140,16 +1140,16 @@ def evaluate_regime_challengers(
             if probability is None or not np.isfinite(probability):
                 skipped[name] += 1
             else:
-                rows[name].append((actual, float(probability), base_probability))
+                rows[name].append((actual, float(probability), base_probability, int(end)))
 
         markov = markov_regime_state(history, absolute_return_threshold=threshold)
         if markov.get("status") == "available" and markov.get("next_period_exceedance_probability") is not None:
-            rows["markov"].append((actual, markov["next_period_exceedance_probability"], base_probability))
+            rows["markov"].append((actual, markov["next_period_exceedance_probability"], base_probability, int(end)))
         else:
             skipped["markov"] += 1
         hmm = hmm_regime_state(history, absolute_return_threshold=threshold)
         if hmm.get("status") == "available" and hmm.get("next_period_exceedance_probability") is not None:
-            rows["hmm"].append((actual, hmm["next_period_exceedance_probability"], base_probability))
+            rows["hmm"].append((actual, hmm["next_period_exceedance_probability"], base_probability, int(end)))
         else:
             skipped["hmm"] += 1
 
@@ -1181,6 +1181,31 @@ def evaluate_regime_challengers(
             "baseline_method": "origin_specific_rolling_empirical_event_rate" if paired_baseline else "self_reference",
         }
 
+    # Pairwise model comparisons use only forecast origins where both
+    # candidates produced a probability. This prevents a failed fit from
+    # changing the evaluation sample and creating misleading score differences.
+    pairwise = {}
+    for left_index, left_name in enumerate(names):
+        left_map = {item[3]: item for item in rows[left_name]}
+        for right_name in names[left_index + 1:]:
+            right_map = {item[3]: item for item in rows[right_name]}
+            common_origins = sorted(set(left_map) & set(right_map))
+            if not common_origins:
+                pairwise[f"{left_name}_vs_{right_name}"] = {
+                    "status": "no_common_origins", "sample_count": 0
+                }
+                continue
+            left_score = score([left_map[key] for key in common_origins], paired_baseline=True)
+            right_score = score([right_map[key] for key in common_origins], paired_baseline=True)
+            pairwise[f"{left_name}_vs_{right_name}"] = {
+                "status": "paired",
+                "sample_count": int(len(common_origins)),
+                left_name: left_score,
+                right_name: right_score,
+                "brier_difference_left_minus_right": float(left_score["brier"] - right_score["brier"]),
+                "log_loss_difference_left_minus_right": float(left_score["log_loss"] - right_score["log_loss"]),
+            }
+
     return {
         "status": "available" if rows["empirical_base_rate"] else "insufficient_history",
         "target": "next_H1_absolute_return_exceeds_trailing_quantile",
@@ -1195,6 +1220,7 @@ def evaluate_regime_challengers(
         } | {
             "empirical_base_rate": score(rows["empirical_base_rate"])
         },
+        "pairwise_common_origin_comparisons": pairwise,
         "interpretation": (
             "This scores next-hour volatility-event probabilities, not 72-hour "
             "direction. Compare all candidates on identical forecast origins; "

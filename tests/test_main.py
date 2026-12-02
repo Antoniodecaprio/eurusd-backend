@@ -342,3 +342,60 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["probability_engine_cache_hit"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
+
+
+
+def test_dxy_history_cache_reuses_success_and_reports_status(monkeypatch):
+    calls = {"count": 0}
+    frame = pd.DataFrame(
+        {"Close": [100.0, 101.0]},
+        index=pd.date_range("2026-12-01", periods=2, freq="h", tz="UTC"),
+    )
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            assert symbol == "DX-Y.NYB"
+
+        def history(self, **kwargs):
+            calls["count"] += 1
+            return frame.copy()
+
+    monkeypatch.setattr(main.yf, "Ticker", FakeTicker)
+    main._DXY_CACHE_FRAME = None
+    main._DXY_CACHE_TIME = 0.0
+    main._DXY_FAILURE_UNTIL = 0.0
+
+    first, first_status = main.fetch_dxy_hourly_cached()
+    second, second_status = main.fetch_dxy_hourly_cached()
+
+    assert first_status == "fresh"
+    assert second_status == "cached"
+    assert calls["count"] == 1
+    assert first.equals(second)
+
+
+def test_dxy_failure_enters_cooldown_without_repeated_provider_calls(monkeypatch):
+    calls = {"count": 0}
+
+    class FailingTicker:
+        def __init__(self, symbol):
+            pass
+
+        def history(self, **kwargs):
+            calls["count"] += 1
+            raise RuntimeError("rate limited")
+
+    monkeypatch.setattr(main.yf, "Ticker", FailingTicker)
+    main._DXY_CACHE_FRAME = None
+    main._DXY_CACHE_TIME = 0.0
+    main._DXY_FAILURE_UNTIL = 0.0
+
+    first, first_status = main.fetch_dxy_hourly_cached()
+    second, second_status = main.fetch_dxy_hourly_cached()
+
+    assert first.empty and second.empty
+    assert first_status == "unavailable"
+    assert second_status == "cooldown_unavailable"
+    assert calls["count"] == 1
+
+    main._DXY_FAILURE_UNTIL = 0.0

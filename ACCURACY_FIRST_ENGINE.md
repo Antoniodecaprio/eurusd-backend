@@ -12,9 +12,9 @@ This branch adds a separate 72-hour research engine alongside the existing v4.4 
 
 ## Regime-model discipline
 
-Two independent two-state regime diagnostics are implemented: statsmodels Markov-switching regression and a Gaussian HMM fitted by Baum-Welch to standardized log absolute returns. Both expose the current filtered state probability, not smoothed probabilities. They are diagnostics for offline comparison only and are not fitted on the HTTP request path.
+Two independent two-state regime diagnostics are implemented: statsmodels Markov-switching regression and a Gaussian HMM fitted by Baum-Welch to standardized log absolute returns. Both expose current filtered state probabilities, not smoothed probabilities. An offline next-H1 event tournament compares Markov and HMM tail probabilities against an origin-known empirical event rate, Gaussian EWMA, Student-t GARCH(1,1), and Student-t GJR-GARCH(1,1). All candidates use the same forecast origins; GARCH fits are optional and fail independently. These diagnostics are not fitted on the HTTP request path.
 
-Compare both against the rolling volatility proxy using identical purged, chronological forecast origins. Any regime feature must use only information available at its forecast origin and may be promoted only if it improves held-out Brier/log loss or volatility QLIKE with paired uncertainty evidence. Neither regime probability is currently used as a forecast gate or trade signal.
+Compare all five challengers on identical chronological forecast origins. The event target is whether the next completed H1 absolute return exceeds the trailing-history quantile fixed at that forecast origin. The empirical benchmark probability is computed only from history available at that origin. Report Brier score, log loss, Brier skill and reliability bins. The small, weekly-spaced default run is an engineering smoke test, not promotion evidence. Any regime feature must use only information available at its forecast origin and may be promoted only after a larger untouched chronological evaluation demonstrates stable improvement over EWMA/GARCH with paired uncertainty evidence. Neither regime probability is currently used as a forecast gate or trade signal.
 
 ## Training
 
@@ -60,3 +60,12 @@ Implementation note: statsmodels exposes Markov parameter names through `fit.mod
 ## Offline regime challenger experiment
 
 Run `python evaluate_regime_challengers.py --input completed_h1.csv` with completed hourly OHLC bars. The runner defaults to 12 weekly-spaced forecast origins and a one-year rolling estimation window to limit repeated latent-state fitting. It writes JSON results for next-H1 absolute-return exceedance probabilities, scored against the origin-specific trailing empirical event rate. This is a volatility-regime diagnostic, not a 72-hour direction forecast. Use a longer untouched evaluation period and more origins before making promotion decisions.
+
+
+Run the regime tournament with:
+
+```bash
+python evaluate_regime_challengers.py --input completed_eurusd_h1.csv --step-hours 168 --max-origins 12 --history-hours 8760
+```
+
+The JSON report includes Markov, HMM, Gaussian-EWMA, Student-t GARCH, Student-t GJR-GARCH, and empirical-base-rate scores. Failed GARCH fits are counted as skipped rather than silently replaced by another candidate. Use a much larger, untouched sample before making any model-promotion decision.

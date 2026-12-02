@@ -93,7 +93,7 @@ def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
             "timezone": "UTC",
             "start_date": cursor.strftime("%Y-%m-%d %H:%M:%S"),
             "end_date": chunk_end.strftime("%Y-%m-%d %H:%M:%S"),
-            "order": "ASC",
+            "order": "asc",
             "apikey": api_key,
         }
         response = _get_with_retries(params, timeout=30, max_retries=5)

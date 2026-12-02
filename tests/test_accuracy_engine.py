@@ -786,3 +786,41 @@ def test_sealed_holdout_report_requires_block_bootstrap_evidence():
     assert report["brier_skill_uncertainty"]["status"] == "ok"
     assert report["brier_skill_uncertainty"]["lower_95"] > 0.0
     assert report["used_for_model_selection_or_calibration"] is False
+
+
+def test_moving_block_quantile_skill_detects_tighter_true_distribution():
+    rng = np.random.default_rng(20261203)
+    actual = rng.normal(0.0, 0.65, 7200)
+    normal_grid = norm.ppf(np.asarray(ae.QUANTILES))
+    baseline = np.tile(normal_grid, (len(actual), 1))
+    candidate = np.tile(normal_grid * 0.65, (len(actual), 1))
+    report = ae._moving_block_quantile_skill(
+        actual, candidate, baseline, block_length=72, n_bootstrap=300
+    )
+    assert report["status"] == "ok"
+    assert report["skill"] > 0.0
+    assert report["lower_95"] > 0.0
+    assert report["probability_positive_skill"] >= 0.95
+
+
+def test_moving_block_quantile_skill_rejects_overdispersed_candidate():
+    rng = np.random.default_rng(20261204)
+    actual = rng.normal(0.0, 0.65, 7200)
+    normal_grid = norm.ppf(np.asarray(ae.QUANTILES))
+    baseline = np.tile(normal_grid, (len(actual), 1))
+    candidate = np.tile(normal_grid * 1.5, (len(actual), 1))
+    report = ae._moving_block_quantile_skill(
+        actual, candidate, baseline, block_length=72, n_bootstrap=300
+    )
+    assert report["status"] == "ok"
+    assert report["skill"] < 0.0
+
+
+def test_moving_block_quantile_skill_marks_short_holdout_unscored():
+    actual = np.zeros(60)
+    predictions = np.zeros((60, len(ae.QUANTILES)))
+    report = ae._moving_block_quantile_skill(
+        actual, predictions, predictions, block_length=72, n_bootstrap=100
+    )
+    assert report["status"] == "insufficient_samples_for_overlapping_horizon_bootstrap"
+    assert report["lower_95"] is None

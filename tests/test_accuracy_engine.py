@@ -471,3 +471,20 @@ def test_non_overlapping_origin_guard_rejects_invalid_positions():
             assert False, "invalid positions/horizon must be rejected"
         except ValueError:
             pass
+
+
+def test_hmm_next_hour_exceedance_probability_is_bounded():
+    rng = np.random.default_rng(2041)
+    returns = pd.Series(np.r_[
+        rng.normal(0.0, 0.00025, 600),
+        rng.normal(0.0, 0.00110, 600),
+    ])
+    threshold = float(returns.abs().quantile(0.80))
+    result = ae.hmm_regime_state(
+        returns, max_iter=35, absolute_return_threshold=threshold
+    )
+    assert result["status"] == "available"
+    probability = result["next_period_exceedance_probability"]
+    assert probability is not None
+    assert np.isfinite(probability)
+    assert 0.0 <= probability <= 1.0

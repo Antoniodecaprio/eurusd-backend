@@ -52,3 +52,6 @@ The Gaussian HMM additionally reports a one-step-ahead high-volatility-state pro
 
 
 The regime event evaluator scores the next-H1 absolute-return exceedance using the origin-specific trailing absolute-return quantile. Markov-switching probabilities use the fitted state mean and variance; the Gaussian HMM uses its fitted log-absolute-return emission distribution. Both are compared against the rolling empirical event probability available at that same origin. These are one-hour volatility-event diagnostics, not 72-hour direction forecasts.
+
+
+Implementation note: statsmodels exposes Markov parameter names through `fit.model.param_names`; the helper maps regime-specific `const[i]` and `sigma2[i]` parameters explicitly. This avoids silently treating an unavailable wrapper attribute as a model-fit failure and ensures each state's mean is used in the two-sided event probability.

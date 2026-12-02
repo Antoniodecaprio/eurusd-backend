@@ -261,6 +261,9 @@ def test_hmm_regime_state_returns_filtered_probability():
     result = ae.hmm_regime_state(returns, max_iter=30)
     assert result["status"] == "available"
     assert 0.0 <= result["high_vol_probability"] <= 1.0
+    assert 0.0 <= result["next_period_high_vol_probability"] <= 1.0
+    transition = np.asarray(result["transition_matrix"], dtype=float)
+    assert np.allclose(transition.sum(axis=1), 1.0, atol=1e-5)
     assert len(result["transition_matrix"]) == 2
     assert result["method"] == "two_state_gaussian_hmm_baum_welch_forward_filter"
 
@@ -269,3 +272,17 @@ def test_hmm_regime_state_fails_closed_with_insufficient_history():
     result = ae.hmm_regime_state(pd.Series(np.zeros(200)))
     assert result["status"] == "insufficient_history"
     assert result["high_vol_probability"] is None
+
+
+
+def test_hmm_next_period_probability_uses_transition_matrix():
+    rng = np.random.default_rng(2026)
+    returns = pd.Series(np.r_[
+        rng.normal(0, 0.00025, 500),
+        rng.normal(0, 0.0010, 500),
+    ])
+    result = ae.hmm_regime_state(returns, max_iter=40)
+    assert result["status"] == "available"
+    assert np.isfinite(result["next_period_high_vol_probability"])
+    assert 0.0 <= result["next_period_high_vol_probability"] <= 1.0
+    assert np.allclose(np.asarray(result["transition_matrix"]).sum(axis=1), 1.0, atol=1e-5)

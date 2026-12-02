@@ -870,6 +870,60 @@ def _shock_stability_report(records, min_samples: int = 30) -> dict:
     return result
 
 
+
+def _shock_sensitivity_report(ohlc: pd.DataFrame, records, min_samples: int = 30) -> dict:
+    """Repeat conditional OOS scoring across predeclared causal shock definitions."""
+    if min_samples < 1:
+        raise ValueError("min_samples must be positive.")
+    ordered = ohlc.sort_index()
+    close = pd.to_numeric(ordered["Close"], errors="coerce")
+    absolute_returns = np.log(close).diff().abs()
+    lookbacks_days = (7, 30, 60)
+    quantiles = (0.95, 0.975, 0.99)
+    reports = {}
+    for days in lookbacks_days:
+        lookback_hours = days * 24
+        min_periods = min(7 * 24, lookback_hours)
+        for quantile in quantiles:
+            thresholds = _causal_shock_threshold(
+                absolute_returns, lookback_hours=lookback_hours,
+                min_periods=min_periods, quantile=quantile,
+            )
+            classified = []
+            for row in records:
+                ts = pd.Timestamp(row["timestamp"])
+                threshold = thresholds.get(ts, np.nan)
+                move = absolute_returns.get(ts, np.nan)
+                is_shock = (
+                    bool(move > threshold)
+                    if np.isfinite(move) and np.isfinite(threshold) else None
+                )
+                classified.append({**row, "shock_origin": is_shock})
+            key = f"{days}d_q{quantile:g}"
+            report = _shock_stability_report(classified, min_samples=min_samples)
+            report["lookback_days"] = int(days)
+            report["quantile"] = float(quantile)
+            report["threshold_method"] = "rolling_quantile_of_absolute_H1_log_returns_shifted_one_bar"
+            reports[key] = report
+    scored = [
+        item for item in reports.values()
+        if item["groups"]["shock_origin"]["status"] == "scored"
+    ]
+    return {
+        "status": "available" if scored else "insufficient_shock_samples",
+        "definitions_tested": int(len(reports)),
+        "lookback_days": list(lookbacks_days),
+        "quantiles": list(quantiles),
+        "minimum_sample_count": int(min_samples),
+        "definitions": reports,
+        "interpretation": (
+            "Sensitivity analysis across predeclared thresholds; all classifications use only completed "
+            "origin-time returns and strictly prior rolling history. Results are descriptive, not a "
+            "threshold-selection exercise or promotion gate."
+        ),
+    }
+
+
 def _temporal_stability_report(records, windows: int = 4, min_samples: int = 30) -> dict:
     """Measure chronological OOS score drift without refitting or reordering predictions."""
     if windows < 2 or min_samples < 1:
@@ -1209,11 +1263,13 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     regime_stability = _regime_stability_report(stability_records)
     temporal_stability = _temporal_stability_report(stability_records)
     shock_stability = _shock_stability_report(stability_records)
+    shock_sensitivity = _shock_sensitivity_report(ohlc, stability_records)
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
         "regime_stability": regime_stability,
         "temporal_stability": temporal_stability,
         "shock_stability": shock_stability,
+        "shock_sensitivity": shock_sensitivity,
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,

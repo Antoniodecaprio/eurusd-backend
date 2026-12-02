@@ -2,7 +2,7 @@ name: EURUSD backend quality checks
 
 on:
   push:
-    branches: [main, audit-hardening-dec-2026]
+    branches: [main, audit-hardening-dec-2026, accuracy-first-v4.4]
   pull_request:
     branches: [main]
   workflow_dispatch:

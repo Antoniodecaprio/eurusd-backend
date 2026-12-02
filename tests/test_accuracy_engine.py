@@ -304,3 +304,46 @@ def test_markov_one_step_probability_rejects_invalid_transition_orientation():
         assert False, "invalid transition orientation must fail closed"
     except ValueError:
         pass
+
+
+def test_regime_evaluator_uses_origin_specific_baseline(monkeypatch):
+    frame = synthetic_ohlc(24 * 30 + 120)
+    seen = {"markov": 0, "hmm": 0}
+
+    def fake_markov(history, absolute_return_threshold=None):
+        seen["markov"] += 1
+        return {
+            "status": "available",
+            "next_period_exceedance_probability": 0.20,
+        }
+
+    def fake_hmm(history, max_iter=60, absolute_return_threshold=None):
+        seen["hmm"] += 1
+        return {
+            "status": "available",
+            "next_period_exceedance_probability": 0.25,
+        }
+
+    monkeypatch.setattr(ae, "markov_regime_state", fake_markov)
+    monkeypatch.setattr(ae, "hmm_regime_state", fake_hmm)
+    result = ae.evaluate_regime_challengers(
+        frame, step_hours=12, max_origins=5, min_history=24 * 30
+    )
+    assert result["status"] == "available"
+    assert result["forecast_origins"] == 5
+    assert seen == {"markov": 5, "hmm": 5}
+    for name in ("markov", "hmm"):
+        model = result["models"][name]
+        assert model["sample_count"] == 5
+        assert model["baseline_method"] == "origin_specific_rolling_empirical_event_rate"
+        assert np.isfinite(model["brier_skill"])
+    assert result["models"]["empirical_base_rate"]["brier_skill"] == 0.0
+
+
+def test_regime_evaluator_rejects_invalid_quantile():
+    frame = synthetic_ohlc(24 * 30 + 10)
+    try:
+        ae.evaluate_regime_challengers(frame, event_quantile=0.5)
+        assert False, "quantile at or below 0.5 must be rejected"
+    except ValueError:
+        pass

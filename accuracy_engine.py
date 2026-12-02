@@ -202,7 +202,7 @@ def _conformal_adjustment(actual, predicted, coverage):
     if len(scores) < 30:
         return 0.0
     rank = min(len(scores) - 1, int(np.ceil((len(scores) + 1) * coverage)) - 1)
-    return float(max(0.0, scores[rank]))
+    return float(scores[rank])
 
 
 def _fit_direction_models(x, y):
@@ -356,7 +356,7 @@ def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
     x["target_return"] = future
     x["target_sigma"] = sigma
     x["scaled_return"] = future / sigma
-    x["direction"] = (future > 0).astype(float)
+    x["direction"] = np.where(future.notna(), (future > 0).astype(float), np.nan)
     x["significant_direction"] = np.where(
         future.abs() > neutral_vol_fraction * sigma, (future > 0).astype(float), np.nan
     )
@@ -486,7 +486,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         }
         candidate_loss = np.log(np.maximum(realized, EPS)) + realized / np.maximum(candidate, EPS)
         ewma_loss = np.log(np.maximum(ewma_realized, EPS)) + ewma_realized / np.maximum(ewma_forecast, EPS)
-        volatility_dm[name] = _dm_test(ewma_loss, candidate_loss)
+        # Origins are sampled every 24 H1 bars; a 72h target overlaps about
+        # three daily observations, so use a 2-lag HAC correction.
+        volatility_dm[name] = _dm_test(ewma_loss, candidate_loss, max_lag=2)
         wins = 0
         evaluated = 0
         for fold in fold_results:

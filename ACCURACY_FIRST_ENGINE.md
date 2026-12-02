@@ -109,3 +109,25 @@ python evaluate_regime_challengers.py --input completed_eurusd_h1.csv
 ```
 
 The downloader uses UTC, bounded date windows of at most 120 days, removes duplicate timestamps, validates OHLC geometry, excludes the currently forming H1 candle, retries rate-limit, transient server and connection errors with bounded backoff, and writes a SHA-256 manifest. Twelve Data documents a maximum of 5,000 time-series points per request and supports date-bounded intraday retrieval; the 90-day default chunk stays below that ceiling for H1 data. Provider plan limits and historical availability still apply. BiQuote is deliberately not used as a historical feed unless its upstream lineage can be independently verified.
+
+
+## Sealed final chronological holdout
+
+Offline artifact training reserves the latest 20% of matured supervised rows as a final
+chronological holdout. The earlier 80% is the development period. Development labels
+whose target_end_time reaches the holdout boundary are purged. Within development,
+the first 70% is used to fit the quantile and direction models; the remaining
+calibration period is divided into chronological blend, conformal and shrinkage
+blocks with the 72-hour label-maturity embargo between blocks. Fit labels must
+mature before calibration begins.
+
+The frozen models and calibration parameters are scored on the final block without
+refitting. The report includes Brier skill against the development-period base rate,
+log loss, quantile pinball losses and 90% interval coverage. The final holdout is
+not used for model selection, feature selection, calibration or tuning. A candidate
+cannot be promoted unless the holdout has at least 100 observations and non-negative
+direction Brier skill, in addition to the existing walk-forward promotion gates.
+
+This is a single final historical test, not proof of future profitability. Repeatedly
+changing the model after inspecting this score turns the holdout into development
+data; if that happens, a new later holdout period is needed.

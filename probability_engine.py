@@ -264,22 +264,25 @@ def _predict_stack(bank, stack):
         return _safe_probability(stack["l2"], X)
     p1 = _safe_probability(stack["l2_linear"], X)
     p2 = _safe_probability(stack["l2_nonlinear"], X)
-    raw = _safe_probability(stack["l3"], np.column_stack([p1, p2]))
-    if stack.get("calibrator") is not None and stack.get("calibration_gate", 0) > 0:
-        logit = np.log(np.clip(raw, EPS, 1-EPS) /
-                       (1-np.clip(raw, EPS, 1-EPS))).reshape(-1, 1)
-        corrected = _safe_probability(stack["calibrator"], logit)
-        raw = 1.0 / (1.0 + np.exp(-(
-            np.log(np.clip(raw, EPS, 1-EPS) / (1-np.clip(raw, EPS, 1-EPS)))
-            + stack["calibration_gate"] * (
-                np.log(np.clip(corrected, EPS, 1-EPS) /
-                       (1-np.clip(corrected, EPS, 1-EPS)))
-                - np.log(np.clip(raw, EPS, 1-EPS) /
-                         (1-np.clip(raw, EPS, 1-EPS)))
-            )
-        )))
-    return np.clip(raw, EPS, 1-EPS)
+    return _safe_probability(stack["l3"], np.column_stack([p1, p2]))
 
+
+def _apply_gated_calibration(probabilities, stack, X_train, X_new):
+    """Apply one residual correction, attenuated when live covariates drift."""
+    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1-EPS)
+    if stack.get("calibrator") is None or stack.get("calibration_gate", 0.0) <= 0:
+        return p, 0.0, 0.0
+    drift_gates, drift_scores = [], []
+    for row in np.asarray(X_new, dtype=float):
+        gate, score = _drift_gate(X_train, row)
+        drift_gates.append(gate)
+        drift_scores.append(score)
+    raw_logit = np.log(p / (1.0 - p))
+    corrected = _safe_probability(stack["calibrator"], raw_logit.reshape(-1, 1))
+    corrected_logit = np.log(corrected / (1.0 - corrected))
+    alpha = stack["calibration_gate"] * np.asarray(drift_gates)
+    calibrated = 1.0 / (1.0 + np.exp(-(raw_logit + alpha * (corrected_logit - raw_logit))))
+    return np.clip(calibrated, EPS, 1-EPS), float(np.mean(drift_gates)), float(np.mean(drift_scores))
 
 def _drift_gate(X_train, x_live):
     """Robust covariate-shift attenuation for the calibration residual only."""
@@ -326,6 +329,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
                 stack = _fit_stack_and_calibrator(inner, names)
                 stack = _fit_full_stack(inner, names, stack)
             p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
+            p_test, _, _ = _apply_gated_calibration(
+                p_test, stack, train[features].to_numpy(dtype=float),
+                test[features].to_numpy(dtype=float)
+            )
             calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
         prior = float(train["target"].mean())
@@ -360,17 +367,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     if len(names) < 2:
         raise ValueError("Fewer than two independent base learners survived for live prediction.")
     p_raw = _predict_stack({n: final_bank[n] for n in names}, stack)
-    drift_gate, drift_score = _drift_gate(df_train[features], x_live)
-    p_live = float(p_raw[0])
-    # Distribution shift attenuates only the learned calibration residual.
-    # The uncorrected ensemble forecast remains the anchor.
-    if stack.get("calibrator") is not None and stack.get("calibration_gate", 0) > 0:
-        raw_logit = np.log(np.clip(p_live, EPS, 1-EPS) /
-                           (1-np.clip(p_live, EPS, 1-EPS)))
-        corrected = _safe_probability(stack["calibrator"], np.asarray([[raw_logit]]))[0]
-        corrected_logit = np.log(corrected / (1.0 - corrected))
-        alpha = stack["calibration_gate"] * drift_gate
-        p_live = float(1.0 / (1.0 + np.exp(-(raw_logit + alpha * (corrected_logit - raw_logit)))))
+    calibrated_live, drift_gate, drift_score = _apply_gated_calibration(
+        p_raw, stack, df_train[features].to_numpy(dtype=float),
+        x_live.to_numpy(dtype=float)
+    )
+    p_live = float(calibrated_live[0])
 
     p_xgb = float(final_bank.get("xgb", np.array([p_live]))[0])
     p_rf = float(final_bank.get("rf", np.array([p_live]))[0])

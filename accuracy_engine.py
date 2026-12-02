@@ -259,7 +259,13 @@ def _best_shrinkage(y, p, base_rate):
 
 def _brier_skill(y, p, base):
     model = float(brier_score_loss(y, p))
-    baseline = float(brier_score_loss(y, np.full(len(y), base)))
+    baseline_probabilities = (
+        np.full(len(y), float(base), dtype=float)
+        if np.isscalar(base) else np.asarray(base, dtype=float)
+    )
+    if len(baseline_probabilities) != len(y):
+        raise ValueError("Baseline probability vector must match evaluation labels.")
+    baseline = float(brier_score_loss(y, np.clip(baseline_probabilities, EPS, 1.0 - EPS)))
     return model, baseline, float(1.0 - model / baseline) if baseline > 0 else None
 
 
@@ -389,8 +395,6 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
         qcal = _quantile_predict(qmodels, cal[features])
         qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
-        qadj50 = _conformal_adjustment(cal["scaled_return"].to_numpy(),
-                                      qcal[:, [1, 3]], 0.50) if False else 0.0
         direction_models = _fit_direction_models(fit[features], fit["direction"].astype(int))
         sig_fit = fit.dropna(subset=["significant_direction"])
         sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
@@ -406,7 +410,6 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         if sig_models is not None and len(sig_test) and sig_test["significant_direction"].nunique() == 2:
             psig = 0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_test[features])) + 0.25 * _prob(sig_models[0], sig_test[features]) + 0.25 * _prob(sig_models[1], sig_test[features])
             sig_base = float(sig_fit["significant_direction"].mean())
-            sig_lambda = _best_shrinkage(sig_fit["significant_direction"].astype(int).to_numpy(), psig[:len(sig_fit)] if len(psig) == len(sig_fit) else psig, sig_base) if False else 0.0
             sig_brier = float(brier_score_loss(sig_test["significant_direction"].astype(int), psig))
         else:
             sig_base, sig_brier, sig_lambda = None, None, None
@@ -448,7 +451,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     if len(fold_results) < 2:
         raise ValueError("At least two valid calibration/test folds are required.")
     y, p = np.asarray(ys), np.asarray(ps)
-    pooled_base = float(np.mean(bases))
+    # Preserve the fold-specific past-only prevalence baseline for each test
+    # observation; a pooled single prior would subtly change the benchmark.
+    pooled_base = np.asarray(bases, dtype=float)
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
     # Pair each challenger against EWMA on the exact same forecast origins.
     # This tolerates occasional GARCH convergence failures without comparing

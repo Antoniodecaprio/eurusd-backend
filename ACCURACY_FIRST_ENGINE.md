@@ -49,3 +49,6 @@ The existing `probability_engine.py` stack, its metrics, the long-term macro end
 
 
 The Gaussian HMM additionally reports a one-step-ahead high-volatility-state probability by propagating the current filtered state posterior through its estimated transition matrix. This is a next-H1 regime probability, not a 72-hour EUR/USD direction probability. The Markov-switching diagnostic currently reports the filtered current-state probability only. Do not compare these different forecast horizons as if they were equivalent.
+
+
+The regime event evaluator scores the next-H1 absolute-return exceedance using the origin-specific trailing absolute-return quantile. Markov-switching probabilities use the fitted state mean and variance; the Gaussian HMM uses its fitted log-absolute-return emission distribution. Both are compared against the rolling empirical event probability available at that same origin. These are one-hour volatility-event diagnostics, not 72-hour direction forecasts.

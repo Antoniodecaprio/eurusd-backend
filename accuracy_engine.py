@@ -513,7 +513,12 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # Purge fit rows whose 72h outcome would not yet be known at the
         # first calibration origin. The calibration block is never in-sample.
         fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-        if len(cal) < 30 or len(fit) < 100 or fit["direction"].nunique() < 2:
+        if len(cal) < 60 or len(fit) < 100 or fit["direction"].nunique() < 2:
+            continue
+        calibration_mid = len(cal) // 2
+        blend_cal = cal.iloc[:calibration_mid].copy()
+        shrink_cal = cal.iloc[calibration_mid:].copy()
+        if len(blend_cal) < 30 or len(shrink_cal) < 30:
             continue
         features = list(FEATURES)
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
@@ -523,17 +528,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         sig_fit = fit.dropna(subset=["significant_direction"])
         sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
                       if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
-        direction_calibration_components = np.column_stack([
-            _distribution_p_up(qcal),
-            _prob(direction_models[0], cal[features]),
-            _prob(direction_models[1], cal[features]),
+        blend_components = np.column_stack([
+            _distribution_p_up(_quantile_predict(qmodels, blend_cal[features])),
+            _prob(direction_models[0], blend_cal[features]),
+            _prob(direction_models[1], blend_cal[features]),
         ])
         blend_weights = _fit_blend_weights(
-            cal["direction"].astype(int).to_numpy(), direction_calibration_components
+            blend_cal["direction"].astype(int).to_numpy(), blend_components
         )
-        pcal = direction_calibration_components @ blend_weights
-        base = float(cal["direction"].mean())
-        shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
+        shrink_components = np.column_stack([
+            _distribution_p_up(_quantile_predict(qmodels, shrink_cal[features])),
+            _prob(direction_models[0], shrink_cal[features]),
+            _prob(direction_models[1], shrink_cal[features]),
+        ])
+        p_shrink_cal = shrink_components @ blend_weights
+        base = float(shrink_cal["direction"].mean())
+        shrink = _best_shrinkage(
+            shrink_cal["direction"].astype(int).to_numpy(), p_shrink_cal, base
+        )
         qtest = _quantile_predict(qmodels, test[features])
         pdist = _distribution_p_up(qtest)
         test_components = np.column_stack([
@@ -782,35 +794,60 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     sig_fit = fit.dropna(subset=["significant_direction"])
     sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))
                   if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
-    sig_cal = cal.dropna(subset=["significant_direction"])
+    sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
+    sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
     sig_base = None
     sig_shrink = 0.0
-    if (sig_models is not None and len(sig_cal) >= 30
-            and sig_cal["significant_direction"].nunique() == 2):
-        sig_cal_components = np.column_stack([
-            _prob(sig_models[0], sig_cal[list(FEATURES)]),
-            _prob(sig_models[1], sig_cal[list(FEATURES)]),
+    sig_blend_weights = None
+    if (sig_models is not None and len(sig_blend_cal) >= 30
+            and len(sig_shrink_cal) >= 30
+            and sig_blend_cal["significant_direction"].nunique() == 2
+            and sig_shrink_cal["significant_direction"].nunique() == 2):
+        sig_blend_components = np.column_stack([
+            _prob(sig_models[0], sig_blend_cal[list(FEATURES)]),
+            _prob(sig_models[1], sig_blend_cal[list(FEATURES)]),
         ])
         sig_blend_weights = _fit_blend_weights(
-            sig_cal["significant_direction"].astype(int).to_numpy(),
-            sig_cal_components,
+            sig_blend_cal["significant_direction"].astype(int).to_numpy(),
+            sig_blend_components,
         )
-        sig_base = float(sig_cal["significant_direction"].mean())
-        psig_cal = sig_cal_components @ sig_blend_weights
+        sig_shrink_components = np.column_stack([
+            _prob(sig_models[0], sig_shrink_cal[list(FEATURES)]),
+            _prob(sig_models[1], sig_shrink_cal[list(FEATURES)]),
+        ])
+        sig_base = float(sig_shrink_cal["significant_direction"].mean())
+        psig_cal = sig_shrink_components @ sig_blend_weights
         sig_shrink = _best_shrinkage(
-            sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
+            sig_shrink_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
         )
     calibration_components = np.column_stack([
         _distribution_p_up(qcal),
         _prob(dmodels[0], cal[list(FEATURES)]),
         _prob(dmodels[1], cal[list(FEATURES)]),
     ])
+    calibration_mid = len(cal) // 2
+    blend_cal = cal.iloc[:calibration_mid].copy()
+    shrink_cal = cal.iloc[calibration_mid:].copy()
+    if len(blend_cal) < 30 or len(shrink_cal) < 30:
+        raise ValueError("Separate blend-weight and shrinkage calibration blocks are too small.")
+    blend_components = np.column_stack([
+        _distribution_p_up(_quantile_predict(qmodels, blend_cal[list(FEATURES)])),
+        _prob(dmodels[0], blend_cal[list(FEATURES)]),
+        _prob(dmodels[1], blend_cal[list(FEATURES)]),
+    ])
     blend_weights = _fit_blend_weights(
-        cal["direction"].astype(int).to_numpy(), calibration_components
+        blend_cal["direction"].astype(int).to_numpy(), blend_components
     )
-    pcal = calibration_components @ blend_weights
-    base = float(cal["direction"].mean())
-    shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
+    shrink_components = np.column_stack([
+        _distribution_p_up(_quantile_predict(qmodels, shrink_cal[list(FEATURES)])),
+        _prob(dmodels[0], shrink_cal[list(FEATURES)]),
+        _prob(dmodels[1], shrink_cal[list(FEATURES)]),
+    ])
+    p_shrink_cal = shrink_components @ blend_weights
+    base = float(shrink_cal["direction"].mean())
+    shrink = _best_shrinkage(
+        shrink_cal["direction"].astype(int).to_numpy(), p_shrink_cal, base
+    )
     artifact = {
         "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "features": list(FEATURES),

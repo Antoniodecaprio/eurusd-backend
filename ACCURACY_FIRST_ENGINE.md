@@ -46,3 +46,6 @@ The current implementation is a challenger framework, not evidence that EUR/USD 
 ## Current integration boundary
 
 The existing `probability_engine.py` stack, its metrics, the long-term macro endpoint, and the legacy trade-signal rules remain intact. The challenger is returned separately so the frontend can compare it without silently mixing incompatible probability definitions.
+
+
+The Gaussian HMM additionally reports a one-step-ahead high-volatility-state probability by propagating the current filtered state posterior through its estimated transition matrix. This is a next-H1 regime probability, not a 72-hour EUR/USD direction probability. The Markov-switching diagnostic currently reports the filtered current-state probability only. Do not compare these different forecast horizons as if they were equivalent.

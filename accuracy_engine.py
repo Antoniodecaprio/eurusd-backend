@@ -98,6 +98,22 @@ def build_features(ohlc: pd.DataFrame) -> pd.DataFrame:
     return x
 
 
+
+def _propagate_markov_regime_probability(transition, filtered):
+    """Propagate a filtered state posterior using statsmodels' column-stochastic matrix."""
+    matrix = np.asarray(transition, dtype=float)
+    posterior = np.asarray(filtered, dtype=float).reshape(-1)
+    if (matrix.shape != (2, 2) or posterior.shape != (2,)
+            or not np.isfinite(matrix).all() or not np.isfinite(posterior).all()
+            or np.any(matrix < 0) or np.any(posterior < 0)
+            or not np.allclose(matrix.sum(axis=0), 1.0, atol=1e-4)
+            or posterior.sum() <= 0):
+        raise ValueError("Invalid Markov transition matrix or filtered posterior.")
+    posterior = posterior / posterior.sum()
+    return matrix @ posterior
+
+
+
 def markov_regime_state(returns: pd.Series) -> dict:
     """Estimate the current high-volatility regime with a filtered 2-state model.
 
@@ -129,13 +145,8 @@ def markov_regime_state(returns: pd.Series) -> dict:
         else:
             return {"status": "transition_output_unavailable", "high_vol_probability": None}
         filtered = np.asarray(probabilities[-1], dtype=float)
-        # statsmodels parameterizes transition probabilities as P(next=i | current=j)
-        # (columns sum to one). Validate before propagating the filtered posterior.
-        if (transition.shape != (2, 2) or not np.isfinite(transition).all()
-                or np.any(transition < 0)
-                or not np.allclose(transition.sum(axis=0), 1.0, atol=1e-4)):
-            return {"status": "transition_matrix_invalid", "high_vol_probability": None}
-        next_probability = transition @ filtered
+        # statsmodels parameterizes P(next=i | current=j), so columns sum to one.
+        next_probability = _propagate_markov_regime_probability(transition, filtered)
         return {
             "status": "available",
             "high_vol_probability": float(np.clip(probabilities[-1, high_state], 0.0, 1.0)),

@@ -32,8 +32,7 @@ FEATURES = (
     "ret_1h", "ret_6h", "ret_24h", "ret_72h",
     "rv_24h", "rv_72h", "vol_of_vol", "gk_rv_24h",
     "hour_sin", "hour_cos", "session_asia", "session_london",
-    "session_new_york", "dxy_ret_1h", "rate_diff",
-    "hours_to_fomc", "hours_to_ecb", "hours_to_nfp", "hours_to_cpi",
+    "session_new_york", "dxy_ret_1h", "dxy_available",
     "regime_high_vol_probability",
 )
 
@@ -71,16 +70,18 @@ def build_features(ohlc: pd.DataFrame) -> pd.DataFrame:
     x["session_new_york"] = ((hour >= 12) & (hour < 21)).astype(float)
     # Context is optional. Missing context is represented explicitly by zero plus
     # availability columns rather than silently fabricating market information.
-    optional = {
-        "dxy_ret_1h": "dxy_ret_1h",
-        "rate_diff": "rate_diff",
-        "hours_to_fomc": "hours_to_fomc",
-        "hours_to_ecb": "hours_to_ecb",
-        "hours_to_nfp": "hours_to_nfp",
-        "hours_to_cpi": "hours_to_cpi",
-    }
-    for target, source in optional.items():
-        x[target] = pd.to_numeric(x[source], errors="coerce") if source in x else 0.0
+    if "dxy_ret_1h" in x:
+        dxy_returns = pd.to_numeric(x["dxy_ret_1h"], errors="coerce")
+        x["dxy_available"] = dxy_returns.notna().astype(float)
+        x["dxy_ret_1h"] = dxy_returns.fillna(0.0)
+    elif "Close_DXY" in x:
+        dxy_close = pd.to_numeric(x["Close_DXY"], errors="coerce").where(lambda v: v > 0)
+        dxy_returns = np.log(dxy_close).diff()
+        x["dxy_available"] = dxy_returns.notna().astype(float)
+        x["dxy_ret_1h"] = dxy_returns.fillna(0.0)
+    else:
+        x["dxy_ret_1h"] = 0.0
+        x["dxy_available"] = 0.0
     # A causal volatility-state proxy. A fitted Markov-switching probability may
     # replace this column during offline training; it is never a model gate.
     vol = x["rv_24h"]
@@ -670,7 +671,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     base = float(cal["direction"].mean())
     shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
     artifact = {
-        "schema_version": 1, "created_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 2, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "features": list(FEATURES),
         "quantile_models": qmodels, "direction_models": dmodels,
         "significant_direction_models": sig_models,
@@ -698,7 +699,7 @@ def load_artifact(path: str):
         return None
     try:
         artifact = joblib.load(path)
-        if artifact.get("schema_version") != 1:
+        if artifact.get("schema_version") != 2:
             return None
         return artifact
     except Exception:

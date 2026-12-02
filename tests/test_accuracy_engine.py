@@ -533,3 +533,47 @@ def test_training_data_manifest_rejects_invalid_ohlc_ranges():
         assert False, "invalid high/low geometry must be rejected"
     except ValueError:
         pass
+
+
+def test_live_prediction_exposes_training_provenance_without_refitting():
+    class FakeQuantile:
+        def __init__(self, value):
+            self.value = value
+        def predict(self, x):
+            return np.full(len(x), self.value)
+
+    class FakeClassifier:
+        classes_ = np.array([0, 1])
+        def predict_proba(self, x):
+            return np.tile([0.4, 0.6], (len(x), 1))
+
+    frame = synthetic_ohlc(1800)
+    features = ae.build_features(frame).tail(1)
+    manifest = {
+        "source_label": "Twelve Data",
+        "rows": 1800,
+        "independence_verified": False,
+        "ohlc_sha256": "a" * 64,
+    }
+    artifact = {
+        "features": list(ae.FEATURES),
+        "horizon_hours": 72,
+        "quantile_models": {
+            str(q): FakeQuantile(value)
+            for q, value in zip(ae.QUANTILES, [-2.0, -1.0, 0.0, 1.0, 2.0])
+        },
+        "direction_models": [FakeClassifier(), FakeClassifier()],
+        "blend_weights": [1 / 3, 1 / 3, 1 / 3],
+        "base_rate": 0.51,
+        "shrinkage_lambda": 0.5,
+        "conformal_q90": 0.1,
+        "promotion_passed": False,
+        "created_at": "2026-12-02T00:00:00+00:00",
+        "training_data_manifest": manifest,
+        "validation": {"status": "evaluated", "brier_skill_score": -0.01},
+    }
+    result = ae.predict_artifact(artifact, features)
+    assert result["training_data_manifest"] == manifest
+    assert result["artifact_created_at"] == artifact["created_at"]
+    assert result["promotion_passed"] is False
+    assert 0.0 < result["probability_up_unconditional"] < 1.0

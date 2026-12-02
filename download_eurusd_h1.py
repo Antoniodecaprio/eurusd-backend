@@ -52,7 +52,13 @@ def _normalize_values(values):
 def _get_with_retries(params, timeout=30, max_retries=5):
     """Retry provider throttling/transient server failures without hiding API errors."""
     for attempt in range(max_retries + 1):
-        response = requests.get(API_URL, params=params, timeout=timeout)
+        try:
+            response = requests.get(API_URL, params=params, timeout=timeout)
+        except requests.RequestException:
+            if attempt >= max_retries:
+                raise
+            time.sleep(min(2.0 ** attempt, 60.0))
+            continue
         status = int(getattr(response, "status_code", 200))
         if status == 429 or status >= 500:
             if attempt >= max_retries:

@@ -35,23 +35,23 @@ def _safe_probability(model, X):
 def _base_factories():
     factories = {
         "xgb": lambda: XGBClassifier(
-            n_estimators=70, max_depth=2, learning_rate=0.035,
+            n_estimators=40, max_depth=2, learning_rate=0.035,
             min_child_weight=4, subsample=0.85, colsample_bytree=0.85,
             reg_lambda=4.0, reg_alpha=0.15, objective="binary:logistic",
             eval_metric="logloss", random_state=42, n_jobs=1,
         ),
         "rf": lambda: RandomForestClassifier(
-            n_estimators=100, max_depth=4, min_samples_leaf=5,
+            n_estimators=55, max_depth=4, min_samples_leaf=5,
             max_features="sqrt", class_weight="balanced_subsample",
             random_state=42, n_jobs=1,
         ),
         "extra_trees": lambda: ExtraTreesClassifier(
-            n_estimators=100, max_depth=5, min_samples_leaf=5,
+            n_estimators=55, max_depth=5, min_samples_leaf=5,
             max_features="sqrt", class_weight="balanced",
             random_state=43, n_jobs=1,
         ),
         "hist_gradient": lambda: HistGradientBoostingClassifier(
-            max_iter=80, learning_rate=0.04, max_leaf_nodes=7,
+            max_iter=45, learning_rate=0.04, max_leaf_nodes=7,
             l2_regularization=4.0, min_samples_leaf=15, random_state=44,
         ),
         "logistic": lambda: make_pipeline(
@@ -88,7 +88,7 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
     return predictions, fitted
 
 
-def _expanding_purged_folds(frame, n_folds=3, min_train=100, min_test=25):
+def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
     n = len(frame)
     if n < min_train + min_test:
         return []

@@ -415,6 +415,74 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
     }
 
 
+def run_feature_ablation(df_train, features, outer_folds, feature_groups=None):
+    """Offline-only ablation using equal-weight base probabilities on identical folds.
+
+    This is a diagnostic proxy, not the production stacked forecast. It never
+    runs inside the live endpoint and never changes the feature set automatically.
+    """
+    if feature_groups is None:
+        feature_groups = {
+            "without_momentum": ["ret_1h", "ret_24h", "rsi",
+                                 "rsi_extreme_low", "rsi_extreme_high"],
+            "without_volatility": ["range_spike", "atr", "adx", "plus_di",
+                                   "minus_di"],
+            "without_trend": ["dist_sma", "trend_direction", "z_score"],
+            "without_price_action": ["net_sweep", "near_swing_high",
+                                     "near_swing_low"],
+            "without_dxy": ["dxy_ret_1h", "dxy_corr"],
+        }
+    factories = _base_factories()
+    variants = {"all_features": list(features)}
+    for name, excluded in feature_groups.items():
+        reduced = [feature for feature in features if feature not in excluded]
+        if reduced:
+            variants[name] = reduced
+
+    results = {}
+    for variant, selected in variants.items():
+        y_parts, p_parts, baseline_parts = [], [], []
+        folds_used = 0
+        for train, test in outer_folds:
+            if len(train) < 80 or train["target"].nunique() < 2:
+                continue
+            bank, _ = _fit_predict_bank(
+                train[selected], train["target"].astype(int), test[selected], factories
+            )
+            if not bank:
+                continue
+            # Equal-weight only the learners that successfully produced predictions
+            # for this fold; all variant metrics disclose their actual sample count.
+            probability = np.mean(np.column_stack(list(bank.values())), axis=1)
+            y = test["target"].astype(int).to_numpy()
+            prior = float(train["target"].mean())
+            y_parts.extend(y.tolist())
+            p_parts.extend(probability.tolist())
+            baseline_parts.extend([prior] * len(y))
+            folds_used += 1
+        if len(y_parts) >= 40 and len(np.unique(y_parts)) == 2:
+            metrics = _metric_bundle(
+                np.asarray(y_parts, dtype=int),
+                np.asarray(p_parts, dtype=float),
+                np.asarray(baseline_parts, dtype=float),
+            )
+            results[variant] = {
+                **metrics,
+                "fold_count": folds_used,
+                "features": selected,
+                "diagnostic_only": True,
+            }
+        else:
+            results[variant] = {
+                "sample_count": len(y_parts),
+                "fold_count": folds_used,
+                "status": "not_evaluable_insufficient_oos_samples",
+                "features": selected,
+                "diagnostic_only": True,
+            }
+    return results
+
+
 def run_probability_engine(df_train, features, x_live, outer_folds):
     """Return leakage-resistant OOF scores and a live multi-layer probability."""
     factories = _base_factories()

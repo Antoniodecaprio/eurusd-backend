@@ -129,8 +129,11 @@ log loss, quantile pinball losses and 90% interval coverage. The final holdout i
 not used for model selection, feature selection, calibration or tuning. A candidate
 cannot be promoted unless the holdout has at least 100 observations, positive
 direction Brier skill, and a positive lower 95% moving-block-bootstrap skill bound
-with at least 95% of bootstrap replicates showing positive skill, in addition to
-the existing walk-forward promotion gates. Bootstrap blocks are 72 observations
+with at least 95% of bootstrap replicates showing positive skill. The final holdout
+quantile forecasts must also beat the standard-normal quantile baseline on mean
+pinball loss, with a positive lower 95% 72-observation moving-block-bootstrap bound
+and at least 95% positive-skill replicates. Both gates apply in addition to the
+existing development-only walk-forward promotion gates. Bootstrap blocks are 72 observations
 to respect the overlapping three-day target horizon.
 
 This is a single final historical test, not proof of future profitability. Repeatedly

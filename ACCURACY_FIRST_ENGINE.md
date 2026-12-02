@@ -69,3 +69,17 @@ python evaluate_regime_challengers.py --input completed_eurusd_h1.csv --step-hou
 ```
 
 The JSON report includes Markov, HMM, Gaussian-EWMA, Student-t GARCH, Student-t GJR-GARCH, and empirical-base-rate scores. Failed GARCH fits are counted as skipped rather than silently replaced by another candidate. Use a much larger, untouched sample before making any model-promotion decision.
+
+
+## Historical H1 data acquisition
+
+Use the Twelve Data downloader to prepare completed H1 candles for offline experiments:
+
+```bash
+export TWELVE_DATA_KEY="your-key"
+python download_eurusd_h1.py --start-date 2022-01-01 --output completed_eurusd_h1.csv
+python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --source-label "Twelve Data" --provenance-note "Direct API H1 download; see CSV manifest"
+python evaluate_regime_challengers.py --input completed_eurusd_h1.csv
+```
+
+The downloader uses UTC, bounded date windows of at most 120 days, removes duplicate timestamps, validates OHLC geometry, excludes the currently forming H1 candle, and writes a SHA-256 manifest. Twelve Data documents a maximum of 5,000 time-series points per request and supports date-bounded intraday retrieval; the 90-day default chunk stays below that ceiling for H1 data. Provider plan limits and historical availability still apply. BiQuote is deliberately not used as a historical feed unless its upstream lineage can be independently verified.

@@ -286,3 +286,21 @@ def test_hmm_next_period_probability_uses_transition_matrix():
     assert np.isfinite(result["next_period_high_vol_probability"])
     assert 0.0 <= result["next_period_high_vol_probability"] <= 1.0
     assert np.allclose(np.asarray(result["transition_matrix"]).sum(axis=1), 1.0, atol=1e-5)
+
+
+
+def test_markov_one_step_probability_uses_column_stochastic_transition():
+    transition = np.array([[0.90, 0.20], [0.10, 0.80]])
+    filtered = np.array([0.25, 0.75])
+    next_probability = ae._propagate_markov_regime_probability(transition, filtered)
+    np.testing.assert_allclose(next_probability, [0.375, 0.625])
+    assert np.isclose(next_probability.sum(), 1.0)
+
+
+def test_markov_one_step_probability_rejects_invalid_transition_orientation():
+    row_stochastic_only = np.array([[0.90, 0.10], [0.20, 0.80]])
+    try:
+        ae._propagate_markov_regime_probability(row_stochastic_only, [0.5, 0.5])
+        assert False, "invalid transition orientation must fail closed"
+    except ValueError:
+        pass

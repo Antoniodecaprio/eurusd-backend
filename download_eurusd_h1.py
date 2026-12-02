@@ -48,6 +48,29 @@ def _normalize_values(values):
     return frame
 
 
+
+def _get_with_retries(params, timeout=30, max_retries=5):
+    """Retry provider throttling/transient server failures without hiding API errors."""
+    for attempt in range(max_retries + 1):
+        response = requests.get(API_URL, params=params, timeout=timeout)
+        status = int(getattr(response, "status_code", 200))
+        if status == 429 or status >= 500:
+            if attempt >= max_retries:
+                response.raise_for_status()
+            headers = getattr(response, "headers", {}) or {}
+            retry_after = headers.get("Retry-After")
+            try:
+                delay = max(float(retry_after), 0.0) if retry_after is not None else 2.0 ** attempt
+            except (TypeError, ValueError):
+                delay = 2.0 ** attempt
+            time.sleep(min(delay, 60.0))
+            continue
+        response.raise_for_status()
+        return response
+    raise RuntimeError("Twelve Data request exhausted retry attempts.")
+
+
+
 def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
     start, end = _parse_utc(start), _parse_utc(end)
     if end <= start:
@@ -73,8 +96,7 @@ def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
             "order": "ASC",
             "apikey": api_key,
         }
-        response = requests.get(API_URL, params=params, timeout=30)
-        response.raise_for_status()
+        response = _get_with_retries(params, timeout=30, max_retries=5)
         payload = response.json()
         if not isinstance(payload, dict) or "values" not in payload:
             message = payload.get("message", "Twelve Data returned no values") if isinstance(payload, dict) else "Invalid API response"

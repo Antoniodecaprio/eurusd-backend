@@ -273,6 +273,47 @@ def _pinball(y, qhat, q):
     e = np.asarray(y) - np.asarray(qhat)
     return float(np.mean(np.maximum(q * e, (q - 1.0) * e)))
 
+def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
+                              block_length=72, n_bootstrap=2000, seed=20261202):
+    """Paired moving-block bootstrap for Brier-skill uncertainty.
+
+    Positive skill means the candidate has lower Brier loss than the past-only
+    baseline. Blocks preserve much of the serial dependence caused by overlapping
+    72-hour labels; this is not an IID confidence interval.
+    """
+    y = np.asarray(y, dtype=int)
+    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1.0 - EPS)
+    base = np.clip(np.asarray(baseline_probabilities, dtype=float), EPS, 1.0 - EPS)
+    if len(y) != len(p) or len(y) != len(base):
+        raise ValueError("Labels, model probabilities and baseline must have equal lengths.")
+    n = len(y)
+    if n < 2 * block_length:
+        return {
+            "lower_95": None, "upper_95": None, "probability_positive_skill": None,
+            "mean_skill": None, "sample_count": n, "block_length": block_length,
+            "status": "insufficient_samples_for_overlapping_horizon_bootstrap",
+        }
+    rng = np.random.default_rng(seed)
+    starts = np.arange(0, n - block_length + 1)
+    n_blocks = int(np.ceil(n / block_length))
+    skills = np.empty(n_bootstrap, dtype=float)
+    for i in range(n_bootstrap):
+        chosen = rng.choice(starts, size=n_blocks, replace=True)
+        idx = np.concatenate([np.arange(start, start + block_length) for start in chosen])[:n]
+        model_loss = brier_score_loss(y[idx], p[idx])
+        baseline_loss = brier_score_loss(y[idx], base[idx])
+        skills[i] = (baseline_loss - model_loss) / max(baseline_loss, EPS)
+    return {
+        "lower_95": float(np.quantile(skills, 0.025)),
+        "upper_95": float(np.quantile(skills, 0.975)),
+        "probability_positive_skill": float(np.mean(skills > 0)),
+        "mean_skill": float(np.mean(skills)),
+        "sample_count": n, "block_length": int(block_length),
+        "bootstrap_replicates": int(n_bootstrap),
+        "status": "ok",
+    }
+
+
 
 def _qlike(realized, forecast):
     r = np.maximum(np.asarray(realized, dtype=float), EPS)
@@ -483,6 +524,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     # observation; a pooled single prior would subtly change the benchmark.
     pooled_base = np.asarray(bases, dtype=float)
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
+    direction_uncertainty = _moving_block_brier_skill(
+        y, p, pooled_base, block_length=horizon, n_bootstrap=2000
+    )
     # Pair each challenger against EWMA on identical forecast origins.
     paired_volatility = {}
     volatility_dm = {}
@@ -549,6 +593,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,
+        "direction_bss_uncertainty": direction_uncertainty,
         "pinball_loss": candidate_pinball,
         "normal_baseline_pinball_loss": normal_pinball,
         "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
@@ -574,8 +619,15 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "volatility_candidate_beats_ewma": candidate_vol_beats_ewma,
             "volatility_candidate_has_dm_evidence": bool(
                 best_volatility in volatility_dm
+                and volatility_dm[best_volatility].get("statistic") is not None
+                and volatility_dm[best_volatility]["statistic"] > 0
                 and volatility_dm[best_volatility].get("p_value") is not None
                 and volatility_dm[best_volatility]["p_value"] < 0.10
+            ),
+            "direction_bss_confidence_positive": bool(
+                direction_uncertainty.get("lower_95") is not None
+                and direction_uncertainty["lower_95"] > 0
+                and direction_uncertainty.get("probability_positive_skill", 0) >= 0.95
             ),
             "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
             "promote_direction": bool(bss is not None and bss >= 0),

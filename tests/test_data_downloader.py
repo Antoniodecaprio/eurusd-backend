@@ -9,11 +9,14 @@ import download_eurusd_h1 as downloader
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200, headers=None):
         self.payload = payload
+        self.status_code = status_code
+        self.headers = headers or {}
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
 
     def json(self):
         return self.payload
@@ -72,3 +75,26 @@ def test_download_history_rejects_oversized_chunks():
         downloader.download_history(
             "key", "2026-01-01", "2026-06-01", chunk_days=121
         )
+
+
+def test_get_with_retries_recovers_from_rate_limit(monkeypatch):
+    responses = [
+        FakeResponse({}, status_code=429, headers={"Retry-After": "3"}),
+        FakeResponse({"values": []}),
+    ]
+    sleeps = []
+    monkeypatch.setattr(downloader.requests, "get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: sleeps.append(delay))
+    response = downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=2)
+    assert response.status_code == 200
+    assert sleeps == [3.0]
+
+
+def test_get_with_retries_fails_after_retry_budget(monkeypatch):
+    monkeypatch.setattr(
+        downloader.requests, "get",
+        lambda *args, **kwargs: FakeResponse({}, status_code=503),
+    )
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: None)
+    with pytest.raises(RuntimeError):
+        downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=1)

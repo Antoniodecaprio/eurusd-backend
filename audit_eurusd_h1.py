@@ -28,16 +28,22 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     valid = valid.loc[~valid.index.isna()]
     duplicate_count = int(valid.index.duplicated(keep=False).sum())
     unsorted = not valid.index.is_monotonic_increasing
+    # Validate every received row before de-duplication so a bad duplicate
+    # cannot be hidden by whichever provider row happens to be retained.
+    raw_valid = valid.copy()
+    for column in REQUIRED:
+        raw_valid[column] = pd.to_numeric(raw_valid[column], errors="coerce")
+    raw_numeric = raw_valid[list(REQUIRED)]
     valid = valid.sort_index()
     valid = valid.loc[~valid.index.duplicated(keep="last")]
 
     for column in REQUIRED:
         valid[column] = pd.to_numeric(valid[column], errors="coerce")
-    numeric = valid[list(REQUIRED)]
+    numeric = raw_numeric
     missing_ohlc_rows = int(numeric.isna().any(axis=1).sum())
     nonpositive_rows = int((numeric <= 0).any(axis=1).sum())
-    high_invalid = valid["High"] < valid[["Open", "Close", "Low"]].max(axis=1)
-    low_invalid = valid["Low"] > valid[["Open", "Close", "High"]].min(axis=1)
+    high_invalid = raw_valid["High"] < raw_valid[["Open", "Close", "Low"]].max(axis=1)
+    low_invalid = raw_valid["Low"] > raw_valid[["Open", "Close", "High"]].min(axis=1)
     geometry_invalid_rows = int((high_invalid | low_invalid).sum())
 
     index = valid.index

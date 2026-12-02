@@ -776,6 +776,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     for train, test in folds:
         fold_vol_realized = {name: {} for name in volatility_realized}
         fold_vol_forecasts = {name: {} for name in volatility_forecasts}
+        # Volatility benchmarks are evaluated independently of direction-model
+        # calibration. A skipped direction fold must not erase valid variance
+        # forecast origins from the volatility tournament.
+        for ts in test.index:
+            origin_position = int(data_positions.loc[ts])
+            if _is_non_overlapping_origin(
+                origin_position, last_volatility_origin_position, horizon
+            ):
+                history = ohlc.loc[:ts, "Close"].astype(float)
+                r = np.log(history).diff().dropna()
+                candidates = volatility_candidates(r, horizon=horizon)
+                realized = float(data.loc[ts, "realized_future_variance"])
+                for name, forecast in candidates.items():
+                    volatility_realized[name][ts] = realized
+                    volatility_forecasts[name][ts] = forecast
+                    fold_vol_realized[name][ts] = realized
+                    fold_vol_forecasts[name][ts] = forecast
+                last_volatility_origin_position = origin_position
         split = max(50, int(len(train) * 0.80))
         fit, cal = train.iloc[:split].copy(), train.iloc[split:].copy()
         # Purge fit rows whose 72h outcome would not yet be known at the
@@ -864,21 +882,6 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # Volatility forecast candidates are evaluated at each test origin.
         # Volatility candidates are sampled once per 72 H1 bars so their
         # three-day realized-variance targets do not overlap. All origins causal.
-        for ts in test.index:
-            origin_position = int(data_positions.loc[ts])
-            if _is_non_overlapping_origin(
-                origin_position, last_volatility_origin_position, horizon
-            ):
-                history = ohlc.loc[:ts, "Close"].astype(float)
-                r = np.log(history).diff().dropna()
-                candidates = volatility_candidates(r, horizon=horizon)
-                realized = float(data.loc[ts, "realized_future_variance"])
-                for name, forecast in candidates.items():
-                    volatility_realized[name][ts] = realized
-                    volatility_forecasts[name][ts] = forecast
-                    fold_vol_realized[name][ts] = realized
-                    fold_vol_forecasts[name][ts] = forecast
-                last_volatility_origin_position = origin_position
         fold_paired_qlike = {}
         ewma_fold_origins = set(fold_vol_realized["ewma"])
         for vol_name in fold_vol_realized:

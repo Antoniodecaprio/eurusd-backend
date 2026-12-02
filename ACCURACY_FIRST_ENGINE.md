@@ -10,6 +10,12 @@ This branch adds a separate 72-hour research engine alongside the existing v4.4 
 - `main.py`: optional artifact load/predict path in `/short_term_forecast`. It returns `accuracy_engine_status` and `accuracy_first` separately; it does not change the legacy probability or signal.
 - `requirements.txt`: free/open-source `arch` and `joblib` dependencies.
 
+## Regime-model discipline
+
+Two independent two-state regime diagnostics are implemented: statsmodels Markov-switching regression and a Gaussian HMM fitted by Baum-Welch to standardized log absolute returns. Both expose the current filtered state probability, not smoothed probabilities. They are diagnostics for offline comparison only and are not fitted on the HTTP request path.
+
+Compare both against the rolling volatility proxy using identical purged, chronological forecast origins. Any regime feature must use only information available at its forecast origin and may be promoted only if it improves held-out Brier/log loss or volatility QLIKE with paired uncertainty evidence. Neither regime probability is currently used as a forecast gate or trade signal.
+
 ## Training
 
 Prepare an H1 CSV with columns `datetime,Open,High,Low,Close`, containing only completed candles, sorted by UTC time and without duplicates. Add context columns only when they are point-in-time correct. Then run:

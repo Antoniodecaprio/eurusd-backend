@@ -139,7 +139,11 @@ def volatility_candidates(returns: pd.Series, horizon: int = 72) -> dict:
                  "har_rv": _har_variance_forecast(r, horizon)}
     try:
         from arch import arch_model
-        scaled = r * 10000.0
+        # Keep repeated offline walk-forward fits bounded. The EWMA/HAR
+        # benchmarks still use the full available history; GARCH estimation
+        # uses a rolling three-year window to avoid quadratic training time.
+        garch_returns = r.tail(24 * 365 * 3)
+        scaled = garch_returns * 10000.0
         for name, o in (("garch_t", 0), ("gjr_garch_t", 1)):
             model = arch_model(scaled, mean="Zero", vol="GARCH", p=1, o=o, q=1,
                                dist="t", rescale=False)
@@ -438,7 +442,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         features = list(FEATURES)
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
         qcal = _quantile_predict(qmodels, cal[features])
-        qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
+        qadj90 = max(0.0, _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90))
         direction_models = _fit_direction_models(fit[features], fit["direction"].astype(int))
         sig_fit = fit.dropna(subset=["significant_direction"])
         sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
@@ -631,7 +635,12 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                 and direction_uncertainty.get("probability_positive_skill", 0) >= 0.95
             ),
             "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
-            "promote_direction": bool(bss is not None and bss >= 0),
+            "promote_direction": bool(
+                bss is not None and bss >= 0
+                and direction_uncertainty.get("lower_95") is not None
+                and direction_uncertainty["lower_95"] > 0
+                and direction_uncertainty.get("probability_positive_skill", 0) >= 0.95
+            ),
         },
         "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",
     }
@@ -652,7 +661,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         raise ValueError("Final fit/calibration split is too small.")
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
     qcal = _quantile_predict(qmodels, cal[list(FEATURES)])
-    qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
+    qadj90 = max(0.0, _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90))
     dmodels = _fit_direction_models(fit[list(FEATURES)], fit["direction"].astype(int))
     sig_fit = fit.dropna(subset=["significant_direction"])
     sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))

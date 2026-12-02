@@ -194,16 +194,15 @@ def _fit_stack_and_calibrator(base_oof, names):
             and len(np.unique(crossfit_y[split:])) == 2):
         l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
         l3_pre.fit(crossfit_l2[:split], crossfit_y[:split])
+        train_raw = _safe_probability(l3_pre, crossfit_l2[:split]).reshape(-1, 1)
         holdout_raw = _safe_probability(l3_pre, crossfit_l2[split:]).reshape(-1, 1)
+        train_logit = np.log(np.clip(train_raw, EPS, 1-EPS) /
+                             (1-np.clip(train_raw, EPS, 1-EPS)))
+        holdout_logit = np.log(np.clip(holdout_raw, EPS, 1-EPS) /
+                               (1-np.clip(holdout_raw, EPS, 1-EPS)))
         candidate = LogisticRegression(C=0.08, max_iter=1000)
-        candidate.fit(np.log(np.clip(holdout_raw, EPS, 1-EPS) /
-                             (1-np.clip(holdout_raw, EPS, 1-EPS))),
-                      crossfit_y[split:])
-        holdout_cal = _safe_probability(
-            candidate,
-            np.log(np.clip(holdout_raw, EPS, 1-EPS) /
-                   (1-np.clip(holdout_raw, EPS, 1-EPS)))
-        )
+        candidate.fit(train_logit, crossfit_y[:split])
+        holdout_cal = _safe_probability(candidate, holdout_logit)
         raw_brier = brier_score_loss(crossfit_y[split:], holdout_raw.ravel())
         cal_brier = float(brier_score_loss(crossfit_y[split:], holdout_cal))
         cal_logloss = float(log_loss(crossfit_y[split:], holdout_cal,

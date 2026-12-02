@@ -1043,6 +1043,18 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
 
 
 
+
+def _student_t_absolute_tail_probability(threshold, variance, degrees_freedom):
+    """Two-sided event probability for a unit-variance standardized Student-t."""
+    threshold, variance, degrees_freedom = map(float, (threshold, variance, degrees_freedom))
+    if (not np.isfinite(threshold) or threshold <= 0 or not np.isfinite(variance)
+            or variance <= 0 or not np.isfinite(degrees_freedom) or degrees_freedom <= 2):
+        raise ValueError("Invalid Student-t tail parameters.")
+    scale = np.sqrt(variance) * np.sqrt((degrees_freedom - 2.0) / degrees_freedom)
+    return float(np.clip(2.0 * student_t.sf(threshold / scale, df=degrees_freedom), 0.0, 1.0))
+
+
+
 def _garch_next_hour_exceedance_probability(
     returns: pd.Series, absolute_return_threshold: float, asymmetry: int = 0
 ):
@@ -1064,10 +1076,10 @@ def _garch_next_hour_exceedance_probability(
         if not np.isfinite(variance) or variance <= 0 or not np.isfinite(degrees_freedom) or degrees_freedom <= 2:
             return None
         # arch's Student-t innovations are standardized to unit variance.
-        scale = np.sqrt(variance) * np.sqrt((degrees_freedom - 2.0) / degrees_freedom)
-        z = float(absolute_return_threshold) * 10000.0 / scale
-        probability = float(2.0 * student_t.sf(z, df=degrees_freedom))
-        return float(np.clip(probability, 0.0, 1.0))
+        return _student_t_absolute_tail_probability(
+            float(absolute_return_threshold) * 10000.0,
+            variance, degrees_freedom,
+        )
     except Exception as exc:
         LOG.info("Student-t GARCH event probability unavailable: %s", exc)
         return None

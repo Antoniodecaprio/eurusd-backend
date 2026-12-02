@@ -150,3 +150,30 @@ def test_significant_move_probability_uses_only_conditional_classifiers():
     labelled = data["significant_direction"].dropna()
     assert len(labelled) > 0
     assert labelled.isin([0.0, 1.0]).all()
+
+
+
+def test_blend_weights_are_nonnegative_and_sum_to_one():
+    y = np.array([0, 1] * 100)
+    good = np.where(y == 1, 0.8, 0.2)
+    weak = np.full(len(y), 0.5)
+    weights = ae._fit_blend_weights(y, np.column_stack([good, weak]))
+    assert np.all(weights >= 0.0)
+    assert np.isclose(weights.sum(), 1.0)
+    assert weights[0] > weights[1]
+
+
+def test_blend_weights_reject_nonfinite_predictions():
+    y = np.array([0, 1])
+    matrix = np.array([[0.4, np.nan], [0.6, 0.5]])
+    try:
+        ae._fit_blend_weights(y, matrix)
+        assert False, "non-finite blend inputs must fail closed"
+    except ValueError:
+        pass
+
+
+def test_markov_regime_diagnostic_fails_closed_without_history():
+    result = ae.markov_regime_state(pd.Series(np.zeros(100)))
+    assert result["status"] == "insufficient_history"
+    assert result["high_vol_probability"] is None

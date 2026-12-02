@@ -38,6 +38,10 @@ BiQuote remains available for quote/spread/context and entry monitoring. It is n
 
 The 72-hour evaluator now reports direction Brier score and Brier skill separately for low- and high-volatility origins, plus weak/range-like and stronger-trend origins. Volatility labels use the causal rolling high-volatility proxy already available at each forecast origin; the `0.5` warm-up/unknown value is kept in a separate unclassified bucket rather than being mislabeled high volatility. Trend strength is computed from the trailing 72-hour return divided by trailing 72-hour realized volatility. These slices are descriptive diagnostics only: they do not change model weights, calibration, or promotion gates. A slice with fewer than 30 OOS observations is explicitly marked insufficient rather than presented as evidence. Inspect the sample counts and per-slice base-rate comparison before interpreting apparent stability; a positive score in one regime does not establish a tradable edge.
 
+## Temporal stability and model-decay diagnostics
+
+The 72-hour evaluator also divides its out-of-sample predictions into chronological, equal-count windows (four by default) and reports each window's sample count, date range, event rate, mean forecast probability, Brier score, origin-specific baseline Brier score, Brier skill and log loss. It compares the first and last adequately populated windows to describe score deterioration or improvement. Windows below 30 observations are marked insufficient and are excluded from the endpoint comparison. This is a descriptive drift monitor, not a formal change-point test, and it does not alter model fitting, calibration, weights or promotion gates. A deterioration flag is a reason to investigate and extend validation—not an automatic signal to switch models.
+
 ## Promotion rules
 
 - Direction: Brier skill must be non-negative on purged out-of-sample windows.

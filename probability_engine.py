@@ -307,11 +307,62 @@ def _drift_gate(X_train, x_live):
     return float(np.exp(-max(0.0, drift - 2.5) / 2.0)), drift
 
 
+def _metric_bundle(y_true, probabilities, baseline_probabilities):
+    y = np.asarray(y_true, dtype=int)
+    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1-EPS)
+    b = np.clip(np.asarray(baseline_probabilities, dtype=float), EPS, 1-EPS)
+    bs = float(brier_score_loss(y, p))
+    base_bs = float(brier_score_loss(y, b))
+    ll = float(log_loss(y, p, labels=[0, 1]))
+    base_ll = float(log_loss(y, b, labels=[0, 1]))
+    return {
+        "brier_score": bs,
+        "baseline_brier_score": base_bs,
+        "brier_skill_score": float(1.0 - bs / base_bs) if base_bs > 0 else None,
+        "log_loss": ll,
+        "baseline_log_loss": base_ll,
+        "accuracy": float(np.mean((p >= 0.5) == y)),
+        "sample_count": int(len(y)),
+    }
+
+
+def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
+                                   n_bootstrap=1000, seed=20261202):
+    """Paired moving-block bootstrap; positive difference favours new model."""
+    y = np.asarray(y, dtype=int)
+    old_p = np.asarray(old_p, dtype=float)
+    new_p = np.asarray(new_p, dtype=float)
+    n = len(y)
+    if n < block_length * 2:
+        return {"low": None, "high": None, "probability_new_better": None,
+                "method": "insufficient_samples_for_72h_block_bootstrap"}
+    rng = np.random.default_rng(seed)
+    n_blocks = int(np.ceil(n / block_length))
+    starts = np.arange(0, n - block_length + 1)
+    diffs = np.empty(n_bootstrap, dtype=float)
+    for b in range(n_bootstrap):
+        chosen = rng.choice(starts, size=n_blocks, replace=True)
+        idx = np.concatenate([np.arange(s, s + block_length) for s in chosen])[:n]
+        old_bs = brier_score_loss(y[idx], old_p[idx])
+        new_bs = brier_score_loss(y[idx], new_p[idx])
+        diffs[b] = old_bs - new_bs
+    return {
+        "low": float(np.quantile(diffs, 0.025)),
+        "high": float(np.quantile(diffs, 0.975)),
+        "probability_new_better": float(np.mean(diffs > 0)),
+        "mean_brier_improvement": float(np.mean(diffs)),
+        "block_length": int(block_length),
+        "bootstrap_replicates": int(n_bootstrap),
+        "method": "paired_moving_block_bootstrap",
+    }
+
+
 def run_probability_engine(df_train, features, x_live, outer_folds):
     """Return leakage-resistant OOF scores and a live multi-layer probability."""
     factories = _base_factories()
-    y_oof, pred_oof, base_oof, baseline_oof = [], [], [], []
+    y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
     fold_scores = []
+    legacy_fold_scores = []
     base_live_probs = {}
     calibration_holdout_scores = []
     for train, test in outer_folds:
@@ -343,11 +394,31 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         y_test = test["target"].astype(int).to_numpy()
         prior = float(train["target"].mean())
         baseline = np.full(len(y_test), prior, dtype=float)
-        score = float(1.0 - brier_score_loss(y_test, p_test) /
-                      max(brier_score_loss(y_test, baseline), EPS))
-        fold_scores.append(score)
+
+        # Re-run the exact legacy 50/50 XGB/RF architecture on these same
+        # outer-fold training rows and score it on precisely the same origins.
+        legacy_xgb = XGBClassifier(
+            n_estimators=50, learning_rate=0.05, max_depth=3,
+            objective="binary:logistic", eval_metric="logloss",
+            random_state=42, n_jobs=1,
+        )
+        legacy_rf = RandomForestClassifier(
+            n_estimators=50, max_depth=4, random_state=42, n_jobs=1
+        )
+        legacy_xgb.fit(train[features], train["target"].astype(int))
+        legacy_rf.fit(train[features], train["target"].astype(int))
+        legacy_p = (
+            0.5 * _safe_probability(legacy_xgb, test[features])
+            + 0.5 * _safe_probability(legacy_rf, test[features])
+        )
+
+        new_fold = _metric_bundle(y_test, p_test, baseline)
+        old_fold = _metric_bundle(y_test, legacy_p, baseline)
+        fold_scores.append(float(new_fold["brier_skill_score"]))
+        legacy_fold_scores.append(float(old_fold["brier_skill_score"]))
         y_oof.extend(y_test.tolist())
         pred_oof.extend(np.asarray(p_test).tolist())
+        legacy_oof.extend(np.asarray(legacy_p).tolist())
         baseline_oof.extend(baseline.tolist())
         base_oof.extend([calibration_status] * len(y_test))
 
@@ -360,12 +431,39 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         )
     y_arr = np.asarray(y_oof, dtype=int)
     p_arr = np.asarray(pred_oof, dtype=float)
+    legacy_arr = np.asarray(legacy_oof, dtype=float)
     b_arr = np.asarray(baseline_oof, dtype=float)
-    model_brier = float(brier_score_loss(y_arr, p_arr))
-    baseline_brier = float(brier_score_loss(y_arr, b_arr))
-    model_logloss = float(log_loss(y_arr, np.clip(p_arr, EPS, 1-EPS), labels=[0, 1]))
-    baseline_logloss = float(log_loss(y_arr, np.clip(b_arr, EPS, 1-EPS), labels=[0, 1]))
-    bss = float(1.0 - model_brier / baseline_brier) if baseline_brier > 0 else None
+    new_metrics = _metric_bundle(y_arr, p_arr, b_arr)
+    legacy_metrics = _metric_bundle(y_arr, legacy_arr, b_arr)
+    model_brier = new_metrics["brier_score"]
+    baseline_brier = new_metrics["baseline_brier_score"]
+    model_logloss = new_metrics["log_loss"]
+    baseline_logloss = new_metrics["baseline_log_loss"]
+    bss = new_metrics["brier_skill_score"]
+    comparison = {
+        "same_oos_samples": True,
+        "sample_count": int(len(y_arr)),
+        "legacy_50_50_xgb_rf": legacy_metrics,
+        "new_multilayer_stack": new_metrics,
+        "brier_improvement_absolute": float(
+            legacy_metrics["brier_score"] - new_metrics["brier_score"]
+        ),
+        "brier_improvement_percent": float(
+            100.0 * (legacy_metrics["brier_score"] - new_metrics["brier_score"])
+            / max(legacy_metrics["brier_score"], EPS)
+        ),
+        "bss_improvement": float(
+            new_metrics["brier_skill_score"] - legacy_metrics["brier_skill_score"]
+        ),
+        "log_loss_improvement": float(
+            legacy_metrics["log_loss"] - new_metrics["log_loss"]
+        ),
+        "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
+        "fold_bss_new": [float(v) for v in fold_scores],
+        "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
+            y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
+        ),
+    }
 
     # Final live model: all training labels have matured by construction.
     final_inner = _base_oof(df_train, features, factories)
@@ -394,6 +492,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "xgb_probability": p_xgb,
         "rf_probability": p_rf,
         "model_disagreement": float(abs(p_xgb - p_rf)),
+        "model_comparison": comparison,
         "validation_brier_score": model_brier,
         "baseline_brier_score": baseline_brier,
         "validation_log_loss": model_logloss,

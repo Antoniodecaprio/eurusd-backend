@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import warnings
+import time
 
 import numpy as np
 import pandas as pd
@@ -315,13 +316,26 @@ def _metric_bundle(y_true, probabilities, baseline_probabilities):
     base_bs = float(brier_score_loss(y, b))
     ll = float(log_loss(y, p, labels=[0, 1]))
     base_ll = float(log_loss(y, b, labels=[0, 1]))
+    predicted = (p >= 0.5).astype(int)
+    actual_positive = (y == 1)
+    predicted_positive = (predicted == 1)
+    tp = int(np.sum(predicted_positive & actual_positive))
+    fp = int(np.sum(predicted_positive & ~actual_positive))
+    tn = int(np.sum(~predicted_positive & ~actual_positive))
+    fn = int(np.sum(~predicted_positive & actual_positive))
     return {
         "brier_score": bs,
         "baseline_brier_score": base_bs,
         "brier_skill_score": float(1.0 - bs / base_bs) if base_bs > 0 else None,
         "log_loss": ll,
         "baseline_log_loss": base_ll,
-        "accuracy": float(np.mean((p >= 0.5) == y)),
+        "accuracy": float(np.mean(predicted == y)),
+        "actual_positive_rate": float(np.mean(y)),
+        "predicted_positive_rate": float(np.mean(predicted)),
+        "mean_predicted_probability": float(np.mean(p)),
+        "probability_std": float(np.std(p)),
+        "confusion_matrix": {"true_positive": tp, "false_positive": fp,
+                             "true_negative": tn, "false_negative": fn},
         "sample_count": int(len(y)),
     }
 
@@ -363,8 +377,9 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
     fold_scores = []
     legacy_fold_scores = []
-    base_live_probs = {}
-    calibration_holdout_scores = []
+    candidate_oof = {}
+    engine_started = time.perf_counter()
+    validation_fit_seconds = 0.0
     for train, test in outer_folds:
         inner = _base_oof(train, features, factories)
         # Do not mix fallback equal-weight predictions into the reported
@@ -375,8 +390,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         names = [c for c in inner.columns if c not in ("target", "target_end_time")]
         stack = _fit_stack_and_calibrator(inner, names)
         stack = _fit_full_stack(inner, names, stack)
+        fit_started = time.perf_counter()
         bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                          test[features], factories)
+        validation_fit_seconds += time.perf_counter() - fit_started
         common = [n for n in names if n in bank_test]
         if len(common) < 2:
             continue
@@ -412,6 +429,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             + 0.5 * _safe_probability(legacy_rf, test[features])
         )
 
+        for candidate_name, candidate_probability in bank_test.items():
+            candidate_oof.setdefault(candidate_name, []).extend(
+                np.asarray(candidate_probability, dtype=float).tolist()
+            )
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
@@ -443,6 +464,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     comparison = {
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
+        "candidate_models": {
+            name: _metric_bundle(y_arr, np.asarray(values, dtype=float), b_arr)
+            for name, values in candidate_oof.items()
+            if len(values) == len(y_arr)
+        },
         "legacy_50_50_xgb_rf": legacy_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
@@ -460,12 +486,16 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         ),
         "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
         "fold_bss_new": [float(v) for v in fold_scores],
-        "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
-            y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
-        ),
+        # The 1,000-replicate bootstrap is intentionally excluded from the
+        # request path. Run _moving_block_brier_difference in offline evaluation.
+        "paired_block_bootstrap_brier_difference": {
+            "low": None, "high": None, "probability_new_better": None,
+            "method": "offline_only_not_run_during_live_forecast"
+        },
     }
 
     # Final live model: all training labels have matured by construction.
+    final_fit_started = time.perf_counter()
     final_inner = _base_oof(df_train, features, factories)
     if final_inner.empty or len(final_inner) < 40:
         raise ValueError("Insufficient inner chronological predictions to train the stack.")
@@ -483,6 +513,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
+    final_fit_seconds = time.perf_counter() - final_fit_started
 
     p_xgb = float(final_bank.get("xgb", np.array([p_live]))[0])
     p_rf = float(final_bank.get("rf", np.array([p_live]))[0])
@@ -510,6 +541,15 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "calibrated_validation_sample_count": int(
             stack.get("calibrated_validation_sample_count", 0)
         ),
+        "calibration_evaluation_status": (
+            "evaluated" if int(stack.get("calibrated_validation_sample_count", 0)) > 0
+            else "not_evaluable_no_heldout_calibration_observations"
+        ),
+        "engine_timing_ms": {
+            "outer_validation_model_fits": round(validation_fit_seconds * 1000.0, 2),
+            "final_oof_and_live_model_fits": round(final_fit_seconds * 1000.0, 2),
+            "total_probability_engine": round((time.perf_counter() - engine_started) * 1000.0, 2),
+        },
         "ensemble_model_names": names,
         "model_weights": {name: 1.0 / len(names) for name in names},
         "calibration_gate": float(stack.get("calibration_gate", 0.0) * drift_gate),

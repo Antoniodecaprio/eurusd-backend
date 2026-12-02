@@ -375,6 +375,22 @@ async def entry_price_monitor():
                         os.remove(ENTRY_STATE_FILE)
                     setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
+                # Entry alerts are valid only while the H1 candle that produced the
+                # setup remains recent. This prevents a persisted Render file from
+                # triggering alerts days after its source data became stale.
+                setup_candle_time = pd.to_datetime(
+                    setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
+                )
+                setup_age_minutes = (
+                    (pd.Timestamp.now(tz="UTC") - setup_candle_time).total_seconds() / 60.0
+                    if not pd.isna(setup_candle_time) else float("inf")
+                )
+                if not np.isfinite(setup_age_minutes) or setup_age_minutes > 135:
+                    logger.info("Discarding entry setup because its source H1 candle is stale or missing")
+                    if os.path.exists(ENTRY_STATE_FILE):
+                        os.remove(ENTRY_STATE_FILE)
+                    setup = None
+            if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):
                     direction = setup["signal"]
@@ -1497,6 +1513,8 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "prep_alerted": False,
                 "entry_alerted": False,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc"),
+                "candle_source": candle_meta.get("source"),
                 "monitor_status": "watching"
             }
             previous_setup = load_active_entry_setup()

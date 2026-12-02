@@ -1431,7 +1431,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
         # A transparent conviction-weighted ATR proxy is used only as a
         # transaction-cost gate, not presented as a calibrated price target.
-        expected_move = abs(p_up_pure - 0.5) * 2.0 * current_atr
+        expected_move = current_atr * np.sqrt(float(periods_ahead))
         if (validation_pass and feed_consistency and biquote_quote.get("available")
                 and market_regime != "Unknown" and calendar_available
                 and not blocking_window_active

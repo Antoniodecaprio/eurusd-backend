@@ -614,3 +614,14 @@ def test_regime_stability_report_rejects_invalid_minimum_sample_count():
         assert False, "minimum sample count must be positive"
     except ValueError:
         pass
+
+
+def test_regime_stability_report_keeps_uninitialized_volatility_unclassified():
+    records = [{
+        "actual": i % 2, "probability": 0.5, "baseline": 0.5,
+        "volatility_state": 0.5, "trend_strength": 0.6,
+    } for i in range(35)]
+    result = ae._regime_stability_report(records, min_samples=30)
+    assert result["groups"]["unclassified_volatility"]["sample_count"] == 35
+    assert result["groups"]["high_volatility"]["sample_count"] == 0
+    assert result["groups"]["low_volatility"]["sample_count"] == 0

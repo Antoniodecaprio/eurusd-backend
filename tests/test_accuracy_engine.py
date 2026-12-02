@@ -1,0 +1,100 @@
+import numpy as np
+import pandas as pd
+
+import accuracy_engine as ae
+
+
+def synthetic_ohlc(n=1800):
+    idx = pd.date_range("2025-01-01", periods=n, freq="h", tz="UTC")
+    rng = np.random.default_rng(42)
+    returns = rng.normal(0.0, 0.00035, n)
+    close = 1.08 * np.exp(np.cumsum(returns))
+    open_ = np.r_[close[0], close[:-1]]
+    spread = rng.uniform(0.00005, 0.0004, n)
+    return pd.DataFrame({
+        "Open": open_,
+        "High": np.maximum(open_, close) + spread,
+        "Low": np.minimum(open_, close) - spread,
+        "Close": close,
+    }, index=idx)
+
+
+def test_feature_builder_is_causal_and_has_required_features():
+    frame = synthetic_ohlc()
+    features = ae.build_features(frame)
+    assert set(ae.FEATURES).issubset(features.columns)
+    changed = frame.copy()
+    changed.iloc[-1, changed.columns.get_loc("Close")] *= 1.1
+    changed_features = ae.build_features(changed)
+    np.testing.assert_allclose(
+        features.iloc[-2][list(ae.FEATURES)].to_numpy(dtype=float),
+        changed_features.iloc[-2][list(ae.FEATURES)].to_numpy(dtype=float),
+        equal_nan=True,
+    )
+
+
+def test_quantile_predictions_are_monotonic():
+    class Model:
+        def __init__(self, value):
+            self.value = value
+        def predict(self, x):
+            return np.full(len(x), self.value)
+
+    models = {str(q): Model(v) for q, v in zip(ae.QUANTILES, [2, -2, 1, 0, -1])}
+    result = ae._quantile_predict(models, pd.DataFrame({"x": [1, 2]}))
+    assert np.all(np.diff(result, axis=1) >= 0)
+
+
+def test_distribution_probability_stays_bounded():
+    q = np.array([[-2, -1, 0, 1, 2], [1, 2, 3, 4, 5], [-5, -4, -3, -2, -1]])
+    p = ae._distribution_p_up(q)
+    assert np.all((p >= 0.05) & (p <= 0.95))
+    assert p[0] == 0.5
+    assert p[1] <= 0.05
+    assert p[2] >= 0.95
+
+
+def test_shrinkage_returns_zero_when_model_has_no_edge():
+    y = np.tile([0, 1], 100)
+    p = np.full(200, 0.5)
+    assert ae._best_shrinkage(y, p, 0.5) == 0.0
+
+
+def test_ewma_variance_is_positive_and_rejects_short_series():
+    r = np.random.default_rng(7).normal(0, 0.001, 300)
+    assert ae.ewma_variance(r) > 0
+    try:
+        ae.ewma_variance(r[:10])
+        assert False, "short returns must fail closed"
+    except ValueError:
+        pass
+
+
+def test_purged_splits_mature_training_labels_before_test():
+    frame = ae._supervised(synthetic_ohlc(), horizon=72).dropna(
+        subset=list(ae.FEATURES) + ["target_return", "target_sigma", "direction",
+                                    "realized_future_variance", "target_end_time"]
+    )
+    folds = ae.purged_walk_forward_splits(frame, horizon=72, n_splits=2,
+                                          min_train=400, min_test=100)
+    assert len(folds) == 2
+    for train, test in folds:
+        assert pd.to_datetime(train["target_end_time"], utc=True).max() < test.index[0]
+        assert train.index.max() < test.index[0]
+
+
+def test_unconditional_direction_and_neutral_filtered_target_are_separate():
+    data = ae._supervised(synthetic_ohlc(600), horizon=72)
+    assert data["direction"].notna().sum() > 0
+    assert data["significant_direction"].isna().any()
+    assert data["direction"].isin([0.0, 1.0]).all()
+
+
+def test_reliability_and_pit_helpers_return_valid_counts():
+    y = np.array([0, 1, 0, 1] * 30)
+    p = np.full(len(y), 0.5)
+    bins = ae._reliability_bins(y, p)
+    assert sum(x["count"] for x in bins) == len(y)
+    q = np.tile(np.array([-2, -1, 0, 1, 2]), (len(y), 1))
+    pit = ae._pit_histogram(np.zeros(len(y)), q)
+    assert sum(pit["counts"]) == len(y)

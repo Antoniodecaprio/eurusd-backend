@@ -870,7 +870,10 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "blend_weights": blend_weights.tolist(),
         "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
         "validation": metrics, "promotion_passed": bool(
-            metrics["promotion_gates"]["direction_bss_nonnegative"]
+            # Require evidence of positive out-of-sample skill, not merely a
+            # non-negative point estimate. This prevents a noisy zero-edge
+            # challenger from being labelled promoted.
+            metrics["promotion_gates"]["promote_direction"]
             and metrics["promotion_gates"]["coverage_90_87_to_93"]
             and metrics["promotion_gates"]["quantile_pinball_beats_normal"]
             and metrics["promotion_gates"]["volatility_candidate_beats_ewma"]

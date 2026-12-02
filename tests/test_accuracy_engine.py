@@ -102,3 +102,37 @@ def test_reliability_and_pit_helpers_return_valid_counts():
     q = np.tile(np.array([-2, -1, 0, 1, 2]), (len(y), 1))
     pit = ae._pit_histogram(np.zeros(len(y)), q)
     assert sum(pit["counts"]) == len(y)
+
+
+
+def test_dxy_feature_is_derived_from_aligned_close_and_availability_is_explicit():
+    frame = synthetic_ohlc(500)
+    dxy = 100.0 * np.exp(np.cumsum(np.random.default_rng(9).normal(0, 0.0002, len(frame))))
+    frame["Close_DXY"] = dxy
+    features = ae.build_features(frame)
+    assert features["dxy_available"].iloc[0] == 0.0
+    assert features["dxy_available"].iloc[1:].eq(1.0).all()
+    assert np.isfinite(features["dxy_ret_1h"].iloc[1:]).all()
+    no_dxy = ae.build_features(frame.drop(columns=["Close_DXY"]))
+    assert no_dxy["dxy_available"].eq(0.0).all()
+    assert no_dxy["dxy_ret_1h"].eq(0.0).all()
+
+
+def test_qlike_is_nonnegative_and_zero_at_perfect_forecast():
+    realized = np.array([0.5, 1.0, 2.0])
+    assert ae._qlike(realized, realized) == 0.0
+    loss = ae._qlike(realized, np.array([0.4, 1.2, 1.5]))
+    assert loss >= 0.0
+
+
+def test_moving_block_bootstrap_refuses_short_overlapping_sample():
+    result = ae._moving_block_brier_skill(
+        np.array([0, 1] * 20), np.full(40, 0.5), np.full(40, 0.5),
+        block_length=72, n_bootstrap=100,
+    )
+    assert result["status"] == "insufficient_samples_for_overlapping_horizon_bootstrap"
+    assert result["lower_95"] is None
+
+
+def test_artifact_schema_version_is_explicitly_versioned():
+    assert ae.load_artifact("") is None

@@ -1690,6 +1690,138 @@ def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
     }
 
 
+
+def _moving_block_qlike_skill(realized, candidate, baseline, block_length=4,
+                              n_bootstrap=2000, seed=20261205):
+    """Paired moving-block bootstrap for QLIKE skill on chronological forecasts."""
+    r = np.asarray(realized, dtype=float).reshape(-1)
+    c = np.asarray(candidate, dtype=float).reshape(-1)
+    b = np.asarray(baseline, dtype=float).reshape(-1)
+    if r.shape != c.shape or r.shape != b.shape:
+        raise ValueError("Realized and forecast variance arrays must align.")
+    if (not np.isfinite(r).all() or not np.isfinite(c).all()
+            or not np.isfinite(b).all() or np.any(r < 0)
+            or np.any(c <= 0) or np.any(b <= 0)):
+        raise ValueError("QLIKE bootstrap inputs must be finite and forecasts positive.")
+    if block_length < 1 or n_bootstrap < 1:
+        raise ValueError("Bootstrap block length and replicate count must be positive.")
+    if len(r) < block_length:
+        return {
+            "status": "insufficient_samples_for_block_bootstrap",
+            "sample_count": int(len(r)), "block_length": int(block_length),
+            "skill": None, "lower_95": None, "upper_95": None,
+            "probability_positive_skill": None,
+        }
+    candidate_loss = _qlike_loss_vector(r, c)
+    baseline_loss = _qlike_loss_vector(r, b)
+    base_mean = float(np.mean(baseline_loss))
+    point_skill = float((base_mean - np.mean(candidate_loss)) / max(base_mean, EPS))
+    starts = np.arange(0, len(r) - block_length + 1)
+    n_blocks = int(np.ceil(len(r) / block_length))
+    rng = np.random.default_rng(seed)
+    skills = np.empty(n_bootstrap, dtype=float)
+    for i in range(n_bootstrap):
+        chosen = rng.choice(starts, size=n_blocks, replace=True)
+        idx = np.concatenate([
+            np.arange(start, start + block_length) for start in chosen
+        ])[:len(r)]
+        cb = float(np.mean(_qlike_loss_vector(r[idx], b[idx])))
+        cc = float(np.mean(_qlike_loss_vector(r[idx], c[idx])))
+        skills[i] = (cb - cc) / max(cb, EPS)
+    return {
+        "status": "ok", "sample_count": int(len(r)),
+        "block_length": int(block_length), "bootstrap_replicates": int(n_bootstrap),
+        "candidate_qlike": float(np.mean(candidate_loss)),
+        "baseline_qlike": base_mean, "skill": point_skill,
+        "lower_95": float(np.quantile(skills, 0.025)),
+        "upper_95": float(np.quantile(skills, 0.975)),
+        "probability_positive_skill": float(np.mean(skills > 0.0)),
+        "mean_bootstrap_skill": float(np.mean(skills)),
+    }
+
+
+def _sealed_holdout_volatility_report(ohlc: pd.DataFrame, holdout: pd.DataFrame,
+                                      selected_candidate: str, horizon: int = 72,
+                                      min_forecasts: int = 30) -> dict:
+    """Confirm the development-selected volatility challenger on sealed origins.
+
+    Candidate choice is frozen from development walk-forward scores. Forecasts
+    at each holdout origin use only bars available through that origin; realized
+    forward variance is read only for scoring after the forecast is generated.
+    """
+    eligible = {"har_rv", "garch_t", "gjr_garch_t"}
+    if selected_candidate not in eligible:
+        return {
+            "status": "no_development_selected_challenger",
+            "development_selected_candidate": selected_candidate,
+            "candidate_beats_ewma": False,
+            "holdout_used_for_model_selection": False,
+        }
+    if len(holdout) < horizon * min_forecasts:
+        return {
+            "status": "insufficient_holdout_origins",
+            "development_selected_candidate": selected_candidate,
+            "required_holdout_rows": int(horizon * min_forecasts),
+            "available_holdout_rows": int(len(holdout)),
+            "candidate_beats_ewma": False,
+            "holdout_used_for_model_selection": False,
+        }
+    ordered = ohlc.sort_index()
+    realized_values, candidate_values, ewma_values, timestamps = [], [], [], []
+    # Select non-overlapping H1 forecast origins. A forecast spans the next
+    # horizon observed bars, matching _supervised's realized-variance target.
+    for position in range(0, len(holdout), horizon):
+        ts = holdout.index[position]
+        actual = float(holdout["realized_future_variance"].iloc[position])
+        history = ordered.loc[:ts, "Close"].astype(float)
+        returns = np.log(history).diff().dropna()
+        try:
+            forecasts = volatility_candidates(returns, horizon=horizon)
+        except Exception as exc:
+            LOG.info("Sealed holdout volatility forecast unavailable at %s: %s", ts, exc)
+            continue
+        candidate_forecast = forecasts.get(selected_candidate)
+        ewma_forecast = forecasts.get("ewma")
+        if (not np.isfinite(actual) or actual < 0 or candidate_forecast is None
+                or ewma_forecast is None or not np.isfinite(candidate_forecast)
+                or not np.isfinite(ewma_forecast)):
+            continue
+        realized_values.append(max(actual, EPS))
+        candidate_values.append(max(float(candidate_forecast), EPS))
+        ewma_values.append(max(float(ewma_forecast), EPS))
+        timestamps.append(pd.Timestamp(ts).isoformat())
+    n = len(realized_values)
+    report = {
+        "status": "scored" if n >= min_forecasts else "insufficient_valid_forecasts",
+        "development_selected_candidate": selected_candidate,
+        "selection_source": "development_walk_forward_only",
+        "sample_count": n, "minimum_required_forecasts": int(min_forecasts),
+        "first_origin_utc": timestamps[0] if timestamps else None,
+        "last_origin_utc": timestamps[-1] if timestamps else None,
+        "origin_spacing_bars": int(horizon),
+        "candidate_beats_ewma": False,
+        "holdout_used_for_model_selection": False,
+        "forecasts_use_only_history_available_at_each_origin": True,
+    }
+    if n < min_forecasts:
+        return report
+    skill = _moving_block_qlike_skill(
+        realized_values, candidate_values, ewma_values,
+        block_length=4, n_bootstrap=2000,
+    )
+    report.update({
+        "candidate_qlike": skill["candidate_qlike"],
+        "ewma_qlike_same_origins": skill["baseline_qlike"],
+        "paired_qlike_skill_vs_ewma": skill,
+        "candidate_beats_ewma": bool(
+            skill["status"] == "ok" and skill["skill"] > 0.0
+            and skill["lower_95"] is not None and skill["lower_95"] > 0.0
+            and skill["probability_positive_skill"] >= 0.95
+        ),
+    })
+    return report
+
+
 def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:
     """Evaluate first; rejected candidates must never overwrite a live artifact."""
     data_manifest = _training_data_manifest(ohlc, source_metadata)
@@ -1798,6 +1930,11 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
         "interpretation": "One chronological final test block; model and calibration remain frozen throughout.",
     })
     metrics["sealed_final_holdout"] = sealed_holdout
+    sealed_volatility = _sealed_holdout_volatility_report(
+        ordered_ohlc, holdout, metrics.get("best_volatility_candidate"),
+        horizon=horizon, min_forecasts=30,
+    )
+    metrics["sealed_final_holdout"]["volatility"] = sealed_volatility
     metrics.setdefault("promotion_gates", {})["sealed_holdout_nonnegative_skill"] = bool(
         sealed_holdout["sample_count"] >= 100
         and sealed_holdout["brier_skill_score"] is not None
@@ -1808,6 +1945,9 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
     )
     metrics["promotion_gates"]["sealed_holdout_quantiles_beat_normal"] = bool(
         sealed_holdout["quantile_pinball_beats_normal"]
+    )
+    metrics["promotion_gates"]["sealed_holdout_volatility_beats_ewma"] = bool(
+        sealed_volatility.get("candidate_beats_ewma", False)
     )
     sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
     sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
@@ -1867,6 +2007,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
             and metrics["promotion_gates"]["volatility_candidate_has_dm_evidence"]
             and metrics["promotion_gates"]["sealed_holdout_nonnegative_skill"]
             and metrics["promotion_gates"]["sealed_holdout_quantiles_beat_normal"]
+            and metrics["promotion_gates"]["sealed_holdout_volatility_beats_ewma"]
         ),
     }
     # A rejected candidate is useful for research, but it must never replace

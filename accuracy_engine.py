@@ -762,6 +762,47 @@ def _is_non_overlapping_origin(position: int, last_position: int | None, horizon
 
 
 
+def _regime_stability_report(records, min_samples: int = 30) -> dict:
+    """Score OOS direction probabilities by causal origin-time regime buckets."""
+    if min_samples < 1:
+        raise ValueError("min_samples must be positive.")
+    groups = {
+        "low_volatility": lambda row: row["volatility_state"] < 0.5,
+        "high_volatility": lambda row: row["volatility_state"] >= 0.5,
+        "range_or_weak_trend": lambda row: row["trend_strength"] is not None and row["trend_strength"] < 0.5,
+        "stronger_trend": lambda row: row["trend_strength"] is not None and row["trend_strength"] >= 0.5,
+    }
+    result = {"minimum_sample_count": int(min_samples), "label_method": {
+        "volatility": "causal_rolling_30_day_70th_percentile_proxy_at_forecast_origin",
+        "trend": "abs_trailing_72h_log_return_divided_by_trailing_72h_realized_volatility; threshold=0.5",
+    }, "groups": {}}
+    for name, predicate in groups.items():
+        selected = [row for row in records if predicate(row)]
+        n = len(selected)
+        item = {"sample_count": int(n), "status": "scored" if n >= min_samples else "insufficient_sample"}
+        if n:
+            y = np.asarray([row["actual"] for row in selected], dtype=int)
+            p = np.clip(np.asarray([row["probability"] for row in selected], dtype=float), EPS, 1.0-EPS)
+            prior = np.clip(np.asarray([row["baseline"] for row in selected], dtype=float), EPS, 1.0-EPS)
+            model_brier = float(np.mean((p-y)**2))
+            baseline_brier = float(np.mean((prior-y)**2))
+            item.update({
+                "event_rate_up": float(np.mean(y)),
+                "brier_score": model_brier,
+                "baseline_brier_score": baseline_brier,
+                "brier_skill_score": float((baseline_brier-model_brier)/max(baseline_brier, EPS)),
+                "mean_probability_up": float(np.mean(p)),
+            })
+        else:
+            item.update({"brier_score": None, "baseline_brier_score": None,
+                         "brier_skill_score": None, "mean_probability_up": None})
+        result["groups"][name] = item
+    scored = [v for v in result["groups"].values() if v["status"] == "scored"]
+    result["status"] = "available" if scored else "insufficient_regime_samples"
+    result["interpretation"] = "Descriptive OOS stability diagnostic only; regime slices do not alter model weights or promotion gates."
+    return result
+
+
 def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                              n_splits: int = 3) -> dict:
     """Purged OOS evaluation. No fitted object or score is reused across folds."""
@@ -777,6 +818,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     volatility_realized = {name: {} for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
     volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
+    stability_records = []
     # Keep the volatility-target origins non-overlapping across fold boundaries.
     # Resetting a 72-bar counter inside each fold can create overlapping future
     # realized-variance windows when a fold length is not divisible by horizon.
@@ -852,6 +894,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         ])
         ptest = test_components @ blend_weights
         ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
+        # Regime labels are formed from features known at each forecast origin.
+        # The trailing volatility proxy is causal; trend strength uses only the
+        # trailing 72 completed returns. No future outcome enters the buckets.
+        trend_strength = (test["ret_72h"].abs() / test["rv_72h"].clip(lower=EPS)).replace(
+            [np.inf, -np.inf], np.nan
+        )
+        for ts, actual, probability, prior, vol_state, trend_value in zip(
+            test.index, test["direction"].astype(int).to_numpy(), ptest,
+            np.full(len(test), base, dtype=float),
+            test["regime_high_vol_probability"].to_numpy(),
+            trend_strength.to_numpy(),
+        ):
+            stability_records.append({
+                "timestamp": str(ts), "actual": int(actual),
+                "probability": float(probability), "baseline": float(prior),
+                "volatility_state": float(vol_state),
+                "trend_strength": float(trend_value) if np.isfinite(trend_value) else None,
+            })
         sig_test = test.dropna(subset=["significant_direction"])
         sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
         sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])
@@ -1018,8 +1078,10 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         for q in QUANTILES
     }
     aggregate_pinball_better = float(np.mean(list(candidate_pinball.values()))) < float(np.mean(list(normal_pinball.values())))
+    regime_stability = _regime_stability_report(stability_records)
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
+        "regime_stability": regime_stability,
         "sample_count": int(len(y)), "fold_count": len(fold_results),
         "brier_score": bs, "baseline_brier_score": bbs,
         "brier_skill_score": bss,

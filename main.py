@@ -1291,8 +1291,10 @@ def get_short_term_forecast(req: ShortTermRequest):
         # gated residual calibration, all evaluated chronologically.
         if len(df_train) < 250:
             raise ValueError("Insufficient historical samples for reliable validation.")
+        # The nested stack needs enough history inside each outer training
+        # window to create its own purged base-model OOF predictions.
         folds = purged_walk_forward_folds(
-            df_train, n_folds=5, min_train=150, min_test=100
+            df_train, n_folds=3, min_train=350, min_test=100
         )
         if not folds:
             raise ValueError("Insufficient data to construct purged walk-forward folds.")

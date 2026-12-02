@@ -128,3 +128,41 @@ def test_short_term_response_exposes_wrapped_and_flat_schema():
     assert result["target_price_available"] is False
     assert result["tp_sl_available"] is False
     assert result["probability_up"] == 0.57
+
+
+def test_hourly_feed_validator_accepts_fresh_completed_candles_and_excludes_open_hour():
+    now = pd.Timestamp("2026-12-02T12:35:00Z")
+    frame = synthetic_ohlc(240)
+    frame.index = pd.date_range(end="2026-12-02T11:00:00Z", periods=240, freq="h")
+    # The candle at 12:00 is still forming and must never enter the model.
+    forming = frame.iloc[[-1]].copy()
+    forming.index = [pd.Timestamp("2026-12-02T12:00:00Z")]
+    frame = pd.concat([frame.iloc[:-1], forming])
+    clean, meta = main.validate_hourly_ohlc(frame, "test-feed", now_utc=now)
+    assert clean.index[-1] == pd.Timestamp("2026-12-02T11:00:00Z")
+    assert meta["source"] == "test-feed"
+    assert meta["candle_age_minutes"] == 95.0
+    assert meta["valid_completed_candles"] == 240
+
+
+def test_hourly_feed_validator_rejects_stale_feed_even_with_many_rows():
+    now = pd.Timestamp("2026-12-02T12:35:00Z")
+    frame = synthetic_ohlc(300)
+    frame.index = pd.date_range(end="2026-12-02T07:00:00Z", periods=300, freq="h")
+    try:
+        main.validate_hourly_ohlc(frame, "stale-feed", now_utc=now)
+        assert False, "stale data must be rejected"
+    except ValueError as exc:
+        assert "stale" in str(exc).lower()
+
+
+def test_hourly_feed_validator_rejects_invalid_ohlc_rows():
+    now = pd.Timestamp("2026-12-02T12:35:00Z")
+    frame = synthetic_ohlc(240)
+    frame.index = pd.date_range(end="2026-12-02T11:00:00Z", periods=240, freq="h")
+    frame.iloc[-1, frame.columns.get_loc("High")] = 0.5
+    try:
+        main.validate_hourly_ohlc(frame, "corrupt-feed", now_utc=now)
+        assert False, "corrupt OHLC data must be rejected"
+    except ValueError as exc:
+        assert "valid completed candles" in str(exc)

@@ -57,6 +57,8 @@ JOURNAL_LEGACY_FIELDS = [
 JOURNAL_FILE = "forecast_journal.csv"
 STATE_FILE = "last_signal_state.json"
 ENTRY_STATE_FILE = "active_entry_setup.json"
+# Minimum expected movement required before considering an entry (1.5 EUR/USD pips).
+SPREAD_PIPS = 1.5 / 10000.0
 
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
@@ -1246,6 +1248,24 @@ def get_short_term_forecast(req: ShortTermRequest):
             raise ValueError("Latest completed H1 ATR is unavailable or invalid.")
         current_atr = float(atr_latest)
 
+        # Compare the completed H1 candle close with the independent indicative
+        # BiQuote snapshot. Missing quote blocks executable signals, but must
+        # not erase a valid model forecast.
+        feed_discrepancy_pips = None
+        feed_tolerance_pips = max(
+            5.0,
+            float(current_atr) * 10000.0,
+            (3.0 * float(biquote_quote.get("spread_pips", 0.0) or 0.0))
+            if biquote_quote.get("available") else 0.0,
+        )
+        feed_consistency = False
+        if biquote_quote.get("available"):
+            quote_mid = float(biquote_quote["mid"])
+            if not np.isfinite(quote_mid) or quote_mid <= 0:
+                raise ValueError("BiQuote mid-price is invalid despite an available quote.")
+            feed_discrepancy_pips = abs(current_price - quote_mid) * 10000.0
+            feed_consistency = bool(feed_discrepancy_pips <= feed_tolerance_pips)
+
         current_adx = float(df['adx'].iloc[-1]) if not pd.isna(df['adx'].iloc[-1]) else 0.0
         market_regime = "Unknown"
         if current_adx > 25:
@@ -1350,8 +1370,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             float(biquote_quote.get("spread_pips", 0.0) or 0.0) / 10000.0
             if biquote_quote.get("available") else SPREAD_PIPS
         )
-        if (validation_pass and feed_consistency and market_regime != "Unknown"
-                and calendar_available and not blocking_window_active
+        if (validation_pass and feed_consistency and biquote_quote.get("available")
+                and market_regime != "Unknown" and calendar_available
+                and not blocking_window_active
                 and expected_move > max(SPREAD_PIPS, 3.0 * live_spread_price)):
             if p_up_pure > 0.60: raw_signal = "BUY"
             elif p_up_pure < 0.40: raw_signal = "SELL"
@@ -1502,7 +1523,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "feed_consistency": feed_consistency,
             "feed_discrepancy_pips": feed_discrepancy_pips,
             "feed_tolerance_pips": feed_tolerance_pips,
-            "feed_warning": None if feed_consistency else "H1 candle close and BiQuote live mid disagree beyond the ATR/spread tolerance. Signal generation is blocked until feeds agree.",
+            "feed_warning": (
+                None if feed_consistency else
+                "BiQuote quote unavailable; executable signal generation is blocked."
+                if not biquote_quote.get("available") else
+                "H1 candle close and BiQuote live mid disagree beyond the ATR/spread tolerance. Signal generation is blocked until feeds agree."
+            ),
             "biquote_quote": biquote_quote,
             "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
             "rsi_timeframe": "H1 completed candles",
@@ -1557,14 +1583,20 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_value": current_atr,
             "history": history,
             "validation_pass": validation_pass,
-            "forecast_valid": bool(validation_pass and feed_consistency),
+            # Model validity is independent of whether the optional live quote
+            # provider is available. Quote mismatch still blocks BUY/SELL.
+            "forecast_valid": bool(validation_pass),
             "signal_eligible": bool(signal in ("BUY", "SELL") and execution_entry_price is not None),
             "calendar_source": "maintained_BLS_release_dates_plus_Fed_ECB_policy_dates",
             "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
             "tp_sl_status": "available_for_actionable_signal" if target_price is not None and stop_loss is not None else "not_applicable_no_validated_entry",
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1),
-            "response_state": "normal" if validation_pass and feed_consistency else "feed_mismatch" if not feed_consistency else "validation_failed"
+            "response_state": (
+                "validation_failed" if not validation_pass else
+                "quote_unavailable" if not biquote_quote.get("available") else
+                "feed_mismatch" if not feed_consistency else "normal"
+            )
         }
 
         return {"status": "success", "data": adapt_for_flutter(raw_response)}

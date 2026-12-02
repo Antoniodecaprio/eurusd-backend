@@ -67,7 +67,7 @@ def test_download_history_uses_bounded_utc_h1_requests(monkeypatch):
     assert calls[0][1]["symbol"] == "EUR/USD"
     assert calls[0][1]["interval"] == "1h"
     assert calls[0][1]["timezone"] == "UTC"
-    assert calls[0][1]["order"] == "ASC"
+    assert calls[0][1]["order"] == "asc"
 
 
 def test_download_history_rejects_oversized_chunks():

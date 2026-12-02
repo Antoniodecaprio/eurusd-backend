@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from market_data_store import upsert_candles, load_candles
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -1170,6 +1171,21 @@ def get_short_term_forecast(req: ShortTermRequest):
         if df_eur.empty:
             raise ValueError("No fresh, valid completed EUR/USD H1 feed. " + " | ".join(data_source_errors))
 
+        # Persist every validated completed EUR/USD candle. Then extend the
+        # working history from Supabase without allowing stored stale data to
+        # override the provider's current freshness gate.
+        eur_store_status = upsert_candles(
+            df_eur, "EUR/USD", candle_meta.get("source", "unknown"), "1h"
+        )
+        stored_eur = load_candles("EUR/USD", "1h", limit=10000)
+        if not stored_eur.empty:
+            merged_eur = pd.concat([stored_eur, df_eur]).sort_index()
+            merged_eur = merged_eur[~merged_eur.index.duplicated(keep="last")]
+            # Retain the most recent 10,000 observations to bound RAM/model cost.
+            df_eur = merged_eur.tail(10000)
+            candle_meta["stored_history_rows"] = int(len(df_eur))
+            candle_meta["store_status"] = eur_store_status
+
         try:
             df_dxy = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1h", timeout=8)
             if not df_dxy.empty:
@@ -1177,6 +1193,17 @@ def get_short_term_forecast(req: ShortTermRequest):
         except Exception as exc:
             logger.warning("DXY context unavailable; EUR/USD-only model will be used: %s", exc)
             df_dxy = pd.DataFrame()
+
+        dxy_store_status = {"stored": False, "reason": "feed_unavailable"}
+        if not df_dxy.empty:
+            dxy_store_status = upsert_candles(
+                df_dxy, "DXY", "Yahoo Finance DX-Y.NYB", "1h"
+            )
+            stored_dxy = load_candles("DXY", "1h", limit=10000)
+            if not stored_dxy.empty:
+                merged_dxy = pd.concat([stored_dxy, df_dxy]).sort_index()
+                merged_dxy = merged_dxy[~merged_dxy.index.duplicated(keep="last")]
+                df_dxy = merged_dxy.tail(10000)
 
         current_price = float(df_eur["Close"].iloc[-1])
         biquote_quote = fetch_biquote_quote()
@@ -1605,6 +1632,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             "live_ask": live_ask,
             "candle_source": candle_meta.get("source"),
             "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc"),
+            "market_candle_store": {
+                "eurusd": candle_meta.get("store_status", {"stored": False, "reason": "store_unavailable"}),
+                "dxy": dxy_store_status,
+                "historical_rows_loaded": int(len(df_eur)),
+            },
             "candle_age_minutes": candle_meta.get("candle_age_minutes"),
             "valid_completed_candles": candle_meta.get("valid_completed_candles", 0),
             "biquote_timestamp_utc": biquote_quote.get("timestamp_utc") if biquote_quote.get("available") else None,

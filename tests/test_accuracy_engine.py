@@ -770,3 +770,19 @@ def test_chronological_development_holdout_rejects_small_or_invalid_data():
         assert False, "small dataset must not be represented as a sealed holdout"
     except ValueError:
         pass
+
+
+def test_sealed_holdout_report_requires_block_bootstrap_evidence():
+    y = np.arange(240) % 2
+    probabilities = np.where(y == 1, 0.80, 0.20)
+    report = ae._sealed_holdout_direction_report(
+        y, probabilities, 0.50,
+        pd.Timestamp("2026-01-01", tz="UTC"),
+        pd.Timestamp("2026-01-11", tz="UTC"),
+        horizon=72,
+    )
+    assert report["status"] == "scored"
+    assert report["brier_skill_score"] > 0.0
+    assert report["brier_skill_uncertainty"]["status"] == "ok"
+    assert report["brier_skill_uncertainty"]["lower_95"] > 0.0
+    assert report["used_for_model_selection_or_calibration"] is False

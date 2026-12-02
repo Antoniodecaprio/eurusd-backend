@@ -316,35 +316,30 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     calibration_holdout_scores = []
     for train, test in outer_folds:
         inner = _base_oof(train, features, factories)
+        # Do not mix fallback equal-weight predictions into the reported
+        # stacked-model score: score only folds where the same stack architecture
+        # can be trained and applied as it is for the live forecast.
         if inner.empty or len(inner) < 40:
-            bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
-                                             test[features], factories)
-            if len(bank_test) < 2:
-                continue
-            names = list(bank_test)
-            p_test = np.mean(np.column_stack(list(bank_test.values())), axis=1)
-            calibration_status = "early_fold_equal_weight_fallback"
-        else:
-            names = [c for c in inner.columns if c not in ("target", "target_end_time")]
+            continue
+        names = [c for c in inner.columns if c not in ("target", "target_end_time")]
+        stack = _fit_stack_and_calibrator(inner, names)
+        stack = _fit_full_stack(inner, names, stack)
+        bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
+                                         test[features], factories)
+        common = [n for n in names if n in bank_test]
+        if len(common) < 2:
+            continue
+        if common != names:
+            inner = inner[common + ["target", "target_end_time"]]
+            names = common
             stack = _fit_stack_and_calibrator(inner, names)
             stack = _fit_full_stack(inner, names, stack)
-            bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
-                                             test[features], factories)
-            common = [n for n in names if n in bank_test]
-            if len(common) < 2:
-                continue
-            # Refit level-2/3 stackers against only candidates that survived this fold.
-            if common != names:
-                inner = inner[common + ["target"]]
-                names = common
-                stack = _fit_stack_and_calibrator(inner, names)
-                stack = _fit_full_stack(inner, names, stack)
-            p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
-            p_test, _, _ = _apply_gated_calibration(
-                p_test, stack, train[features].to_numpy(dtype=float),
-                test[features].to_numpy(dtype=float)
-            )
-            calibration_status = stack["calibration_status"]
+        p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
+        p_test, _, _ = _apply_gated_calibration(
+            p_test, stack, train[features].to_numpy(dtype=float),
+            test[features].to_numpy(dtype=float)
+        )
+        calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
         prior = float(train["target"].mean())
         baseline = np.full(len(y_test), prior, dtype=float)

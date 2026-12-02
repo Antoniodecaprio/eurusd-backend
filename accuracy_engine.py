@@ -1300,7 +1300,10 @@ def _training_data_manifest(ohlc: pd.DataFrame, source_metadata: dict | None = N
 
 def _artifact_destination(output_path: str, promotion_passed: bool) -> str:
     """Keep rejected research artifacts away from the configured live artifact path."""
-    return output_path if promotion_passed else output_path + ".rejected"
+    if promotion_passed:
+        return output_path
+    root, extension = os.path.splitext(output_path)
+    return f"{root}.rejected{extension}" if extension else output_path + ".rejected"
 
 
 def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:

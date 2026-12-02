@@ -168,12 +168,16 @@ def evaluate_regime_tournament(
     if max_origins and len(origins) > max_origins:
         origins = origins[-max_origins:]
     records = []
-    histories = {name: [] for name in ("markov", "hmm", "ewma")}
-    past_events: list[int] = []
     for origin in origins:
-        # Only outcomes whose full horizon ended strictly before this origin
-        # may enter calibration or the climatology baseline.
-        matured = [r for r in records if r["position"] + horizon < origin]
+        # Outcomes ending at this bar close are already fully observed; later
+        # horizons are not. Rebuild calibration histories only from matured
+        # forecast records, never from labels that are still in flight.
+        matured = [r for r in records if r["position"] + horizon <= origin]
+        histories = {
+            name: [(float(r["raw"][name]), int(r["event"]))
+                   for r in matured if r["raw"].get(name) is not None]
+            for name in ("markov", "hmm", "ewma")
+        }
         past_events = [int(r["event"]) for r in matured]
         if not pd.notna(event.iloc[origin]):
             continue
@@ -216,10 +220,6 @@ def evaluate_regime_tournament(
             "markov_status": markov.get("status"),
             "hmm_status": hmm.get("status"),
         })
-        # Add current raw scores only after calibrating the current forecast.
-        for name, score in raw.items():
-            if score is not None:
-                histories[name].append((float(score), y))
 
     # Drop initial warm-up origins until each candidate has a genuinely
     # historical calibration fit; keep a common set for fair comparison.

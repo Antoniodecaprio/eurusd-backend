@@ -1698,6 +1698,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "whale_trap_detected": bool(df['net_sweep'].iloc[-1] != 0),
             "event_risk": event_risk,
             "dxy_available": dxy_available,
+            "dxy_fetch_status": dxy_fetch_status,
             "dxy_correlation": float(df['dxy_corr'].iloc[-1]) if dxy_available and not pd.isna(df['dxy_corr'].iloc[-1]) else None,
             "trend_direction": "Up" if current_trend == 1 else "Down" if current_trend == -1 else "Unknown",
             "estimated_zscore_half_life_hours": None,

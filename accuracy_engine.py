@@ -1593,7 +1593,7 @@ def _chronological_development_holdout(data: pd.DataFrame, horizon: int = 72,
 
 
 def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
-                                     start, end) -> dict:
+                                     start, end, horizon: int = 72) -> dict:
     """Score a frozen model once on a final chronological block."""
     y = np.asarray(y, dtype=int)
     p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1.0 - EPS)
@@ -1601,6 +1601,9 @@ def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
         raise ValueError("Sealed holdout labels and predictions must be non-empty and aligned.")
     baseline = np.full(len(y), float(baseline_probability), dtype=float)
     model_brier, baseline_brier, skill = _brier_skill(y, p, baseline)
+    uncertainty = _moving_block_brier_skill(
+        y, p, baseline, block_length=horizon, n_bootstrap=2000
+    )
     return {
         "status": "scored", "sample_count": int(len(y)),
         "start_utc": pd.Timestamp(start).isoformat(),
@@ -1610,6 +1613,7 @@ def _sealed_holdout_direction_report(y, probabilities, baseline_probability,
         "log_loss": float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p))),
         "event_rate_up": float(np.mean(y)), "mean_probability_up": float(np.mean(p)),
         "baseline_probability": float(baseline_probability),
+        "brier_skill_uncertainty": uncertainty,
         "model_refit_during_holdout": False,
         "used_for_model_selection_or_calibration": False,
     }
@@ -1667,7 +1671,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
     )
     holdout_y = holdout["direction"].astype(int).to_numpy()
     sealed_holdout = _sealed_holdout_direction_report(
-        holdout_y, holdout_probability, base, holdout.index[0], holdout.index[-1]
+        holdout_y, holdout_probability, base, holdout.index[0], holdout.index[-1],
+        horizon=horizon,
     )
     holdout_pinball = {
         str(q): _pinball(holdout["scaled_return"].to_numpy(), holdout_q[:, i], q)
@@ -1692,7 +1697,10 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
     metrics.setdefault("promotion_gates", {})["sealed_holdout_nonnegative_skill"] = bool(
         sealed_holdout["sample_count"] >= 100
         and sealed_holdout["brier_skill_score"] is not None
-        and sealed_holdout["brier_skill_score"] >= 0.0
+        and sealed_holdout["brier_skill_score"] > 0.0
+        and sealed_holdout["brier_skill_uncertainty"].get("lower_95") is not None
+        and sealed_holdout["brier_skill_uncertainty"]["lower_95"] > 0.0
+        and sealed_holdout["brier_skill_uncertainty"].get("probability_positive_skill", 0.0) >= 0.95
     )
     sig_blend_cal = blend_cal.dropna(subset=["significant_direction"])
     sig_shrink_cal = shrink_cal.dropna(subset=["significant_direction"])

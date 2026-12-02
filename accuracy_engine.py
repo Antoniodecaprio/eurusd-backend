@@ -513,17 +513,20 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # Purge fit rows whose 72h outcome would not yet be known at the
         # first calibration origin. The calibration block is never in-sample.
         fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-        if len(cal) < 60 or len(fit) < 100 or fit["direction"].nunique() < 2:
+        if len(cal) < 90 or len(fit) < 100 or fit["direction"].nunique() < 2:
             continue
-        calibration_mid = len(cal) // 2
-        blend_cal = cal.iloc[:calibration_mid].copy()
-        shrink_cal = cal.iloc[calibration_mid:].copy()
-        if len(blend_cal) < 30 or len(shrink_cal) < 30:
+        calibration_third = len(cal) // 3
+        blend_cal = cal.iloc[:calibration_third].copy()
+        conformal_cal = cal.iloc[calibration_third:2 * calibration_third].copy()
+        shrink_cal = cal.iloc[2 * calibration_third:].copy()
+        if min(len(blend_cal), len(conformal_cal), len(shrink_cal)) < 30:
             continue
         features = list(FEATURES)
         qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
-        qcal = _quantile_predict(qmodels, cal[features])
-        qadj90 = max(0.0, _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90))
+        qconformal = _quantile_predict(qmodels, conformal_cal[features])
+        qadj90 = max(0.0, _conformal_adjustment(
+            conformal_cal["scaled_return"].to_numpy(), qconformal, 0.90
+        ))
         direction_models = _fit_direction_models(fit[features], fit["direction"].astype(int))
         sig_fit = fit.dropna(subset=["significant_direction"])
         sig_models = (_fit_direction_models(sig_fit[features], sig_fit["significant_direction"].astype(int))
@@ -791,20 +794,23 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     # Final artifact calibration must be strictly out of sample: all labels
     # used to fit candidate models must have matured before calibration starts.
     fit = fit.loc[pd.to_datetime(fit["target_end_time"], utc=True) < cal.index[0]]
-    if len(fit) < 500 or len(cal) < 50:
-        raise ValueError("Final fit/calibration split is too small.")
+    if len(fit) < 500 or len(cal) < 90:
+        raise ValueError("Final fit/calibration split is too small for three independent calibration blocks.")
     qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
-    qcal = _quantile_predict(qmodels, cal[list(FEATURES)])
-    qadj90 = max(0.0, _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90))
+    calibration_third = len(cal) // 3
+    blend_cal = cal.iloc[:calibration_third].copy()
+    conformal_cal = cal.iloc[calibration_third:2 * calibration_third].copy()
+    shrink_cal = cal.iloc[2 * calibration_third:].copy()
+    if min(len(blend_cal), len(conformal_cal), len(shrink_cal)) < 30:
+        raise ValueError("Separate blend, conformal and shrinkage calibration blocks are too small.")
+    qconformal = _quantile_predict(qmodels, conformal_cal[list(FEATURES)])
+    qadj90 = max(0.0, _conformal_adjustment(
+        conformal_cal["scaled_return"].to_numpy(), qconformal, 0.90
+    ))
     dmodels = _fit_direction_models(fit[list(FEATURES)], fit["direction"].astype(int))
     sig_fit = fit.dropna(subset=["significant_direction"])
     sig_models = (_fit_direction_models(sig_fit[list(FEATURES)], sig_fit["significant_direction"].astype(int))
                   if len(sig_fit) >= 100 and sig_fit["significant_direction"].nunique() == 2 else None)
-    calibration_mid = len(cal) // 2
-    blend_cal = cal.iloc[:calibration_mid].copy()
-    shrink_cal = cal.iloc[calibration_mid:].copy()
-    if len(blend_cal) < 30 or len(shrink_cal) < 30:
-        raise ValueError("Separate blend-weight and shrinkage calibration blocks are too small.")
     blend_components = np.column_stack([
         _distribution_p_up(_quantile_predict(qmodels, blend_cal[list(FEATURES)])),
         _prob(dmodels[0], blend_cal[list(FEATURES)]),

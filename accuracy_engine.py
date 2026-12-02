@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 import joblib
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import norm, t as student_t
 from scipy.special import logsumexp
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression, LinearRegression
@@ -1042,6 +1042,37 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
 
 
 
+
+def _garch_next_hour_exceedance_probability(
+    returns: pd.Series, absolute_return_threshold: float, asymmetry: int = 0
+):
+    """Student-t GARCH/GJR probability for the next H1 absolute-return event."""
+    if asymmetry not in (0, 1):
+        raise ValueError("asymmetry must be 0 (GARCH) or 1 (GJR-GARCH).")
+    r = pd.Series(returns).replace([np.inf, -np.inf], np.nan).dropna().astype(float)
+    r = r.tail(24 * 365 * 3)
+    if len(r) < 24 * 30 or absolute_return_threshold <= 0:
+        return None
+    try:
+        from arch import arch_model
+        fitted = arch_model(
+            r * 10000.0, mean="Zero", vol="GARCH", p=1, o=asymmetry, q=1,
+            dist="t", rescale=False,
+        ).fit(disp="off", show_warning=False, options={"maxiter": 150})
+        variance = float(fitted.forecast(horizon=1, reindex=False).variance.iloc[-1, 0])
+        degrees_freedom = float(fitted.params.get("nu", np.nan))
+        if not np.isfinite(variance) or variance <= 0 or not np.isfinite(degrees_freedom) or degrees_freedom <= 2:
+            return None
+        # arch's Student-t innovations are standardized to unit variance.
+        scale = np.sqrt(variance) * np.sqrt((degrees_freedom - 2.0) / degrees_freedom)
+        z = float(absolute_return_threshold) * 10000.0 / scale
+        probability = float(2.0 * student_t.sf(z, df=degrees_freedom))
+        return float(np.clip(probability, 0.0, 1.0))
+    except Exception as exc:
+        LOG.info("Student-t GARCH event probability unavailable: %s", exc)
+        return None
+
+
 def evaluate_regime_challengers(
     ohlc: pd.DataFrame,
     step_hours: int = 24,
@@ -1050,48 +1081,61 @@ def evaluate_regime_challengers(
     event_quantile: float = 0.80,
     history_hours: int = 24 * 365,
 ) -> dict:
-    """Chronological one-hour volatility-event experiment for regime diagnostics.
+    """Chronological next-H1 volatility-event tournament.
 
-    At each origin, the event threshold is the trailing-history absolute-return
-    quantile. Markov/HMM are fitted only on returns available at that origin.
-    Their mixture tail probabilities are scored against the next H1 absolute
-    return. A rolling empirical event rate is the mandatory base-rate benchmark.
-    This experiment is distinct from the 72h EUR/USD direction forecast.
+    Every probability is generated using only history available at its origin.
+    Markov/HMM are compared with an origin-known empirical base rate, Gaussian
+    EWMA, Student-t GARCH and Student-t GJR-GARCH. This is separate from the
+    72-hour EUR/USD direction forecast.
     """
     if step_hours < 1 or max_origins < 1 or min_history < 100 or history_hours < min_history:
         raise ValueError("step_hours/max_origins/min_history/history_hours are invalid.")
     if not 0.5 < event_quantile < 1.0:
         raise ValueError("event_quantile must be between 0.5 and 1.0.")
+    if "Close" not in ohlc:
+        raise ValueError("OHLC input must contain Close.")
     close = pd.to_numeric(ohlc.sort_index()["Close"], errors="coerce")
     returns = np.log(close).diff().replace([np.inf, -np.inf], np.nan).dropna()
     first_origin = max(min_history, 24 * 30)
     origins = list(range(first_origin, len(returns) - 1, step_hours))
-    if max_origins:
-        origins = origins[-max_origins:]
-    rows = {"markov": [], "hmm": [], "baseline": []}
-    skipped = {"markov": 0, "hmm": 0}
+    origins = origins[-max_origins:]
+    names = ("markov", "hmm", "ewma_normal", "garch_t", "gjr_garch_t")
+    rows = {name: [] for name in names}
+    rows["empirical_base_rate"] = []
+    skipped = {name: 0 for name in names}
     for end in origins:
-        # Fixed rolling estimation window caps latent-state fit cost and keeps
-        # the benchmark comparable across forecast origins.
+        # Fixed rolling estimation window bounds repeated latent-state fits.
         history = returns.iloc[max(0, end - history_hours):end]
         threshold = float(history.abs().quantile(event_quantile))
         if not np.isfinite(threshold) or threshold <= 0:
-            skipped["markov"] += 1
-            skipped["hmm"] += 1
+            for name in names:
+                skipped[name] += 1
             continue
         actual = int(abs(float(returns.iloc[end])) > threshold)
         base_probability = float(np.mean(history.abs().to_numpy() > threshold))
-        rows["baseline"].append((actual, base_probability))
-        markov = markov_regime_state(
-            history, absolute_return_threshold=threshold
-        )
+        rows["empirical_base_rate"].append((actual, base_probability))
+
+        ewma_var_bps = ewma_variance(history.to_numpy()) * 1e8
+        ewma_probability = float(_normal_absolute_tail_probability(
+            threshold * 10000.0, [0.0], [ewma_var_bps]
+        )[0])
+        rows["ewma_normal"].append((actual, ewma_probability, base_probability))
+
+        for name, asymmetry in (("garch_t", 0), ("gjr_garch_t", 1)):
+            probability = _garch_next_hour_exceedance_probability(
+                history, threshold, asymmetry=asymmetry
+            )
+            if probability is None or not np.isfinite(probability):
+                skipped[name] += 1
+            else:
+                rows[name].append((actual, float(probability), base_probability))
+
+        markov = markov_regime_state(history, absolute_return_threshold=threshold)
         if markov.get("status") == "available" and markov.get("next_period_exceedance_probability") is not None:
             rows["markov"].append((actual, markov["next_period_exceedance_probability"], base_probability))
         else:
             skipped["markov"] += 1
-        hmm = hmm_regime_state(
-            history, absolute_return_threshold=threshold
-        )
+        hmm = hmm_regime_state(history, absolute_return_threshold=threshold)
         if hmm.get("status") == "available" and hmm.get("next_period_exceedance_probability") is not None:
             rows["hmm"].append((actual, hmm["next_period_exceedance_probability"], base_probability))
         else:
@@ -1109,9 +1153,7 @@ def evaluate_regime_challengers(
         model_brier = float(brier_score_loss(y, p))
         baseline_brier = float(brier_score_loss(y, baseline_p))
         model_logloss = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
-        baseline_logloss = float(-np.mean(
-            y * np.log(baseline_p) + (1-y) * np.log(1-baseline_p)
-        ))
+        baseline_logloss = float(-np.mean(y * np.log(baseline_p) + (1-y) * np.log(1-baseline_p)))
         return {
             "status": "scored",
             "sample_count": int(len(y)),
@@ -1124,11 +1166,11 @@ def evaluate_regime_challengers(
             "log_loss_skill": float((baseline_logloss-model_logloss) / max(baseline_logloss, EPS)),
             "reliability_bins": _reliability_bins(y, p),
             "baseline_probability_mean": float(np.mean(baseline_p)),
-            "baseline_method": "origin_specific_rolling_empirical_event_rate" if paired_baseline else "same_probability_reference",
+            "baseline_method": "origin_specific_rolling_empirical_event_rate" if paired_baseline else "self_reference",
         }
 
     return {
-        "status": "available" if rows["baseline"] else "insufficient_history",
+        "status": "available" if rows["empirical_base_rate"] else "insufficient_history",
         "target": "next_H1_absolute_return_exceeds_trailing_quantile",
         "event_quantile": float(event_quantile),
         "step_hours": int(step_hours),
@@ -1136,14 +1178,15 @@ def evaluate_regime_challengers(
         "forecast_origins": int(len(origins)),
         "skipped": skipped,
         "models": {
-            "markov": score(rows["markov"], paired_baseline=True),
-            "hmm": score(rows["hmm"], paired_baseline=True),
-            "empirical_base_rate": score(rows["baseline"]),
+            name: score(rows[name], paired_baseline=True)
+            for name in names
+        } | {
+            "empirical_base_rate": score(rows["empirical_base_rate"])
         },
         "interpretation": (
-            "This scores one-hour volatility-event probabilities only; it is not "
-            "a 72-hour EUR/USD direction forecast. Promote no regime model unless "
-            "it beats the empirical base rate on a larger untouched chronological test."
+            "This scores next-hour volatility-event probabilities, not 72-hour "
+            "direction. Compare all candidates on identical forecast origins; "
+            "do not promote any model from a small exploratory sample."
         ),
     }
 

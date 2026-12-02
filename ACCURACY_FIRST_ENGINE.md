@@ -24,7 +24,7 @@ Prepare an H1 CSV with columns `datetime,Open,High,Low,Close`, containing only c
 python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72 --source-label "Twelve Data" --provenance-note "Direct H1 export; lineage checked"
 ```
 
-The script exits non-zero when promotion gates fail. Do not deploy an artifact merely because the file was created. Review its validation JSON and ensure all gates and sample counts are credible.
+The script exits non-zero when promotion gates fail. A rejected research candidate is written to `<output>.rejected.joblib` (with its JSON report) and never overwrites the configured live artifact path. Only a candidate that passes every promotion gate is written to the requested output path. Do not deploy an artifact merely because a file was created; review its validation JSON and ensure all gates and sample counts are credible.
 
 Set `ACCURACY_MODEL_PATH` to the artifact path in the runtime environment. The API reloads the artifact when its file modification time changes. The challenger currently supports the 3-day request only, interpreted as 72 completed H1 bars (approximately three trading days); other horizons continue through the existing engine.
 

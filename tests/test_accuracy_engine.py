@@ -91,7 +91,7 @@ def test_unconditional_direction_and_neutral_filtered_target_are_separate():
     data = ae._supervised(synthetic_ohlc(600), horizon=72)
     assert data["direction"].notna().sum() > 0
     assert data["significant_direction"].isna().any()
-    assert data["direction"].isin([0.0, 1.0]).all()
+    assert data["direction"].dropna().isin([0.0, 1.0]).all()
 
 
 def test_reliability_and_pit_helpers_return_valid_counts():

@@ -184,7 +184,8 @@ def _fit_quantiles(x, y):
 
 
 def _quantile_predict(models, x):
-    return np.column_stack([models[str(q)].predict(x) for q in QUANTILES])
+    # Enforce a non-crossing predictive distribution before calibration/use.
+    return np.sort(np.column_stack([models[str(q)].predict(x) for q in QUANTILES]), axis=1)
 
 
 def _conformal_adjustment(actual, predicted, coverage):
@@ -312,7 +313,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     folds = purged_walk_forward_splits(data, horizon=horizon, n_splits=n_splits)
     if len(folds) < 2:
         raise ValueError("Not enough matured H1 history for at least two purged folds.")
-    ys, ps, bases, qys, qpreds, qreal, qforecast = [], [], [], [], [], [], []
+    ys, ps, bases, qys, qpreds = [], [], [], [], []
+    volatility_realized = {name: [] for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
+    volatility_forecasts = {name: [] for name in volatility_realized}
     fold_results = []
     for train, test in folds:
         split = max(50, int(len(train) * 0.80))
@@ -336,30 +339,28 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         ytest = test["direction"].astype(int).to_numpy()
         model_bs, base_bs, bss = _brier_skill(ytest, ptest, base)
         # Volatility forecast candidates are evaluated at each test origin.
-        vol_test, vol_real = [], []
-        for ts in test.index:
+        # Expensive ARCH fits run on a 6-hour cadence; all origins remain causal.
+        for j, ts in enumerate(test.index):
             history = ohlc.loc[:ts, "Close"].astype(float)
             r = np.log(history).diff().dropna()
-            candidates = volatility_candidates(r, horizon=horizon)
-            vol_test.append(candidates["ewma"])
-            vol_real.append(float(data.loc[ts, "realized_future_variance"]))
-        qscaled = qtest.copy()
-        sigma_test = test["target_sigma"].to_numpy()
-        qreturn = qscaled * sigma_test[:, None]
-        qreturn[:, 0] -= qadj90 * sigma_test
-        qreturn[:, -1] += qadj90 * sigma_test
+            if j % 6 == 0:
+                candidates = volatility_candidates(r, horizon=horizon)
+                realized = float(data.loc[ts, "realized_future_variance"])
+                for name, forecast in candidates.items():
+                    volatility_realized[name].append(realized)
+                    volatility_forecasts[name].append(forecast)
         pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
                     for i, q in enumerate(QUANTILES)}
         coverage90 = float(np.mean((test["scaled_return"].to_numpy() >= qtest[:, 0] - qadj90)
                                    & (test["scaled_return"].to_numpy() <= qtest[:, -1] + qadj90)))
         ys.extend(ytest.tolist()); ps.extend(ptest.tolist())
         bases.extend([base] * len(ytest)); qys.extend(test["scaled_return"].tolist())
-        qpreds.extend(qtest.tolist()); qreal.extend(vol_real); qforecast.extend(vol_test)
+        qpreds.extend(qtest.tolist())
         fold_results.append({
             "sample_count": len(test), "brier_score": model_bs,
             "baseline_brier_score": base_bs, "brier_skill_score": bss,
             "pinball_loss": pinballs, "coverage_90": coverage90,
-            "ewma_qlike": _qlike(vol_real, vol_test),
+            "volatility_qlike": {name: _qlike(volatility_realized[name], volatility_forecasts[name]) for name in volatility_realized if volatility_realized[name]},
             "shrinkage_lambda": shrink,
         })
     if len(fold_results) < 2:
@@ -367,6 +368,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     y, p = np.asarray(ys), np.asarray(ps)
     pooled_base = float(np.mean(bases))
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
+    volatility_scores = {name: _qlike(vals, volatility_forecasts[name]) for name, vals in volatility_realized.items() if vals}
+    ewma_score = volatility_scores.get("ewma")
+    best_volatility = min(volatility_scores, key=volatility_scores.get) if volatility_scores else None
     return {
         "status": "evaluated", "horizon_hours": int(horizon),
         "sample_count": int(len(y)), "fold_count": len(fold_results),
@@ -377,12 +381,15 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "coverage_90": float(np.mean([
             f["coverage_90"] for f in fold_results
         ])),
-        "ewma_qlike": _qlike(qreal, qforecast),
+        "volatility_qlike": volatility_scores,
+        "best_volatility_candidate": best_volatility,
+        "volatility_beats_ewma": bool(best_volatility and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
         "folds": fold_results,
         "promotion_gates": {
             "direction_bss_nonnegative": bool(bss is not None and bss >= 0),
             "coverage_90_87_to_93": bool(0.87 <= np.mean([f["coverage_90"] for f in fold_results]) <= 0.93),
-            "volatility_baseline_recorded": True,
+            "volatility_baseline_recorded": bool(ewma_score is not None),
+            "volatility_candidate_beats_ewma": bool(best_volatility and best_volatility != "ewma" and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
             "promote_direction": bool(bss is not None and bss >= 0),
         },
         "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",

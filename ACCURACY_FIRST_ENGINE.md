@@ -21,7 +21,7 @@ Compare all five challengers on identical chronological forecast origins. The ev
 Prepare an H1 CSV with columns `datetime,Open,High,Low,Close`, containing only completed candles, sorted by UTC time and without duplicates. Add context columns only when they are point-in-time correct. Then run:
 
 ```bash
-python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72
+python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72 --source-label "Twelve Data" --provenance-note "Direct H1 export; lineage checked"
 ```
 
 The script exits non-zero when promotion gates fail. Do not deploy an artifact merely because the file was created. Review its validation JSON and ensure all gates and sample counts are credible.

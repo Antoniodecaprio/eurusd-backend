@@ -344,6 +344,10 @@ def test_regime_evaluator_uses_origin_specific_baseline(monkeypatch):
         assert model["baseline_method"] == "origin_specific_rolling_empirical_event_rate"
         assert np.isfinite(model["brier_skill"])
     assert result["models"]["empirical_base_rate"]["brier_skill"] == 0.0
+    paired = result["pairwise_common_origin_comparisons"]["markov_vs_ewma_normal"]
+    assert paired["status"] == "paired"
+    assert paired["sample_count"] == 5
+    assert np.isfinite(paired["brier_difference_left_minus_right"])
 
 
 def test_regime_evaluator_rejects_invalid_quantile():

@@ -584,3 +584,33 @@ def test_rejected_candidate_cannot_overwrite_live_artifact_path():
     live_path = "artifacts/eurusd_72h_accuracy.joblib"
     assert ae._artifact_destination(live_path, True) == live_path
     assert ae._artifact_destination(live_path, False) == "artifacts/eurusd_72h_accuracy.rejected.joblib"
+
+
+def test_regime_stability_report_scores_causal_slices_and_flags_small_samples():
+    records = []
+    for i in range(80):
+        records.append({
+            "timestamp": str(i), "actual": i % 2,
+            "probability": 0.50, "baseline": 0.50,
+            "volatility_state": 0.0 if i < 40 else 1.0,
+            "trend_strength": 0.2 if i % 2 == 0 else 0.8,
+        })
+    result = ae._regime_stability_report(records, min_samples=30)
+    assert result["status"] == "available"
+    assert result["groups"]["low_volatility"]["sample_count"] == 40
+    assert result["groups"]["high_volatility"]["sample_count"] == 40
+    assert result["groups"]["low_volatility"]["status"] == "scored"
+    assert result["groups"]["range_or_weak_trend"]["sample_count"] == 40
+    assert result["groups"]["stronger_trend"]["sample_count"] == 40
+    assert result["groups"]["low_volatility"]["brier_skill_score"] == 0.0
+    small = ae._regime_stability_report(records[:20], min_samples=30)
+    assert small["groups"]["low_volatility"]["status"] == "insufficient_sample"
+    assert small["status"] == "insufficient_regime_samples"
+
+
+def test_regime_stability_report_rejects_invalid_minimum_sample_count():
+    try:
+        ae._regime_stability_report([], min_samples=0)
+        assert False, "minimum sample count must be positive"
+    except ValueError:
+        pass

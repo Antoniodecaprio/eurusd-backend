@@ -425,8 +425,10 @@ def run_feature_ablation(df_train, features, outer_folds, feature_groups=None):
         feature_groups = {
             "without_momentum": ["ret_1h", "ret_24h", "rsi",
                                  "rsi_extreme_low", "rsi_extreme_high"],
-            "without_volatility": ["range_spike", "atr", "adx", "plus_di",
-                                   "minus_di"],
+            # The current live feature list contains range_spike as its
+            # volatility proxy; ATR/ADX/DI are calculated for reporting but
+            # are not currently model inputs, so do not claim to ablate them.
+            "without_range_spike_proxy": ["range_spike"],
             "without_trend": ["dist_sma", "trend_direction", "z_score"],
             "without_price_action": ["net_sweep", "near_swing_high",
                                      "near_swing_low"],

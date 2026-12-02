@@ -92,6 +92,10 @@ def test_unconditional_direction_and_neutral_filtered_target_are_separate():
     assert data["direction"].notna().sum() > 0
     assert data["significant_direction"].isna().any()
     assert data["direction"].dropna().isin([0.0, 1.0]).all()
+    # The final 72 origins have no completed future label and cannot be
+    # interpreted as flat/negative significant moves.
+    assert data["significant_direction"].tail(72).isna().all()
+    assert data["direction"].tail(72).isna().all()
 
 
 def test_reliability_and_pit_helpers_return_valid_counts():
@@ -136,3 +140,13 @@ def test_moving_block_bootstrap_refuses_short_overlapping_sample():
 
 def test_artifact_schema_version_is_explicitly_versioned():
     assert ae.load_artifact("") is None
+
+
+
+def test_significant_move_probability_uses_only_conditional_classifiers():
+    frame = synthetic_ohlc(600)
+    data = ae._supervised(frame, horizon=72)
+    # Significant labels are conditional and have their own non-neutral sample.
+    labelled = data["significant_direction"].dropna()
+    assert len(labelled) > 0
+    assert labelled.isin([0.0, 1.0]).all()

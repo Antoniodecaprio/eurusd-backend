@@ -201,3 +201,24 @@ def test_three_way_calibration_blocks_reject_insufficient_history():
         assert False, "small calibration sets must fail closed"
     except ValueError:
         pass
+
+
+
+def test_segmented_bootstrap_keeps_heldout_folds_separate():
+    seg1_y = np.array([0, 1] * 60)
+    seg2_y = np.array([1, 0] * 60)
+    seg1_p = np.where(seg1_y == 1, 0.7, 0.3)
+    seg2_p = np.where(seg2_y == 1, 0.7, 0.3)
+    base1 = np.full(len(seg1_y), 0.5)
+    base2 = np.full(len(seg2_y), 0.5)
+    result = ae._moving_block_brier_skill(
+        np.concatenate([seg1_y, seg2_y]),
+        np.concatenate([seg1_p, seg2_p]),
+        np.concatenate([base1, base2]),
+        block_length=12, n_bootstrap=100,
+        segments=[(seg1_y, seg1_p, base1), (seg2_y, seg2_p, base2)],
+    )
+    assert result["status"] == "ok"
+    assert result["segment_count"] == 2
+    assert result["sample_count"] == 240
+    assert result["probability_positive_skill"] > 0.95

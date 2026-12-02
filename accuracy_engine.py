@@ -105,6 +105,11 @@ def _har_variance_forecast(returns: pd.Series, horizon: int = 72) -> float:
     """HAR-RV forecast from daily RV lags; uses only history available at origin."""
     r2 = returns.pow(2)
     daily = r2.resample("1D").sum().dropna()
+    # Exclude the current UTC day: its realized variance is incomplete and
+    # must not leak into the HAR daily lag features.
+    if len(r2.index):
+        current_day = pd.Timestamp(r2.index[-1]).normalize()
+        daily = daily.loc[daily.index < current_day]
     if len(daily) < 30:
         return float(r2.tail(24 * 30).mean() * horizon)
     frame = pd.DataFrame({
@@ -228,14 +233,13 @@ def _distribution_p_up(q):
         order = np.argsort(row)
         vals, ps = row[order], probs[order]
         if vals[0] >= 0:
-            # Zero lies below the 5th percentile: extrapolate only from the
-            # lower-tail slope and never manufacture a probability above 5%.
+            # Even the 5th percentile is above zero: rise probability is high.
             slope = (ps[1] - ps[0]) / max(vals[1] - vals[0], EPS)
-            out.append(float(np.clip(ps[0] + slope * (0.0 - vals[0]), 0.01, 0.05)))
+            out.append(float(np.clip(ps[0] + slope * (0.0 - vals[0]), 0.95, 0.99)))
         elif vals[-1] <= 0:
-            # Zero lies above the 95th percentile: symmetric upper-tail rule.
+            # Even the 95th percentile is below zero: rise probability is low.
             slope = (ps[-1] - ps[-2]) / max(vals[-1] - vals[-2], EPS)
-            out.append(float(np.clip(ps[-1] + slope * (0.0 - vals[-1]), 0.95, 0.99)))
+            out.append(float(np.clip(ps[-1] + slope * (0.0 - vals[-1]), 0.01, 0.05)))
         else:
             out.append(float(np.interp(0.0, vals, ps)))
     return np.clip(np.asarray(out), 0.05, 0.95)

@@ -348,34 +348,49 @@ def _pinball(y, qhat, q):
     return float(np.mean(np.maximum(q * e, (q - 1.0) * e)))
 
 def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
-                              block_length=72, n_bootstrap=2000, seed=20261202):
-    """Paired moving-block bootstrap for Brier-skill uncertainty.
+                               block_length=72, n_bootstrap=2000, seed=20261202,
+                               segments=None):
+    """Paired moving-block bootstrap without joining separate test folds.
 
-    Positive skill means the candidate has lower Brier loss than the past-only
-    baseline. Blocks preserve much of the serial dependence caused by overlapping
-    72-hour labels; this is not an IID confidence interval.
+    Blocks preserve serial dependence within each chronological test segment.
+    Segment boundaries are never crossed; this avoids inventing adjacency
+    between folds when a fold was skipped or the evaluation windows are gapped.
     """
-    y = np.asarray(y, dtype=int)
-    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1.0 - EPS)
-    base = np.clip(np.asarray(baseline_probabilities, dtype=float), EPS, 1.0 - EPS)
-    if len(y) != len(p) or len(y) != len(base):
-        raise ValueError("Labels, model probabilities and baseline must have equal lengths.")
-    n = len(y)
-    if n < 2 * block_length:
+    if segments is None:
+        segments = [(y, probabilities, baseline_probabilities)]
+    normalized = []
+    for seg_y, seg_p, seg_base in segments:
+        seg_y = np.asarray(seg_y, dtype=int)
+        seg_p = np.clip(np.asarray(seg_p, dtype=float), EPS, 1.0 - EPS)
+        seg_base = np.clip(np.asarray(seg_base, dtype=float), EPS, 1.0 - EPS)
+        if len(seg_y) != len(seg_p) or len(seg_y) != len(seg_base):
+            raise ValueError("Each bootstrap segment must have aligned labels and probabilities.")
+        if len(seg_y):
+            normalized.append((seg_y, seg_p, seg_base))
+    n = sum(len(a[0]) for a in normalized)
+    if not normalized or any(len(a[0]) < block_length for a in normalized):
         return {
             "lower_95": None, "upper_95": None, "probability_positive_skill": None,
             "mean_skill": None, "sample_count": n, "block_length": block_length,
-            "status": "insufficient_samples_for_overlapping_horizon_bootstrap",
+            "segment_count": len(normalized),
+            "status": "insufficient_samples_for_segmented_overlapping_horizon_bootstrap",
         }
     rng = np.random.default_rng(seed)
-    starts = np.arange(0, n - block_length + 1)
-    n_blocks = int(np.ceil(n / block_length))
     skills = np.empty(n_bootstrap, dtype=float)
     for i in range(n_bootstrap):
-        chosen = rng.choice(starts, size=n_blocks, replace=True)
-        idx = np.concatenate([np.arange(start, start + block_length) for start in chosen])[:n]
-        model_loss = brier_score_loss(y[idx], p[idx])
-        baseline_loss = brier_score_loss(y[idx], base[idx])
+        ys, ps, bases = [], [], []
+        for seg_y, seg_p, seg_base in normalized:
+            n_seg = len(seg_y)
+            starts = np.arange(0, n_seg - block_length + 1)
+            n_blocks = int(np.ceil(n_seg / block_length))
+            chosen = rng.choice(starts, size=n_blocks, replace=True)
+            idx = np.concatenate([
+                np.arange(start, start + block_length) for start in chosen
+            ])[:n_seg]
+            ys.append(seg_y[idx]); ps.append(seg_p[idx]); bases.append(seg_base[idx])
+        yb, pb, bb = np.concatenate(ys), np.concatenate(ps), np.concatenate(bases)
+        model_loss = brier_score_loss(yb, pb)
+        baseline_loss = brier_score_loss(yb, bb)
         skills[i] = (baseline_loss - model_loss) / max(baseline_loss, EPS)
     return {
         "lower_95": float(np.quantile(skills, 0.025)),
@@ -383,10 +398,10 @@ def _moving_block_brier_skill(y, probabilities, baseline_probabilities,
         "probability_positive_skill": float(np.mean(skills > 0)),
         "mean_skill": float(np.mean(skills)),
         "sample_count": n, "block_length": int(block_length),
+        "segment_count": len(normalized),
         "bootstrap_replicates": int(n_bootstrap),
         "status": "ok",
     }
-
 
 
 def _qlike(realized, forecast):
@@ -537,6 +552,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     if len(folds) < 2:
         raise ValueError("Not enough matured H1 history for at least two purged folds.")
     ys, ps, bases, qys, qpreds = [], [], [], [], []
+    bootstrap_segments = []
     volatility_realized = {name: {} for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
     volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
@@ -668,7 +684,10 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         coverage90 = float(np.mean((test["scaled_return"].to_numpy() >= qtest[:, 0] - qadj90)
                                    & (test["scaled_return"].to_numpy() <= qtest[:, -1] + qadj90)))
         ys.extend(ytest.tolist()); ps.extend(ptest.tolist())
-        bases.extend([base] * len(ytest)); qys.extend(test["scaled_return"].tolist())
+        fold_baseline = np.full(len(ytest), base, dtype=float)
+        bases.extend(fold_baseline.tolist())
+        bootstrap_segments.append((ytest, ptest, fold_baseline))
+        qys.extend(test["scaled_return"].tolist())
         qpreds.extend(qtest.tolist())
         fold_results.append({
             "sample_count": len(test), "brier_score": model_bs,
@@ -701,7 +720,8 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     pooled_base = np.asarray(bases, dtype=float)
     bs, bbs, bss = _brier_skill(y, p, pooled_base)
     direction_uncertainty = _moving_block_brier_skill(
-        y, p, pooled_base, block_length=horizon, n_bootstrap=2000
+        y, p, pooled_base, block_length=horizon, n_bootstrap=2000,
+        segments=bootstrap_segments,
     )
     # Pair each challenger against EWMA on identical forecast origins.
     paired_volatility = {}

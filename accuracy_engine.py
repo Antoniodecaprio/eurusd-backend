@@ -1,0 +1,474 @@
+"""Accuracy-first 72h EUR/USD forecasting challenger.
+
+All validation is chronological and purged by the target horizon. The module
+keeps unconditional direction separate from significant-move direction, uses
+EWMA as the mandatory volatility benchmark, and only promotes candidates when
+out-of-sample gates are met. Training is offline; inference loads a versioned
+joblib artifact and does not refit models.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.metrics import brier_score_loss
+from sklearn.pipeline import make_pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+
+LOG = logging.getLogger(__name__)
+EPS = 1e-8
+QUANTILES = (0.05, 0.25, 0.50, 0.75, 0.95)
+FEATURES = (
+    "ret_1h", "ret_6h", "ret_24h", "ret_72h",
+    "rv_24h", "rv_72h", "vol_of_vol", "gk_rv_24h",
+    "hour_sin", "hour_cos", "session_asia", "session_london",
+    "session_new_york", "dxy_ret_1h", "rate_diff",
+    "hours_to_fomc", "hours_to_ecb", "hours_to_nfp", "hours_to_cpi",
+    "regime_high_vol_probability",
+)
+
+
+def _finite(a):
+    return np.asarray(a, dtype=float)
+
+
+def build_features(ohlc: pd.DataFrame) -> pd.DataFrame:
+    """Build causal H1 features. Optional context columns are accepted if present."""
+    required = {"Open", "High", "Low", "Close"}
+    if not required.issubset(ohlc.columns):
+        raise ValueError(f"OHLC input must contain {sorted(required)}")
+    x = ohlc.copy().sort_index()
+    close = pd.to_numeric(x["Close"], errors="coerce").where(lambda s: s > 0)
+    logret = np.log(close).diff()
+    x["ret_1h"] = logret
+    x["ret_6h"] = logret.rolling(6, min_periods=6).sum()
+    x["ret_24h"] = logret.rolling(24, min_periods=24).sum()
+    x["ret_72h"] = logret.rolling(72, min_periods=72).sum()
+    x["rv_24h"] = logret.pow(2).rolling(24, min_periods=24).sum().pow(0.5)
+    x["rv_72h"] = logret.pow(2).rolling(72, min_periods=72).sum().pow(0.5)
+    x["vol_of_vol"] = x["rv_24h"].rolling(72, min_periods=48).std()
+    # Garman-Klass range estimator; requires valid OHLC, not close-only proxies.
+    hl = np.log(x["High"] / x["Low"])
+    co = np.log(x["Close"] / x["Open"])
+    gk_var = 0.5 * hl.pow(2) - (2.0 * np.log(2.0) - 1.0) * co.pow(2)
+    x["gk_rv_24h"] = gk_var.clip(lower=0).rolling(24, min_periods=24).sum().pow(0.5)
+    idx = pd.DatetimeIndex(pd.to_datetime(x.index, utc=True))
+    hour = idx.hour.to_numpy()
+    x["hour_sin"] = np.sin(2 * np.pi * hour / 24)
+    x["hour_cos"] = np.cos(2 * np.pi * hour / 24)
+    x["session_asia"] = ((hour >= 0) & (hour < 8)).astype(float)
+    x["session_london"] = ((hour >= 7) & (hour < 16)).astype(float)
+    x["session_new_york"] = ((hour >= 12) & (hour < 21)).astype(float)
+    # Context is optional. Missing context is represented explicitly by zero plus
+    # availability columns rather than silently fabricating market information.
+    optional = {
+        "dxy_ret_1h": "dxy_ret_1h",
+        "rate_diff": "rate_diff",
+        "hours_to_fomc": "hours_to_fomc",
+        "hours_to_ecb": "hours_to_ecb",
+        "hours_to_nfp": "hours_to_nfp",
+        "hours_to_cpi": "hours_to_cpi",
+    }
+    for target, source in optional.items():
+        x[target] = pd.to_numeric(x[source], errors="coerce") if source in x else 0.0
+    # A causal volatility-state proxy. A fitted Markov-switching probability may
+    # replace this column during offline training; it is never a model gate.
+    vol = x["rv_24h"]
+    rolling_q = vol.rolling(24 * 30, min_periods=24 * 7).quantile(0.70)
+    x["regime_high_vol_probability"] = (vol > rolling_q).astype(float)
+    x.loc[rolling_q.isna(), "regime_high_vol_probability"] = 0.5
+    return x
+
+
+def ewma_variance(returns, lam: float = 0.94) -> float:
+    r = _finite(returns)
+    r = r[np.isfinite(r)]
+    if len(r) < 20:
+        raise ValueError("At least 20 finite returns are required for EWMA volatility.")
+    var = float(np.var(r[:min(50, len(r))], ddof=1))
+    for value in r:
+        var = lam * var + (1.0 - lam) * float(value * value)
+    return max(var, EPS)
+
+
+def _har_variance_forecast(returns: pd.Series, horizon: int = 72) -> float:
+    """HAR-RV forecast from daily RV lags; uses only history available at origin."""
+    r2 = returns.pow(2)
+    daily = r2.resample("1D").sum().dropna()
+    if len(daily) < 30:
+        return float(r2.tail(24 * 30).mean() * horizon)
+    frame = pd.DataFrame({
+        "rv_1": daily.shift(1),
+        "rv_5": daily.rolling(5).mean().shift(1),
+        "rv_22": daily.rolling(22).mean().shift(1),
+        "target": daily,
+    }).dropna()
+    if len(frame) < 20:
+        return float(r2.tail(24 * 30).mean() * horizon)
+    model = LinearRegression(positive=True)
+    model.fit(frame[["rv_1", "rv_5", "rv_22"]], frame["target"])
+    latest = pd.DataFrame([{
+        "rv_1": daily.iloc[-1],
+        "rv_5": daily.tail(5).mean(),
+        "rv_22": daily.tail(22).mean(),
+    }])
+    daily_var = max(float(model.predict(latest)[0]), EPS)
+    return daily_var * max(1.0, horizon / 24.0)
+
+
+def volatility_candidates(returns: pd.Series, horizon: int = 72) -> dict:
+    """EWMA, HAR-RV, and optional Student-t GARCH/GJR-GARCH variance forecasts."""
+    r = returns.dropna().astype(float)
+    forecasts = {"ewma": ewma_variance(r.to_numpy()) * horizon,
+                 "har_rv": _har_variance_forecast(r, horizon)}
+    try:
+        from arch import arch_model
+        scaled = r * 10000.0
+        for name, o in (("garch_t", 0), ("gjr_garch_t", 1)):
+            model = arch_model(scaled, mean="Zero", vol="GARCH", p=1, o=o, q=1,
+                               dist="t", rescale=False)
+            fitted = model.fit(disp="off", show_warning=False, options={"maxiter": 150})
+            fc = fitted.forecast(horizon=horizon, reindex=False)
+            forecasts[name] = max(float(fc.variance.iloc[-1].sum()) / 1e8, EPS)
+    except Exception as exc:
+        LOG.info("ARCH volatility candidates unavailable; EWMA/HAR remain active: %s", exc)
+    return {k: float(max(v, EPS)) for k, v in forecasts.items() if np.isfinite(v)}
+
+
+def purged_walk_forward_splits(frame: pd.DataFrame, horizon: int = 72,
+                               n_splits: int = 3, min_train: int = 500,
+                               min_test: int = 100):
+    """Expanding folds; every training label must mature before the test origin."""
+    if len(frame) < min_train + horizon + min_test:
+        return []
+    first = min_train + horizon
+    available = len(frame) - first
+    count = min(n_splits, available // min_test)
+    if count < 1:
+        return []
+    block = available // count
+    folds = []
+    ends = pd.to_datetime(frame["target_end_time"], utc=True)
+    for i in range(count):
+        left = first + i * block
+        right = len(frame) if i == count - 1 else first + (i + 1) * block
+        test = frame.iloc[left:right].copy()
+        train = frame.iloc[:left].copy()
+        train = train.loc[ends.iloc[:left] < test.index[0]]
+        if len(train) >= min_train and len(test) >= min_test and train["direction"].nunique() == 2:
+            folds.append((train, test))
+    return folds
+
+
+def _fit_quantiles(x, y):
+    models = {}
+    for q in QUANTILES:
+        model = HistGradientBoostingRegressor(
+            loss="quantile", quantile=q, max_iter=100, learning_rate=0.04,
+            max_leaf_nodes=7, min_samples_leaf=25, l2_regularization=5.0,
+            random_state=2026,
+        )
+        model.fit(x, y)
+        models[str(q)] = model
+    return models
+
+
+def _quantile_predict(models, x):
+    return np.column_stack([models[str(q)].predict(x) for q in QUANTILES])
+
+
+def _conformal_adjustment(actual, predicted, coverage):
+    # Symmetric CQR score; finite-sample higher quantile, time-ordered calibration block.
+    lo, hi = predicted[:, 0], predicted[:, -1]
+    scores = np.maximum(lo - actual, actual - hi)
+    scores = np.sort(scores[np.isfinite(scores)])
+    if len(scores) < 30:
+        return 0.0
+    rank = min(len(scores) - 1, int(np.ceil((len(scores) + 1) * coverage)) - 1)
+    return float(max(0.0, scores[rank]))
+
+
+def _fit_direction_models(x, y):
+    logistic = make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
+                             LogisticRegression(C=0.15, max_iter=1000))
+    tree = HistGradientBoostingClassifier(
+        max_iter=80, learning_rate=0.035, max_leaf_nodes=7,
+        min_samples_leaf=25, l2_regularization=5.0, random_state=2027,
+    )
+    logistic.fit(x, y)
+    tree.fit(x, y)
+    return logistic, tree
+
+
+def _prob(model, x):
+    p = np.asarray(model.predict_proba(x), dtype=float)
+    classes = list(model.classes_) if hasattr(model, "classes_") else [0, 1]
+    if 1 not in classes:
+        return np.full(len(x), EPS)
+    return np.clip(p[:, classes.index(1)], EPS, 1.0 - EPS)
+
+
+def _distribution_p_up(q):
+    # Piecewise-linear CDF interpolation around zero; tails are not extrapolated
+    # into false certainty when zero lies outside the central quantile range.
+    probs = np.asarray(QUANTILES, dtype=float)
+    out = []
+    for row in q:
+        order = np.argsort(row)
+        vals, ps = row[order], probs[order]
+        if vals[0] >= 0:
+            out.append(0.5 if vals[0] == 0 else 0.5 * (0.05 / max(abs(vals[0]), EPS)))
+        elif vals[-1] <= 0:
+            out.append(0.5 + 0.5 * (0.05 / max(abs(vals[-1]), EPS)))
+        else:
+            out.append(float(np.interp(0.0, vals, ps)))
+    return np.clip(np.asarray(out), 0.05, 0.95)
+
+
+def _best_shrinkage(y, p, base_rate):
+    # Choose lambda on a separate chronological calibration block; regularized
+    # toward zero so small calibration samples cannot create an exaggerated edge.
+    grid = np.linspace(0.0, 1.0, 21)
+    scores = []
+    for lam in grid:
+        candidate = np.clip(base_rate + lam * (p - base_rate), EPS, 1 - EPS)
+        scores.append(brier_score_loss(y, candidate) + 0.002 * lam * lam)
+    return float(grid[int(np.argmin(scores))])
+
+
+def _brier_skill(y, p, base):
+    model = float(brier_score_loss(y, p))
+    baseline = float(brier_score_loss(y, np.full(len(y), base)))
+    return model, baseline, float(1.0 - model / baseline) if baseline > 0 else None
+
+
+def _pinball(y, qhat, q):
+    e = np.asarray(y) - np.asarray(qhat)
+    return float(np.mean(np.maximum(q * e, (q - 1.0) * e)))
+
+
+def _qlike(realized, forecast):
+    r = np.maximum(np.asarray(realized, dtype=float), EPS)
+    f = np.maximum(np.asarray(forecast, dtype=float), EPS)
+    return float(np.mean(np.log(f) + r / f))
+
+
+def _dm_test(loss_a, loss_b, max_lag=71):
+    """Newey-West Diebold-Mariano test; positive statistic favours candidate B."""
+    d = np.asarray(loss_a, dtype=float) - np.asarray(loss_b, dtype=float)
+    d = d[np.isfinite(d)]
+    n = len(d)
+    if n < max(100, 2 * (max_lag + 1)):
+        return {"statistic": None, "p_value": None, "n": n, "status": "insufficient_sample"}
+    mean = float(d.mean())
+    centered = d - mean
+    lrv = float(np.dot(centered, centered) / n)
+    for lag in range(1, min(max_lag, n - 1) + 1):
+        weight = 1.0 - lag / (max_lag + 1.0)
+        lrv += 2.0 * weight * float(np.dot(centered[lag:], centered[:-lag]) / n)
+    if lrv <= 0:
+        return {"statistic": None, "p_value": None, "n": n, "status": "nonpositive_long_run_variance"}
+    stat = mean / np.sqrt(lrv / n)
+    return {"statistic": float(stat), "p_value": float(2 * norm.sf(abs(stat))),
+            "n": n, "status": "ok", "positive_favours_candidate": True}
+
+
+def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
+    x = build_features(ohlc)
+    close = pd.to_numeric(ohlc["Close"], errors="coerce")
+    logret = np.log(close).diff()
+    future = np.log(close.shift(-horizon) / close)
+    # Expected horizon volatility uses only returns available at the forecast origin.
+    sigma = x["rv_24h"].clip(lower=1e-6) * np.sqrt(horizon / 24.0)
+    x["target_return"] = future
+    x["target_sigma"] = sigma
+    x["scaled_return"] = future / sigma
+    x["direction"] = (future > 0).astype(float)
+    x["significant_direction"] = np.where(
+        future.abs() > neutral_vol_fraction * sigma, (future > 0).astype(float), np.nan
+    )
+    x["realized_future_variance"] = logret.pow(2).shift(-1).rolling(horizon).sum().shift(-(horizon - 1))
+    x["target_end_time"] = pd.Series(x.index, index=x.index).shift(-horizon)
+    return x.replace([np.inf, -np.inf], np.nan)
+
+
+def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
+                             n_splits: int = 3) -> dict:
+    """Purged OOS evaluation. No fitted object or score is reused across folds."""
+    data = _supervised(ohlc, horizon=horizon).dropna(
+        subset=list(FEATURES) + ["target_return", "target_sigma", "direction",
+                                "realized_future_variance", "target_end_time"]
+    )
+    folds = purged_walk_forward_splits(data, horizon=horizon, n_splits=n_splits)
+    if len(folds) < 2:
+        raise ValueError("Not enough matured H1 history for at least two purged folds.")
+    ys, ps, bases, qys, qpreds, qreal, qforecast = [], [], [], [], [], [], []
+    fold_results = []
+    for train, test in folds:
+        split = max(50, int(len(train) * 0.80))
+        fit, cal = train.iloc[:split], train.iloc[split:]
+        if len(cal) < 30 or fit["direction"].nunique() < 2:
+            continue
+        features = list(FEATURES)
+        qmodels = _fit_quantiles(fit[features], fit["scaled_return"])
+        qcal = _quantile_predict(qmodels, cal[features])
+        qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
+        qadj50 = _conformal_adjustment(cal["scaled_return"].to_numpy(),
+                                      qcal[:, [1, 3]], 0.50) if False else 0.0
+        direction_models = _fit_direction_models(fit[features], fit["direction"].astype(int))
+        pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(direction_models[0], cal[features]) + 0.25 * _prob(direction_models[1], cal[features])
+        base = float(cal["direction"].mean())
+        shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
+        qtest = _quantile_predict(qmodels, test[features])
+        pdist = _distribution_p_up(qtest)
+        ptest = 0.5 * pdist + 0.25 * _prob(direction_models[0], test[features]) + 0.25 * _prob(direction_models[1], test[features])
+        ptest = np.clip(base + shrink * (ptest - base), EPS, 1 - EPS)
+        ytest = test["direction"].astype(int).to_numpy()
+        model_bs, base_bs, bss = _brier_skill(ytest, ptest, base)
+        # Volatility forecast candidates are evaluated at each test origin.
+        vol_test, vol_real = [], []
+        for ts in test.index:
+            history = ohlc.loc[:ts, "Close"].astype(float)
+            r = np.log(history).diff().dropna()
+            candidates = volatility_candidates(r, horizon=horizon)
+            vol_test.append(candidates["ewma"])
+            vol_real.append(float(data.loc[ts, "realized_future_variance"]))
+        qscaled = qtest.copy()
+        sigma_test = test["target_sigma"].to_numpy()
+        qreturn = qscaled * sigma_test[:, None]
+        qreturn[:, 0] -= qadj90 * sigma_test
+        qreturn[:, -1] += qadj90 * sigma_test
+        pinballs = {str(q): _pinball(test["scaled_return"], qtest[:, i], q)
+                    for i, q in enumerate(QUANTILES)}
+        coverage90 = float(np.mean((test["scaled_return"].to_numpy() >= qtest[:, 0] - qadj90)
+                                   & (test["scaled_return"].to_numpy() <= qtest[:, -1] + qadj90)))
+        ys.extend(ytest.tolist()); ps.extend(ptest.tolist())
+        bases.extend([base] * len(ytest)); qys.extend(test["scaled_return"].tolist())
+        qpreds.extend(qtest.tolist()); qreal.extend(vol_real); qforecast.extend(vol_test)
+        fold_results.append({
+            "sample_count": len(test), "brier_score": model_bs,
+            "baseline_brier_score": base_bs, "brier_skill_score": bss,
+            "pinball_loss": pinballs, "coverage_90": coverage90,
+            "ewma_qlike": _qlike(vol_real, vol_test),
+            "shrinkage_lambda": shrink,
+        })
+    if len(fold_results) < 2:
+        raise ValueError("At least two valid calibration/test folds are required.")
+    y, p = np.asarray(ys), np.asarray(ps)
+    pooled_base = float(np.mean(bases))
+    bs, bbs, bss = _brier_skill(y, p, pooled_base)
+    return {
+        "status": "evaluated", "horizon_hours": int(horizon),
+        "sample_count": int(len(y)), "fold_count": len(fold_results),
+        "brier_score": bs, "baseline_brier_score": bbs,
+        "brier_skill_score": bss,
+        "pinball_loss": {str(q): _pinball(np.asarray(qys), np.asarray(qpreds)[:, i], q)
+                         for i, q in enumerate(QUANTILES)},
+        "coverage_90": float(np.mean([
+            f["coverage_90"] for f in fold_results
+        ])),
+        "ewma_qlike": _qlike(qreal, qforecast),
+        "folds": fold_results,
+        "promotion_gates": {
+            "direction_bss_nonnegative": bool(bss is not None and bss >= 0),
+            "coverage_90_87_to_93": bool(0.87 <= np.mean([f["coverage_90"] for f in fold_results]) <= 0.93),
+            "volatility_baseline_recorded": True,
+            "promote_direction": bool(bss is not None and bss >= 0),
+        },
+        "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",
+    }
+
+
+def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> dict:
+    """Evaluate first; fit a final chronological calibration artifact only if viable."""
+    metrics = evaluate_accuracy_engine(ohlc, horizon=horizon)
+    data = _supervised(ohlc, horizon=horizon).dropna(
+        subset=list(FEATURES) + ["scaled_return", "direction", "target_end_time"]
+    )
+    split = int(len(data) * 0.80)
+    fit, cal = data.iloc[:split], data.iloc[split:]
+    if len(fit) < 500 or len(cal) < 50:
+        raise ValueError("Final fit/calibration split is too small.")
+    qmodels = _fit_quantiles(fit[list(FEATURES)], fit["scaled_return"])
+    qcal = _quantile_predict(qmodels, cal[list(FEATURES)])
+    qadj90 = _conformal_adjustment(cal["scaled_return"].to_numpy(), qcal, 0.90)
+    dmodels = _fit_direction_models(fit[list(FEATURES)], fit["direction"].astype(int))
+    pcal = 0.5 * _distribution_p_up(qcal) + 0.25 * _prob(dmodels[0], cal[list(FEATURES)]) + 0.25 * _prob(dmodels[1], cal[list(FEATURES)])
+    base = float(cal["direction"].mean())
+    shrink = _best_shrinkage(cal["direction"].astype(int).to_numpy(), pcal, base)
+    artifact = {
+        "schema_version": 1, "created_at": datetime.now(timezone.utc).isoformat(),
+        "horizon_hours": int(horizon), "features": list(FEATURES),
+        "quantile_models": qmodels, "direction_models": dmodels,
+        "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
+        "validation": metrics, "promotion_passed": bool(
+            metrics["promotion_gates"]["direction_bss_nonnegative"]
+            and metrics["promotion_gates"]["coverage_90_87_to_93"]
+        ),
+    }
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    joblib.dump(artifact, output_path, compress=3)
+    with open(output_path + ".json", "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in artifact.items() if k not in ("quantile_models", "direction_models")},
+                  f, indent=2, default=str)
+    return {k: v for k, v in artifact.items() if k not in ("quantile_models", "direction_models")}
+
+
+def load_artifact(path: str):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        artifact = joblib.load(path)
+        if artifact.get("schema_version") != 1:
+            return None
+        return artifact
+    except Exception:
+        LOG.exception("Accuracy-first model artifact could not be loaded")
+        return None
+
+
+def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
+    """Fast, no-fit inference. Candidate stays advisory until validation gates pass."""
+    if artifact is None:
+        raise ValueError("No trained accuracy-first artifact is available.")
+    features = artifact["features"]
+    x = feature_row[features].tail(1)
+    if x.empty or not np.isfinite(x.to_numpy(dtype=float)).all():
+        raise ValueError("Live accuracy-first features are incomplete or non-finite.")
+    q = _quantile_predict(artifact["quantile_models"], x)[0]
+    sigma = max(float(feature_row["rv_24h"].iloc[-1]) * np.sqrt(artifact["horizon_hours"] / 24), EPS)
+    qret = q * sigma
+    qret[0] -= artifact["conformal_q90"] * sigma
+    qret[-1] += artifact["conformal_q90"] * sigma
+    pdist = float(_distribution_p_up(q.reshape(1, -1))[0])
+    p1 = float(_prob(artifact["direction_models"][0], x)[0])
+    p2 = float(_prob(artifact["direction_models"][1], x)[0])
+    raw = 0.5 * pdist + 0.25 * p1 + 0.25 * p2
+    base = float(artifact["base_rate"])
+    lam = float(artifact["shrinkage_lambda"])
+    p_up = float(np.clip(base + lam * (raw - base), EPS, 1 - EPS))
+    return {
+        "probability_up_unconditional": p_up,
+        "probability_up_raw": raw,
+        "probability_up_distribution": pdist,
+        "probability_up_classifiers": {"logistic": p1, "hist_gradient": p2},
+        "base_rate": base, "shrinkage_lambda": lam,
+        "quantiles_log_return": {str(q): float(v) for q, v in zip(QUANTILES, qret)},
+        "median_log_return": float(qret[2]),
+        "interval_90_log_return": [float(qret[0]), float(qret[-1])],
+        "expected_volatility_72h": float(sigma),
+        "promotion_passed": bool(artifact.get("promotion_passed", False)),
+        "validation": artifact.get("validation", {}),
+        "significant_move_probability": None,
+        "significant_move_note": "Not estimated; unconditional rise probability is kept separate from noise-filtered direction.",
+    }

@@ -545,7 +545,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "volatility_fold_wins": fold_volatility_wins,
         "volatility_dm_tests_vs_ewma": volatility_dm,
         "best_volatility_candidate": best_volatility,
-        "volatility_beats_ewma": bool(best_volatility and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
+        "volatility_beats_ewma": bool(
+            candidate_vol_beats_ewma
+        ),
         "folds": fold_results,
         "promotion_gates": {
             "direction_bss_nonnegative": bool(bss is not None and bss >= 0),

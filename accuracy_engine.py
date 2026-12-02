@@ -916,6 +916,12 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "horizon_definition": "72 completed H1 bars (approximately three trading days)",
         "features": list(FEATURES),
+        # Require substantial observed DXY history before allowing this
+        # optional context into live inference.
+        "dxy_context_trained": bool(
+            "dxy_available" in data.columns
+            and float(pd.to_numeric(data["dxy_available"], errors="coerce").fillna(0).mean()) >= 0.50
+        ),
         "quantile_models": qmodels, "direction_models": dmodels,
         "significant_direction_models": sig_models,
         "significant_move_base_rate": sig_base,
@@ -959,11 +965,22 @@ def load_artifact(path: str):
         return None
 
 
+def _align_live_feature_context(artifact: dict, feature_row: pd.DataFrame) -> pd.DataFrame:
+    """Match optional live context to the context available during training."""
+    aligned = feature_row.copy()
+    if not artifact.get("dxy_context_trained", False):
+        for column in ("dxy_ret_1h", "dxy_available"):
+            if column in aligned.columns:
+                aligned[column] = 0.0
+    return aligned
+
+
 def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
     """Fast, no-fit inference. Candidate stays advisory until validation gates pass."""
     if artifact is None:
         raise ValueError("No trained accuracy-first artifact is available.")
     features = artifact["features"]
+    feature_row = _align_live_feature_context(artifact, feature_row)
     x = feature_row[features].tail(1)
     if x.empty or not np.isfinite(x.to_numpy(dtype=float)).all():
         raise ValueError("Live accuracy-first features are incomplete or non-finite.")

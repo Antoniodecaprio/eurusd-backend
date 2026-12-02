@@ -114,7 +114,7 @@ def _propagate_markov_regime_probability(transition, filtered):
 
 
 
-def markov_regime_state(returns: pd.Series) -> dict:
+def markov_regime_state(returns: pd.Series, absolute_return_threshold: float | None = None) -> dict:
     """Estimate the current high-volatility regime with a filtered 2-state model.
 
     This is a current-origin diagnostic, not a historical training feature.
@@ -153,6 +153,16 @@ def markov_regime_state(returns: pd.Series) -> dict:
             "next_period_high_vol_probability": float(
                 np.clip(next_probability[high_state], 0.0, 1.0)
             ),
+            "next_period_exceedance_probability": (
+                float(np.clip(np.sum(
+                    next_probability * 2.0 * norm.sf(
+                        float(absolute_return_threshold) * 10000.0
+                        / np.sqrt(np.maximum(variance_params, EPS))
+                    )
+                ), 0.0, 1.0))
+                if absolute_return_threshold is not None
+                and float(absolute_return_threshold) > 0 else None
+            ),
             "transition_matrix": transition.tolist(),
             "high_state_index": int(high_state),
             "filtered_state_probabilities": np.asarray(probabilities[-1], dtype=float).tolist(),
@@ -166,7 +176,8 @@ def markov_regime_state(returns: pd.Series) -> dict:
 
 
 
-def hmm_regime_state(returns: pd.Series, max_iter: int = 60) -> dict:
+def hmm_regime_state(returns: pd.Series, max_iter: int = 60,
+                     absolute_return_threshold: float | None = None) -> dict:
     """Fit a two-state Gaussian HMM to log absolute returns and return filtered state.
 
     The observation is log(|r|), robustly standardized and clipped. Baum-Welch
@@ -254,6 +265,16 @@ def hmm_regime_state(returns: pd.Series, max_iter: int = 60) -> dict:
             "high_vol_probability": float(np.clip(filtered[high_state], 0.0, 1.0)),
             "next_period_high_vol_probability": float(
                 np.clip(next_state_probability[high_state], 0.0, 1.0)
+            ),
+            "next_period_exceedance_probability": (
+                float(np.clip(np.sum(
+                    next_state_probability * norm.sf(
+                        (np.log(float(absolute_return_threshold)) - center - scale * means)
+                        / (scale * np.sqrt(np.maximum(variances, 1e-6)))
+                    )
+                ), 0.0, 1.0))
+                if absolute_return_threshold is not None
+                and float(absolute_return_threshold) > 0 else None
             ),
             "state_means_standardized_log_abs_return": means.tolist(),
             "high_state_index": int(high_state),
@@ -978,6 +999,106 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             ),
         },
         "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",
+    }
+
+
+
+def evaluate_regime_challengers(
+    ohlc: pd.DataFrame,
+    step_hours: int = 24,
+    max_origins: int = 24,
+    min_history: int = 24 * 30,
+    event_quantile: float = 0.80,
+) -> dict:
+    """Chronological one-hour volatility-event experiment for regime diagnostics.
+
+    At each origin, the event threshold is the trailing-history absolute-return
+    quantile. Markov/HMM are fitted only on returns available at that origin.
+    Their mixture tail probabilities are scored against the next H1 absolute
+    return. A rolling empirical event rate is the mandatory base-rate benchmark.
+    This experiment is distinct from the 72h EUR/USD direction forecast.
+    """
+    if step_hours < 1 or max_origins < 1 or min_history < 100:
+        raise ValueError("step_hours/max_origins/min_history are invalid.")
+    if not 0.5 < event_quantile < 1.0:
+        raise ValueError("event_quantile must be between 0.5 and 1.0.")
+    close = pd.to_numeric(ohlc.sort_index()["Close"], errors="coerce")
+    returns = np.log(close).diff().replace([np.inf, -np.inf], np.nan).dropna()
+    first_origin = max(min_history, 24 * 30)
+    origins = list(range(first_origin, len(returns) - 1, step_hours))
+    if max_origins:
+        origins = origins[-max_origins:]
+    rows = {"markov": [], "hmm": [], "baseline": []}
+    skipped = {"markov": 0, "hmm": 0}
+    for end in origins:
+        history = returns.iloc[:end]
+        threshold = float(history.abs().quantile(event_quantile))
+        if not np.isfinite(threshold) or threshold <= 0:
+            skipped["markov"] += 1
+            skipped["hmm"] += 1
+            continue
+        actual = int(abs(float(returns.iloc[end])) > threshold)
+        base_probability = float(np.mean(history.abs().to_numpy() > threshold))
+        rows["baseline"].append((actual, base_probability))
+        markov = markov_regime_state(
+            history, absolute_return_threshold=threshold
+        )
+        if markov.get("status") == "available" and markov.get("next_period_exceedance_probability") is not None:
+            rows["markov"].append((actual, markov["next_period_exceedance_probability"]))
+        else:
+            skipped["markov"] += 1
+        hmm = hmm_regime_state(
+            history, absolute_return_threshold=threshold
+        )
+        if hmm.get("status") == "available" and hmm.get("next_period_exceedance_probability") is not None:
+            rows["hmm"].append((actual, hmm["next_period_exceedance_probability"]))
+        else:
+            skipped["hmm"] += 1
+
+    def score(items):
+        if not items:
+            return {"status": "no_valid_predictions", "sample_count": 0}
+        y = np.asarray([item[0] for item in items], dtype=int)
+        p = np.clip(np.asarray([item[1] for item in items], dtype=float), EPS, 1.0 - EPS)
+        base_rate = float(np.mean(y))
+        baseline_p = np.full(len(y), base_rate, dtype=float)
+        model_brier = float(brier_score_loss(y, p))
+        baseline_brier = float(brier_score_loss(y, baseline_p))
+        model_logloss = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+        baseline_logloss = float(-np.mean(
+            y * np.log(np.clip(baseline_p, EPS, 1-EPS))
+            + (1-y) * np.log(np.clip(1-baseline_p, EPS, 1-EPS))
+        ))
+        return {
+            "status": "scored",
+            "sample_count": int(len(y)),
+            "event_rate": base_rate,
+            "brier": model_brier,
+            "baseline_brier": baseline_brier,
+            "brier_skill": float((baseline_brier-model_brier) / max(baseline_brier, EPS)),
+            "log_loss": model_logloss,
+            "baseline_log_loss": baseline_logloss,
+            "log_loss_skill": float((baseline_logloss-model_logloss) / max(baseline_logloss, EPS)),
+            "reliability_bins": _reliability_bins(y, p),
+        }
+
+    return {
+        "status": "available" if rows["baseline"] else "insufficient_history",
+        "target": "next_H1_absolute_return_exceeds_trailing_quantile",
+        "event_quantile": float(event_quantile),
+        "step_hours": int(step_hours),
+        "forecast_origins": int(len(origins)),
+        "skipped": skipped,
+        "models": {
+            "markov": score(rows["markov"]),
+            "hmm": score(rows["hmm"]),
+            "empirical_base_rate": score(rows["baseline"]),
+        },
+        "interpretation": (
+            "This scores one-hour volatility-event probabilities only; it is not "
+            "a 72-hour EUR/USD direction forecast. Promote no regime model unless "
+            "it beats the empirical base rate on a larger untouched chronological test."
+        ),
     }
 
 

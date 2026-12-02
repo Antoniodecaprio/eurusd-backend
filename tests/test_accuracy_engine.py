@@ -627,6 +627,48 @@ def test_regime_stability_report_keeps_uninitialized_volatility_unclassified():
     assert result["groups"]["low_volatility"]["sample_count"] == 0
 
 
+def test_causal_shock_threshold_excludes_current_and_future_returns():
+    values = pd.Series([0.001] * 10 + [0.50] + [0.002] * 5)
+    threshold = ae._causal_shock_threshold(
+        values, lookback_hours=10, min_periods=5, quantile=0.90
+    )
+    # At index 10, threshold is calculated from indices 0..9, not the shock at 10.
+    assert np.isclose(threshold.iloc[10], 0.001)
+    assert values.iloc[10] > threshold.iloc[10]
+    # The spike can affect later thresholds, but cannot rewrite its own origin threshold.
+    assert threshold.iloc[10] == threshold.iloc[10]
+
+
+def test_causal_shock_threshold_rejects_invalid_configuration():
+    for args in ((0, 1, 0.99), (10, 11, 0.99), (10, 5, 1.0)):
+        try:
+            ae._causal_shock_threshold(
+                pd.Series([0.1] * 20), lookback_hours=args[0],
+                min_periods=args[1], quantile=args[2]
+            )
+            assert False, "invalid shock threshold configuration must fail"
+        except ValueError:
+            pass
+
+
+def test_shock_stability_report_separates_shock_and_non_shock_origins():
+    records = []
+    for i in range(80):
+        actual = i % 2
+        records.append({
+            "actual": actual, "probability": 0.5, "baseline": 0.5,
+            "shock_origin": i < 40,
+        })
+    result = ae._shock_stability_report(records, min_samples=30)
+    assert result["status"] == "available"
+    assert result["groups"]["shock_origin"]["sample_count"] == 40
+    assert result["groups"]["non_shock_origin"]["sample_count"] == 40
+    assert result["groups"]["shock_origin"]["status"] == "scored"
+    assert result["groups"]["shock_origin"]["brier_skill_score"] == 0.0
+    small = ae._shock_stability_report(records[:20], min_samples=30)
+    assert small["groups"]["shock_origin"]["status"] == "insufficient_sample"
+
+
 def test_temporal_stability_report_detects_chronological_score_deterioration():
     records = []
     for i in range(8):

@@ -89,6 +89,38 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
     return predictions, fitted
 
 
+def _fit_simple_challenger(X_train, y_train, X_test):
+    """Unweighted, deliberately small challenger; never promoted automatically."""
+    y = np.asarray(y_train, dtype=int)
+    if len(np.unique(y)) < 2 or len(y) < 80:
+        return None
+    try:
+        logistic = make_pipeline(
+            SimpleImputer(strategy="median"),
+            StandardScaler(),
+            LogisticRegression(C=0.05, max_iter=1000, solver="lbfgs"),
+        )
+        logistic.fit(X_train, y)
+        p_logistic = _safe_probability(logistic, X_test)
+        hist = make_pipeline(
+            SimpleImputer(strategy="median"),
+            HistGradientBoostingClassifier(
+                max_iter=35, learning_rate=0.035, max_leaf_nodes=3,
+                l2_regularization=8.0, min_samples_leaf=20, random_state=2026,
+            ),
+        )
+        hist.fit(X_train, y)
+        p_hist = _safe_probability(hist, X_test)
+        return {
+            "simple_logistic": p_logistic,
+            "simple_hist_gradient": p_hist,
+            "simple_equal_blend": 0.5 * p_logistic + 0.5 * p_hist,
+        }
+    except Exception as exc:
+        logger.warning("Simple unweighted challenger skipped: %s", exc)
+        return None
+
+
 def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
     n = len(frame)
     if n < min_train + min_test:
@@ -393,6 +425,9 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         fit_started = time.perf_counter()
         bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                          test[features], factories)
+        challenger = _fit_simple_challenger(
+            train[features], train["target"].astype(int), test[features]
+        )
         validation_fit_seconds += time.perf_counter() - fit_started
         common = [n for n in names if n in bank_test]
         if len(common) < 2:
@@ -433,6 +468,16 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             candidate_oof.setdefault(candidate_name, []).extend(
                 np.asarray(candidate_probability, dtype=float).tolist()
             )
+        if challenger is not None:
+            for candidate_name, candidate_probability in challenger.items():
+                candidate_oof.setdefault(candidate_name, []).extend(
+                    np.asarray(candidate_probability, dtype=float).tolist()
+                )
+                for shrinkage in (0.70, 0.80, 0.90):
+                    shrunk = (shrinkage * np.asarray(candidate_probability, dtype=float)
+                              + (1.0 - shrinkage) * prior)
+                    key = f"{candidate_name}_shrink_{shrinkage:.2f}"
+                    candidate_oof.setdefault(key, []).extend(shrunk.tolist())
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
@@ -469,6 +514,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             for name, values in candidate_oof.items()
             if len(values) == len(y_arr)
         },
+        "candidate_models_note": (
+            "Shadow-only chronological OOS comparisons; shrinkage lambdas are "
+            "predeclared diagnostics, not selected or applied to the live forecast."
+        ),
         "legacy_50_50_xgb_rf": legacy_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(

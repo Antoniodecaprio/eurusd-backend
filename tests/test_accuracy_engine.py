@@ -397,3 +397,25 @@ def test_extract_markov_state_parameters_rejects_missing_state_variance():
         assert False, "missing state variance must fail closed"
     except ValueError:
         pass
+
+
+def test_regime_evaluator_caps_history_to_fixed_rolling_window(monkeypatch):
+    frame = synthetic_ohlc(24 * 30 + 100)
+    observed_lengths = []
+
+    def fake_markov(history, absolute_return_threshold=None):
+        observed_lengths.append(len(history))
+        return {"status": "available", "next_period_exceedance_probability": 0.20}
+
+    def fake_hmm(history, max_iter=60, absolute_return_threshold=None):
+        return {"status": "available", "next_period_exceedance_probability": 0.25}
+
+    monkeypatch.setattr(ae, "markov_regime_state", fake_markov)
+    monkeypatch.setattr(ae, "hmm_regime_state", fake_hmm)
+    result = ae.evaluate_regime_challengers(
+        frame, step_hours=24, max_origins=3, min_history=24 * 30,
+        history_hours=24 * 30,
+    )
+    assert result["forecast_origins"] == 3
+    assert observed_lengths == [24 * 30] * 3
+    assert result["history_hours"] == 24 * 30

@@ -166,3 +166,57 @@ def test_hourly_feed_validator_rejects_invalid_ohlc_rows():
         assert False, "corrupt OHLC data must be rejected"
     except ValueError as exc:
         assert "valid completed candles" in str(exc)
+
+
+def test_probability_engine_cache_reuses_only_identical_completed_data(monkeypatch):
+    frame = synthetic_ohlc(180)
+    frame["target"] = np.tile([0, 1], 90)
+    frame["target_end_time"] = frame.index + pd.Timedelta(hours=72)
+    features = ["Close"]
+    live = frame[features].iloc[-1:].copy()
+    calls = {"count": 0}
+
+    def fake_engine(df_train, features, x_live, outer_folds):
+        calls["count"] += 1
+        return {"probability_up": 0.61, "nested": {"samples": len(df_train)}}
+
+    monkeypatch.setattr(main, "run_probability_engine", fake_engine)
+    main._PROBABILITY_CACHE.clear()
+    folds = [(frame.iloc[:100], frame.iloc[100:120])]
+
+    first, first_hit = main.run_probability_engine_cached(
+        frame, features, live, folds, forecast_days=3
+    )
+    assert first_hit is False
+    first["nested"]["samples"] = -1
+
+    second, second_hit = main.run_probability_engine_cached(
+        frame, features, live, folds, forecast_days=3
+    )
+    assert second_hit is True
+    assert second["nested"]["samples"] == len(frame)
+    assert calls["count"] == 1
+
+    changed = frame.copy()
+    changed.iloc[-1, changed.columns.get_loc("Close")] += 0.0001
+    changed_live = changed[features].iloc[-1:].copy()
+    third, third_hit = main.run_probability_engine_cached(
+        changed, features, changed_live, folds, forecast_days=3
+    )
+    assert third_hit is False
+    assert calls["count"] == 2
+
+
+def test_runtime_indicator_and_signal_inputs_are_assigned_before_use():
+    source = Path(main.__file__).read_text()
+    required_assignments = [
+        'current_rsi = _finite_last("rsi")',
+        'current_plus_di = _finite_last("plus_di")',
+        'current_minus_di = _finite_last("minus_di")',
+        'current_trend = int(df["trend_direction"].iloc[-1])',
+        'current_z = _finite_last("z_score")',
+        'adx_is_rising = bool(df["adx_rising"].iloc[-1])',
+        'expected_move = abs(p_up_pure - 0.5) * 2.0 * current_atr',
+    ]
+    for assignment in required_assignments:
+        assert assignment in source

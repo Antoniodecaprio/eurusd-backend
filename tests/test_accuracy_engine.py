@@ -347,3 +347,25 @@ def test_regime_evaluator_rejects_invalid_quantile():
         assert False, "quantile at or below 0.5 must be rejected"
     except ValueError:
         pass
+
+
+def test_normal_absolute_tail_probability_respects_nonzero_mean():
+    p = ae._normal_absolute_tail_probability(
+        threshold=1.0, means=np.array([0.5, -0.5]),
+        variances=np.array([1.0, 1.0])
+    )
+    expected = 0.5 * (
+        norm.sf((1.0 - 0.5)) + norm.cdf((-1.0 - 0.5))
+    ) + 0.5 * (
+        norm.sf((1.0 + 0.5)) + norm.cdf((-1.0 + 0.5))
+    )
+    assert np.isclose(p.mean(), expected)
+    assert 0.0 <= p.min() <= p.max() <= 1.0
+
+
+def test_normal_absolute_tail_probability_rejects_invalid_variance():
+    try:
+        ae._normal_absolute_tail_probability(1.0, [0.0, 0.0], [1.0, 0.0])
+        assert False, "non-positive variance must be rejected"
+    except ValueError:
+        pass

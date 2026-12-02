@@ -759,6 +759,11 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     volatility_realized = {name: {} for name in ("ewma", "har_rv", "garch_t", "gjr_garch_t")}
     volatility_forecasts = {name: {} for name in volatility_realized}
     fold_results = []
+    # Keep the volatility-target origins non-overlapping across fold boundaries.
+    # Resetting a 72-bar counter inside each fold can create overlapping future
+    # realized-variance windows when a fold length is not divisible by horizon.
+    data_positions = pd.Series(np.arange(len(data)), index=data.index)
+    last_volatility_origin_position = None
     for train, test in folds:
         fold_vol_realized = {name: {} for name in volatility_realized}
         fold_vol_forecasts = {name: {} for name in volatility_forecasts}
@@ -850,10 +855,12 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         # Volatility forecast candidates are evaluated at each test origin.
         # Volatility candidates are sampled once per 72 H1 bars so their
         # three-day realized-variance targets do not overlap. All origins causal.
-        for j, ts in enumerate(test.index):
-            history = ohlc.loc[:ts, "Close"].astype(float)
-            r = np.log(history).diff().dropna()
-            if j % 72 == 0:
+        for ts in test.index:
+            origin_position = int(data_positions.loc[ts])
+            if (last_volatility_origin_position is None
+                    or origin_position - last_volatility_origin_position >= horizon):
+                history = ohlc.loc[:ts, "Close"].astype(float)
+                r = np.log(history).diff().dropna()
                 candidates = volatility_candidates(r, horizon=horizon)
                 realized = float(data.loc[ts, "realized_future_variance"])
                 for name, forecast in candidates.items():
@@ -861,6 +868,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                     volatility_forecasts[name][ts] = forecast
                     fold_vol_realized[name][ts] = realized
                     fold_vol_forecasts[name][ts] = forecast
+                last_volatility_origin_position = origin_position
         fold_paired_qlike = {}
         ewma_fold_origins = set(fold_vol_realized["ewma"])
         for vol_name in fold_vol_realized:

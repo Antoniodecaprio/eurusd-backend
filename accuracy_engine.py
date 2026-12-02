@@ -406,8 +406,11 @@ def _supervised(ohlc, horizon=72, neutral_vol_fraction=0.10):
     x["target_sigma"] = sigma
     x["scaled_return"] = future / sigma
     x["direction"] = np.where(future.notna(), (future > 0).astype(float), np.nan)
+    # Missing future returns (the final horizon rows) must remain unlabelled;
+    # NaN > threshold is False in NumPy and would otherwise become a fake zero.
+    significant = future.notna() & sigma.notna() & (future.abs() > neutral_vol_fraction * sigma)
     x["significant_direction"] = np.where(
-        future.abs() > neutral_vol_fraction * sigma, (future > 0).astype(float), np.nan
+        significant, (future > 0).astype(float), np.nan
     )
     # At origin t, sum exactly the next horizon returns: r[t+1] ... r[t+h].
     future_r2 = logret.pow(2).shift(-1)
@@ -462,19 +465,20 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         if (sig_models is not None and len(sig_cal) >= 30
                 and sig_cal["significant_direction"].nunique() == 2
                 and len(sig_test) and sig_test["significant_direction"].nunique() == 2):
+            # These classifiers are trained on the conditional significant-move
+            # target. Do not blend in unconditional P(up), which estimates a
+            # different event and would contaminate conditional calibration.
             psig_cal = (
-                0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_cal[features]))
-                + 0.25 * _prob(sig_models[0], sig_cal[features])
-                + 0.25 * _prob(sig_models[1], sig_cal[features])
+                0.5 * _prob(sig_models[0], sig_cal[features])
+                + 0.5 * _prob(sig_models[1], sig_cal[features])
             )
             sig_base = float(sig_cal["significant_direction"].mean())
             sig_lambda = _best_shrinkage(
                 sig_cal["significant_direction"].astype(int).to_numpy(), psig_cal, sig_base
             )
             psig = (
-                0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_test[features]))
-                + 0.25 * _prob(sig_models[0], sig_test[features])
-                + 0.25 * _prob(sig_models[1], sig_test[features])
+                0.5 * _prob(sig_models[0], sig_test[features])
+                + 0.5 * _prob(sig_models[1], sig_test[features])
             )
             psig = np.clip(sig_base + sig_lambda * (psig - sig_base), EPS, 1 - EPS)
             sig_brier = float(brier_score_loss(sig_test["significant_direction"].astype(int), psig))
@@ -691,9 +695,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     if (sig_models is not None and len(sig_cal) >= 30
             and sig_cal["significant_direction"].nunique() == 2):
         psig_cal = (
-            0.5 * _distribution_p_up(_quantile_predict(qmodels, sig_cal[list(FEATURES)]))
-            + 0.25 * _prob(sig_models[0], sig_cal[list(FEATURES)])
-            + 0.25 * _prob(sig_models[1], sig_cal[list(FEATURES)])
+            0.5 * _prob(sig_models[0], sig_cal[list(FEATURES)])
+            + 0.5 * _prob(sig_models[1], sig_cal[list(FEATURES)])
         )
         sig_base = float(sig_cal["significant_direction"].mean())
         sig_shrink = _best_shrinkage(
@@ -776,9 +779,8 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
             float(np.clip(
                 float(artifact.get("significant_move_base_rate") or 0.5)
                 + float(artifact.get("significant_move_shrinkage_lambda", 0.0)) * (
-                    0.5 * _distribution_p_up(q.reshape(1, -1))[0]
-                    + 0.25 * _prob(artifact["significant_direction_models"][0], x)[0]
-                    + 0.25 * _prob(artifact["significant_direction_models"][1], x)[0]
+                    0.5 * _prob(artifact["significant_direction_models"][0], x)[0]
+                    + 0.5 * _prob(artifact["significant_direction_models"][1], x)[0]
                     - float(artifact.get("significant_move_base_rate") or 0.5)
                 ), EPS, 1.0 - EPS
             ))

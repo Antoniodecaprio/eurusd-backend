@@ -269,6 +269,52 @@ def _qlike(realized, forecast):
     return float(np.mean(np.log(f) + r / f))
 
 
+def _quantile_crps(y, quantile_predictions):
+    """Approximate CRPS by integrating pinball loss over the fitted quantile grid."""
+    y = np.asarray(y, dtype=float)
+    qhat = np.asarray(quantile_predictions, dtype=float)
+    losses = np.column_stack([
+        np.maximum(q * (y - qhat[:, i]), (q - 1.0) * (y - qhat[:, i]))
+        for i, q in enumerate(QUANTILES)
+    ])
+    return float(2.0 * np.trapz(losses, x=np.asarray(QUANTILES), axis=1).mean())
+
+
+def _reliability_bins(y, p, bins=10):
+    y = np.asarray(y, dtype=int)
+    p = np.clip(np.asarray(p, dtype=float), 0.0, 1.0)
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    rows = []
+    for i in range(bins):
+        mask = (p >= edges[i]) & (p < edges[i + 1] if i < bins - 1 else p <= edges[i + 1])
+        if mask.any():
+            rows.append({
+                "lower": float(edges[i]), "upper": float(edges[i + 1]),
+                "mean_probability": float(p[mask].mean()),
+                "observed_frequency": float(y[mask].mean()),
+                "count": int(mask.sum()),
+            })
+    return rows
+
+
+def _pit_histogram(actual, quantile_predictions, bins=10):
+    """Approximate PIT by monotone interpolation on the predicted quantile grid."""
+    qgrid = np.asarray(QUANTILES, dtype=float)
+    actual = np.asarray(actual, dtype=float)
+    preds = np.sort(np.asarray(quantile_predictions, dtype=float), axis=1)
+    pit = []
+    for value, row in zip(actual, preds):
+        unique_values, first = np.unique(row, return_index=True)
+        unique_q = qgrid[first]
+        if len(unique_values) < 2:
+            pit.append(float(np.mean(qgrid)))
+        else:
+            pit.append(float(np.clip(np.interp(value, unique_values, unique_q,
+                                               left=0.0, right=1.0), 0.0, 1.0)))
+    counts, edges = np.histogram(pit, bins=bins, range=(0.0, 1.0))
+    return {"edges": edges.tolist(), "counts": counts.tolist(), "sample_count": len(pit)}
+
+
 def _dm_test(loss_a, loss_b, max_lag=71):
     """Newey-West Diebold-Mariano test; positive statistic favours candidate B."""
     d = np.asarray(loss_a, dtype=float) - np.asarray(loss_b, dtype=float)
@@ -379,6 +425,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
             "sample_count": len(test), "brier_score": model_bs,
             "baseline_brier_score": base_bs, "brier_skill_score": bss,
             "pinball_loss": pinballs, "normal_baseline_pinball_loss": normal_pinballs,
+            "crps": _quantile_crps(test["scaled_return"].to_numpy(), qtest),
             "coverage_90": coverage90,
             "volatility_qlike": {name: _qlike(volatility_realized[name], volatility_forecasts[name]) for name in volatility_realized if volatility_realized[name]},
             "shrinkage_lambda": shrink,
@@ -415,10 +462,24 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         "pinball_loss": candidate_pinball,
         "normal_baseline_pinball_loss": normal_pinball,
         "quantile_pinball_beats_normal": bool(aggregate_pinball_better),
+        "crps": _quantile_crps(np.asarray(qys), np.asarray(qpreds)),
+        "reliability": _reliability_bins(y, p),
+        "pit_histogram": _pit_histogram(np.asarray(qys), np.asarray(qpreds)),
         "coverage_90": float(np.mean([
             f["coverage_90"] for f in fold_results
         ])),
         "volatility_qlike": volatility_scores,
+        "volatility_dm_tests_vs_ewma": {
+            name: _dm_test(
+                np.log(np.maximum(volatility_realized["ewma"], EPS))
+                + np.asarray(volatility_realized["ewma"]) / np.maximum(volatility_forecasts["ewma"], EPS),
+                np.log(np.maximum(volatility_realized[name], EPS))
+                + np.asarray(volatility_realized[name]) / np.maximum(volatility_forecasts[name], EPS),
+            )
+            for name in volatility_realized if name != "ewma"
+            and len(volatility_realized[name]) == len(volatility_realized["ewma"])
+            and len(volatility_realized[name]) >= 100
+        },
         "best_volatility_candidate": best_volatility,
         "volatility_beats_ewma": bool(best_volatility and ewma_score is not None and volatility_scores[best_volatility] < ewma_score),
         "folds": fold_results,

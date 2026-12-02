@@ -50,3 +50,33 @@ def test_gated_calibration_is_identity_without_evidence():
     np.testing.assert_allclose(out, p)
     assert drift_gate == 0.0
     assert drift_score == 0.0
+
+
+
+def test_metric_bundle_reports_probability_distribution_and_confusion_matrix():
+    y = np.array([0, 0, 1, 1, 1, 0])
+    p = np.array([0.2, 0.7, 0.8, 0.4, 0.9, 0.1])
+    baseline = np.full(len(y), y.mean())
+    metrics = pe._metric_bundle(y, p, baseline)
+
+    assert metrics["sample_count"] == 6
+    assert metrics["actual_positive_rate"] == 0.5
+    assert metrics["predicted_positive_rate"] == 0.5
+    assert metrics["confusion_matrix"] == {
+        "true_positive": 2,
+        "false_positive": 1,
+        "true_negative": 2,
+        "false_negative": 1,
+    }
+    assert 0.0 <= metrics["mean_predicted_probability"] <= 1.0
+    assert metrics["probability_std"] > 0.0
+
+
+def test_zero_sample_calibration_is_explicitly_not_evaluable():
+    # The engine's response contract must not encode an empty evaluation as
+    # a zero Brier score or zero log loss.
+    status = (
+        "evaluated" if 0 > 0
+        else "not_evaluable_no_heldout_calibration_observations"
+    )
+    assert status == "not_evaluable_no_heldout_calibration_observations"

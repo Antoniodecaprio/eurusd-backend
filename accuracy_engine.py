@@ -121,9 +121,28 @@ def markov_regime_state(returns: pd.Series) -> dict:
         if probabilities.ndim != 2 or probabilities.shape[1] != 2 or len(variance_params) != 2:
             return {"status": "model_output_unavailable", "high_vol_probability": None}
         high_state = int(np.argmax(variance_params))
+        transition_raw = np.asarray(fit.regime_transition, dtype=float)
+        if transition_raw.ndim == 3:
+            transition = transition_raw[:, :, -1]
+        elif transition_raw.ndim == 2:
+            transition = transition_raw
+        else:
+            return {"status": "transition_output_unavailable", "high_vol_probability": None}
+        filtered = np.asarray(probabilities[-1], dtype=float)
+        # statsmodels parameterizes transition probabilities as P(next=i | current=j)
+        # (columns sum to one). Validate before propagating the filtered posterior.
+        if (transition.shape != (2, 2) or not np.isfinite(transition).all()
+                or np.any(transition < 0)
+                or not np.allclose(transition.sum(axis=0), 1.0, atol=1e-4)):
+            return {"status": "transition_matrix_invalid", "high_vol_probability": None}
+        next_probability = transition @ filtered
         return {
             "status": "available",
             "high_vol_probability": float(np.clip(probabilities[-1, high_state], 0.0, 1.0)),
+            "next_period_high_vol_probability": float(
+                np.clip(next_probability[high_state], 0.0, 1.0)
+            ),
+            "transition_matrix": transition.tolist(),
             "state_variances": variance_params,
             "observations": int(len(r)),
             "method": "two_state_markov_regression_filtered_probability",

@@ -4,9 +4,11 @@ Input CSV must contain datetime, Open, High, Low, Close. Only completed H1 bars
 should be supplied. The resulting artifact is written to ACCURACY_MODEL_PATH.
 """
 import argparse
+import json
 import logging
 import pandas as pd
 from accuracy_engine import train_artifact
+from audit_eurusd_h1 import audit_csv
 
 logging.basicConfig(level=logging.INFO)
 
@@ -22,6 +24,11 @@ def main():
     parser.add_argument("--independence-verified", action="store_true",
                         help="Only set after independently verifying upstream historical data lineage")
     args = parser.parse_args()
+    audit = audit_csv(args.input)
+    print("Historical data audit:")
+    print(json.dumps(audit, indent=2, allow_nan=False))
+    if audit["status"] == "failed":
+        raise SystemExit("Historical data audit failed; refusing to train.")
     frame = pd.read_csv(args.input)
     if "datetime" not in frame:
         raise SystemExit("CSV must include a datetime column.")

@@ -114,8 +114,10 @@ The downloader uses UTC, bounded date windows of at most 120 days, removes dupli
 ## Sealed final chronological holdout
 
 Offline artifact training reserves the latest 20% of matured supervised rows as a final
-chronological holdout. The earlier 80% is the development period. Development labels
-whose target_end_time reaches the holdout boundary are purged. Within development,
+chronological holdout. The earlier 80% is the development period. The walk-forward report is also
+restricted to this development period; no fold diagnostics are calculated on the
+sealed block. Development labels whose target_end_time reaches the holdout boundary
+are purged. Within development,
 the first 70% is used to fit the quantile and direction models; the remaining
 calibration period is divided into chronological blend, conformal and shrinkage
 blocks with the 72-hour label-maturity embargo between blocks. Fit labels must

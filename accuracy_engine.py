@@ -679,7 +679,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
     with open(output_path + ".json", "w", encoding="utf-8") as f:
         json.dump({k: v for k, v in artifact.items() if k not in ("quantile_models", "direction_models", "significant_direction_models")},
                   f, indent=2, default=str)
-    return {k: v for k, v in artifact.items() if k not in ("quantile_models", "direction_models")}
+    return {k: v for k, v in artifact.items()
+            if k not in ("quantile_models", "direction_models", "significant_direction_models")}
 
 
 def load_artifact(path: str):

@@ -107,3 +107,33 @@ def test_probability_shrinkage_moves_predictions_toward_training_prevalence():
     shrunk = 0.70 * p + 0.30 * prior
     assert np.all(np.abs(shrunk - prior) < np.abs(p - prior))
     np.testing.assert_allclose(shrunk, [0.72, 0.16])
+
+
+
+def test_feature_ablation_reports_each_variant_and_never_promotes(monkeypatch):
+    frame = pd.DataFrame({
+        "x1": np.linspace(-1, 1, 160),
+        "x2": np.tile([0.0, 1.0], 80),
+        "target": np.tile([0, 1], 80),
+    }, index=pd.date_range("2026-01-01", periods=160, freq="h", tz="UTC"))
+    folds = [(frame.iloc[:100], frame.iloc[100:130]),
+             (frame.iloc[:130], frame.iloc[130:])]
+
+    monkeypatch.setattr(pe, "_base_factories", lambda: {"fake": object()})
+
+    def fake_fit_predict(X_train, y_train, X_test, factories):
+        probability = np.clip(
+            0.5 + 0.2 * X_test.iloc[:, 0].to_numpy(), 0.05, 0.95
+        )
+        return {"fake": probability}, {}
+
+    monkeypatch.setattr(pe, "_fit_predict_bank", fake_fit_predict)
+    result = pe.run_feature_ablation(
+        frame, ["x1", "x2"], folds,
+        feature_groups={"without_x1": ["x1"]},
+    )
+
+    assert set(result) == {"all_features", "without_x1"}
+    assert all(item.get("diagnostic_only") is True for item in result.values())
+    assert all("brier_score" in item for item in result.values())
+    assert "promoted_model" not in result

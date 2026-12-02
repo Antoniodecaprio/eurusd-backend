@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -1258,8 +1259,48 @@ def evaluate_regime_challengers(
     }
 
 
-def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> dict:
+
+def _training_data_manifest(ohlc: pd.DataFrame, source_metadata: dict | None = None) -> dict:
+    """Fingerprint the exact H1 bars used for training and preserve source claims."""
+    required = ["Open", "High", "Low", "Close"]
+    if not set(required).issubset(ohlc.columns):
+        raise ValueError("Training manifest requires complete OHLC columns.")
+    ordered = ohlc.sort_index()[required].apply(pd.to_numeric, errors="coerce")
+    if ordered.empty or ordered.isna().any().any():
+        raise ValueError("Training history contains empty or non-numeric OHLC values.")
+    if ordered.index.has_duplicates or not ordered.index.is_monotonic_increasing:
+        raise ValueError("Training history index must be unique and chronological.")
+    if (ordered <= 0).any().any():
+        raise ValueError("Training OHLC values must be positive.")
+    if (ordered["High"] < ordered[["Open", "Close", "Low"]].max(axis=1)).any():
+        raise ValueError("Training history contains High below Open/Close/Low.")
+    if (ordered["Low"] > ordered[["Open", "Close", "High"]].min(axis=1)).any():
+        raise ValueError("Training history contains Low above Open/Close/High.")
+    digest = hashlib.sha256(
+        pd.util.hash_pandas_object(ordered, index=True).to_numpy().tobytes()
+    ).hexdigest()
+    metadata = source_metadata or {}
+    index = pd.to_datetime(ordered.index, utc=True)
+    return {
+        "timeframe": "H1",
+        "rows": int(len(ordered)),
+        "start_utc": index[0].isoformat(),
+        "end_utc": index[-1].isoformat(),
+        "ohlc_sha256": digest,
+        "source_label": str(metadata.get("source_label", "unspecified")),
+        "provenance_note": str(metadata.get("provenance_note", "")),
+        "independence_verified": bool(metadata.get("independence_verified", False)),
+        "independence_policy": (
+            "Source independence is unverified unless explicitly attested; "
+            "do not count BiQuote as independent historical confirmation when its upstream lineage is unknown."
+        ),
+    }
+
+
+
+def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, source_metadata: dict | None = None) -> dict:
     """Evaluate first; fit a final chronological calibration artifact only if viable."""
+    data_manifest = _training_data_manifest(ohlc, source_metadata)
     metrics = evaluate_accuracy_engine(ohlc, horizon=horizon)
     data = _supervised(ohlc, horizon=horizon).dropna(
         subset=list(FEATURES) + ["scaled_return", "direction", "target_end_time"]
@@ -1331,6 +1372,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72) -> d
         "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
         "horizon_hours": int(horizon), "horizon_definition": "72 completed H1 bars (approximately three trading days)",
         "features": list(FEATURES),
+        "training_data_manifest": data_manifest,
         # Require substantial observed DXY history before allowing this
         # optional context into live inference.
         "dxy_context_trained": bool(

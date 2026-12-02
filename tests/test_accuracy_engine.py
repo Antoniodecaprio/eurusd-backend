@@ -222,3 +222,31 @@ def test_segmented_bootstrap_keeps_heldout_folds_separate():
     assert result["segment_count"] == 2
     assert result["sample_count"] == 240
     assert result["probability_positive_skill"] > 0.95
+
+
+
+def test_live_context_is_aligned_when_training_had_no_dxy():
+    idx = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "dxy_ret_1h": [0.001, -0.002, 0.003],
+        "dxy_available": [1.0, 1.0, 1.0],
+        "ret_1h": [0.0001, -0.0002, 0.0003],
+    }, index=idx)
+    aligned = ae._align_live_feature_context(
+        {"dxy_context_trained": False}, frame
+    )
+    assert (aligned["dxy_ret_1h"] == 0.0).all()
+    assert (aligned["dxy_available"] == 0.0).all()
+    assert aligned["ret_1h"].equals(frame["ret_1h"])
+
+
+def test_live_context_preserves_dxy_when_training_had_dxy():
+    idx = pd.date_range("2026-01-01", periods=3, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "dxy_ret_1h": [0.001, -0.002, 0.003],
+        "dxy_available": [1.0, 1.0, 1.0],
+    }, index=idx)
+    aligned = ae._align_live_feature_context(
+        {"dxy_context_trained": True}, frame
+    )
+    pd.testing.assert_frame_equal(aligned, frame)

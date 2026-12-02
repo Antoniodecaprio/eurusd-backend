@@ -1,0 +1,42 @@
+# Accuracy-first EUR/USD 72-hour challenger
+
+This branch adds a separate 72-hour research engine alongside the existing v4.4 forecast engine. It is intentionally **advisory only** until trained on real, sufficiently long H1 history and its promotion gates pass. It does not alter the long-horizon macro `/forecast` calculation or replace the current BUY/SELL/HOLD logic.
+
+## Added components
+
+- `accuracy_engine.py`: causal H1 feature builder; unconditional 72-hour return target; separate neutral-move-filtered target; purged walk-forward evaluation; EWMA/HAR-RV/Student-t GARCH/GJR-GARCH volatility challengers; quantile regression; chronological conformal interval widening; separate direction classifiers; probability shrinkage; Brier skill, pinball, approximate CRPS, QLIKE, reliability/PIT, and paired volatility loss diagnostics.
+- `train_accuracy_engine.py`: offline artifact training CLI. No model fitting is added to the request path.
+- `tests/test_accuracy_engine.py`: tests for causal features, quantile ordering, probability bounds, shrinkage, volatility baseline and label purging.
+- `main.py`: optional artifact load/predict path in `/short_term_forecast`. It returns `accuracy_engine_status` and `accuracy_first` separately; it does not change the legacy probability or signal.
+- `requirements.txt`: free/open-source `arch` and `joblib` dependencies.
+
+## Training
+
+Prepare an H1 CSV with columns `datetime,Open,High,Low,Close`, containing only completed candles, sorted by UTC time and without duplicates. Add context columns only when they are point-in-time correct. Then run:
+
+```bash
+python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72
+```
+
+The script exits non-zero when promotion gates fail. Do not deploy an artifact merely because the file was created. Review its validation JSON and ensure all gates and sample counts are credible.
+
+Set `ACCURACY_MODEL_PATH` to the artifact path in the runtime environment. The API reloads the artifact when its file modification time changes. The challenger currently supports the 3-day request only; other horizons continue through the existing engine.
+
+## Critical deployment note
+
+The artifact is **not** automatically trained or refreshed by this branch. Configure an external scheduled job to fetch validated H1 history, run the trainer, retain the previous artifact if training fails, and publish the new artifact atomically only when all gates pass. On ephemeral hosts such as Render, use persistent storage or an artifact store; do not rely on a local file surviving redeploys.
+
+BiQuote remains available for quote/spread/context and entry monitoring. It is not treated as independent historical-price confirmation unless upstream provenance is independently established. Existing Twelve Data/Yahoo source quality checks remain in place.
+
+## Promotion rules
+
+- Direction: Brier skill must be non-negative on purged out-of-sample windows.
+- Distribution: 90% interval coverage must be in the 87–93% range; quantile pinball loss must beat the normal/EWMA-style baseline.
+- Volatility: at least one non-EWMA candidate must beat EWMA QLIKE on paired forecast origins.
+- No directional edge: shrinkage should approach zero and the forecast should remain near the base rate.
+
+The current implementation is a challenger framework, not evidence that EUR/USD forecasts are now more accurate. A 72-hour direction edge must be demonstrated on unseen data; it must not be assumed.
+
+## Current integration boundary
+
+The existing `probability_engine.py` stack, its metrics, the long-term macro endpoint, and the legacy trade-signal rules remain intact. The challenger is returned separately so the frontend can compare it without silently mixing incompatible probability definitions.

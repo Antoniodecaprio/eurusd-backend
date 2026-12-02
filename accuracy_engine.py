@@ -154,6 +154,7 @@ def markov_regime_state(returns: pd.Series) -> dict:
                 np.clip(next_probability[high_state], 0.0, 1.0)
             ),
             "transition_matrix": transition.tolist(),
+            "high_state_index": int(high_state),
             "state_variances": variance_params,
             "observations": int(len(r)),
             "method": "two_state_markov_regression_filtered_probability",
@@ -254,6 +255,7 @@ def hmm_regime_state(returns: pd.Series, max_iter: int = 60) -> dict:
                 np.clip(next_state_probability[high_state], 0.0, 1.0)
             ),
             "state_means_standardized_log_abs_return": means.tolist(),
+            "high_state_index": int(high_state),
             "state_variances": variances.tolist(),
             "transition_matrix": transition.tolist(),
             "high_state_persistence": float(np.clip(transition[high_state, high_state], 0.0, 1.0)),

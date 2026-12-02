@@ -220,3 +220,91 @@ def test_runtime_indicator_and_signal_inputs_are_assigned_before_use():
     ]
     for assignment in required_assignments:
         assert assignment in source
+
+
+def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypatch):
+    now = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
+    idx = pd.date_range(end=now, periods=1200, freq="h")
+    t = np.arange(len(idx), dtype=float)
+    close = 1.08 + 0.00025 * np.sin(t / 7.0) + 0.0000003 * t
+    candles = pd.DataFrame({
+        "Open": close - 0.00003,
+        "High": close + 0.00045,
+        "Low": close - 0.00045,
+        "Close": close,
+    }, index=idx)
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            return candles.copy() if self.symbol == "EURUSD=X" else pd.DataFrame()
+
+    monkeypatch.setattr(main, "TWELVE_DATA_KEY", None)
+    monkeypatch.setattr(main.yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(
+        main, "validate_hourly_ohlc",
+        lambda frame, source, now_utc=None: (
+            candles.copy(),
+            {
+                "source": "test-feed",
+                "last_candle_timestamp_utc": candles.index[-1].isoformat(),
+                "candle_age_minutes": 60.0,
+                "valid_completed_candles": len(candles),
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        main, "fetch_biquote_quote",
+        lambda: {"available": False, "source": "BiQuote"},
+    )
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(main, "save_journal_record", lambda record: None)
+    monkeypatch.setattr(main, "get_last_signal", lambda: "HOLD")
+    monkeypatch.setattr(main, "send_telegram_alert", lambda message: None)
+
+    metrics = {
+        "probability_up": 0.52,
+        "raw_probability_up": 0.52,
+        "xgb_probability": 0.51,
+        "rf_probability": 0.53,
+        "model_disagreement": 0.02,
+        "validation_brier_score": 0.24,
+        "baseline_brier_score": 0.25,
+        "brier_skill_score": 0.04,
+        "validation_accuracy": 0.55,
+        "baseline_accuracy": 0.50,
+        "validation_sample_count": 200,
+        "validation_fold_count": 2,
+        "validation_folds_bss": [0.02, 0.03],
+        "validation_folds_bss_mean": 0.025,
+        "validation_folds_bss_std": 0.005,
+        "probability_calibration": "test_identity",
+        "calibration_oof_sample_count": 150,
+        "calibrated_validation_brier_score": None,
+        "calibrated_validation_log_loss": None,
+        "calibrated_validation_sample_count": 0,
+        "calibration_gate": 0.0,
+        "covariate_drift_score": 0.0,
+        "covariate_drift_gate": 1.0,
+        "ensemble_model_names": ["xgb", "rf"],
+        "model_comparison": {"same_oos_samples": True, "sample_count": 200},
+        "model_weights": {"xgb": 0.5, "rf": 0.5},
+        "target_up_rate": 0.5,
+    }
+    monkeypatch.setattr(
+        main, "run_probability_engine_cached",
+        lambda **kwargs: (metrics, False),
+    )
+
+    response = client.post("/short_term_forecast", json={"forecast_days": 3})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["data"]["current_price"] > 0
+    assert payload["data"]["last_rsi_available"] is True
+    assert payload["data"]["atr_value_available"] is True
+    assert payload["data"]["probability_engine_cache_hit"] is False
+    assert payload["data"]["signal"] == "HOLD"
+    assert payload["data"]["response_state"] == "quote_unavailable"

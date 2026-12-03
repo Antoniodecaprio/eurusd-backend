@@ -23,8 +23,8 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx ruff
       - name: Compile application
-        run: python -m py_compile main.py
+        run: python -m py_compile main.py macro_math.py
       - name: Detect undefined names and local use-before-assignment
-        run: ruff check --select F821,F823 main.py probability_engine.py tests
+        run: ruff check --select F821,F823 main.py macro_math.py probability_engine.py tests
       - name: Run unit tests
         run: pytest -q

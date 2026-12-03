@@ -1,11 +1,28 @@
 name: EURUSD backend quality checks
 
+# Do not cancel validation when rapid commits arrive. Let each run finish
+# so the tested commit and its result remain auditable.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
-  push:
-    branches: [main, audit-hardening-dec-2026]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      acquire_h1:
+        description: "Download and audit EUR/USD H1 history from Twelve Data"
+        required: true
+        type: boolean
+        default: false
+      start_date:
+        description: "UTC start date (YYYY-MM-DD)"
+        required: true
+        type: string
+        default: "2022-01-01"
+  push:
+    branches: [main, audit-hardening-dec-2026, accuracy-first-v4.4, fix-fx-session-gap-audit, integrate-gap-register-api]
+  pull_request:
+    branches: [main, accuracy-first-v4.4]
 
 jobs:
   tests:
@@ -23,8 +40,89 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx ruff
       - name: Compile application
-        run: python -m py_compile main.py
+        run: python -m py_compile main.py accuracy_engine.py train_accuracy_engine.py evaluate_regime_challengers.py download_eurusd_h1.py audit_eurusd_h1.py gap_register.py
       - name: Detect undefined names and local use-before-assignment
-        run: ruff check --select F821,F823 main.py probability_engine.py tests
+        run: ruff check --select F821,F823 main.py probability_engine.py accuracy_engine.py train_accuracy_engine.py evaluate_regime_challengers.py download_eurusd_h1.py audit_eurusd_h1.py gap_register.py tests
       - name: Run unit tests
         run: pytest -q
+
+      - name: Validate acquisition input
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import date
+          value = os.environ['START_DATE']
+          parsed = date.fromisoformat(value)
+          if parsed.isoformat() != value:
+              raise SystemExit('start_date must use YYYY-MM-DD')
+          if parsed.year < 2000:
+              raise SystemExit('start_date must be 2000-01-01 or later')
+          PY
+          test -n "$TWELVE_DATA_KEY" || (echo 'Missing TWELVE_DATA_KEY secret' && exit 1)
+
+      - name: Download completed EUR/USD H1 candles
+        id: h1_download
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        continue-on-error: true
+        env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+        run: |
+          mkdir -p artifacts
+          python download_eurusd_h1.py \
+            --start-date "${{ inputs.start_date }}" \
+            --sleep-seconds 9.5 \
+            --output artifacts/completed_eurusd_h1.csv
+
+      - name: Audit acquired history
+        id: h1_audit
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          python audit_eurusd_h1.py \
+            --input artifacts/completed_eurusd_h1.csv \
+            --output artifacts/eurusd_h1_audit.json
+
+      - name: Record acquisition failure diagnostic
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome != 'success' }}
+        run: |
+          mkdir -p artifacts
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = {
+              'status': 'download_failed',
+              'download_step_outcome': '${{ steps.h1_download.outcome }}',
+              'message': 'Twelve Data acquisition failed before a CSV and manifest were created. Inspect the workflow download-step log for the provider HTTP status and diagnostic.',
+              'training_ready': False,
+          }
+          Path('artifacts/acquisition_failure.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+          PY
+
+      - name: Upload H1 data and audit report
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-h1-acquisition-${{ github.run_id }}
+          path: |
+            artifacts/completed_eurusd_h1.csv
+            artifacts/completed_eurusd_h1.csv.manifest.json
+            artifacts/eurusd_h1_audit.json
+            artifacts/acquisition_failure.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enforce H1 acquisition and audit gates
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        run: |
+          if [ "${{ steps.h1_download.outcome }}" != "success" ]; then
+            echo 'H1 download failed. Diagnostic artifact was uploaded; do not train.'
+            exit 1
+          fi
+          if [ "${{ steps.h1_audit.outcome }}" != "success" ]; then
+            echo 'H1 audit did not pass. Artifact was uploaded for inspection; do not train.'
+            exit 1
+          fi

@@ -27,7 +27,9 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from accuracy_engine import build_features as build_accuracy_features, load_artifact as load_accuracy_artifact, predict_artifact as predict_accuracy_artifact
 from functools import lru_cache
+from gap_register import get_gap_register_payload
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -51,6 +53,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 ENABLE_TELEGRAM_ALERTS = os.getenv("ENABLE_TELEGRAM_ALERTS", "false").strip().lower() == "true"
+ACCURACY_MODEL_PATH = os.getenv("ACCURACY_MODEL_PATH", "artifacts/eurusd_72h_accuracy.joblib")
+_ACCURACY_ARTIFACT = None
+_ACCURACY_ARTIFACT_MTIME = None
+_ACCURACY_ARTIFACT_LOCK = threading.Lock()
 
 JOURNAL_LEGACY_FIELDS = [
     "timestamp", "spot", "prob_up", "signal", "target", "stop",
@@ -1296,6 +1302,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         if not dxy_available:
             df['dxy_ret_1h'] = 0.0
             df['dxy_corr'] = 0.0
+            df['dxy_available'] = 0.0
+        else:
+            df['dxy_available'] = df['dxy_ret_1h'].notna().astype(float)
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
@@ -1449,6 +1458,39 @@ def get_short_term_forecast(req: ShortTermRequest):
             and fold_bss_mean > 0.0
         )
 
+        # Optional accuracy-first challenger. This path only loads a pre-trained
+        # artifact and predicts; it never fits models inside the HTTP request.
+        # It remains advisory and does not replace the established probability
+        # or entry-signal path until independent promotion gates are met.
+        accuracy_first_result = None
+        accuracy_engine_status = "artifact_not_configured"
+        global _ACCURACY_ARTIFACT, _ACCURACY_ARTIFACT_MTIME
+        try:
+            if os.path.isfile(ACCURACY_MODEL_PATH):
+                artifact_mtime = os.path.getmtime(ACCURACY_MODEL_PATH)
+                with _ACCURACY_ARTIFACT_LOCK:
+                    if (_ACCURACY_ARTIFACT is None
+                            or _ACCURACY_ARTIFACT_MTIME != artifact_mtime):
+                        _ACCURACY_ARTIFACT = load_accuracy_artifact(ACCURACY_MODEL_PATH)
+                        _ACCURACY_ARTIFACT_MTIME = artifact_mtime
+                if _ACCURACY_ARTIFACT is not None and req.forecast_days == 3:
+                    accuracy_features = build_accuracy_features(df)
+                    accuracy_first_result = predict_accuracy_artifact(
+                        _ACCURACY_ARTIFACT, accuracy_features, spot_price=current_price
+                    )
+                    accuracy_engine_status = (
+                        "promotion_passed_advisory"
+                        if accuracy_first_result.get("promotion_passed")
+                        else "research_only_promotion_gate_failed"
+                    )
+                elif req.forecast_days != 3:
+                    accuracy_engine_status = "artifact_horizon_is_72h_only"
+                else:
+                    accuracy_engine_status = "artifact_load_failed"
+        except Exception as accuracy_exc:
+            logger.warning("Accuracy-first challenger unavailable; legacy forecast retained: %s", accuracy_exc)
+            accuracy_engine_status = "challenger_unavailable"
+
         raw_signal = "HOLD"
         # Events elsewhere in the forecast horizon raise awareness; only the
         # +/-2h event window blocks an entry now.
@@ -1573,6 +1615,14 @@ def get_short_term_forecast(req: ShortTermRequest):
         raw_response = {
             "current_price": current_price,
             "forecast_days": req.forecast_days,
+            "accuracy_engine_status": accuracy_engine_status,
+            "accuracy_first": accuracy_first_result,
+            "forecast_median_price": (accuracy_first_result or {}).get("median_price"),
+            "forecast_lower_price_90": (accuracy_first_result or {}).get("lower_price_90"),
+            "forecast_upper_price_90": (accuracy_first_result or {}).get("upper_price_90"),
+            "forecast_lower_price_50": (accuracy_first_result or {}).get("lower_price_50"),
+            "forecast_upper_price_50": (accuracy_first_result or {}).get("upper_price_50"),
+            "forecast_price_quantiles": (accuracy_first_result or {}).get("forecast_price_quantiles"),
             "probability_up": float(p_up_pure),
             "raw_probability_up": float(p_up_raw),
             "probability_calibration": calibration_status,
@@ -1781,3 +1831,12 @@ def get_calendar_diagnostic():
             status_code=404, 
             detail="Diagnostic file not found. Please call /short_term_forecast at least once to trigger a calendar fetch."
         )
+
+@app.get("/data-quality/gap-register")
+def get_h1_gap_register():
+    """Read-only historical H1 gap classifications; never modifies price data."""
+    try:
+        return {"status": "success", "data": get_gap_register_payload()}
+    except (OSError, ValueError, KeyError) as exc:
+        logger.exception("Unable to load EUR/USD H1 gap register")
+        raise HTTPException(status_code=503, detail="Historical gap register is temporarily unavailable") from exc

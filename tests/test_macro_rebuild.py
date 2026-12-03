@@ -265,6 +265,10 @@ def test_macro_forecast_endpoint_preserves_response_contract(monkeypatch):
     frame.attrs["vintage_method"] = "ALFRED point-in-time"
     frame.attrs["cpi_common_base_year"] = 1996
     frame.attrs["cpi_base_method"] = "Common base"
+    frame.attrs["cpi_reference_month"] = "2026-09"
+    frame.attrs["cpi_reference_age_months"] = 2
+    frame.attrs["eurostat_hicp_dataset"] = "prc_hicp_fpd"
+    frame.attrs["eurostat_release_lag_days"] = 35
     monkeypatch.setattr(main, "fetch_macro_releases_cached", lambda key: {"spot": pd.DataFrame()})
     monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame)
     monkeypatch.setattr(
@@ -305,6 +309,10 @@ def test_macro_forecast_endpoint_preserves_response_contract(monkeypatch):
     assert payload["status"] == "success"
     assert payload["data"]["current_state"]["spot_rate"] == pytest.approx(1.15)
     assert payload["data"]["current_state"]["spot_observation_age_days"] <= 7
+    assert payload["data"]["current_state"]["cpi_reference_month"] == "2026-09"
+    assert payload["data"]["current_state"]["cpi_reference_age_months"] == 2
+    assert payload["data"]["current_state"]["forecast_inflation_assumptions"]["us_annual"] == 0.02
+    assert payload["data"]["current_state"]["forecast_inflation_assumptions"]["euro_area_annual"] == 0.02
     assert payload["data"]["forecast"]["median_rate"] == pytest.approx(1.17)
     assert payload["data"]["forecast"]["ci_50_low"] == pytest.approx(1.14)
     assert payload["data"]["forecast"]["ci_90_high"] == pytest.approx(1.24)

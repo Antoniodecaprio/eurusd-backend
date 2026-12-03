@@ -126,24 +126,27 @@ def synthetic_releases(n=180):
 
 def test_vintage_frame_never_uses_cpi_before_release_date():
     releases = synthetic_releases(24)
-    frame = build_macro_vintage_frame(releases, "2000-05-31")
-    may_row = frame.loc[pd.Timestamp("2000-05-31")]
-    assert may_row["us_cpi_reference_date"] == pd.Timestamp("2000-04-01")
+    frame = build_macro_vintage_frame(releases, "2001-05-31")
+    may_row = frame.loc[pd.Timestamp("2001-05-31")]
+    assert may_row["us_cpi_reference_date"] == pd.Timestamp("2001-04-01")
+    base_year = frame.loc["2000-01-31":"2000-12-31"]
+    assert base_year["us_cpi"].mean() == pytest.approx(100.0)
+    assert base_year["ez_cpi"].mean() == pytest.approx(100.0)
 
 
 def test_vintage_frame_uses_only_revisions_published_by_origin():
     releases = synthetic_releases(24)
     us = releases["us_cpi"].copy()
-    january = pd.Timestamp("2000-01-01")
+    january = pd.Timestamp("2001-01-01")
     revision = pd.DataFrame(
-        {"date": [january], "realtime_start": [pd.Timestamp("2000-06-15")],
+        {"date": [january], "realtime_start": [pd.Timestamp("2001-06-15")],
          "value": [999.0]}
     )
     releases["us_cpi"] = pd.concat([us, revision], ignore_index=True)
-    before = build_macro_vintage_frame(releases, "2000-05-31")
-    after = build_macro_vintage_frame(releases, "2000-06-30")
-    assert before.loc[pd.Timestamp("2000-01-31"), "us_cpi"] != 999.0
-    assert after.loc[pd.Timestamp("2000-01-31"), "us_cpi"] == 999.0
+    before = build_macro_vintage_frame(releases, "2001-05-31")
+    after = build_macro_vintage_frame(releases, "2001-06-30")
+    assert before.loc[pd.Timestamp("2001-01-31"), "us_cpi_raw"] != 999.0
+    assert after.loc[pd.Timestamp("2001-01-31"), "us_cpi_raw"] == 999.0
 
 
 def test_vintage_frame_rejects_missing_series_or_months():

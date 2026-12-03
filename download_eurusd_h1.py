@@ -54,27 +54,69 @@ def _normalize_values(values):
 
 
 
-def _get_with_retries(params, timeout=30, max_retries=5):
-    """Retry provider throttling/transient server failures without hiding API errors."""
+def _provider_error_message(response):
+    """Return a safe provider diagnostic without echoing request URLs/API keys."""
+    try:
+        payload = response.json()
+    except (ValueError, requests.RequestException, AttributeError):
+        payload = None
+    if isinstance(payload, dict):
+        message = payload.get("message") or payload.get("code") or payload.get("status")
+        if message:
+            return str(message)[:300]
+    return "provider returned no diagnostic message"
+
+
+def _rate_limit_wait_seconds(headers):
+    """Wait for the provider's stated reset, or conservatively clear one minute."""
+    headers = headers or {}
+    retry_after = headers.get("Retry-After")
+    if retry_after is not None:
+        try:
+            return max(float(retry_after), 1.0)
+        except (TypeError, ValueError):
+            pass
+    reset = headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset")
+    if reset is not None:
+        try:
+            return max(float(reset) - time.time() + 2.0, 1.0)
+        except (TypeError, ValueError):
+            pass
+    # Twelve Data commonly enforces per-minute credits. A one-second delay
+    # between calls is not sufficient for historical chunk downloads.
+    return 65.0
+
+
+def _get_with_retries(params, timeout=30, max_retries=2):
+    """Retry transient failures, respecting provider rate-limit reset guidance."""
     for attempt in range(max_retries + 1):
         try:
             response = requests.get(API_URL, params=params, timeout=timeout)
         except requests.RequestException:
             if attempt >= max_retries:
                 raise
-            time.sleep(min(2.0 ** attempt, 60.0))
+            time.sleep(min(2.0 ** attempt, 30.0))
             continue
         status = int(getattr(response, "status_code", 200))
-        if status == 429 or status >= 500:
+        if status == 429:
+            message = _provider_error_message(response)
             if attempt >= max_retries:
-                response.raise_for_status()
-            headers = getattr(response, "headers", {}) or {}
-            retry_after = headers.get("Retry-After")
-            try:
-                delay = max(float(retry_after), 0.0) if retry_after is not None else 2.0 ** attempt
-            except (TypeError, ValueError):
-                delay = 2.0 ** attempt
-            time.sleep(min(delay, 60.0))
+                raise RuntimeError(
+                    "Twelve Data rate limit remained active after "
+                    f"{max_retries + 1} attempts: {message}. "
+                    "The account may have exhausted its per-minute or daily credits; "
+                    "wait for the provider quota reset before retrying."
+                )
+            delay = _rate_limit_wait_seconds(getattr(response, "headers", {}))
+            time.sleep(delay)
+            continue
+        if status >= 500:
+            if attempt >= max_retries:
+                raise RuntimeError(
+                    f"Twelve Data server error HTTP {status}: "
+                    f"{_provider_error_message(response)}"
+                )
+            time.sleep(min(2.0 ** attempt, 30.0))
             continue
         response.raise_for_status()
         return response
@@ -82,7 +124,7 @@ def _get_with_retries(params, timeout=30, max_retries=5):
 
 
 
-def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
+def download_history(api_key, start, end, chunk_days=90, sleep_seconds=9.5):
     start, end = _parse_utc(start), _parse_utc(end)
     if end <= start:
         raise ValueError("end must be later than start.")
@@ -144,7 +186,8 @@ def main():
     parser.add_argument("--output", default="completed_eurusd_h1.csv")
     parser.add_argument("--chunk-days", type=int, default=90,
                         help="Date window per API request (1-120 days; keeps below 5,000 H1 points)")
-    parser.add_argument("--sleep-seconds", type=float, default=1.0)
+    parser.add_argument("--sleep-seconds", type=float, default=9.5,
+                        help="Minimum pause between historical requests (default: 9.5s)")
     args = parser.parse_args()
 
     api_key = os.getenv("TWELVE_DATA_KEY")

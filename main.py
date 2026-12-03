@@ -28,6 +28,7 @@ import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from macro_math import ppp_implied_usd_per_eur, inflation_differential_log_drift
+from macro_validation import evaluate_macro_forecasts
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -1056,6 +1057,30 @@ def get_forecast(req: ForecastRequest):
     except Exception as e:
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
+
+
+@app.get("/macro_backtest")
+def macro_backtest():
+    """Evaluate long-horizon macro forecasts on expanding historical origins."""
+    try:
+        cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
+        frame = fetch_macro_data_cached(cache_key).copy()
+        result = evaluate_macro_forecasts(frame, horizons_years=(1, 3, 5))
+        result["data"] = {
+            "source": "FRED",
+            "observations": int(len(frame)),
+            "start_utc": frame.index[0].isoformat(),
+            "end_utc": frame.index[-1].isoformat(),
+            "cpi_release_lag_months": 1,
+        }
+        return result
+    except Exception as exc:
+        logger.exception("Macro backtest failed")
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "unavailable", "message": "Macro backtest data or evaluation unavailable."},
+        ) from exc
+
 
 def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
     """Normalize and validate completed H1 EUR/USD candles before model use."""

@@ -129,8 +129,9 @@ def evaluate_macro_forecasts(
 
     The current-vintage monthly spot history supplies realized future outcomes.
     For each historical origin, the model's entire estimation frame is rebuilt
-    from releases available by that origin, including only revisions published
-    by that date.
+    from releases available by that origin. US CPI revisions use ALFRED vintages;
+    euro-area HICP uses first-published Eurostat values with a conservative
+    35-day publication availability proxy.
     """
     if min_train_months < 120 or step_months < 1:
         raise ValueError("min_train_months must be >=120 and step_months positive.")
@@ -358,7 +359,7 @@ def evaluate_macro_forecasts(
         "real_exchange_rate_definition": (
             "log(USD_per_EUR) + log(EUR_CPI) - log(US_CPI)"
         ),
-        "evaluation": "ALFRED point-in-time expanding-origin replay",
+        "evaluation": "ALFRED/Eurostat first-release point-in-time expanding-origin replay",
         "data_vintage_method": (
             "For each forecast origin, use the latest observation revisions whose "
             "realtime_start is on or before that origin; CPI reference months are "

@@ -47,13 +47,14 @@ jobs:
         run: pytest -q
 
       - name: Audit Eurostat first-released HICP source
-        if: ${{ github.ref == 'refs/heads/macro-forecast-rebuild' }}
+        if: \${{ github.ref == 'refs/heads/macro-forecast-rebuild' }}
         run: |
           python - <<'PY'
           import json
+          import math
           import requests
 
-          url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_fp"
+          base_url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"
           params = {
               "lang": "en",
               "freq": "M",
@@ -62,54 +63,83 @@ jobs:
               "geo": "EA",
               "coicop": "CP00",
           }
-          response = requests.get(url, params=params, timeout=90)
-          response.raise_for_status()
-          payload = response.json()
-          dimensions = payload.get("id", [])
-          sizes = payload.get("size", [])
-          values = payload.get("value", [])
-          if not dimensions or not sizes or not values:
-              raise SystemExit("Eurostat returned an empty or unexpected JSON-stat2 response.")
-          if len(values) != __import__("math").prod(sizes):
-              raise SystemExit("Eurostat JSON-stat2 value count does not match dimensions.")
-          categories = payload.get("dimension", {}).get("time", {}).get("category", {}).get("index", {})
-          if not categories:
-              raise SystemExit("Eurostat response is missing the time dimension.")
-          time_position = dimensions.index("time")
-          time_codes = [None] * sizes[time_position]
-          for code, index in categories.items():
-              time_codes[int(index)] = code
-          stride = __import__("math").prod(sizes[time_position + 1:])
-          if isinstance(values, dict):
-              value_items = sorted(
-                  ((int(index), value) for index, value in values.items()),
-                  key=lambda item: item[0],
+          successful = []
+          for dataset_id in ("prc_hicp_fpd", "prc_hicp_fp"):
+              response = requests.get(
+                  base_url + dataset_id, params=params, timeout=90
               )
-          elif isinstance(values, list):
-              value_items = list(enumerate(values))
-          else:
-              raise SystemExit("Unexpected JSON-stat value encoding.")
-          time_values = []
-          for flat_index, value in value_items:
-              if value is None:
+              if response.status_code == 404:
+                  successful.append({
+                      "dataset": dataset_id,
+                      "status_code": 404,
+                      "status": "not_found",
+                  })
                   continue
-              time_index = (flat_index // stride) % sizes[time_position]
-              time_values.append((time_codes[time_index], float(value)))
-          if not time_values:
-              raise SystemExit("Eurostat returned no non-missing HICP values.")
-          print(json.dumps({
-              "dataset": "prc_hicp_fpd",
-              "series": "freq=M, unit=I15, release=FIN, geo=EA, coicop=CP00",
-              "returned_dimensions": dimensions,
-              "dimension_sizes": dict(zip(dimensions, sizes)),
-              "non_missing_observations": len(time_values),
-              "first_observation": time_values[0],
-              "last_observation": time_values[-1],
-              "first_ten_observations": time_values[:10],
-              "response_url": response.url,
-              "payload_keys": sorted(payload.keys()),
-              "raw_value_preview": value_items[:20],
-          }, indent=2))
+              response.raise_for_status()
+              payload = response.json()
+              dimensions = payload.get("id", [])
+              sizes = payload.get("size", [])
+              values = payload.get("value", [])
+              if not dimensions or not sizes or not values:
+                  raise SystemExit(
+                      f"{dataset_id}: empty or malformed JSON-stat response."
+                  )
+              if len(dimensions) != len(sizes) or "time" not in dimensions:
+                  raise SystemExit(f"{dataset_id}: missing time dimension.")
+              categories = (
+                  payload.get("dimension", {})
+                  .get("time", {})
+                  .get("category", {})
+                  .get("index", {})
+              )
+              time_position = dimensions.index("time")
+              time_codes = [None] * sizes[time_position]
+              for code, index in categories.items():
+                  time_codes[int(index)] = code
+              stride = math.prod(sizes[time_position + 1:])
+              if isinstance(values, dict):
+                  value_items = sorted(
+                      ((int(index), value) for index, value in values.items()),
+                      key=lambda item: item[0],
+                  )
+              elif isinstance(values, list):
+                  value_items = list(enumerate(values))
+              else:
+                  raise SystemExit(f"{dataset_id}: unsupported JSON-stat value encoding.")
+              if any(index < 0 or index >= math.prod(sizes) for index, _ in value_items):
+                  raise SystemExit(f"{dataset_id}: JSON-stat observation index out of range.")
+              observations = []
+              for flat_index, value in value_items:
+                  if value is None:
+                      continue
+                  time_index = (flat_index // stride) % sizes[time_position]
+                  observations.append((time_codes[time_index], float(value)))
+              if not observations:
+                  raise SystemExit(f"{dataset_id}: no non-missing HICP observations.")
+              report = {
+                  "dataset": dataset_id,
+                  "status_code": response.status_code,
+                  "returned_dimensions": dimensions,
+                  "dimension_sizes": dict(zip(dimensions, sizes)),
+                  "non_missing_observations": len(observations),
+                  "first_observation": observations[0],
+                  "last_observation": observations[-1],
+                  "first_ten_observations": observations[:10],
+                  "response_url": response.url,
+              }
+              successful.append(report)
+              if str(observations[-1][0]) >= "2026-01":
+                  break
+          usable = [
+              item for item in successful
+              if item.get("non_missing_observations", 0) >= 300
+          ]
+          if not usable:
+              raise SystemExit(
+                  "Neither first-published HICP dataset returned at least 300 observations: "
+                  + json.dumps(successful)
+              )
+          print(json.dumps({"dataset_attempts": successful}, indent=2))
           PY
 
       - name: Validate acquisition input

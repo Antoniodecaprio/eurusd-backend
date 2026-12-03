@@ -559,6 +559,28 @@ def fetch_macro_data_cached(cache_buster: str):
     )
 
 
+def validate_macro_spot_freshness(
+    spot_quote: dict,
+    now_utc=None,
+    max_age_days: int = 7,
+) -> int:
+    """Reject a stale DEXUSEU spot observation instead of treating it as live."""
+    if max_age_days < 0:
+        raise ValueError("max_age_days must be non-negative.")
+    now = pd.Timestamp.now(tz="UTC") if now_utc is None else pd.Timestamp(now_utc)
+    now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+    try:
+        observed = pd.Timestamp(spot_quote["observation_date"]).tz_localize("UTC")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Spot observation date is missing or invalid.") from exc
+    age_days = int((now.normalize() - observed.normalize()).days)
+    if age_days < 0 or age_days > max_age_days:
+        raise ValueError(
+            f"FRED EUR/USD spot observation is stale or future-dated ({age_days} days old)."
+        )
+    return age_days
+
+
 def get_macro_context(df_macro: pd.DataFrame) -> dict:
     """Return a conservative macro regime context for the short-term endpoint."""
     if "q" not in df_macro.columns or df_macro.empty:
@@ -1009,6 +1031,7 @@ def get_forecast(req: ForecastRequest):
             raise ValueError("No completed monthly macro observations are available.")
 
         spot_quote = latest_available_spot_release(releases["spot"], now)
+        spot_age_days = validate_macro_spot_freshness(spot_quote, now_utc=now, max_age_days=7)
         latest_macro = df.iloc[-1]
         current_spot = float(spot_quote["spot"])
         macro = forecast_macro_from_history(
@@ -1036,6 +1059,7 @@ def get_forecast(req: ForecastRequest):
             "current_state": {
                 "spot_rate": current_spot,
                 "spot_observation_date": spot_quote["observation_date"],
+                "spot_observation_age_days": spot_age_days,
                 "macro_data_month": df.index[-1].strftime("%Y-%m-%d"),
                 "cpi_common_base_year": int(df.attrs.get("cpi_common_base_year", 2000)),
                 "cpi_base_method": df.attrs.get("cpi_base_method", "common 2000 annual average"),

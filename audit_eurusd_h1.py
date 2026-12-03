@@ -51,9 +51,37 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
 
     index = valid.index
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
+    # Twelve Data's observed H1 series does not have a stable Sunday
+    # first-candle timestamp across the sample (it varies around the reopen),
+    # and holiday/weekly closures can span >24h. Do not infer missing bars
+    # inside those closures. Audit only short intraday gaps during the
+    # provider's consistently populated weekday session. Friday's final
+    # observed candle is at 16:00 New York; the 17:00 slot is outside session.
+    def is_provider_session_open(stamp):
+        local = stamp.tz_convert("America/New_York")
+        weekday, hour = local.weekday(), local.hour
+        return weekday in (0, 1, 2, 3) or (weekday == 4 and hour < 16)
+
+    missing_session_hours = 0
+    unresolved_gap_count = 0
+    for previous, current in zip(index[:-1], index[1:]):
+        elapsed_hours = (current - previous).total_seconds() / 3600.0
+        # Long intervals include ordinary weekends and holiday closures.
+        # Their interior cannot be audited reliably from timestamps alone.
+        if elapsed_hours <= 1.05 or elapsed_hours > 24.0:
+            continue
+        slots = pd.date_range(
+            start=previous + pd.Timedelta(hours=1),
+            end=current - pd.Timedelta(hours=1),
+            freq="h",
+        )
+        missing_here = sum(1 for slot in slots if is_provider_session_open(slot))
+        if missing_here:
+            unresolved_gap_count += 1
+            missing_session_hours += int(missing_here)
+
     short_gaps = deltas[(deltas > 1.05) & (deltas <= 24.0)]
     long_closures = deltas[deltas > 24.0]
-    missing_hour_estimate = int(np.maximum(np.rint(short_gaps).astype(int) - 1, 0).sum())
     returns = np.log(valid["Close"].where(valid["Close"] > 0)).diff()
     return_outliers = int((returns.abs() > 0.02).sum())
 
@@ -73,8 +101,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         errors.append("Rows violate OHLC high/low geometry.")
     if unsorted:
         warnings.append("Input timestamps were not sorted; audit sorted them for analysis.")
-    if missing_hour_estimate:
-        warnings.append("Short intraday gaps were found; inspect before training.")
+    if unresolved_gap_count:
+        warnings.append("Missing H1 candle opens inside the expected FX trading session were found.")
     if return_outliers:
         warnings.append("Large absolute hourly returns (>2%) found; verify against source data.")
     if len(long_closures):
@@ -94,7 +122,10 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "nonpositive_ohlc_rows": nonpositive_rows,
         "invalid_ohlc_geometry_rows": geometry_invalid_rows,
         "short_gap_count": int(len(short_gaps)),
-        "estimated_missing_intraday_hours": missing_hour_estimate,
+        "estimated_missing_intraday_hours": int(np.maximum(np.ceil(short_gaps - 1.0), 0).sum()) if len(short_gaps) else 0,
+        "unresolved_session_gap_count": int(unresolved_gap_count),
+        "missing_expected_session_hours": int(missing_session_hours),
+        "session_calendar": "Mon-Thu 00:00-24:00; Fri before 16:00 America/New_York; Sunday reopen/long closures excluded",
         "long_closure_count": int(len(long_closures)),
         "max_short_gap_hours": float(short_gaps.max()) if len(short_gaps) else 0.0,
         "max_long_closure_hours": float(long_closures.max()) if len(long_closures) else 0.0,
@@ -177,8 +208,8 @@ def audit_csv(path: str) -> dict:
         blockers.append("invalid_acquisition_manifest")
     if result["errors"]:
         blockers.append("data_integrity_errors")
-    if result["short_gap_count"]:
-        blockers.append("unresolved_intraday_gaps")
+    if result.get("unresolved_session_gap_count", 0):
+        blockers.extend(["unresolved_intraday_gaps", "unresolved_fx_session_gaps"])
     if result["hourly_return_outliers_over_2pct"]:
         blockers.append("unverified_large_hourly_returns")
     result["training_blockers"] = blockers

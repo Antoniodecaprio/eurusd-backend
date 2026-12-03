@@ -20,7 +20,7 @@ on:
         type: string
         default: "2022-01-01"
   push:
-    branches: [main, audit-hardening-dec-2026, accuracy-first-v4.4]
+    branches: [main, audit-hardening-dec-2026, accuracy-first-v4.4, fix-fx-session-gap-audit]
   pull_request:
     branches: [main]
 

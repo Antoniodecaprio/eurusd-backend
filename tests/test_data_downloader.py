@@ -158,3 +158,41 @@ def test_download_history_assigns_inclusive_chunk_boundary_once(monkeypatch):
     assert count == 2
     assert len(frame) == 2
     assert not frame.index.has_duplicates
+
+
+
+def test_rate_limit_without_retry_after_waits_for_minute_window(monkeypatch):
+    responses = [
+        FakeResponse({"message": "API credits exhausted"}, status_code=429),
+        FakeResponse({"values": []}),
+    ]
+    sleeps = []
+    monkeypatch.setattr(downloader.requests, "get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: sleeps.append(delay))
+    response = downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=1)
+    assert response.status_code == 200
+    assert sleeps == [65.0]
+
+
+def test_rate_limit_exhaustion_reports_provider_reason_without_request_url(monkeypatch):
+    monkeypatch.setattr(
+        downloader.requests, "get",
+        lambda *args, **kwargs: FakeResponse(
+            {"message": "Daily API credits exhausted"}, status_code=429
+        ),
+    )
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: None)
+    with pytest.raises(RuntimeError, match="Daily API credits exhausted"):
+        downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=1)
+
+
+def test_rate_limit_prefers_provider_retry_after(monkeypatch):
+    responses = [
+        FakeResponse({}, status_code=429, headers={"Retry-After": "12"}),
+        FakeResponse({"values": []}),
+    ]
+    sleeps = []
+    monkeypatch.setattr(downloader.requests, "get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(downloader.time, "sleep", lambda delay: sleeps.append(delay))
+    downloader._get_with_retries({"symbol": "EUR/USD"}, max_retries=1)
+    assert sleeps == [12.0]

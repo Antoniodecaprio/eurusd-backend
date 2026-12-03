@@ -1,8 +1,10 @@
 name: EURUSD backend quality checks
 
+# Do not cancel validation when rapid commits arrive. Let each run finish
+# so the tested commit and its result remain auditable.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 on:
   workflow_dispatch:

@@ -116,20 +116,53 @@ def audit_csv(path: str) -> dict:
         result["csv_sha256"] = hashlib.sha256(handle.read()).hexdigest()
     manifest_path = path + ".manifest.json"
     result["manifest"] = {"status": "not_found", "path": manifest_path}
-    if os.path.isfile(manifest_path):
+    if not os.path.isfile(manifest_path):
+        result["errors"].append(
+            "Acquisition manifest is missing; source lineage and file integrity cannot be checked."
+        )
+        result["status"] = "failed"
+        return result
+
+    try:
         with open(manifest_path, "r", encoding="utf-8") as handle:
             manifest = json.load(handle)
-        matches = manifest.get("csv_sha256") == result["csv_sha256"]
-        result["manifest"] = {
-            "status": "verified" if matches else "hash_mismatch",
-            "path": manifest_path,
-            "source_label": manifest.get("source_label"),
-            "timeframe": manifest.get("timeframe"),
-            "independence_verified": bool(manifest.get("independence_verified", False)),
-        }
-        if not matches:
-            result["errors"].append("CSV SHA-256 does not match its acquisition manifest.")
-            result["status"] = "failed"
+    except (OSError, json.JSONDecodeError) as exc:
+        result["errors"].append(f"Acquisition manifest cannot be read: {type(exc).__name__}.")
+        result["status"] = "failed"
+        return result
+
+    checks = {
+        "csv_sha256": manifest.get("csv_sha256") == result["csv_sha256"],
+        "timeframe": manifest.get("timeframe") == "H1",
+        "symbol": manifest.get("symbol") == "EUR/USD",
+        "completed_candles_only": manifest.get("completed_candles_only") is True,
+        "rows": manifest.get("rows") == result["rows_input"],
+        "start_utc": manifest.get("start_utc") == result["start_utc"],
+        "end_utc": manifest.get("end_utc") == result["end_utc"],
+        "source_label": isinstance(manifest.get("source_label"), str)
+                        and bool(manifest.get("source_label").strip()),
+    }
+    failed_checks = [name for name, passed in checks.items() if not passed]
+    result["manifest"] = {
+        "status": "verified" if not failed_checks else "invalid",
+        "path": manifest_path,
+        "source_label": manifest.get("source_label"),
+        "source_endpoint": manifest.get("source_endpoint"),
+        "symbol": manifest.get("symbol"),
+        "timeframe": manifest.get("timeframe"),
+        "independence_verified": manifest.get("independence_verified") is True,
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "integrity_note": (
+            "SHA-256 verifies that this manifest matches the CSV bytes; it does not "
+            "independently authenticate the provider or prove source independence."
+        ),
+    }
+    if failed_checks:
+        result["errors"].append(
+            "Acquisition manifest failed checks: " + ", ".join(failed_checks) + "."
+        )
+        result["status"] = "failed"
     return result
 
 

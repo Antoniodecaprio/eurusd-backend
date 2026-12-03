@@ -1037,6 +1037,8 @@ def get_forecast(req: ForecastRequest):
                 "spot_rate": current_spot,
                 "spot_observation_date": spot_quote["observation_date"],
                 "macro_data_month": df.index[-1].strftime("%Y-%m-%d"),
+                "cpi_common_base_year": int(df.attrs.get("cpi_common_base_year", 2000)),
+                "cpi_base_method": df.attrs.get("cpi_base_method", "common 2000 annual average"),
                 "ppp_equilibrium_estimate": macro["ppp_equilibrium_estimate"],
                 "deviation_q": float(macro["deviation_q"]),
                 "half_life_years": macro["half_life_years"],
@@ -1102,6 +1104,8 @@ def macro_backtest():
             "start_month": frame.index[0].strftime("%Y-%m-%d"),
             "end_month": frame.index[-1].strftime("%Y-%m-%d"),
             "vintage_reconstruction": frame.attrs.get("vintage_method"),
+            "cpi_common_base_year": frame.attrs.get("cpi_common_base_year"),
+            "cpi_base_method": frame.attrs.get("cpi_base_method"),
         }
         return result
     except Exception as exc:

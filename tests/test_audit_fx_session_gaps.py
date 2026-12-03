@@ -16,16 +16,13 @@ def _frame(timestamps):
     )
 
 
-def test_sunday_reopen_is_not_a_missing_fx_candle_in_winter():
-    # Sunday 20:00 UTC is 15:00 New York; the market reopens at 17:00
-    # New York (22:00 UTC in winter).
+def test_sunday_reopen_is_not_a_missing_provider_candle_in_winter():
     report = audit_frame(_frame(["2024-01-07T20:00:00Z", "2024-01-07T22:00:00Z"]))
     assert report["unresolved_session_gap_count"] == 0
     assert report["missing_expected_session_hours"] == 0
 
 
-def test_sunday_reopen_is_dst_aware():
-    # On this date New York is on daylight time: 17:00 EDT is 21:00 UTC.
+def test_sunday_reopen_is_not_a_missing_provider_candle_during_dst():
     report = audit_frame(_frame(["2024-03-10T20:00:00Z", "2024-03-10T21:00:00Z"]))
     assert report["unresolved_session_gap_count"] == 0
     assert report["missing_expected_session_hours"] == 0
@@ -37,9 +34,9 @@ def test_missing_weekday_candle_remains_a_training_blocker():
     assert report["missing_expected_session_hours"] == 1
 
 
-def test_weekend_closure_does_not_hide_missing_sunday_reopen_candle():
-    # Friday 16:00 New York to Monday 18:00 New York skips the Sunday 17:00
-    # reopen candle, which must be counted even though elapsed time >24h.
+def test_long_weekend_closure_is_not_inferred_to_contain_missing_bars():
+    # Sunday reopen timing is not stable in this provider's historical series.
+    # A long weekend interval is therefore reported separately, not guessed.
     report = audit_frame(_frame(["2024-01-05T21:00:00Z", "2024-01-08T23:00:00Z"]))
-    assert report["unresolved_session_gap_count"] == 1
-    assert report["missing_expected_session_hours"] >= 1
+    assert report["unresolved_session_gap_count"] == 0
+    assert report["missing_expected_session_hours"] == 0

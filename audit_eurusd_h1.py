@@ -121,6 +121,7 @@ def audit_csv(path: str) -> dict:
             "Acquisition manifest is missing; source lineage and file integrity cannot be checked."
         )
         result["status"] = "failed"
+        result["training_ready"] = False
         return result
 
     try:
@@ -129,6 +130,7 @@ def audit_csv(path: str) -> dict:
     except (OSError, json.JSONDecodeError) as exc:
         result["errors"].append(f"Acquisition manifest cannot be read: {type(exc).__name__}.")
         result["status"] = "failed"
+        result["training_ready"] = False
         return result
 
     checks = {
@@ -163,6 +165,18 @@ def audit_csv(path: str) -> dict:
             "Acquisition manifest failed checks: " + ", ".join(failed_checks) + "."
         )
         result["status"] = "failed"
+    result["training_ready"] = (
+        not failed_checks
+        and not result["errors"]
+        and result["estimated_missing_intraday_hours"] == 0
+        and result["hourly_return_outliers_over_2pct"] == 0
+    )
+    if not result["training_ready"] and not failed_checks and not result["errors"]:
+        result["training_blockers"] = []
+        if result["estimated_missing_intraday_hours"]:
+            result["training_blockers"].append("unresolved_intraday_gaps")
+        if result["hourly_return_outliers_over_2pct"]:
+            result["training_blockers"].append("unverified_large_hourly_returns")
     return result
 
 

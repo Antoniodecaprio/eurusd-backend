@@ -2,7 +2,7 @@
 
 FRED DEXUSEU is quoted as USD per EUR. Therefore the bilateral real
 exchange rate is S * P_EUR / P_US, and long-run PPP implies
-S = q * P_US / P_EUR.
+S = exp(q) * P_US / P_EUR.
 """
 import math
 

@@ -51,9 +51,40 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
 
     index = valid.index
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
+    # FX H1 candles follow the New York trading week: Sunday 17:00 through
+    # Friday 17:00 America/New_York. UTC session boundaries move with DST.
+    # Count only missing hourly candle opens that fall inside that session;
+    # this prevents normal Sunday reopen/weekend closures being flagged while
+    # still detecting weekday holes, including holes hidden inside >24h gaps.
+    def is_fx_session_open(stamp):
+        local = stamp.tz_convert("America/New_York")
+        weekday, hour = local.weekday(), local.hour
+        return (
+            (weekday in (0, 1, 2, 3))
+            or (weekday == 4 and hour < 17)
+            or (weekday == 6 and hour >= 17)
+        )
+
+    missing_session_hours = 0
+    unresolved_gap_count = 0
+    for previous, current in zip(index[:-1], index[1:]):
+        elapsed_hours = (current - previous).total_seconds() / 3600.0
+        if elapsed_hours <= 1.05:
+            continue
+        # H1 timestamps are candle-open times. Inspect each intervening
+        # hourly slot, rather than assuming every elapsed hour is tradable.
+        slots = pd.date_range(
+            start=previous + pd.Timedelta(hours=1),
+            end=current - pd.Timedelta(hours=1),
+            freq="h",
+        )
+        missing_here = sum(1 for slot in slots if is_fx_session_open(slot))
+        if missing_here:
+            unresolved_gap_count += 1
+            missing_session_hours += int(missing_here)
+
     short_gaps = deltas[(deltas > 1.05) & (deltas <= 24.0)]
     long_closures = deltas[deltas > 24.0]
-    missing_hour_estimate = int(np.maximum(np.rint(short_gaps).astype(int) - 1, 0).sum())
     returns = np.log(valid["Close"].where(valid["Close"] > 0)).diff()
     return_outliers = int((returns.abs() > 0.02).sum())
 

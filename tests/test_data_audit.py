@@ -143,3 +143,23 @@ def test_audit_csv_rejects_non_object_manifest(tmp_path):
     assert report["status"] == "failed"
     assert report["training_ready"] is False
     assert any("JSON object" in error for error in report["errors"])
+
+
+def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    frame = pd.read_csv(path)
+    frame.loc[2, "datetime"] = "2026-01-01T02:15:00+00:00"
+    frame.to_csv(path, index=False)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path = path.with_suffix(".csv.manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    manifest["csv_sha256"] = digest
+    manifest["end_utc"] = "2026-01-01T03:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest))
+    report = audit_csv(str(path))
+    assert report["short_gap_count"] == 1
+    assert report["estimated_missing_intraday_hours"] == 0
+    assert report["training_ready"] is False
+    assert "unresolved_intraday_gaps" in report["training_blockers"]

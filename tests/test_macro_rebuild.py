@@ -139,8 +139,8 @@ def test_vintage_frame_uses_only_revisions_published_by_origin():
     releases["us_cpi"] = pd.concat([us, revision], ignore_index=True)
     before = build_macro_vintage_frame(releases, "2000-05-31")
     after = build_macro_vintage_frame(releases, "2000-06-30")
-    assert before.loc[pd.Timestamp("2000-05-31"), "us_cpi"] != 999.0
-    assert after.loc[pd.Timestamp("2000-06-30"), "us_cpi"] == 999.0
+    assert before.loc[pd.Timestamp("2000-01-31"), "us_cpi"] != 999.0
+    assert after.loc[pd.Timestamp("2000-01-31"), "us_cpi"] == 999.0
 
 
 def test_vintage_frame_rejects_missing_series_or_months():

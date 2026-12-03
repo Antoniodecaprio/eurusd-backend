@@ -1,0 +1,132 @@
+name: EURUSD historical H1 re-fetch diagnostic
+
+# Manual-only diagnostic. It downloads a fresh, independent copy of a selected
+# historical period and reports timestamp gaps without modifying production data.
+concurrency:
+  group: eurusd-h1-refetch-diagnostic
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "UTC start (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)"
+        required: true
+        type: string
+        default: "2022-01-01"
+      end_date:
+        description: "UTC end (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)"
+        required: true
+        type: string
+        default: "2024-12-31 23:00:00"
+
+jobs:
+  refetch-and-diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Validate requested period and secret
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          import pandas as pd
+          start = pd.Timestamp(os.environ["START_DATE"], tz="UTC")
+          end = pd.Timestamp(os.environ["END_DATE"], tz="UTC")
+          if end <= start:
+              raise SystemExit("end_date must be later than start_date")
+          if (end - start).days > 1100:
+              raise SystemExit("A single diagnostic is limited to 1,100 days; split longer periods.")
+          if not os.environ.get("TWELVE_DATA_KEY"):
+              raise SystemExit("Missing TWELVE_DATA_KEY repository Actions secret")
+          PY
+
+      - name: Checkout reviewed acquisition implementation
+        uses: actions/checkout@v4
+        with:
+          repository: Antoniodecaprio/eurusd-backend
+          ref: 92b9298b74c4c4f6bcd2ceddb0d9da3bb9424ac5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install acquisition dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pandas>=2.2,<3.0" "numpy>=1.26,<3.0" "requests>=2.31,<3.0"
+
+      - name: Re-download requested historical period
+        env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          mkdir -p artifacts
+          python download_eurusd_h1.py \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE" \
+            --chunk-days 30 \
+            --sleep-seconds 9.5 \
+            --output artifacts/refetched_eurusd_h1.csv
+
+      - name: Diagnose fresh-download timestamp gaps
+        run: |
+          python - <<'PY'
+          import json
+          import pandas as pd
+          from pathlib import Path
+
+          source = Path("artifacts/refetched_eurusd_h1.csv")
+          frame = pd.read_csv(source, parse_dates=["datetime"])
+          stamps = pd.DatetimeIndex(pd.to_datetime(frame["datetime"], utc=True)).sort_values()
+          delta = stamps.to_series().diff().dropna().dt.total_seconds() / 3600
+          records = []
+          for i in range(1, len(stamps)):
+              hours = (stamps[i] - stamps[i-1]).total_seconds() / 3600
+              if hours > 1.05:
+                  records.append({
+                      "previous_utc": stamps[i-1].isoformat(),
+                      "next_utc": stamps[i].isoformat(),
+                      "elapsed_hours": hours,
+                      "gap_class": "short_interval" if hours <= 24 else "long_closure_review"
+                  })
+          gaps = pd.DataFrame(records)
+          if gaps.empty:
+              gaps = pd.DataFrame(columns=["previous_utc", "next_utc", "elapsed_hours", "gap_class"])
+          gaps.to_csv("artifacts/refetched_gap_intervals.csv", index=False)
+          frame["year"] = pd.to_datetime(frame["datetime"], utc=True).dt.year
+          yearly_rows = frame.groupby("year").size().to_dict()
+          short = gaps[gaps["gap_class"] == "short_interval"]
+          long = gaps[gaps["gap_class"] == "long_closure_review"]
+          report = {
+              "source": "fresh Twelve Data API re-fetch",
+              "rows": int(len(frame)),
+              "start_utc": stamps.min().isoformat() if len(stamps) else None,
+              "end_utc": stamps.max().isoformat() if len(stamps) else None,
+              "yearly_candle_counts": {str(k): int(v) for k, v in yearly_rows.items()},
+              "short_intervals_over_1_05h_up_to_24h": int(len(short)),
+              "long_intervals_over_24h_for_review": int(len(long)),
+              "duplicate_timestamps": int(pd.Series(stamps).duplicated().sum()),
+              "note": "Timestamp-only diagnosis. A short interval is not automatically a missing market candle; compare with the original acquisition and trading-session context."
+          }
+          Path("artifacts/refetch_diagnostic.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload fresh historical evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-h1-refetch-${{ github.run_id }}
+          path: |
+            artifacts/refetched_eurusd_h1.csv
+            artifacts/refetched_eurusd_h1.csv.manifest.json
+            artifacts/refetched_gap_intervals.csv
+            artifacts/refetch_diagnostic.json
+          if-no-files-found: warn
+          retention-days: 14

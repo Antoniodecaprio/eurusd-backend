@@ -172,18 +172,17 @@ def audit_csv(path: str) -> dict:
             "Acquisition manifest failed checks: " + ", ".join(failed_checks) + "."
         )
         result["status"] = "failed"
-    result["training_ready"] = (
-        not failed_checks
-        and not result["errors"]
-        and result["short_gap_count"] == 0
-        and result["hourly_return_outliers_over_2pct"] == 0
-    )
-    if not result["training_ready"] and not failed_checks and not result["errors"]:
-        result["training_blockers"] = []
-        if result["short_gap_count"]:
-            result["training_blockers"].append("unresolved_intraday_gaps")
-        if result["hourly_return_outliers_over_2pct"]:
-            result["training_blockers"].append("unverified_large_hourly_returns")
+    blockers = []
+    if failed_checks:
+        blockers.append("invalid_acquisition_manifest")
+    if result["errors"]:
+        blockers.append("data_integrity_errors")
+    if result["short_gap_count"]:
+        blockers.append("unresolved_intraday_gaps")
+    if result["hourly_return_outliers_over_2pct"]:
+        blockers.append("unverified_large_hourly_returns")
+    result["training_blockers"] = blockers
+    result["training_ready"] = not blockers
     return result
 
 

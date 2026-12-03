@@ -38,7 +38,7 @@ def test_macro_backtest_uses_only_expanding_origins():
     report = result["horizons"]["1"]
     assert report["first_origin"] >= frame.index[120].isoformat()
     assert report["last_origin"] < frame.index[-12].isoformat()
-    assert report["step_months"] if "step_months" in report else True
+    assert report["step_months"] == 3
 
 
 def test_macro_backtest_rejects_invalid_levels():

@@ -12,7 +12,7 @@ Build a defensible 1-, 3-, and 5-year EUR/USD macro forecast using long monthly 
 |---|---|---|
 | EUR/USD spot | DEXUSEU | Daily USD per one EUR |
 | United States prices | CPIAUCNS | Monthly CPI, not seasonally adjusted |
-| Euro-area prices | CP0000EZ19M086NEST | Monthly HICP, not seasonally adjusted |
+| Euro-area prices | Eurostat `prc_hicp_fpd` | First-published monthly HICP index, 2015=100, euro-area all-items |
 
 Both CPI series are rebased independently to their own 2000 calendar-year average (=100), using only observations and revisions available at each forecast origin. This removes dependence on their published index reference years. It does not make the two consumer baskets identical.
 
@@ -78,6 +78,6 @@ A data/calculation problem returns HTTP 503 with a generic unavailable response;
 
 ## Current limitations / next research stages
 
-This baseline has not yet been validated against live ALFRED pulls or a completed real-data backtest. It also omits policy-rate differentials, real yields, GDP/activity, labour-market conditions, current accounts, energy shocks, risk sentiment, central-bank communication and regime-break models. These should be added as independent challengers and retained only if they improve true out-of-sample performance over both benchmarks without leakage.
+This baseline has not yet been validated against live ALFRED pulls or a completed real-data backtest. The Eurostat HICP source has passed a live endpoint audit, but the FRED/ALFRED spot and US CPI histories still require the repository Actions secret `FRED_API_KEY` before a real-data replay can be completed. It also omits policy-rate differentials, real yields, GDP/activity, labour-market conditions, current accounts, energy shocks, risk sentiment, central-bank communication and regime-break models. These should be added as independent challengers and retained only if they improve true out-of-sample performance over both benchmarks without leakage.
 
 Before any branch integration, inspect all branches and select either accuracy-first-v4.4 or v6-development as the destination. This development branch remains isolated until that review.

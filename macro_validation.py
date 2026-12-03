@@ -25,20 +25,36 @@ def _validate_macro_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return data
 
 
-def _forecast_q(history: np.ndarray, horizon_months: int) -> tuple[float, str]:
+def _fit_q_dynamics(history: np.ndarray) -> tuple[float, float, float, float]:
+    """Fit one expanding-origin q model and run its stationarity check once."""
     q = np.asarray(history, dtype=float)
     if len(q) < 36 or not np.isfinite(q).all():
         raise ValueError("At least 36 finite real-exchange-rate observations are required.")
     x = np.column_stack([np.ones(len(q) - 1), q[:-1]])
     intercept, phi = np.linalg.lstsq(x, q[1:], rcond=None)[0]
     try:
-        adf_p = float(adfuller(q, regression="c", autolag="AIC")[1])
+        # Explicit result_object=False keeps compatibility with the tuple API
+        # while avoiding statsmodels' forward-compatibility warning.
+        adf_p = float(adfuller(
+            q, regression="c", autolag="AIC", result_object=False
+        )[1])
     except (ValueError, np.linalg.LinAlgError):
         adf_p = 1.0
+    drift = float(np.mean(np.diff(q)))
+    return float(intercept), float(phi), adf_p, drift
+
+
+def _forecast_q_from_fit(
+    history: np.ndarray,
+    horizon_months: int,
+    fitted: tuple[float, float, float, float],
+) -> tuple[float, str]:
+    """Project q at a requested horizon from a cached origin-specific fit."""
+    q = np.asarray(history, dtype=float)
+    intercept, phi, adf_p, drift = fitted
     if 0.0 < phi < 1.0 and adf_p < 0.05:
         q_bar = float(intercept / (1.0 - phi))
         return float(q_bar + phi ** horizon_months * (q[-1] - q_bar)), "AR1_mean_reverting"
-    drift = float(np.mean(np.diff(q)))
     return float(q[-1] + drift * horizon_months), "random_walk_with_drift"
 
 
@@ -75,6 +91,9 @@ def evaluate_macro_forecasts(frame: pd.DataFrame, horizons_years=(1, 3, 5),
     # USD per EUR quote: q = log(S) + log(P_EUR) - log(P_US).
     q = log_s + log_ez - log_us
     reports = {}
+    # The same origin appears in multiple horizon evaluations. Fit its AR/ADF
+    # state once and reuse it for 1-, 3- and 5-year projections.
+    origin_fit_cache = {}
     for years in horizons_years:
         years = int(years)
         if years < 1:
@@ -91,7 +110,9 @@ def evaluate_macro_forecasts(frame: pd.DataFrame, horizons_years=(1, 3, 5),
             pi_us = float(log_us[i] - log_us[i - 12])
             pi_ez = float(log_ez[i] - log_ez[i - 12])
             inflation_carry = (pi_us - pi_ez) * years
-            q_hat, model_type = _forecast_q(q[:i + 1], h)
+            if i not in origin_fit_cache:
+                origin_fit_cache[i] = _fit_q_dynamics(q[:i + 1])
+            q_hat, model_type = _forecast_q_from_fit(q[:i + 1], h, origin_fit_cache[i])
             model_types[model_type] += 1
             macro_log_spot = q_hat + log_us[i] - log_ez[i] + inflation_carry
             ppp_log_spot = q[i] + log_us[i] - log_ez[i] + inflation_carry

@@ -22,7 +22,7 @@ on:
   push:
     branches: [main, audit-hardening-dec-2026, accuracy-first-v4.4, fix-fx-session-gap-audit, integrate-gap-register-api]
   pull_request:
-    branches: [main]
+    branches: [main, accuracy-first-v4.4]
 
 jobs:
   tests:

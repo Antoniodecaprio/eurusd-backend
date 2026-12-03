@@ -100,6 +100,10 @@ def test_audit_csv_requires_matching_acquisition_manifest(tmp_path):
     assert report["manifest"]["status"] == "verified"
     assert report["training_ready"] is True
     assert report["manifest"]["independence_verified"] is False
+    manifest_path = path.with_suffix(".csv.manifest.json")
+    assert report["manifest"]["manifest_sha256"] == hashlib.sha256(
+        manifest_path.read_bytes()
+    ).hexdigest()
 
 
 def test_audit_csv_fails_closed_without_manifest_or_on_hash_mismatch(tmp_path):
@@ -128,3 +132,14 @@ def test_audit_csv_blocks_training_on_intraday_gaps(tmp_path):
     assert report["status"] == "warning"
     assert report["training_ready"] is False
     assert "unresolved_intraday_gaps" in report["training_blockers"]
+
+
+def test_audit_csv_rejects_non_object_manifest(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    path.with_suffix(".csv.manifest.json").write_text("[]")
+    report = audit_csv(str(path))
+    assert report["status"] == "failed"
+    assert report["training_ready"] is False
+    assert any("JSON object" in error for error in report["errors"])

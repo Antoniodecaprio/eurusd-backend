@@ -64,18 +64,18 @@ jobs:
               "coicop": "CP00",
           }
           successful = []
+          failures = []
           for dataset_id in ("prc_hicp_fpd", "prc_hicp_fp"):
               response = requests.get(
                   base_url + dataset_id, params=params, timeout=90
               )
-              if response.status_code == 404:
-                  successful.append({
+              if not response.ok:
+                  failures.append({
                       "dataset": dataset_id,
-                      "status_code": 404,
-                      "status": "not_found",
+                      "status_code": response.status_code,
+                      "error": response.text[:1200],
                   })
                   continue
-              response.raise_for_status()
               payload = response.json()
               dimensions = payload.get("id", [])
               sizes = payload.get("size", [])
@@ -139,7 +139,10 @@ jobs:
                   "Neither first-published HICP dataset returned at least 300 observations: "
                   + json.dumps(successful)
               )
-          print(json.dumps({"dataset_attempts": successful}, indent=2))
+          print(json.dumps({
+              "dataset_attempts": successful,
+              "failed_candidates": failures,
+          }, indent=2))
           PY
 
       - name: Validate acquisition input

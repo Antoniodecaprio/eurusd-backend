@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_math import real_exchange_rate_log, ppp_implied_usd_per_eur, inflation_differential_log_drift
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -551,7 +552,7 @@ def fetch_macro_data_cached(cache_buster: str):
     df['s'] = np.log(df['spot'])
     df['p_us'] = np.log(df['us_cpi'])
     df['p_ez'] = np.log(df['ez_cpi'])
-    df['q'] = df['s'] + df['p_us'] - df['p_ez']
+    df['q'] = df.apply(lambda row: real_exchange_rate_log(row['spot'], row['us_cpi'], row['ez_cpi']), axis=1)
     return df
 
 def get_macro_state(df):
@@ -1007,11 +1008,11 @@ def get_forecast(req: ForecastRequest):
         deviation, _, phi, q_bar, model_type, sigma_eps = get_macro_state(df)
 
         if model_type == "AR(1)_mean_reverting":
-            current_q = np.log(current_spot) + df['p_us'].iloc[-1] - df['p_ez'].iloc[-1]
+            current_q = float(df['q'].iloc[-1])
             half_life = np.log(0.5) / np.log(phi) / 12
             phi_n = phi ** (req.horizon_years * 12)
             drift_q = (phi_n - 1) * (current_q - q_bar)
-            ppp_anchor = float(np.exp(q_bar - df['p_us'].iloc[-1] + df['p_ez'].iloc[-1]))
+            ppp_anchor = ppp_implied_usd_per_eur(q_bar, df['us_cpi'].iloc[-1], df['ez_cpi'].iloc[-1])
             var_q = (sigma_eps ** 2) * (1 - phi ** (2 * req.horizon_years * 12)) / (1 - phi ** 2)
         else:
             half_life = None
@@ -1019,7 +1020,7 @@ def get_forecast(req: ForecastRequest):
             ppp_anchor = None
             var_q = (sigma_eps ** 2) * req.horizon_years
 
-        drift_infl = (req.pi_ez - req.pi_us) * req.horizon_years
+        drift_infl = inflation_differential_log_drift(req.pi_us, req.pi_ez, req.horizon_years)
         mean_delta = drift_q + drift_infl
         std_delta = np.sqrt(var_q)
         p_up = norm.cdf(mean_delta / std_delta) if std_delta > 0 else 0.5

@@ -20,8 +20,16 @@ def _validate_macro_frame(frame: pd.DataFrame) -> pd.DataFrame:
     for col in required:
         data[col] = pd.to_numeric(data[col], errors="coerce")
     data = data.dropna(subset=list(required))
-    if (data[list(required)] <= 0).any().any():
+    values = data[list(required)].to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("Spot and CPI levels must be finite.")
+    if (values <= 0).any():
         raise ValueError("Spot and CPI levels must be positive.")
+    # Forecast horizons are expressed in months, so row offsets are valid only
+    # when the evaluation frame contains one observation for every calendar month.
+    months = data.index.to_period("M").asi8
+    if len(months) > 1 and not np.all(np.diff(months) == 1):
+        raise ValueError("Macro observations must form a contiguous monthly series.")
     return data
 
 

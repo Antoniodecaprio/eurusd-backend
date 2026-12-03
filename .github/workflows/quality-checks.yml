@@ -80,8 +80,17 @@ jobs:
           for code, index in categories.items():
               time_codes[int(index)] = code
           stride = __import__("math").prod(sizes[time_position + 1:])
+          if isinstance(values, dict):
+              value_items = sorted(
+                  ((int(index), value) for index, value in values.items()),
+                  key=lambda item: item[0],
+              )
+          elif isinstance(values, list):
+              value_items = list(enumerate(values))
+          else:
+              raise SystemExit("Unexpected JSON-stat value encoding.")
           time_values = []
-          for flat_index, value in enumerate(values):
+          for flat_index, value in value_items:
               if value is None:
                   continue
               time_index = (flat_index // stride) % sizes[time_position]

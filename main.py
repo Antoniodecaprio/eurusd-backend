@@ -27,7 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
-from macro_math import real_exchange_rate_log, ppp_implied_usd_per_eur, inflation_differential_log_drift
+from macro_math import ppp_implied_usd_per_eur, inflation_differential_log_drift
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -552,7 +552,7 @@ def fetch_macro_data_cached(cache_buster: str):
     df['s'] = np.log(df['spot'])
     df['p_us'] = np.log(df['us_cpi'])
     df['p_ez'] = np.log(df['ez_cpi'])
-    df['q'] = df.apply(lambda row: real_exchange_rate_log(row['spot'], row['us_cpi'], row['ez_cpi']), axis=1)
+    df['q'] = df['s'] + df['p_ez'] - df['p_us']
     return df
 
 def get_macro_state(df):

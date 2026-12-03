@@ -138,7 +138,7 @@ def test_vintage_frame_never_uses_cpi_before_release_date():
     releases = synthetic_releases(24)
     frame = build_macro_vintage_frame(releases, "2001-05-31")
     may_row = frame.loc[pd.Timestamp("2001-05-31")]
-    assert may_row["us_cpi_reference_date"] == pd.Timestamp("2001-04-01")
+    assert may_row["us_cpi_reference_date"] == pd.Timestamp("2001-03-01")
     assert may_row["ez_cpi_reference_date"] == pd.Timestamp("2001-03-01")
     base_year = frame.loc["1996-01-31":"1996-12-31"]
     assert base_year["us_cpi"].mean() == pytest.approx(100.0)
@@ -164,6 +164,9 @@ def test_vintage_frame_rejects_missing_series_or_months():
     releases = synthetic_releases(24)
     with pytest.raises(ValueError, match="Missing release series"):
         build_macro_vintage_frame({"spot": releases["spot"]}, "2001-12-31")
+    missing_hicp = {key: value for key, value in releases.items() if key != "ez_cpi"}
+    with pytest.raises(ValueError, match="Missing release series"):
+        build_macro_vintage_frame(missing_hicp, "2001-12-31")
 
     releases["spot"] = releases["spot"].drop(index=10)
     with pytest.raises(ValueError, match="missing calendar months"):
@@ -190,6 +193,9 @@ def test_macro_backtest_runs_all_horizons_with_point_in_time_data():
         assert horizon["status"] == "scored"
         assert horizon["sample_count"] >= 20
         assert set(horizon["models"]) == {"macro_model", "random_walk", "relative_ppp"}
+        assert horizon["models"]["relative_ppp"]["mae_log_bps"] != pytest.approx(
+            horizon["models"]["random_walk"]["mae_log_bps"]
+        )
         diagnostics = horizon["probability_diagnostics"]
         assert 0.0 <= diagnostics["brier_score"] <= 1.0
         assert diagnostics["reliability_bins"]

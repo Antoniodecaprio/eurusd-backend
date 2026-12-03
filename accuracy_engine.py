@@ -440,9 +440,11 @@ def _quantile_predict(models, x):
     return np.sort(np.column_stack([models[str(q)].predict(x) for q in QUANTILES]), axis=1)
 
 
-def _conformal_adjustment(actual, predicted, coverage):
+def _conformal_adjustment(actual, predicted, coverage, lower_index=0, upper_index=-1):
     # Symmetric CQR score; finite-sample higher quantile, time-ordered calibration block.
-    lo, hi = predicted[:, 0], predicted[:, -1]
+    # Indices allow separate central-50% (q25/q75) and central-90% (q05/q95)
+    # intervals to receive their own calibration adjustment.
+    lo, hi = predicted[:, lower_index], predicted[:, upper_index]
     scores = np.maximum(lo - actual, actual - hi)
     scores = np.sort(scores[np.isfinite(scores)])
     if len(scores) < 30:
@@ -1853,8 +1855,12 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
         cal, horizon=horizon, min_block=30
     )
     qconformal = _quantile_predict(qmodels, conformal_cal[list(FEATURES)])
+    calibration_actual = conformal_cal["scaled_return"].to_numpy()
     qadj90 = max(0.0, _conformal_adjustment(
-        conformal_cal["scaled_return"].to_numpy(), qconformal, 0.90
+        calibration_actual, qconformal, 0.90, lower_index=0, upper_index=-1
+    ))
+    qadj50 = max(0.0, _conformal_adjustment(
+        calibration_actual, qconformal, 0.50, lower_index=1, upper_index=3
     ))
     dmodels = _fit_direction_models(fit[list(FEATURES)], fit["direction"].astype(int))
     sig_fit = fit.dropna(subset=["significant_direction"])
@@ -2000,7 +2006,8 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
             else None
         ),
         "blend_weights": blend_weights.tolist(),
-        "conformal_q90": qadj90, "base_rate": base, "shrinkage_lambda": shrink,
+        "conformal_q90": qadj90, "conformal_q50": qadj50,
+        "base_rate": base, "shrinkage_lambda": shrink,
         "validation": metrics, "promotion_passed": bool(
             # Require evidence of positive out-of-sample skill, not merely a
             # non-negative point estimate. This prevents a noisy zero-edge
@@ -2067,6 +2074,10 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
     qret = q * sigma
     qret[0] -= artifact["conformal_q90"] * sigma
     qret[-1] += artifact["conformal_q90"] * sigma
+    # Backward-compatible default for artifacts trained before the 50% band.
+    conformal_q50 = max(0.0, float(artifact.get("conformal_q50", 0.0)))
+    qret[1] -= conformal_q50 * sigma
+    qret[3] += conformal_q50 * sigma
     pdist = float(_distribution_p_up(q.reshape(1, -1))[0])
     p1 = float(_prob(artifact["direction_models"][0], x)[0])
     p2 = float(_prob(artifact["direction_models"][1], x)[0])
@@ -2093,6 +2104,10 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
             "median_price": float(price_values[2]),
             "lower_price_90": float(price_values[0]),
             "upper_price_90": float(price_values[-1]),
+            "lower_price_50": float(price_values[1]),
+            "upper_price_50": float(price_values[3]),
+            "interval_50_level": 0.50,
+            "interval_90_level": 0.90,
             "quantile_prices": {
                 str(level): float(value)
                 for level, value in zip(QUANTILES, price_values)
@@ -2114,6 +2129,8 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
         "median_price": price_forecast["median_price"] if price_forecast else None,
         "lower_price_90": price_forecast["lower_price_90"] if price_forecast else None,
         "upper_price_90": price_forecast["upper_price_90"] if price_forecast else None,
+        "lower_price_50": price_forecast["lower_price_50"] if price_forecast else None,
+        "upper_price_50": price_forecast["upper_price_50"] if price_forecast else None,
         "forecast_price_quantiles": price_forecast["quantile_prices"] if price_forecast else None,
         "expected_volatility_72h": float(sigma),
         "promotion_passed": bool(artifact.get("promotion_passed", False)),

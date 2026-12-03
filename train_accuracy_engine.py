@@ -17,28 +17,35 @@ def main():
     parser.add_argument("--input", required=True, help="CSV with datetime,Open,High,Low,Close")
     parser.add_argument("--output", default="artifacts/eurusd_72h_accuracy.joblib")
     parser.add_argument("--horizon-hours", type=int, default=72)
-    parser.add_argument("--source-label", default="unspecified",
-                        help="Historical feed label, e.g. Twelve Data, Dukascopy, or broker export")
     parser.add_argument("--provenance-note", default="",
                         help="Explain provider lineage, backfills, transformations and known limitations")
-    parser.add_argument("--independence-verified", action="store_true",
-                        help="Only set after independently verifying upstream historical data lineage")
     args = parser.parse_args()
     audit = audit_csv(args.input)
     print("Historical data audit:")
     print(json.dumps(audit, indent=2, allow_nan=False))
-    if audit["status"] == "failed":
-        raise SystemExit("Historical data audit failed; refusing to train.")
+    if not audit.get("training_ready", False):
+        raise SystemExit(
+            "Historical data is not training-ready; resolve manifest, intraday-gap, "
+            "and large-return blockers before fitting."
+        )
     frame = pd.read_csv(args.input)
     if "datetime" not in frame:
         raise SystemExit("CSV must include a datetime column.")
     frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
-    frame = frame.dropna(subset=["datetime"]).set_index("datetime").sort_index()
-    frame = frame[~frame.index.duplicated(keep="last")]
+    if frame["datetime"].isna().any():
+        raise SystemExit("CSV contains invalid timestamps; refusing to drop rows silently.")
+    frame = frame.set_index("datetime").sort_index()
+    if frame.index.has_duplicates:
+        raise SystemExit("CSV contains duplicate timestamps; refusing to deduplicate silently.")
+    manifest = audit["manifest"]
     source_metadata = {
-        "source_label": args.source_label,
+        "source_label": manifest["source_label"],
+        "source_endpoint": manifest.get("source_endpoint"),
+        "symbol": manifest["symbol"],
+        "timeframe": manifest["timeframe"],
         "provenance_note": args.provenance_note,
-        "independence_verified": args.independence_verified,
+        "independence_verified": manifest["independence_verified"],
+        "manifest_sha256": audit["csv_sha256"],
     }
     metrics = train_artifact(
         frame, args.output, horizon=args.horizon_hours,

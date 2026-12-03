@@ -1063,8 +1063,16 @@ def get_forecast(req: ForecastRequest):
                 "macro_data_month": df.index[-1].strftime("%Y-%m-%d"),
                 "cpi_common_base_year": int(df.attrs.get("cpi_common_base_year", 1996)),
                 "cpi_base_method": df.attrs.get("cpi_base_method", "common 1996 annual average"),
+                "cpi_reference_month": df.attrs.get("cpi_reference_month"),
+                "cpi_reference_age_months": df.attrs.get("cpi_reference_age_months"),
                 "eurostat_hicp_dataset": df.attrs.get("eurostat_hicp_dataset"),
                 "eurostat_release_lag_days": df.attrs.get("eurostat_release_lag_days"),
+                "forecast_inflation_assumptions": {
+                    "us_annual": float(req.pi_us),
+                    "euro_area_annual": float(req.pi_ez),
+                    "units": "annual decimal rates",
+                    "source": "request values or API defaults; not model-generated inflation forecasts",
+                },
                 "ppp_equilibrium_estimate": macro["ppp_equilibrium_estimate"],
                 "deviation_q": float(macro["deviation_q"]),
                 "half_life_years": macro["half_life_years"],
@@ -1135,6 +1143,8 @@ def macro_backtest():
             "cpi_base_method": frame.attrs.get("cpi_base_method"),
             "eurostat_hicp_dataset": frame.attrs.get("eurostat_hicp_dataset"),
             "eurostat_release_lag_days": frame.attrs.get("eurostat_release_lag_days"),
+            "cpi_reference_month": frame.attrs.get("cpi_reference_month"),
+            "cpi_reference_age_months": frame.attrs.get("cpi_reference_age_months"),
         }
         return result
     except Exception as exc:

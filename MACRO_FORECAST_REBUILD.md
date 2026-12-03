@@ -20,9 +20,9 @@ The euro-area HICP series has historical release records beginning in 2012. Fore
 
 ## Data-vintage policy
 
-The data loader uses ALFRED release rows (date, realtime_start, value) for DEXUSEU and US CPI. For a forecast origin, only release records with realtime_start on or before that origin are eligible. For each observation date, the latest eligible vintage is retained. Euro-area HICP uses first-published observations and the 35-day conservative availability proxy.
+The data loader uses ALFRED release rows (date, realtime_start, value) for DEXUSEU and US CPI. At each forecast origin, only releases published on or before that date are eligible, and the latest eligible vintage is retained. Euro-area HICP uses first-published observations and the 35-day conservative availability proxy.
 
-US CPI and euro-area HICP are first intersected on a common reference month; the latest month available in both is carried backward to each spot month. This prevents a real-exchange-rate observation from comparing different national CPI reference months. Monthly spot is the last available daily observation in the month. Missing internal HICP months or discontinuous paired CPI histories are rejected rather than interpolated.
+US CPI and euro-area HICP are first intersected on a common reference month; the latest month available in both is carried backward to each spot month. This prevents a real-exchange-rate observation from comparing different national CPI reference months. The latest common CPI reference may be at most four calendar months old; older data cause a fail-closed response. Its reference month and age are returned by the API. Monthly spot is the last available daily observation in the month. Missing internal HICP months or discontinuous paired CPI histories are rejected rather than interpolated.
 
 The live endpoint uses the latest available daily DEXUSEU observation as spot, while the estimation history uses completed monthly observations. Returned observation dates identify the actual market-data date.
 
@@ -61,7 +61,7 @@ GET /macro_backtest runs a point-in-time expanding-origin evaluation for 1-, 3-,
 - Historical features and CPI vintages are rebuilt using releases available at each origin.
 - Origins before macro-series first availability, or with invalid/discontinuous historical inputs, are skipped and counted.
 - Realized future spot outcomes use the latest available DEXUSEU history.
-- Comparators: random walk (unchanged nominal spot) and relative PPP using the trailing five-year annualized inflation differential known at each forecast origin. This benchmark is separate from the fixed inflation assumptions used by the forecast model.
+- Comparators: random walk (unchanged nominal spot) and relative PPP using the trailing five-year annualized inflation differential known at each forecast origin. This benchmark is distinct from the fixed annual inflation assumptions supplied to the forecast model.
 - Point metrics: log-price MAE, RMSE, bias and directional hit rate.
 - Probability metrics: Brier score, log loss, reliability bins, and skill against neutral and origin-known historical direction priors.
 - Interval metrics: 50%/90% coverage, width, Winkler interval score and quantile pinball loss.
@@ -71,7 +71,7 @@ Because long-horizon forecasts overlap heavily, many monthly origins do not repr
 
 ## API surface
 
-- POST /forecast: retains the existing current_state, forecast, and historical_data sections and existing primary field names; adds 50% bounds, data-vintage and CPI-base metadata, and model diagnostics.
+- POST /forecast: retains the existing current_state, forecast, and historical_data sections and existing primary field names; adds 50% bounds, data-vintage and CPI-base metadata, CPI reference month/age, the Eurostat publication-lag proxy, explicit user-supplied inflation assumptions, and model diagnostics.
 - GET /macro_backtest: produces the benchmark and calibration report.
 
 A data/calculation problem returns HTTP 503 with a generic unavailable response; the server logs the detailed exception. No forecast is better than silently substituting invalid or stale macro inputs.

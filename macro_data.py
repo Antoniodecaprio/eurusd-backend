@@ -253,11 +253,12 @@ def build_macro_vintage_frame(
 ) -> pd.DataFrame:
     """Build monthly macro history using the latest vintage known at as_of_date.
 
-    CPI reference periods are aligned backward to each spot month. This means
-    a CPI observation is usable only after its ALFRED realtime_start date, and
-    revisions published after the historical forecast origin are excluded.
+    CPI reference periods are aligned backward to each spot month. US CPI uses
+    ALFRED release vintages; Euro-area HICP uses first-published Eurostat values
+    and a conservative 35-day publication availability proxy.
     """
-    missing = set(SERIES) - set(releases)
+    required_releases = set(SERIES) | {"ez_cpi"}
+    missing = required_releases - set(releases)
     if missing:
         raise ValueError(f"Missing release series: {sorted(missing)}")
 
@@ -267,7 +268,8 @@ def build_macro_vintage_frame(
     as_of = as_of.normalize()
 
     normalized = {
-        name: normalize_release_frame(releases[name], name) for name in SERIES
+        name: normalize_release_frame(releases[name], name)
+        for name in required_releases
     }
     spot = _monthly_spot_snapshot(normalized["spot"], as_of)
     us = _monthly_cpi_snapshot(normalized["us_cpi"], as_of, "us")

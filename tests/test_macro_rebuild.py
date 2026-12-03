@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from main import get_macro_context
 from macro_data import build_macro_vintage_frame
 from macro_validation import evaluate_macro_forecasts
 from macro_math import (
@@ -183,3 +184,21 @@ def test_macro_backtest_runs_all_horizons_with_point_in_time_data():
         assert 0.0 <= intervals["coverage_50"] <= 1.0
         assert intervals["pinball_q05_log_bps"] >= 0.0
         assert intervals["pinball_q95_log_bps"] >= 0.0
+
+
+
+def test_short_term_macro_context_requires_confirmed_stationarity():
+    rng = np.random.default_rng(17)
+    stationary = np.zeros(360)
+    for i in range(1, len(stationary)):
+        stationary[i] = 0.91 * stationary[i - 1] + rng.normal(0.0, 0.006)
+    context = get_macro_context(pd.DataFrame({"q": stationary}))
+    assert context["available"] is True
+    assert context["model_type"] == "AR(1)_mean_reverting"
+    assert context["bias"] in {"Bullish", "Bearish", "Neutral"}
+
+    rng = np.random.default_rng(29)
+    random_walk = np.cumsum(rng.normal(0.0002, 0.006, 360))
+    unavailable = get_macro_context(pd.DataFrame({"q": random_walk}))
+    assert unavailable["available"] is False
+    assert unavailable["bias"] == "Unavailable"

@@ -373,9 +373,10 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED/Eurostat first-release point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each forecast origin, use the latest observation revisions whose "
-            "realtime_start is on or before that origin; CPI reference months are "
-            "aligned backward to the spot month."
+            "DEXUSEU and US CPI use ALFRED realtime_start vintages. Euro-area "
+            "HICP uses first-published Eurostat values with a conservative "
+            "35-day post-month-end availability proxy. US CPI and euro HICP "
+            "are paired on the same latest reference month available at each origin."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

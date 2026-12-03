@@ -63,25 +63,28 @@ jobs:
           test -n "$TWELVE_DATA_KEY" || (echo 'Missing TWELVE_DATA_KEY secret' && exit 1)
 
       - name: Download completed EUR/USD H1 candles
+        id: h1_download
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        continue-on-error: true
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
         run: |
           mkdir -p artifacts
           python download_eurusd_h1.py \
             --start-date "${{ inputs.start_date }}" \
+            --sleep-seconds 9.5 \
             --output artifacts/completed_eurusd_h1.csv
 
       - name: Audit acquired history
         id: h1_audit
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome == 'success' }}
         continue-on-error: true
         run: |
           python audit_eurusd_h1.py \
             --input artifacts/completed_eurusd_h1.csv \
             --output artifacts/eurusd_h1_audit.json
 
-      - name: Upload H1 data and audit report
+      - name: Record acquisition failure diagnostic\n        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome != 'success' }}\n        run: |\n          mkdir -p artifacts\n          python - <<'PY'\n          import json\n          from pathlib import Path\n          report = {\n              'status': 'download_failed',\n              'download_step_outcome': '${{ steps.h1_download.outcome }}',\n              'message': 'Twelve Data acquisition failed before a CSV and manifest were created. Inspect the workflow download-step log for the provider HTTP status and diagnostic.',\n              'training_ready': False,\n          }\n          Path('artifacts/acquisition_failure.json').write_text(json.dumps(report, indent=2), encoding='utf-8')\n          PY\n\n      - name: Upload H1 data and audit report
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
         uses: actions/upload-artifact@v4
         with:
@@ -90,13 +93,18 @@ jobs:
             artifacts/completed_eurusd_h1.csv
             artifacts/completed_eurusd_h1.csv.manifest.json
             artifacts/eurusd_h1_audit.json
-          if-no-files-found: warn
+            artifacts/acquisition_failure.json
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Enforce H1 audit gate
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
+      - name: Enforce H1 acquisition and audit gates
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
         run: |
+          if [ "${{ steps.h1_download.outcome }}" != "success" ]; then
+            echo 'H1 download failed. Diagnostic artifact was uploaded; do not train.'
+            exit 1
+          fi
           if [ "${{ steps.h1_audit.outcome }}" != "success" ]; then
-            echo 'H1 audit did not pass. Artifact was uploaded for inspection; do not train on this history.'
+            echo 'H1 audit did not pass. Artifact was uploaded for inspection; do not train.'
             exit 1
           fi

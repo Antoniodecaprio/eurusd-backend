@@ -125,7 +125,7 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "nonpositive_ohlc_rows": nonpositive_rows,
         "invalid_ohlc_geometry_rows": geometry_invalid_rows,
         "short_gap_count": int(len(short_gaps)),
-        "estimated_missing_intraday_hours": int(np.maximum(np.ceil(deltas - 1.0), 0).clip(upper=24).sum()) if len(deltas) else 0,
+        "estimated_missing_intraday_hours": int(np.maximum(np.ceil(short_gaps - 1.0), 0).sum()) if len(short_gaps) else 0,
         "unresolved_session_gap_count": int(unresolved_gap_count),
         "missing_expected_session_hours": int(missing_session_hours),
         "session_calendar": "Sunday 17:00-Friday 17:00 America/New_York",
@@ -212,7 +212,7 @@ def audit_csv(path: str) -> dict:
     if result["errors"]:
         blockers.append("data_integrity_errors")
     if result.get("unresolved_session_gap_count", 0):
-        blockers.append("unresolved_fx_session_gaps")
+        blockers.extend(["unresolved_intraday_gaps", "unresolved_fx_session_gaps"])
     if result["hourly_return_outliers_over_2pct"]:
         blockers.append("unverified_large_hourly_returns")
     result["training_blockers"] = blockers

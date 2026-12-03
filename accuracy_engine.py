@@ -2082,7 +2082,12 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
         spot = float(spot_price)
         if not np.isfinite(spot) or spot <= 0:
             raise ValueError("spot_price must be a finite positive EUR/USD price.")
-        price_values = spot * np.exp(qret)
+        if not np.isfinite(qret).all():
+            raise ValueError("Quantile model returned non-finite log-return predictions.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            price_values = spot * np.exp(qret)
+        if not np.isfinite(price_values).all() or np.any(price_values <= 0):
+            raise ValueError("Quantile model produced invalid EUR/USD price levels.")
         price_forecast = {
             "spot_price": spot,
             "median_price": float(price_values[2]),

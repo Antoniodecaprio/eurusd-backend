@@ -914,3 +914,78 @@ def test_sealed_holdout_volatility_scores_frozen_development_winner(monkeypatch)
     assert len(calls) == 30
     assert all(horizon == 72 for _, horizon in calls)
     assert all(calls[i][0] < calls[i + 1][0] for i in range(len(calls) - 1))
+
+
+class _ConstantQuantileModel:
+    def __init__(self, value):
+        self.value = float(value)
+
+    def predict(self, x):
+        return np.full(len(x), self.value, dtype=float)
+
+
+class _ConstantDirectionModel:
+    classes_ = np.array([0, 1])
+
+    def predict_proba(self, x):
+        return np.tile([0.4, 0.6], (len(x), 1))
+
+
+def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
+    features = pd.DataFrame(
+        [{name: 0.0 for name in ae.FEATURES}],
+        index=pd.DatetimeIndex(["2026-12-03T09:00:00Z"]),
+    )
+    features["rv_24h"] = 0.001
+    artifact = {
+        "features": list(ae.FEATURES),
+        "horizon_hours": 72,
+        "quantile_models": {
+            str(q): _ConstantQuantileModel(value)
+            for q, value in zip(ae.QUANTILES, [-2, -1, 0, 1, 2])
+        },
+        "direction_models": [_ConstantDirectionModel(), _ConstantDirectionModel()],
+        "blend_weights": [1 / 3, 1 / 3, 1 / 3],
+        "base_rate": 0.5,
+        "shrinkage_lambda": 1.0,
+        "conformal_q90": 0.25,
+        "dxy_context_trained": False,
+        "promotion_passed": False,
+        "created_at": "test",
+    }
+    spot = 1.08500
+    result = ae.predict_artifact(artifact, features, spot_price=spot)
+    prices = result["forecast_price_quantiles"]
+    ordered = [prices[str(q)] for q in ae.QUANTILES]
+    assert all(np.isfinite(ordered))
+    assert all(value > 0 for value in ordered)
+    assert ordered == sorted(ordered)
+    assert result["median_price"] == ordered[2]
+    assert result["lower_price_90"] == ordered[0]
+    assert result["upper_price_90"] == ordered[-1]
+    assert result["lower_price_90"] < spot < result["upper_price_90"]
+    assert result["price_forecast"]["price_basis"] == "last_completed_H1_close"
+
+
+def test_predict_artifact_rejects_invalid_spot_price():
+    features = pd.DataFrame(
+        [{name: 0.0 for name in ae.FEATURES}],
+        index=pd.DatetimeIndex(["2026-12-03T09:00:00Z"]),
+    )
+    features["rv_24h"] = 0.001
+    artifact = {
+        "features": list(ae.FEATURES), "horizon_hours": 72,
+        "quantile_models": {
+            str(q): _ConstantQuantileModel(value)
+            for q, value in zip(ae.QUANTILES, [-2, -1, 0, 1, 2])
+        },
+        "direction_models": [_ConstantDirectionModel(), _ConstantDirectionModel()],
+        "blend_weights": [1 / 3, 1 / 3, 1 / 3],
+        "base_rate": 0.5, "shrinkage_lambda": 1.0,
+        "conformal_q90": 0.0, "dxy_context_trained": False,
+    }
+    try:
+        ae.predict_artifact(artifact, features, spot_price=0.0)
+        assert False, "non-positive spot prices must be rejected"
+    except ValueError:
+        pass

@@ -198,3 +198,22 @@ def fetch_all_macro_releases(fred) -> dict[str, pd.DataFrame]:
         raw = fred.get_series_all_releases(series_id)
         result[name] = normalize_release_frame(raw, name)
     return result
+
+def latest_available_spot_release(
+    releases: pd.DataFrame, as_of_date
+) -> dict:
+    """Return the latest daily EUR/USD spot value known at an as-of date."""
+    as_of = pd.Timestamp(as_of_date)
+    if as_of.tzinfo is not None:
+        as_of = as_of.tz_convert("UTC").tz_localize(None)
+    as_of = as_of.normalize()
+    normalized = normalize_release_frame(releases, "spot")
+    snapshot = _as_of_snapshot(normalized, as_of)
+    if snapshot.empty:
+        raise ValueError("No EUR/USD spot quote was available at this time.")
+    latest = snapshot.sort_values(["date", "realtime_start"]).iloc[-1]
+    return {
+        "spot": float(latest["value"]),
+        "observation_date": latest["date"].date().isoformat(),
+        "release_date": latest["realtime_start"].date().isoformat(),
+    }

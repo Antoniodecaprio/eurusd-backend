@@ -949,7 +949,7 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
         "base_rate": 0.5,
         "shrinkage_lambda": 1.0,
         "conformal_q90": 0.25,
-        "conformal_q50": 5.0,
+        "conformal_q50": 0.05,
         "dxy_context_trained": False,
         "promotion_passed": False,
         "created_at": "test",
@@ -972,6 +972,29 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
     assert result["price_forecast"]["interval_50_level"] == 0.50
     assert result["price_forecast"]["interval_90_level"] == 0.90
     assert result["price_forecast"]["price_basis"] == "last_completed_H1_close"
+
+
+def test_extreme_50_percent_calibration_cannot_escape_90_percent_band():
+    features = pd.DataFrame(
+        [{name: 0.0 for name in ae.FEATURES}],
+        index=pd.DatetimeIndex(["2026-12-03T09:00:00Z"]),
+    )
+    features["rv_24h"] = 0.001
+    artifact = {
+        "features": list(ae.FEATURES), "horizon_hours": 72,
+        "quantile_models": {
+            str(q): _ConstantQuantileModel(value)
+            for q, value in zip(ae.QUANTILES, [-2, -1, 0, 1, 2])
+        },
+        "direction_models": [_ConstantDirectionModel(), _ConstantDirectionModel()],
+        "blend_weights": [1 / 3, 1 / 3, 1 / 3],
+        "base_rate": 0.5, "shrinkage_lambda": 1.0,
+        "conformal_q90": 0.25, "conformal_q50": 5.0,
+        "dxy_context_trained": False,
+    }
+    result = ae.predict_artifact(artifact, features, spot_price=1.085)
+    assert result["lower_price_90"] <= result["lower_price_50"]
+    assert result["upper_price_50"] <= result["upper_price_90"]
 
 
 def test_conformal_adjustment_uses_requested_central_quantiles():

@@ -29,6 +29,7 @@ from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from accuracy_engine import build_features as build_accuracy_features, load_artifact as load_accuracy_artifact, predict_artifact as predict_accuracy_artifact
 from functools import lru_cache
+from gap_register import get_gap_register_payload
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1830,3 +1831,12 @@ def get_calendar_diagnostic():
             status_code=404, 
             detail="Diagnostic file not found. Please call /short_term_forecast at least once to trigger a calendar fetch."
         )
+
+@app.get("/data-quality/gap-register")
+def get_h1_gap_register():
+    """Read-only historical H1 gap classifications; never modifies price data."""
+    try:
+        return {"status": "success", "data": get_gap_register_payload()}
+    except (OSError, ValueError, KeyError) as exc:
+        logger.exception("Unable to load EUR/USD H1 gap register")
+        raise HTTPException(status_code=503, detail="Historical gap register is temporarily unavailable") from exc

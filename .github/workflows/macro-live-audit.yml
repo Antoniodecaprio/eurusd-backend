@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install macro dependencies
-        run: python -m pip install --upgrade fredapi pandas numpy scipy statsmodels
+        run: python -m pip install --upgrade fredapi pandas numpy scipy statsmodels requests
       - name: Fetch ALFRED vintages and evaluate macro model
         run: |
           python - <<'PY'
@@ -40,7 +40,13 @@ jobs:
           import pandas as pd
           from fredapi import Fred
 
-          from macro_data import SERIES, build_macro_vintage_frame, fetch_all_macro_releases
+          from macro_data import (
+              EUROSTAT_HICP_DATASET,
+              EUROSTAT_RELEASE_LAG_DAYS,
+              SERIES,
+              build_macro_vintage_frame,
+              fetch_all_macro_releases,
+          )
           from macro_validation import evaluate_macro_forecasts
 
           key = os.environ.get("FRED_API_KEY")
@@ -63,6 +69,18 @@ jobs:
                   "first_observation": rows["date"].min().date().isoformat(),
                   "last_observation": rows["date"].max().date().isoformat(),
               }
+
+          eurostat_rows = releases["ez_cpi"]
+          source_report["ez_cpi"] = {
+              "source": "Eurostat",
+              "dataset": EUROSTAT_HICP_DATASET,
+              "release_availability_proxy_days": EUROSTAT_RELEASE_LAG_DAYS,
+              "release_rows": int(len(eurostat_rows)),
+              "first_release_proxy_date": eurostat_rows["realtime_start"].min().date().isoformat(),
+              "last_release_proxy_date": eurostat_rows["realtime_start"].max().date().isoformat(),
+              "first_observation": eurostat_rows["date"].min().date().isoformat(),
+              "last_observation": eurostat_rows["date"].max().date().isoformat(),
+          }
 
           report = evaluate_macro_forecasts(
               releases,
@@ -99,6 +117,7 @@ jobs:
               "cpi_common_base_year": frame.attrs.get("cpi_common_base_year"),
               "cpi_base_method": frame.attrs.get("cpi_base_method"),
               "data_vintage_method": frame.attrs.get("vintage_method"),
+              "eurostat_release_availability_proxy_days": EUROSTAT_RELEASE_LAG_DAYS,
               "horizons": compact,
           }
           print(json.dumps(output, indent=2, allow_nan=False))

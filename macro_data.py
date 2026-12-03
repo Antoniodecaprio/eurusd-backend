@@ -29,6 +29,7 @@ EUROSTAT_HICP_PARAMS = {
 }
 COMMON_BASE_YEAR = 1996
 EUROSTAT_RELEASE_LAG_DAYS = 35
+MAX_CPI_REFERENCE_AGE_MONTHS = 4
 
 
 
@@ -45,6 +46,8 @@ def _parse_eurostat_jsonstat(payload: dict, dataset_id: str) -> pd.DataFrame:
         raise ValueError(f"{dataset_id}: no data returned.")
 
     time_position = dimensions.index("time")
+    if any(size != 1 for i, size in enumerate(sizes) if i != time_position):
+        raise ValueError(f"{dataset_id}: filters did not reduce the response to one time series.")
     time_category = (
         payload.get("dimension", {})
         .get("time", {})
@@ -289,6 +292,18 @@ def build_macro_vintage_frame(
     ).sort_values("month_ord")
     if cpi_pair.empty:
         raise ValueError("No common US/euro-area CPI reference months are available.")
+    latest_cpi_reference = pd.Timestamp(
+        cpi_pair.iloc[-1]["us_cpi_reference_date"]
+    )
+    cpi_reference_age_months = (
+        (as_of.year - latest_cpi_reference.year) * 12
+        + as_of.month - latest_cpi_reference.month
+    )
+    if cpi_reference_age_months < 0 or cpi_reference_age_months > MAX_CPI_REFERENCE_AGE_MONTHS:
+        raise ValueError(
+            "Latest common CPI reference month is stale or future-dated "
+            f"({cpi_reference_age_months} months old)."
+        )
     paired_periods = pd.PeriodIndex(cpi_pair["us_cpi_reference_date"], freq="M")
     expected_paired = pd.period_range(
         paired_periods.min(), paired_periods.max(), freq="M"
@@ -335,6 +350,8 @@ def build_macro_vintage_frame(
     )
     frame.attrs["eurostat_hicp_dataset"] = EUROSTAT_HICP_DATASET
     frame.attrs["eurostat_release_lag_days"] = EUROSTAT_RELEASE_LAG_DAYS
+    frame.attrs["cpi_reference_month"] = latest_cpi_reference.strftime("%Y-%m")
+    frame.attrs["cpi_reference_age_months"] = int(cpi_reference_age_months)
     return frame
 
 

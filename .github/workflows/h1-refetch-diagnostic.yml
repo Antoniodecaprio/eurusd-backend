@@ -33,15 +33,26 @@ jobs:
         run: |
           python - <<'PY'
           import os
-          import pandas as pd
-          start = pd.Timestamp(os.environ["START_DATE"], tz="UTC")
-          end = pd.Timestamp(os.environ["END_DATE"], tz="UTC")
+          from datetime import datetime, timezone
+
+          def parse_utc(value):
+              value = value.strip().replace("T", " ")
+              for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                  try:
+                      return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+                  except ValueError:
+                      pass
+              raise SystemExit("Dates must use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS] in UTC.")
+
+          start = parse_utc(os.environ["START_DATE"])
+          end = parse_utc(os.environ["END_DATE"])
           if end <= start:
               raise SystemExit("end_date must be later than start_date")
-          if (end - start).days > 1100:
+          if (end - start).total_seconds() > 1100 * 86400:
               raise SystemExit("A single diagnostic is limited to 1,100 days; split longer periods.")
           if not os.environ.get("TWELVE_DATA_KEY"):
               raise SystemExit("Missing TWELVE_DATA_KEY repository Actions secret")
+          print("Date range and required secret presence validated.")
           PY
 
       - name: Checkout reviewed acquisition implementation
@@ -84,7 +95,6 @@ jobs:
           source = Path("artifacts/refetched_eurusd_h1.csv")
           frame = pd.read_csv(source, parse_dates=["datetime"])
           stamps = pd.DatetimeIndex(pd.to_datetime(frame["datetime"], utc=True)).sort_values()
-          delta = stamps.to_series().diff().dropna().dt.total_seconds() / 3600
           records = []
           for i in range(1, len(stamps)):
               hours = (stamps[i] - stamps[i-1]).total_seconds() / 3600

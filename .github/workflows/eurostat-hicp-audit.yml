@@ -1,0 +1,63 @@
+name: Eurostat first-release HICP source audit
+
+on:
+  push:
+    branches: [macro-forecast-rebuild]
+    paths:
+      - ".github/workflows/eurostat-hicp-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-hicp-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: macro-forecast-rebuild
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install HTTP client
+        run: python -m pip install --upgrade requests
+      - name: Fetch a narrow Eurostat first-release HICP series
+        run: |
+          python - <<'PY'
+          import json
+          import requests
+
+          url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_fp"
+          params = {
+              "lang": "en",
+              "freq": "M",
+              "unit": "I15",
+              "release": "FIN",
+              "geo": "EA",
+              "coicop": "CP00",
+          }
+          response = requests.get(url, params=params, timeout=90)
+          response.raise_for_status()
+          payload = response.json()
+          if not isinstance(payload, dict):
+              raise RuntimeError("Eurostat response is not JSON-stat2.")
+          dims = payload.get("id", [])
+          sizes = payload.get("size", [])
+          values = payload.get("value", [])
+          if not dims or not sizes or not values:
+              raise RuntimeError("Eurostat returned an empty or unexpected JSON-stat2 payload.")
+          print(json.dumps({
+              "dataset": "prc_hicp_fp",
+              "requested_dimensions": params,
+              "returned_dimensions": dims,
+              "dimension_sizes": dict(zip(dims, sizes)),
+              "value_count": len(values),
+              "non_missing_values": sum(v is not None for v in values),
+              "first_20_values": values[:20],
+              "dimension_metadata": {
+                  name: payload.get("dimension", {}).get(name, {}).get("category", {})
+                  for name in dims
+              },
+          }, indent=2))
+          PY

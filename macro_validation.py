@@ -49,13 +49,14 @@ def _block_bootstrap_skill(
     n = len(model_error)
     if n != len(baseline_error) or n == 0 or block_length < 1:
         return {"status": "unavailable", "lower_95": None, "upper_95": None}
-    if n < 2 * block_length:
+    if n < 10 * block_length:
         return {
             "status": "insufficient_effective_blocks",
             "lower_95": None,
             "upper_95": None,
             "block_length_origins": int(block_length),
             "approximate_non_overlapping_blocks": float(n / block_length),
+            "minimum_required_non_overlapping_blocks": 10,
         }
 
     rng = np.random.default_rng(seed)
@@ -77,7 +78,7 @@ def _block_bootstrap_skill(
         "status": "estimated",
         "lower_95": float(np.quantile(skills, 0.025)),
         "upper_95": float(np.quantile(skills, 0.975)),
-        "block_length_months": int(block_length),
+        "block_length_origins": int(block_length),
         "approximate_non_overlapping_blocks": float(n / block_length),
         "replicates": int(len(skills)),
     }
@@ -145,6 +146,8 @@ def evaluate_macro_forecasts(
         lower50_values = []
         upper50_values = []
         origin_dates = []
+        climatology_values = []
+        climatology_counts = []
         skipped_origins = 0
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
@@ -178,6 +181,18 @@ def evaluate_macro_forecasts(
             except (ValueError, ArithmeticError, np.linalg.LinAlgError):
                 skipped_origins += 1
                 continue
+
+            matured_history_spot = origin_frame["spot"].to_numpy(dtype=float)
+            matured_returns = (
+                np.log(matured_history_spot[horizon_months:])
+                - np.log(matured_history_spot[:-horizon_months])
+            )
+            matured_returns = matured_returns[np.isfinite(matured_returns)]
+            if len(matured_returns) >= 36:
+                climatology_values.append(float(np.mean(matured_returns > 0.0)))
+            else:
+                climatology_values.append(0.5)
+            climatology_counts.append(int(len(matured_returns)))
 
             actual_spot = float(evaluation_frame["spot"].iloc[i + horizon_months])
             actual_log = math.log(actual_spot)
@@ -226,15 +241,14 @@ def evaluate_macro_forecasts(
 
         outcomes = (actual_array > origin_array).astype(float)
         probabilities = np.asarray(p_up_values, dtype=float)
+        climatology_probabilities = np.asarray(climatology_values, dtype=float)
         low90 = np.asarray(lower90_values, dtype=float)
         high90 = np.asarray(upper90_values, dtype=float)
         low50 = np.asarray(lower50_values, dtype=float)
         high50 = np.asarray(upper50_values, dtype=float)
 
         block_length_origins = max(1, int(math.ceil(horizon_months / step_months)))
-        approximate_non_overlapping = int(
-            math.floor(max(n - 1, 0) * step_months / horizon_months) + 1
-        )
+        approximate_non_overlapping = int(n * step_months // horizon_months)
         reports[str(years)] = {
             "status": "scored",
             "horizon_months": int(horizon_months),
@@ -259,23 +273,44 @@ def evaluate_macro_forecasts(
                     model_error, ppp_error, block_length_origins
                 ),
             },
-            "probability_diagnostics": _probability_scores(probabilities, outcomes),
+            "probability_diagnostics": {
+                **_probability_scores(probabilities, outcomes),
+                "brier_score_origin_climatology": float(
+                    np.mean((climatology_probabilities - outcomes) ** 2)
+                ),
+                "brier_skill_vs_origin_climatology": (
+                    float(1.0 - np.mean((probabilities - outcomes) ** 2) /
+                          np.mean((climatology_probabilities - outcomes) ** 2))
+                    if np.mean((climatology_probabilities - outcomes) ** 2) > 0
+                    else None
+                ),
+                "mean_origin_climatology_probability": float(
+                    np.mean(climatology_probabilities)
+                ),
+                "minimum_matured_historical_outcomes": 36,
+                "mean_matured_historical_outcome_count": float(
+                    np.mean(climatology_counts)
+                ),
+            },
             "interval_diagnostics": {
                 "coverage_90": float(np.mean((actual_array >= low90) & (actual_array <= high90))),
                 "coverage_50": float(np.mean((actual_array >= low50) & (actual_array <= high50))),
                 "mean_width_90_log_bps": float(np.mean(high90 - low90) * 10000.0),
-                "pinball_q10_log_bps": _pinball(actual_array, low90, 0.10),
+                "pinball_q05_log_bps": _pinball(actual_array, low90, 0.05),
+                "pinball_q25_log_bps": _pinball(actual_array, low50, 0.25),
                 "pinball_q50_log_bps": _pinball(
                     actual_array, score_arrays["macro_model"], 0.50
                 ),
-                "pinball_q90_log_bps": _pinball(actual_array, high90, 0.90),
+                "pinball_q75_log_bps": _pinball(actual_array, high50, 0.75),
+                "pinball_q95_log_bps": _pinball(actual_array, high90, 0.95),
             },
             "approximate_non_overlapping_origin_count": approximate_non_overlapping,
             "bootstrap_block_length_origins": block_length_origins,
             "inference_warning": (
-                "Monthly forecast origins overlap. Block-bootstrap uncertainty uses "
-                "a block equal to the forecast horizon; the effective number of "
-                "independent blocks is small, especially at five years. Treat scores "
+                "Monthly forecast origins overlap. Origin-known climatology uses only "
+                "historical outcomes that matured before each forecast origin. " 
+                "Block-bootstrap uncertainty uses a block equal to the forecast horizon; "
+                "the effective number of independent blocks is small, especially at five years. Treat scores "
                 "as descriptive until a longer independent evaluation is available."
             ),
         }

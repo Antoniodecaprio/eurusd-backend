@@ -278,17 +278,27 @@ def build_macro_vintage_frame(
     if spot.empty:
         raise ValueError("No completed monthly EUR/USD observations are available.")
 
-    frame = spot.sort_values("month_ord")
-    frame = pd.merge_asof(
-        frame,
-        us.sort_values("month_ord"),
+    # Both national price indices must refer to the same calendar month.
+    # At a historical origin the release calendars differ, so first intersect
+    # the available months and then carry the latest common pair backward.
+    cpi_pair = us.merge(
+        ez,
         on="month_ord",
-        direction="backward",
-        allow_exact_matches=True,
+        how="inner",
+        validate="one_to_one",
+    ).sort_values("month_ord")
+    if cpi_pair.empty:
+        raise ValueError("No common US/euro-area CPI reference months are available.")
+    paired_periods = pd.PeriodIndex(cpi_pair["us_cpi_reference_date"], freq="M")
+    expected_paired = pd.period_range(
+        paired_periods.min(), paired_periods.max(), freq="M"
     )
+    if not paired_periods.equals(expected_paired):
+        raise ValueError("Common US/euro-area CPI history contains missing months.")
+
     frame = pd.merge_asof(
-        frame,
-        ez.sort_values("month_ord"),
+        spot.sort_values("month_ord"),
+        cpi_pair,
         on="month_ord",
         direction="backward",
         allow_exact_matches=True,

@@ -41,6 +41,9 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         valid[column] = pd.to_numeric(valid[column], errors="coerce")
     numeric = raw_numeric
     missing_ohlc_rows = int(numeric.isna().any(axis=1).sum())
+    nonfinite_ohlc_rows = int(
+        (~np.isfinite(numeric.to_numpy(dtype=float))).any(axis=1).sum()
+    )
     nonpositive_rows = int((numeric <= 0).any(axis=1).sum())
     high_invalid = raw_valid["High"] < raw_valid[["Open", "Close", "Low"]].max(axis=1)
     low_invalid = raw_valid["Low"] > raw_valid[["Open", "Close", "High"]].min(axis=1)
@@ -62,6 +65,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         errors.append("Duplicate timestamps are present.")
     if missing_ohlc_rows:
         errors.append("Rows contain missing or non-numeric OHLC values.")
+    if nonfinite_ohlc_rows:
+        errors.append("Rows contain non-finite OHLC values.")
     if nonpositive_rows:
         errors.append("Rows contain non-positive OHLC prices.")
     if geometry_invalid_rows:
@@ -85,6 +90,7 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "duplicate_timestamp_rows": duplicate_count,
         "input_was_sorted": not unsorted,
         "missing_ohlc_rows": missing_ohlc_rows,
+        "nonfinite_ohlc_rows": nonfinite_ohlc_rows,
         "nonpositive_ohlc_rows": nonpositive_rows,
         "invalid_ohlc_geometry_rows": geometry_invalid_rows,
         "short_gap_count": int(len(short_gaps)),

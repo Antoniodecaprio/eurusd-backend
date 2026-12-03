@@ -45,7 +45,8 @@ def main():
         "timeframe": manifest["timeframe"],
         "provenance_note": args.provenance_note,
         "independence_verified": manifest["independence_verified"],
-        "manifest_sha256": audit["csv_sha256"],
+        "csv_sha256": audit["csv_sha256"],
+        "manifest_sha256": manifest["manifest_sha256"],
     }
     metrics = train_artifact(
         frame, args.output, horizon=args.horizon_hours,

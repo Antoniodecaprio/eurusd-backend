@@ -116,3 +116,45 @@ def test_get_with_retries_recovers_from_connection_error(monkeypatch):
     assert response.status_code == 200
     assert attempts["count"] == 2
     assert sleeps == [1.0]
+
+
+def test_normalize_values_preserves_duplicate_timestamps_for_audit():
+    candle = {"datetime": "2026-01-01 00:00:00", "open": "1.08",
+              "high": "1.081", "low": "1.079", "close": "1.0805"}
+    frame = downloader._normalize_values([candle, candle])
+    assert len(frame) == 2
+    assert frame.index.has_duplicates
+
+
+def test_normalize_values_rejects_nonfinite_and_invalid_timestamp_rows():
+    base = {"datetime": "2026-01-01 00:00:00", "open": "1.08",
+            "high": "1.081", "low": "1.079", "close": "1.0805"}
+    bad_price = dict(base, high="inf")
+    bad_time = dict(base, datetime="not-a-time")
+    with pytest.raises(ValueError, match="non-finite"):
+        downloader._normalize_values([bad_price])
+    with pytest.raises(ValueError, match="timestamps"):
+        downloader._normalize_values([bad_time])
+
+
+def test_download_history_assigns_inclusive_chunk_boundary_once(monkeypatch):
+    calls = []
+
+    def fake_get(url, params, timeout):
+        calls.append(params)
+        values = [
+            {"datetime": "2026-01-01 23:00:00", "open": "1.08", "high": "1.081",
+             "low": "1.079", "close": "1.0805"},
+            {"datetime": "2026-01-02 00:00:00", "open": "1.0805", "high": "1.082",
+             "low": "1.080", "close": "1.081"},
+        ]
+        return FakeResponse({"values": values})
+
+    monkeypatch.setattr(downloader.requests, "get", fake_get)
+    frame, count = downloader.download_history(
+        "key", "2026-01-01 00:00:00", "2026-01-03 00:00:00",
+        chunk_days=1, sleep_seconds=0,
+    )
+    assert count == 2
+    assert len(frame) == 2
+    assert not frame.index.has_duplicates

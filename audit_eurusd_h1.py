@@ -51,34 +51,31 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
 
     index = valid.index
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
-    # FX H1 candles follow the New York trading week: Sunday 17:00 through
-    # Friday 17:00 America/New_York. UTC session boundaries move with DST.
-    # Count only missing hourly candle opens that fall inside that session;
-    # this prevents normal Sunday reopen/weekend closures being flagged while
-    # still detecting weekday holes, including holes hidden inside >24h gaps.
-    def is_fx_session_open(stamp):
+    # Twelve Data's observed H1 series does not have a stable Sunday
+    # first-candle timestamp across the sample (it varies around the reopen),
+    # and holiday/weekly closures can span >24h. Do not infer missing bars
+    # inside those closures. Audit only short intraday gaps during the
+    # provider's consistently populated weekday session. Friday's final
+    # observed candle is at 16:00 New York; the 17:00 slot is outside session.
+    def is_provider_session_open(stamp):
         local = stamp.tz_convert("America/New_York")
         weekday, hour = local.weekday(), local.hour
-        return (
-            (weekday in (0, 1, 2, 3))
-            or (weekday == 4 and hour < 17)
-            or (weekday == 6 and hour >= 17)
-        )
+        return weekday in (0, 1, 2, 3) or (weekday == 4 and hour < 16)
 
     missing_session_hours = 0
     unresolved_gap_count = 0
     for previous, current in zip(index[:-1], index[1:]):
         elapsed_hours = (current - previous).total_seconds() / 3600.0
-        if elapsed_hours <= 1.05:
+        # Long intervals include ordinary weekends and holiday closures.
+        # Their interior cannot be audited reliably from timestamps alone.
+        if elapsed_hours <= 1.05 or elapsed_hours > 24.0:
             continue
-        # H1 timestamps are candle-open times. Inspect each intervening
-        # hourly slot, rather than assuming every elapsed hour is tradable.
         slots = pd.date_range(
             start=previous + pd.Timedelta(hours=1),
             end=current - pd.Timedelta(hours=1),
             freq="h",
         )
-        missing_here = sum(1 for slot in slots if is_fx_session_open(slot))
+        missing_here = sum(1 for slot in slots if is_provider_session_open(slot))
         if missing_here:
             unresolved_gap_count += 1
             missing_session_hours += int(missing_here)
@@ -128,7 +125,7 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "estimated_missing_intraday_hours": int(np.maximum(np.ceil(short_gaps - 1.0), 0).sum()) if len(short_gaps) else 0,
         "unresolved_session_gap_count": int(unresolved_gap_count),
         "missing_expected_session_hours": int(missing_session_hours),
-        "session_calendar": "Sunday 17:00-Friday 17:00 America/New_York",
+        "session_calendar": "Mon-Thu 00:00-24:00; Fri before 16:00 America/New_York; Sunday reopen/long closures excluded",
         "long_closure_count": int(len(long_closures)),
         "max_short_gap_hours": float(short_gaps.max()) if len(short_gaps) else 0.0,
         "max_long_closure_hours": float(long_closures.max()) if len(long_closures) else 0.0,

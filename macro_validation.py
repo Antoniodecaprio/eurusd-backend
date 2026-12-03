@@ -90,6 +90,20 @@ def _probability_scores(probabilities: np.ndarray, outcomes: np.ndarray) -> dict
     brier = float(np.mean((p - y) ** 2))
     log_loss = float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
     neutral_brier = float(np.mean((0.5 - y) ** 2))
+    bins = []
+    edges = np.linspace(0.0, 1.0, 11)
+    for index in range(len(edges) - 1):
+        selected = (p >= edges[index]) & (
+            p <= edges[index + 1] if index == len(edges) - 2 else p < edges[index + 1]
+        )
+        if selected.any():
+            bins.append({
+                "lower_probability": float(edges[index]),
+                "upper_probability": float(edges[index + 1]),
+                "sample_count": int(selected.sum()),
+                "mean_probability": float(np.mean(p[selected])),
+                "observed_up_rate": float(np.mean(y[selected])),
+            })
     return {
         "brier_score": brier,
         "log_loss": log_loss,
@@ -98,6 +112,7 @@ def _probability_scores(probabilities: np.ndarray, outcomes: np.ndarray) -> dict
         ),
         "outcome_up_rate": float(np.mean(y)),
         "mean_probability_up": float(np.mean(p)),
+        "reliability_bins": bins,
     }
 
 
@@ -296,6 +311,17 @@ def evaluate_macro_forecasts(
                 "coverage_90": float(np.mean((actual_array >= low90) & (actual_array <= high90))),
                 "coverage_50": float(np.mean((actual_array >= low50) & (actual_array <= high50))),
                 "mean_width_90_log_bps": float(np.mean(high90 - low90) * 10000.0),
+                "mean_width_50_log_bps": float(np.mean(high50 - low50) * 10000.0),
+                "winkler_score_90_log_bps": float(np.mean(
+                    (high90 - low90)
+                    + 20.0 * np.maximum(low90 - actual_array, 0.0)
+                    + 20.0 * np.maximum(actual_array - high90, 0.0)
+                ) * 10000.0),
+                "winkler_score_50_log_bps": float(np.mean(
+                    (high50 - low50)
+                    + 4.0 * np.maximum(low50 - actual_array, 0.0)
+                    + 4.0 * np.maximum(actual_array - high50, 0.0)
+                ) * 10000.0),
                 "pinball_q05_log_bps": _pinball(actual_array, low90, 0.05),
                 "pinball_q25_log_bps": _pinball(actual_array, low50, 0.25),
                 "pinball_q50_log_bps": _pinball(

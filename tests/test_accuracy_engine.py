@@ -949,7 +949,7 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
         "base_rate": 0.5,
         "shrinkage_lambda": 1.0,
         "conformal_q90": 0.25,
-        "conformal_q50": 0.05,
+        "conformal_q50": 5.0,
         "dxy_context_trained": False,
         "promotion_passed": False,
         "created_at": "test",

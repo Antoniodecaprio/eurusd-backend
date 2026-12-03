@@ -53,6 +53,7 @@ jobs:
           import json
           import math
           import requests
+          from macro_data import fetch_eurostat_hicp_releases
 
           base_url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"
           base_params = {
@@ -142,6 +143,27 @@ jobs:
                   "Neither first-published HICP dataset returned at least 300 observations: "
                   + json.dumps(successful)
               )
+          parsed = fetch_eurostat_hicp_releases()
+          if len(parsed) < 300:
+              raise SystemExit("Production macro_data parser returned fewer than 300 HICP observations.")
+          if parsed["date"].min() != __import__("pandas").Timestamp("1996-01-01"):
+              raise SystemExit("Production macro_data parser does not start in January 1996.")
+          if parsed["date"].max() < __import__("pandas").Timestamp("2026-01-01"):
+              raise SystemExit("Production macro_data parser is not receiving 2026 HICP data.")
+          print(json.dumps({
+              "production_parser": {
+                  "rows": int(len(parsed)),
+                  "first_observation": {
+                      "date": parsed["date"].min().date().isoformat(),
+                      "value": float(parsed.loc[parsed["date"].idxmin(), "value"]),
+                  },
+                  "last_observation": {
+                      "date": parsed["date"].max().date().isoformat(),
+                      "value": float(parsed.loc[parsed["date"].idxmax(), "value"]),
+                  },
+                  "availability_proxy_days": 35,
+              }
+          }, indent=2))
           print(json.dumps({
               "dataset_attempts": successful,
               "failed_candidates": failures,

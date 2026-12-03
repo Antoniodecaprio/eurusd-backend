@@ -557,6 +557,8 @@ def fetch_macro_data_cached(cache_buster: str):
     return build_macro_vintage_frame(
         releases, datetime.datetime.now(datetime.timezone.utc)
     )
+
+
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
     """
     Fetch an indicative EUR/USD bid/ask snapshot from BiQuote.

@@ -55,17 +55,20 @@ jobs:
           import requests
 
           base_url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/"
-          params = {
+          base_params = {
               "lang": "en",
               "freq": "M",
               "unit": "I15",
               "release": "FIN",
               "geo": "EA",
-              "coicop": "CP00",
+          }
+          dataset_queries = {
+              "prc_hicp_fpd": {**base_params, "coicop18": "TOTAL"},
+              "prc_hicp_fp": {**base_params, "coicop": "CP00"},
           }
           successful = []
           failures = []
-          for dataset_id in ("prc_hicp_fpd", "prc_hicp_fp"):
+          for dataset_id, params in dataset_queries.items():
               response = requests.get(
                   base_url + dataset_id, params=params, timeout=90
               )

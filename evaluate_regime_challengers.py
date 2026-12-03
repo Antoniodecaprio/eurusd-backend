@@ -29,14 +29,20 @@ def main():
     audit = audit_csv(args.input)
     print("Historical data audit:")
     print(json.dumps(audit, indent=2, allow_nan=False))
-    if audit["status"] == "failed":
-        raise SystemExit("Historical data audit failed; refusing to evaluate.")
+    if not audit.get("training_ready", False):
+        raise SystemExit(
+            "Historical data is not evaluation-ready; resolve manifest, intraday-gap, "
+            "and large-return blockers before evaluation."
+        )
     frame = pd.read_csv(args.input)
     if "datetime" not in frame.columns:
         raise SystemExit("CSV must contain a datetime column.")
     frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
-    frame = frame.dropna(subset=["datetime"]).set_index("datetime").sort_index()
-    frame = frame[~frame.index.duplicated(keep="last")]
+    if frame["datetime"].isna().any():
+        raise SystemExit("CSV contains invalid timestamps; refusing to drop rows silently.")
+    frame = frame.set_index("datetime").sort_index()
+    if frame.index.has_duplicates:
+        raise SystemExit("CSV contains duplicate timestamps; refusing to deduplicate silently.")
     result = evaluate_regime_challengers(
         frame,
         step_hours=args.step_hours,

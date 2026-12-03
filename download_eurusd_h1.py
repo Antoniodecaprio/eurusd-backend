@@ -10,6 +10,7 @@ import os
 import time
 from datetime import datetime, timezone
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -28,24 +29,28 @@ def _normalize_values(values):
     if not required.issubset(frame.columns):
         raise ValueError("Twelve Data response is missing one or more OHLC fields.")
     frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
-    frame = frame.dropna(subset=["datetime"]).set_index("datetime")
+    if frame["datetime"].isna().any():
+        raise ValueError("Twelve Data returned invalid candle timestamps.")
+    frame = frame.set_index("datetime")
     frame = frame.rename(columns={
         "open": "Open", "high": "High", "low": "Low", "close": "Close"
     })
     for column in REQUIRED:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    frame = frame[list(REQUIRED)].dropna().sort_index()
-    if frame.index.has_duplicates:
-        frame = frame[~frame.index.duplicated(keep="last")]
-    if frame.empty:
-        raise ValueError("Twelve Data returned no valid OHLC rows.")
-    if (frame <= 0).any().any():
+    if frame[list(REQUIRED)].isna().any().any():
+        raise ValueError("Twelve Data returned missing or non-numeric OHLC values.")
+    values_array = frame[list(REQUIRED)].to_numpy(dtype=float)
+    if not np.isfinite(values_array).all():
+        raise ValueError("Twelve Data returned non-finite OHLC values.")
+    if (values_array <= 0).any():
         raise ValueError("Twelve Data returned non-positive OHLC values.")
     if (frame["High"] < frame[["Open", "Close", "Low"]].max(axis=1)).any():
         raise ValueError("Twelve Data returned invalid High values.")
     if (frame["Low"] > frame[["Open", "Close", "High"]].min(axis=1)).any():
         raise ValueError("Twelve Data returned invalid Low values.")
-    return frame
+    # Preserve duplicate timestamps so the independent history audit can fail
+    # closed instead of hiding provider anomalies during acquisition.
+    return frame[list(REQUIRED)].sort_index()
 
 
 
@@ -108,7 +113,12 @@ def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
             message = payload.get("message", "Twelve Data returned no values") if isinstance(payload, dict) else "Invalid API response"
             raise RuntimeError(f"Twelve Data request failed: {str(message)[:250]}")
         chunk = _normalize_values(payload["values"])
-        chunk = chunk.loc[(chunk.index >= cursor) & (chunk.index <= chunk_end)]
+        if chunk_end < end:
+            # Avoid double-counting an inclusive API boundary: the next chunk
+            # owns candles stamped exactly at this boundary.
+            chunk = chunk.loc[(chunk.index >= cursor) & (chunk.index < chunk_end)]
+        else:
+            chunk = chunk.loc[(chunk.index >= cursor) & (chunk.index <= chunk_end)]
         if not chunk.empty:
             chunks.append(chunk)
         request_count += 1
@@ -119,7 +129,6 @@ def download_history(api_key, start, end, chunk_days=90, sleep_seconds=1.0):
     if not chunks:
         raise RuntimeError("No historical EUR/USD H1 candles were returned.")
     history = pd.concat(chunks).sort_index()
-    history = history[~history.index.duplicated(keep="last")]
     # Provider timestamps are candle-open times; exclude the currently forming H1 bar.
     history = history.loc[history.index < completed_cutoff]
     if history.empty:

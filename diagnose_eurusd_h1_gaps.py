@@ -20,7 +20,9 @@ def inspect(path):
     gaps = []
     for previous, current in zip(index[:-1], index[1:]):
         elapsed = (current - previous).total_seconds() / 3600.0
-        if elapsed <= 1.05:
+        # Match the conservative production audit: do not infer the interior
+        # of long weekend/holiday closures from timestamps alone.
+        if elapsed <= 1.05 or elapsed > 24.0:
             continue
         previous_ny = previous.tz_convert("America/New_York")
         current_ny = current.tz_convert("America/New_York")
@@ -32,8 +34,8 @@ def inspect(path):
         expected_weekday_slots = []
         for slot in slots:
             local = slot.tz_convert("America/New_York")
-            # This is a conservative weekday screen, not an exchange holiday
-            # calendar. Friday after 16:00 and all Sunday hours are excluded.
+            # Conservative weekday screen, not an exchange holiday calendar.
+            # Friday after 16:00 and all Sunday hours are excluded.
             if local.weekday() in (0, 1, 2, 3) or (
                 local.weekday() == 4 and local.hour < 16
             ):
@@ -61,7 +63,7 @@ def inspect(path):
         "policy_note": (
             "Weekday candidates are not automatically confirmed defects. "
             "Check provider history and the relevant holiday/session calendar. "
-            "Intervals longer than 24h are not inferred by this diagnostic."
+            "Intervals longer than 24h are excluded rather than guessed."
         ),
         "gaps": gaps,
     }

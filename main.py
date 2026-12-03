@@ -1061,8 +1061,10 @@ def get_forecast(req: ForecastRequest):
                 "spot_observation_date": spot_quote["observation_date"],
                 "spot_observation_age_days": spot_age_days,
                 "macro_data_month": df.index[-1].strftime("%Y-%m-%d"),
-                "cpi_common_base_year": int(df.attrs.get("cpi_common_base_year", 2000)),
-                "cpi_base_method": df.attrs.get("cpi_base_method", "common 2000 annual average"),
+                "cpi_common_base_year": int(df.attrs.get("cpi_common_base_year", 1996)),
+                "cpi_base_method": df.attrs.get("cpi_base_method", "common 1996 annual average"),
+                "eurostat_hicp_dataset": df.attrs.get("eurostat_hicp_dataset"),
+                "eurostat_release_lag_days": df.attrs.get("eurostat_release_lag_days"),
                 "ppp_equilibrium_estimate": macro["ppp_equilibrium_estimate"],
                 "deviation_q": float(macro["deviation_q"]),
                 "half_life_years": macro["half_life_years"],
@@ -1130,6 +1132,8 @@ def macro_backtest():
             "vintage_reconstruction": frame.attrs.get("vintage_method"),
             "cpi_common_base_year": frame.attrs.get("cpi_common_base_year"),
             "cpi_base_method": frame.attrs.get("cpi_base_method"),
+            "eurostat_hicp_dataset": frame.attrs.get("eurostat_hicp_dataset"),
+            "eurostat_release_lag_days": frame.attrs.get("eurostat_release_lag_days"),
         }
         return result
     except Exception as exc:

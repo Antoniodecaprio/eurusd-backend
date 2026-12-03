@@ -8,7 +8,11 @@ from fastapi.testclient import TestClient
 
 import main
 from main import get_macro_context, validate_macro_spot_freshness
-from macro_data import build_macro_vintage_frame
+from macro_data import (
+    EUROSTAT_RELEASE_LAG_DAYS,
+    _parse_eurostat_jsonstat,
+    build_macro_vintage_frame,
+)
 from macro_validation import evaluate_macro_forecasts
 from macro_math import (
     fit_real_rate_dynamics,
@@ -118,12 +122,15 @@ def synthetic_releases(n=180):
     spot_values = 1.10 * np.exp(np.cumsum(rng.normal(0.0001, 0.012, n)))
     spot = release_frame(spot_dates, spot_dates, spot_values)
 
-    cpi_dates = periods.to_timestamp(how="start")
-    us_values = 100.0 * np.exp(np.arange(n) * 0.0025)
-    ez_values = 100.0 * np.exp(np.arange(n) * 0.0018)
-    cpi_release_dates = (cpi_dates + pd.offsets.MonthBegin(1) + pd.Timedelta(days=14))
-    us = release_frame(cpi_dates, cpi_release_dates, us_values)
-    ez = release_frame(cpi_dates, cpi_release_dates, ez_values)
+    cpi_periods = pd.period_range("1995-12", periods=n + 48, freq="M")
+    cpi_dates = cpi_periods.to_timestamp(how="start")
+    us_values = 100.0 * np.exp(np.arange(len(cpi_dates)) * 0.0025)
+    ez_values = 100.0 * np.exp(np.arange(len(cpi_dates)) * 0.0018)
+    us_release_dates = cpi_dates + pd.offsets.MonthBegin(1) + pd.Timedelta(days=14)
+    ez_month_ends = cpi_dates + pd.offsets.MonthEnd(0)
+    ez_release_dates = ez_month_ends + pd.Timedelta(days=EUROSTAT_RELEASE_LAG_DAYS)
+    us = release_frame(cpi_dates, us_release_dates, us_values)
+    ez = release_frame(cpi_dates, ez_release_dates, ez_values)
     return {"spot": spot, "us_cpi": us, "ez_cpi": ez}
 
 
@@ -132,7 +139,8 @@ def test_vintage_frame_never_uses_cpi_before_release_date():
     frame = build_macro_vintage_frame(releases, "2001-05-31")
     may_row = frame.loc[pd.Timestamp("2001-05-31")]
     assert may_row["us_cpi_reference_date"] == pd.Timestamp("2001-04-01")
-    base_year = frame.loc["2000-01-31":"2000-12-31"]
+    assert may_row["ez_cpi_reference_date"] == pd.Timestamp("2001-03-01")
+    base_year = frame.loc["1996-01-31":"1996-12-31"]
     assert base_year["us_cpi"].mean() == pytest.approx(100.0)
     assert base_year["ez_cpi"].mean() == pytest.approx(100.0)
 
@@ -176,7 +184,7 @@ def test_macro_backtest_runs_all_horizons_with_point_in_time_data():
         as_of_date=end_date,
     )
     assert report["status"] == "success"
-    assert report["evaluation"] == "ALFRED point-in-time expanding-origin replay"
+    assert report["evaluation"] == "ALFRED/Eurostat first-release point-in-time expanding-origin replay"
     assert set(report["horizons"]) == {"1", "3", "5"}
     for horizon in report["horizons"].values():
         assert horizon["status"] == "scored"
@@ -237,7 +245,7 @@ def test_macro_forecast_endpoint_preserves_response_contract(monkeypatch):
         index=index,
     )
     frame.attrs["vintage_method"] = "ALFRED point-in-time"
-    frame.attrs["cpi_common_base_year"] = 2000
+    frame.attrs["cpi_common_base_year"] = 1996
     frame.attrs["cpi_base_method"] = "Common base"
     monkeypatch.setattr(main, "fetch_macro_releases_cached", lambda key: {"spot": pd.DataFrame()})
     monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame)
@@ -305,3 +313,49 @@ def test_macro_forecast_endpoint_fails_closed_on_stale_fred_spot(monkeypatch):
     response = TestClient(main.app).post("/forecast", json={"horizon_years": 3.0})
     assert response.status_code == 503
     assert response.json()["detail"]["status"] == "unavailable"
+
+
+
+def eurostat_payload(time_codes, values):
+    return {
+        "id": ["freq", "unit", "coicop18", "release", "geo", "time"],
+        "size": [1, 1, 1, 1, 1, len(time_codes)],
+        "dimension": {
+            "time": {
+                "category": {
+                    "index": {code: i for i, code in enumerate(time_codes)}
+                }
+            }
+        },
+        "value": values,
+    }
+
+
+def test_eurostat_jsonstat_parser_decodes_sparse_values_and_release_proxy():
+    payload = eurostat_payload(
+        ["1996-01", "1996-02", "1996-03"],
+        {"0": 70.97, "1": 71.29, "2": 71.54},
+    )
+    parsed = _parse_eurostat_jsonstat(payload, "prc_hicp_fpd")
+    assert len(parsed) == 3
+    assert parsed.iloc[0]["date"] == pd.Timestamp("1996-01-01")
+    assert parsed.iloc[0]["value"] == pytest.approx(70.97)
+    assert parsed.iloc[0]["realtime_start"] == (
+        pd.Timestamp("1996-01-31") + pd.Timedelta(days=35)
+    )
+    assert parsed.iloc[-1]["date"] == pd.Timestamp("1996-03-01")
+
+
+def test_eurostat_jsonstat_parser_rejects_internal_missing_months():
+    payload = eurostat_payload(
+        ["1996-01", "1996-02", "1996-03"],
+        {"0": 70.97, "2": 71.54},
+    )
+    with pytest.raises(ValueError, match="internal monthly HICP gaps"):
+        _parse_eurostat_jsonstat(payload, "prc_hicp_fpd")
+
+
+def test_eurostat_jsonstat_parser_rejects_invalid_values():
+    payload = eurostat_payload(["1996-01"], {"0": 0.0})
+    with pytest.raises(ValueError, match="invalid HICP"):
+        _parse_eurostat_jsonstat(payload, "prc_hicp_fpd")

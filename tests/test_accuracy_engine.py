@@ -949,6 +949,7 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
         "base_rate": 0.5,
         "shrinkage_lambda": 1.0,
         "conformal_q90": 0.25,
+        "conformal_q50": 0.05,
         "dxy_context_trained": False,
         "promotion_passed": False,
         "created_at": "test",
@@ -964,7 +965,22 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
     assert result["lower_price_90"] == ordered[0]
     assert result["upper_price_90"] == ordered[-1]
     assert result["lower_price_90"] < spot < result["upper_price_90"]
+    assert result["lower_price_50"] == prices["0.25"]
+    assert result["upper_price_50"] == prices["0.75"]
+    assert result["lower_price_90"] <= result["lower_price_50"] < result["median_price"]
+    assert result["median_price"] < result["upper_price_50"] <= result["upper_price_90"]
+    assert result["price_forecast"]["interval_50_level"] == 0.50
+    assert result["price_forecast"]["interval_90_level"] == 0.90
     assert result["price_forecast"]["price_basis"] == "last_completed_H1_close"
+
+
+def test_conformal_adjustment_uses_requested_central_quantiles():
+    actual = np.array([-2.0, -1.0, 0.0, 1.0, 2.0] * 8)
+    predicted = np.tile(np.array([-1.0, -0.5, 0.0, 0.5, 1.0]), (len(actual), 1))
+    adj50 = ae._conformal_adjustment(actual, predicted, 0.50, lower_index=1, upper_index=3)
+    adj90 = ae._conformal_adjustment(actual, predicted, 0.90, lower_index=0, upper_index=-1)
+    assert adj50 >= 0.0
+    assert adj90 >= adj50
 
 
 def test_predict_artifact_rejects_invalid_spot_price():

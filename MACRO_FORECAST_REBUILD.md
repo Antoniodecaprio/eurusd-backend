@@ -20,9 +20,9 @@ The euro-area HICP series has historical release records beginning in 2012. Fore
 
 ## Data-vintage policy
 
-The data loader uses ALFRED release rows (date, realtime_start, value). For a forecast origin, only release records with realtime_start on or before that origin are eligible. For each observation date, the latest eligible vintage is retained.
+The data loader uses ALFRED release rows (date, realtime_start, value) for DEXUSEU and US CPI. For a forecast origin, only release records with realtime_start on or before that origin are eligible. For each observation date, the latest eligible vintage is retained. Euro-area HICP uses first-published observations and the 35-day conservative availability proxy.
 
-CPI is aligned backward to the spot month, so a CPI reference month is not used until its release has occurred. Monthly spot is the last available daily observation in the month. Missing calendar months are not interpolated; the build fails closed when the aligned history is discontinuous.
+US CPI and euro-area HICP are first intersected on a common reference month; the latest month available in both is carried backward to each spot month. This prevents a real-exchange-rate observation from comparing different national CPI reference months. Monthly spot is the last available daily observation in the month. Missing internal HICP months or discontinuous paired CPI histories are rejected rather than interpolated.
 
 The live endpoint uses the latest available daily DEXUSEU observation as spot, while the estimation history uses completed monthly observations. Returned observation dates identify the actual market-data date.
 
@@ -61,7 +61,7 @@ GET /macro_backtest runs a point-in-time expanding-origin evaluation for 1-, 3-,
 - Historical features and CPI vintages are rebuilt using releases available at each origin.
 - Origins before macro-series first availability, or with invalid/discontinuous historical inputs, are skipped and counted.
 - Realized future spot outcomes use the latest available DEXUSEU history.
-- Comparators: random walk (unchanged nominal spot) and relative PPP using the same fixed inflation assumptions.
+- Comparators: random walk (unchanged nominal spot) and relative PPP using the trailing five-year annualized inflation differential known at each forecast origin. This benchmark is separate from the fixed inflation assumptions used by the forecast model.
 - Point metrics: log-price MAE, RMSE, bias and directional hit rate.
 - Probability metrics: Brier score, log loss, reliability bins, and skill against neutral and origin-known historical direction priors.
 - Interval metrics: 50%/90% coverage, width, Winkler interval score and quantile pinball loss.
@@ -78,6 +78,6 @@ A data/calculation problem returns HTTP 503 with a generic unavailable response;
 
 ## Current limitations / next research stages
 
-This baseline has not yet been validated against live ALFRED pulls or a completed real-data backtest. The Eurostat HICP source has passed a live endpoint audit, but the FRED/ALFRED spot and US CPI histories still require the repository Actions secret `FRED_API_KEY` before a real-data replay can be completed. It also omits policy-rate differentials, real yields, GDP/activity, labour-market conditions, current accounts, energy shocks, risk sentiment, central-bank communication and regime-break models. These should be added as independent challengers and retained only if they improve true out-of-sample performance over both benchmarks without leakage.
+This baseline has not yet been validated against live ALFRED pulls or a completed real-data backtest. The Eurostat endpoint and the source-audit parser have passed live checks. The FRED/ALFRED spot and US CPI histories still require the repository Actions secret FRED_API_KEY before a real-data replay can be completed. It also omits policy-rate differentials, real yields, GDP/activity, labour-market conditions, current accounts, energy shocks, risk sentiment, central-bank communication and regime-break models. These should be added as independent challengers and retained only if they improve true out-of-sample performance over both benchmarks without leakage.
 
 Before any branch integration, inspect all branches and select either accuracy-first-v4.4 or v6-development as the destination. This development branch remains isolated until that review.

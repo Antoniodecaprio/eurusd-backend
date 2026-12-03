@@ -198,6 +198,11 @@ def main():
     print(json.dumps(report, indent=2, allow_nan=False))
     if report["status"] == "failed":
         raise SystemExit("Historical data audit failed; do not train on this file.")
+    if not report.get("training_ready", False):
+        raise SystemExit(
+            "Audit completed, but H1 history is not training/evaluation-ready; "
+            "resolve intraday gaps or unverified large returns."
+        )
 
 
 if __name__ == "__main__":

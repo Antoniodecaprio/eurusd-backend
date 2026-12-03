@@ -73,13 +73,16 @@ def _monthly_spot_snapshot(
         .sort_values("month_ord")
         .copy()
     )
-    monthly["month_end"] = (
-        pd.PeriodIndex(
-            year=monthly["date"].dt.year,
-            month=monthly["date"].dt.month,
-            freq="M",
-        ).to_timestamp(how="end").normalize()
+    month_starts = pd.to_datetime(
+        {
+            "year": monthly["date"].dt.year,
+            "month": monthly["date"].dt.month,
+            "day": 1,
+        }
     )
+    monthly["month_end"] = (
+        month_starts + pd.offsets.MonthEnd(0)
+    ).dt.normalize()
     # Never include a partially observed current calendar month.
     monthly = monthly.loc[monthly["month_end"] <= as_of].copy()
     return monthly.rename(
@@ -190,12 +193,8 @@ def build_macro_vintage_frame(
     if not np.isfinite(levels).all() or (levels <= 0).any():
         raise ValueError("Macro levels must be finite and positive.")
 
-    periods = pd.PeriodIndex(
-        year=frame["month_end"].dt.year,
-        month=frame["month_end"].dt.month,
-        freq="M",
-    )
-    month_ord = periods.year * 12 + periods.month
+    periods = frame["month_end"].dt.to_period("M")
+    month_ord = periods.dt.year * 12 + periods.dt.month
     if len(month_ord) > 1 and not np.all(np.diff(month_ord) == 1):
         raise ValueError("Monthly macro history contains missing calendar months.")
 

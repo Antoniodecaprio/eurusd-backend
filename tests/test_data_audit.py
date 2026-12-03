@@ -159,6 +159,7 @@ def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
     manifest["end_utc"] = "2026-01-01T03:00:00+00:00"
     manifest_path.write_text(json.dumps(manifest))
     report = audit_csv(str(path))
+    assert report["manifest"]["status"] == "verified", report["manifest"]
     assert report["short_gap_count"] == 1
     assert report["training_ready"] is False
     assert "unresolved_intraday_gaps" in report["training_blockers"]

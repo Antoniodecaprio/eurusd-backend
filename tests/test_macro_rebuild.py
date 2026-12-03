@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from macro_data import build_macro_vintage_frame
+from macro_validation import evaluate_macro_forecasts
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -109,7 +110,8 @@ def release_frame(dates, release_dates, values):
 def synthetic_releases(n=180):
     periods = pd.period_range("1999-12", periods=n, freq="M")
     spot_dates = periods.to_timestamp(how="end").normalize()
-    spot_values = 1.10 + np.arange(n) * 0.0001
+    rng = np.random.default_rng(2026)
+    spot_values = 1.10 * np.exp(np.cumsum(rng.normal(0.0001, 0.012, n)))
     spot = release_frame(spot_dates, spot_dates, spot_values)
 
     cpi_dates = periods.to_timestamp(how="start")
@@ -151,3 +153,33 @@ def test_vintage_frame_rejects_missing_series_or_months():
     releases["spot"] = releases["spot"].drop(index=10)
     with pytest.raises(ValueError, match="missing calendar months"):
         build_macro_vintage_frame(releases, "2001-12-31")
+
+
+
+def test_macro_backtest_runs_all_horizons_with_point_in_time_data():
+    releases = synthetic_releases(360)
+    end_date = releases["spot"]["date"].max()
+    report = evaluate_macro_forecasts(
+        releases,
+        horizons_years=(1, 3, 5),
+        min_train_months=120,
+        step_months=6,
+        pi_us=0.02,
+        pi_ez=0.02,
+        as_of_date=end_date,
+    )
+    assert report["status"] == "success"
+    assert report["evaluation"] == "ALFRED point-in-time expanding-origin replay"
+    assert set(report["horizons"]) == {"1", "3", "5"}
+    for horizon in report["horizons"].values():
+        assert horizon["status"] == "scored"
+        assert horizon["sample_count"] >= 20
+        assert set(horizon["models"]) == {"macro_model", "random_walk", "relative_ppp"}
+        diagnostics = horizon["probability_diagnostics"]
+        assert 0.0 <= diagnostics["brier_score"] <= 1.0
+        assert diagnostics["reliability_bins"]
+        intervals = horizon["interval_diagnostics"]
+        assert 0.0 <= intervals["coverage_90"] <= 1.0
+        assert 0.0 <= intervals["coverage_50"] <= 1.0
+        assert intervals["pinball_q05_log_bps"] >= 0.0
+        assert intervals["pinball_q95_log_bps"] >= 0.0

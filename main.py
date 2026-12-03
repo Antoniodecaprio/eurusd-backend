@@ -1619,6 +1619,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_median_price": (accuracy_first_result or {}).get("median_price"),
             "forecast_lower_price_90": (accuracy_first_result or {}).get("lower_price_90"),
             "forecast_upper_price_90": (accuracy_first_result or {}).get("upper_price_90"),
+            "forecast_lower_price_50": (accuracy_first_result or {}).get("lower_price_50"),
+            "forecast_upper_price_50": (accuracy_first_result or {}).get("upper_price_50"),
             "forecast_price_quantiles": (accuracy_first_result or {}).get("forecast_price_quantiles"),
             "probability_up": float(p_up_pure),
             "raw_probability_up": float(p_up_raw),

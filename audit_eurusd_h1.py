@@ -125,8 +125,9 @@ def audit_csv(path: str) -> dict:
         return result
 
     try:
-        with open(manifest_path, "r", encoding="utf-8") as handle:
-            manifest = json.load(handle)
+        with open(manifest_path, "rb") as handle:
+            manifest_bytes = handle.read()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         result["errors"].append(f"Acquisition manifest cannot be read: {type(exc).__name__}.")
         result["status"] = "failed"
@@ -150,6 +151,7 @@ def audit_csv(path: str) -> dict:
         "path": manifest_path,
         "source_label": manifest.get("source_label"),
         "source_endpoint": manifest.get("source_endpoint"),
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "symbol": manifest.get("symbol"),
         "timeframe": manifest.get("timeframe"),
         "independence_verified": manifest.get("independence_verified") is True,

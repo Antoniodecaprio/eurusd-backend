@@ -1072,8 +1072,9 @@ def get_forecast(req: ForecastRequest):
                 "macro_bias": macro_bias,
                 "data_vintage_method": df.attrs.get("vintage_method", "ALFRED"),
                 "data_source_warning": (
-                    "FRED/ALFRED observations are restricted to releases available "
-                    "at the forecast origin. The forecast interval excludes parameter, "
+                    "DEXUSEU and US CPI use ALFRED release vintages. Euro-area HICP "
+                    "uses Eurostat first-published values with a conservative 35-day "
+                    "release-availability proxy. Forecast intervals exclude parameter, "
                     "future-inflation and structural-break uncertainty."
                 ),
             },

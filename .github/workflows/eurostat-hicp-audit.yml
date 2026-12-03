@@ -28,15 +28,14 @@ jobs:
           import json
           import requests
 
-          url = "https://ec.europa.eu/eurostat/api/dissemination/tables/prc_hicp_fpd/data"
+          url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_fp"
           params = {
               "lang": "en",
-              "outputFormat": "json-stat2",
-              "valueCodes[freq]": "M",
-              "valueCodes[unit]": "I15",
-              "valueCodes[release]": "FIN",
-              "valueCodes[geo]": "EA",
-              "valueCodes[coicop]": "CP00",
+              "freq": "M",
+              "unit": "I15",
+              "release": "FIN",
+              "geo": "EA",
+              "coicop": "CP00",
           }
           response = requests.get(url, params=params, timeout=90)
           response.raise_for_status()
@@ -48,14 +47,22 @@ jobs:
           values = payload.get("value", [])
           if not dims or not sizes or not values:
               raise RuntimeError("Eurostat returned an empty or unexpected JSON-stat2 payload.")
+          if isinstance(values, dict):
+              value_items = sorted(
+                  ((int(index), value) for index, value in values.items()),
+                  key=lambda item: item[0],
+              )
+          elif isinstance(values, list):
+              value_items = list(enumerate(values))
+          else:
+              raise RuntimeError("Unexpected JSON-stat value encoding.")
           print(json.dumps({
-              "dataset": "prc_hicp_fpd",
+              "dataset": "prc_hicp_fp",
               "requested_dimensions": params,
               "returned_dimensions": dims,
               "dimension_sizes": dict(zip(dims, sizes)),
-              "value_count": len(values),
-              "non_missing_values": sum(v is not None for v in values),
-              "first_20_values": values[:20],
+              "value_count": len(value_items),
+              "first_20_values": value_items[:20],
               "dimension_metadata": {
                   name: payload.get("dimension", {}).get(name, {}).get("category", {})
                   for name in dims

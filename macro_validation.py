@@ -164,13 +164,22 @@ def evaluate_macro_forecasts(
         climatology_values = []
         climatology_counts = []
         skipped_origins = 0
+        skipped_origin_reason_counts = {}
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
             if origin_date not in origin_frame_cache:
-                origin_frame_cache[origin_date] = build_macro_vintage_frame(
-                    releases, origin_date
-                )
+                try:
+                    origin_frame_cache[origin_date] = build_macro_vintage_frame(
+                        releases, origin_date
+                    )
+                except ValueError as exc:
+                    reason = str(exc)
+                    skipped_origin_reason_counts[reason] = (
+                        skipped_origin_reason_counts.get(reason, 0) + 1
+                    )
+                    skipped_origins += 1
+                    continue
             origin_frame = origin_frame_cache[origin_date]
             if len(origin_frame) < min_train_months or origin_frame.index[-1] != origin_date:
                 skipped_origins += 1
@@ -233,6 +242,7 @@ def evaluate_macro_forecasts(
                 "sample_count": n,
                 "minimum_required": 20,
                 "skipped_origins": int(skipped_origins),
+                "skipped_origin_reasons": skipped_origin_reason_counts,
                 "models": {},
             }
             continue
@@ -272,6 +282,7 @@ def evaluate_macro_forecasts(
             "first_origin": origin_dates[0],
             "last_origin": origin_dates[-1],
             "skipped_origins": int(skipped_origins),
+            "skipped_origin_reasons": skipped_origin_reason_counts,
             "model_selection": "fixed rule; no model selection on evaluation outcomes",
             "models": model_scores,
             "mae_skill_vs_random_walk": (

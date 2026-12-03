@@ -2053,8 +2053,8 @@ def _align_live_feature_context(artifact: dict, feature_row: pd.DataFrame) -> pd
     return aligned
 
 
-def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
-    """Fast, no-fit inference. Candidate stays advisory until validation gates pass."""
+def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: float | None = None) -> dict:
+    """Fast, no-fit inference with optional conversion from log returns to spot prices."""
     if artifact is None:
         raise ValueError("No trained accuracy-first artifact is available.")
     features = artifact["features"]
@@ -2075,6 +2075,27 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
     base = float(artifact["base_rate"])
     lam = float(artifact["shrinkage_lambda"])
     p_up = float(np.clip(base + lam * (raw - base), EPS, 1 - EPS))
+    # Quantile outputs are cumulative log returns from the forecast-origin spot.
+    # Convert with exp() so all price levels remain positive and ordered.
+    price_forecast = None
+    if spot_price is not None:
+        spot = float(spot_price)
+        if not np.isfinite(spot) or spot <= 0:
+            raise ValueError("spot_price must be a finite positive EUR/USD price.")
+        price_values = spot * np.exp(qret)
+        price_forecast = {
+            "spot_price": spot,
+            "median_price": float(price_values[2]),
+            "lower_price_90": float(price_values[0]),
+            "upper_price_90": float(price_values[-1]),
+            "quantile_prices": {
+                str(level): float(value)
+                for level, value in zip(QUANTILES, price_values)
+            },
+            "interval_level": 0.90,
+            "price_basis": "last_completed_H1_close",
+            "transformation": "spot_price * exp(cumulative_log_return_quantile)",
+        }
     return {
         "probability_up_unconditional": p_up,
         "probability_up_raw": raw,
@@ -2084,6 +2105,11 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame) -> dict:
         "quantiles_log_return": {str(q): float(v) for q, v in zip(QUANTILES, qret)},
         "median_log_return": float(qret[2]),
         "interval_90_log_return": [float(qret[0]), float(qret[-1])],
+        "price_forecast": price_forecast,
+        "median_price": price_forecast["median_price"] if price_forecast else None,
+        "lower_price_90": price_forecast["lower_price_90"] if price_forecast else None,
+        "upper_price_90": price_forecast["upper_price_90"] if price_forecast else None,
+        "forecast_price_quantiles": price_forecast["quantile_prices"] if price_forecast else None,
         "expected_volatility_72h": float(sigma),
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
         "artifact_created_at": artifact.get("created_at"),

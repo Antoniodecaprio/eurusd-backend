@@ -56,3 +56,75 @@ def test_audit_rejects_infinite_ohlc_prices():
     assert report["status"] == "failed"
     assert report["nonfinite_ohlc_rows"] == 1
     assert any("non-finite" in error for error in report["errors"])
+
+
+import hashlib
+import json
+
+
+def _write_audited_csv(tmp_path, *, gap=False):
+    index = pd.date_range("2026-01-01", periods=4, freq="h", tz="UTC")
+    if gap:
+        index = index.delete(2)
+    frame = pd.DataFrame({
+        "datetime": index,
+        "Open": [1.08] * len(index),
+        "High": [1.081] * len(index),
+        "Low": [1.079] * len(index),
+        "Close": [1.0805] * len(index),
+    })
+    path = tmp_path / "history.csv"
+    frame.to_csv(path, index=False)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest = {
+        "source_label": "Twelve Data",
+        "source_endpoint": "https://api.twelvedata.com/time_series",
+        "symbol": "EUR/USD",
+        "timeframe": "H1",
+        "rows": len(frame),
+        "start_utc": index[0].isoformat(),
+        "end_utc": index[-1].isoformat(),
+        "completed_candles_only": True,
+        "independence_verified": False,
+        "csv_sha256": digest,
+    }
+    path.with_suffix(".csv.manifest.json").write_text(json.dumps(manifest))
+    return path
+
+
+def test_audit_csv_requires_matching_acquisition_manifest(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    report = audit_csv(str(path))
+    assert report["manifest"]["status"] == "verified"
+    assert report["training_ready"] is True
+    assert report["manifest"]["independence_verified"] is False
+
+
+def test_audit_csv_fails_closed_without_manifest_or_on_hash_mismatch(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    path.with_suffix(".csv.manifest.json").unlink()
+    missing = audit_csv(str(path))
+    assert missing["status"] == "failed"
+    assert missing["training_ready"] is False
+
+    path = _write_audited_csv(tmp_path)
+    path.with_suffix(".csv.manifest.json").write_text(
+        json.dumps({"csv_sha256": "0" * 64})
+    )
+    mismatch = audit_csv(str(path))
+    assert mismatch["status"] == "failed"
+    assert "csv_sha256" in mismatch["manifest"]["failed_checks"]
+
+
+def test_audit_csv_blocks_training_on_intraday_gaps(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path, gap=True)
+    report = audit_csv(str(path))
+    assert report["status"] == "warning"
+    assert report["training_ready"] is False
+    assert "unresolved_intraday_gaps" in report["training_blockers"]

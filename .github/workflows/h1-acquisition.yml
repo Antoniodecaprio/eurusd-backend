@@ -41,7 +41,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Antoniodecaprio/eurusd-backend
-          ref: accuracy-first-v4.4
+          # Pin the acquisition implementation to the reviewed PR #24 revision.
+          # This prevents a moving branch from silently changing what is run.
+          ref: 92b9298b74c4c4f6bcd2ceddb0d9da3bb9424ac5
 
       - name: Set up Python
         uses: actions/setup-python@v5

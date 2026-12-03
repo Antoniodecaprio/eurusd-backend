@@ -1,8 +1,8 @@
 name: EURUSD H1 historical acquisition
 
 # This small dispatcher lives on the default branch so GitHub exposes
-# workflow_dispatch. It deliberately checks out the experimental PR branch
-# for the downloader/auditor scripts; it does not modify or deploy the app.
+# workflow_dispatch. It deliberately checks out the experimental PR #24
+# acquisition code; it does not modify or deploy the app.
 concurrency:
   group: eurusd-h1-acquisition
   cancel-in-progress: false
@@ -49,7 +49,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install acquisition dependencies
         run: |
@@ -82,7 +81,7 @@ jobs:
         if: ${{ always() && steps.download.outcome != 'success' }}
         run: |
           mkdir -p artifacts
-          printf '%s\n' '{"status":"download_failed","training_ready":false,"message":"Inspect the download step log for the safe provider diagnostic; API keys are not printed."}' > artifacts/acquisition_failure.json
+          printf '%s\\n' '{"status":"download_failed","training_ready":false,"message":"Inspect the download step log for the safe provider diagnostic; API keys are not printed."}' > artifacts/acquisition_failure.json
 
       - name: Upload acquisition evidence
         if: ${{ always() }}

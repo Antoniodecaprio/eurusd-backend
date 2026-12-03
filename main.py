@@ -1475,7 +1475,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 if _ACCURACY_ARTIFACT is not None and req.forecast_days == 3:
                     accuracy_features = build_accuracy_features(df)
                     accuracy_first_result = predict_accuracy_artifact(
-                        _ACCURACY_ARTIFACT, accuracy_features
+                        _ACCURACY_ARTIFACT, accuracy_features, spot_price=current_price
                     )
                     accuracy_engine_status = (
                         "promotion_passed_advisory"
@@ -1616,6 +1616,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_days": req.forecast_days,
             "accuracy_engine_status": accuracy_engine_status,
             "accuracy_first": accuracy_first_result,
+            "forecast_median_price": (accuracy_first_result or {}).get("median_price"),
+            "forecast_lower_price_90": (accuracy_first_result or {}).get("lower_price_90"),
+            "forecast_upper_price_90": (accuracy_first_result or {}).get("upper_price_90"),
+            "forecast_price_quantiles": (accuracy_first_result or {}).get("forecast_price_quantiles"),
             "probability_up": float(p_up_pure),
             "raw_probability_up": float(p_up_raw),
             "probability_calibration": calibration_status,

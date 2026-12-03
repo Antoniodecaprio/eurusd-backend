@@ -156,6 +156,7 @@ def fit_real_rate_dynamics(
     if drift_t <= 1.96:
         drift = 0.0
 
+    long_run_std = math.sqrt(max(long_run_variance, 0.0))
     return {
         "model_type": "random_walk_fallback",
         "stationary": False,
@@ -164,6 +165,7 @@ def fit_real_rate_dynamics(
         "q_equilibrium": None,
         "innovation_std_monthly": float("nan"),
         "difference_std_monthly": difference_std,
+        "long_run_std_monthly": long_run_std,
         "drift_monthly": drift,
         "drift_t_statistic": float(drift_t),
         "adf_p_value": adf_p,
@@ -205,7 +207,9 @@ def forecast_macro_from_history(
         ppp_anchor = ppp_implied_usd_per_eur(q_bar, us_value, euro_value)
     else:
         q_hat = current_q + float(fit["drift_monthly"]) * months
-        variance_q = float(fit["difference_std_monthly"]) ** 2 * months
+        variance_q = float(
+            fit.get("long_run_std_monthly", fit["difference_std_monthly"])
+        ) ** 2 * months
         half_life_years = None
         ppp_anchor = None
 

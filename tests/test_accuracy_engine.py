@@ -515,12 +515,22 @@ def test_training_data_manifest_fingerprints_bars_and_source_lineage():
             "source_label": "Twelve Data",
             "provenance_note": "Direct H1 OHLC export; no BiQuote backfill",
             "independence_verified": False,
+            "source_endpoint": "https://api.twelvedata.com/time_series",
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "csv_sha256": "b" * 64,
+            "manifest_sha256": "c" * 64,
         },
     )
     assert metadata["timeframe"] == "H1"
     assert metadata["rows"] == len(frame)
     assert len(metadata["ohlc_sha256"]) == 64
     assert metadata["source_label"] == "Twelve Data"
+    assert metadata["source_endpoint"] == "https://api.twelvedata.com/time_series"
+    assert metadata["source_symbol"] == "EUR/USD"
+    assert metadata["source_timeframe"] == "H1"
+    assert metadata["acquisition_csv_sha256"] == "b" * 64
+    assert metadata["acquisition_manifest_sha256"] == "c" * 64
     assert metadata["independence_verified"] is False
     assert "BiQuote" in metadata["independence_policy"]
 

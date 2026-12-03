@@ -1609,8 +1609,13 @@ def _training_data_manifest(ohlc: pd.DataFrame, source_metadata: dict | None = N
         "end_utc": index[-1].isoformat(),
         "ohlc_sha256": digest,
         "source_label": str(metadata.get("source_label", "unspecified")),
+        "source_endpoint": metadata.get("source_endpoint"),
+        "source_symbol": metadata.get("symbol"),
+        "source_timeframe": metadata.get("timeframe", "H1"),
         "provenance_note": str(metadata.get("provenance_note", "")),
         "independence_verified": bool(metadata.get("independence_verified", False)),
+        "acquisition_csv_sha256": metadata.get("csv_sha256"),
+        "acquisition_manifest_sha256": metadata.get("manifest_sha256"),
         "independence_policy": (
             "Source independence is unverified unless explicitly attested; "
             "do not count BiQuote as independent historical confirmation when its upstream lineage is unknown."

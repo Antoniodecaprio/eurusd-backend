@@ -377,3 +377,17 @@ def test_eurostat_jsonstat_parser_rejects_invalid_values():
     payload = eurostat_payload(["1996-01"], {"0": 0.0})
     with pytest.raises(ValueError, match="invalid HICP"):
         _parse_eurostat_jsonstat(payload, "prc_hicp_fpd")
+
+
+
+def test_macro_frame_reports_common_cpi_reference_and_age():
+    releases = synthetic_releases(24)
+    frame = build_macro_vintage_frame(releases, "2001-05-31")
+    assert frame.attrs["cpi_reference_month"] == "2001-03"
+    assert frame.attrs["cpi_reference_age_months"] == 2
+
+
+def test_macro_frame_rejects_stale_common_cpi_reference():
+    releases = synthetic_releases(24)
+    with pytest.raises(ValueError, match="stale or future-dated"):
+        build_macro_vintage_frame(releases, "2002-06-30")

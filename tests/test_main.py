@@ -342,3 +342,17 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["probability_engine_cache_hit"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
+
+
+def test_h1_gap_register_endpoint_exposes_classifications_without_price_mutation():
+    response = client.get("/data-quality/gap-register")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    data = payload["data"]
+    assert data["record_count"] == 11
+    assert data["is_price_data"] is False
+    assert data["mutates_market_history"] is False
+    assert sum(data["classification_counts"].values()) == 11
+    assert any(row["gap_id"] == "H1GAP-2023-20230222T1500Z" for row in data["records"])
+    assert all(float(row["elapsed_hours"]) > 1.05 for row in data["records"])

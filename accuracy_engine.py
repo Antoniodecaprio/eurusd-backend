@@ -2076,6 +2076,13 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
     qret[-1] += artifact["conformal_q90"] * sigma
     # Backward-compatible default for artifacts trained before the 50% band.
     conformal_q50 = max(0.0, float(artifact.get("conformal_q50", 0.0)))
+    # Keep the calibrated central-50% interval nested inside the 90% interval.
+    # In unusual calibration samples q50's correction can exceed q90's; cap it
+    # at the available inner-to-outer quantile spacing rather than crossing bands.
+    max_q50_adjustment = max(
+        0.0, min(qret[1] - qret[0], qret[4] - qret[3])
+    )
+    conformal_q50 = min(conformal_q50, max_q50_adjustment / sigma)
     qret[1] -= conformal_q50 * sigma
     qret[3] += conformal_q50 * sigma
     pdist = float(_distribution_p_up(q.reshape(1, -1))[0])

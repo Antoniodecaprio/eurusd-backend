@@ -53,15 +53,14 @@ jobs:
           import json
           import requests
 
-          url = "https://ec.europa.eu/eurostat/api/dissemination/tables/prc_hicp_fpd/data"
+          url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_fp"
           params = {
               "lang": "en",
-              "outputFormat": "json-stat2",
-              "valueCodes[freq]": "M",
-              "valueCodes[unit]": "I15",
-              "valueCodes[release]": "FIN",
-              "valueCodes[geo]": "EA",
-              "valueCodes[coicop]": "CP00",
+              "freq": "M",
+              "unit": "I15",
+              "release": "FIN",
+              "geo": "EA",
+              "coicop": "CP00",
           }
           response = requests.get(url, params=params, timeout=90)
           response.raise_for_status()

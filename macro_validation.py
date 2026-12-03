@@ -35,9 +35,14 @@ def _fit_q_dynamics(history: np.ndarray) -> tuple[float, float, float, float]:
     try:
         # Explicit result_object=False keeps compatibility with the tuple API
         # while avoiding statsmodels' forward-compatibility warning.
-        adf_p = float(adfuller(
-            q, regression="c", autolag="AIC", result_object=False
-        )[1])
+        try:
+            adf_result = adfuller(
+                q, regression="c", autolag="AIC", result_object=False
+            )
+        except TypeError:
+            # statsmodels 0.14 does not expose result_object yet.
+            adf_result = adfuller(q, regression="c", autolag="AIC")
+        adf_p = float(adf_result[1])
     except (ValueError, np.linalg.LinAlgError):
         adf_p = 1.0
     drift = float(np.mean(np.diff(q)))

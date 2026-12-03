@@ -6,7 +6,6 @@ using only releases whose realtime_start is on or before that origin.
 """
 from __future__ import annotations
 
-import math
 
 import numpy as np
 import pandas as pd

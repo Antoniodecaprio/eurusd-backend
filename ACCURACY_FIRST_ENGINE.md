@@ -21,7 +21,7 @@ Compare all five challengers on identical chronological forecast origins. The ev
 Prepare an H1 CSV with columns `datetime,Open,High,Low,Close`, containing only completed candles, sorted by UTC time and without duplicates. Add context columns only when they are point-in-time correct. Then run:
 
 ```bash
-python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72 --source-label "Twelve Data" --provenance-note "Direct H1 export; lineage checked"
+python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --horizon-hours 72 --provenance-note "Direct H1 export; inspect provider lineage separately"
 ```
 
 The script exits non-zero when promotion gates fail. A rejected research candidate is written to `<output-stem>.rejected<extension>` (for example, `eurusd_72h_accuracy.rejected.joblib`, with its JSON report) and never overwrites the configured live artifact path. Only a candidate that passes every promotion gate is written to the requested output path. Do not deploy an artifact merely because a file was created; review its validation JSON and ensure all gates and sample counts are credible.
@@ -95,7 +95,7 @@ Before training or running a tournament, audit the downloaded CSV and its SHA-25
 python audit_eurusd_h1.py --input completed_eurusd_h1.csv --output eurusd_h1_audit.json
 ```
 
-The audit checks timestamps, duplicates, OHLC validity, short intraday gaps, large hourly-return outliers and the acquisition-manifest hash. It reports long closures separately rather than treating weekends/holidays as missing candles. It never interpolates or repairs the history. Both the training CLI and regime-tournament CLI now run this audit automatically and refuse to proceed when it fails; inspect warnings and resolve suspicious gaps or outliers before training.
+The audit checks timestamps, duplicates, OHLC validity, short intraday gaps, large hourly-return outliers and the acquisition-manifest hash. It reports long closures separately rather than treating weekends/holidays as missing candles. It never interpolates or repairs the history. Both the training CLI and regime-tournament CLI run this audit automatically and require a matching acquisition manifest, valid H1 metadata, completed-candle declaration, and SHA-256 match. A missing or mismatched manifest fails closed. Short intraday gaps and unverified hourly returns above 2% also block fitting/evaluation; long closures are reported separately. Unsorted rows may be sorted after the audit warning, but invalid timestamps and duplicates are never silently dropped. The hash proves that the manifest matches the CSV bytes; it does not authenticate the provider or prove independence from another vendor.
 
 ## Historical H1 data acquisition
 
@@ -104,7 +104,7 @@ Use the Twelve Data downloader to prepare completed H1 candles for offline exper
 ```bash
 export TWELVE_DATA_KEY="your-key"
 python download_eurusd_h1.py --start-date 2022-01-01 --output completed_eurusd_h1.csv
-python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --source-label "Twelve Data" --provenance-note "Direct API H1 download; see CSV manifest"
+python train_accuracy_engine.py --input completed_eurusd_h1.csv --output artifacts/eurusd_72h_accuracy.joblib --provenance-note "Direct API H1 download; inspect provider lineage separately"
 python evaluate_regime_challengers.py --input completed_eurusd_h1.csv
 ```
 

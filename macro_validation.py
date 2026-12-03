@@ -222,11 +222,23 @@ def evaluate_macro_forecasts(
             actual_spot = float(evaluation_frame["spot"].iloc[i + horizon_months])
             actual_log = math.log(actual_spot)
             origin_log = math.log(origin_spot)
-            inflation_drift = inflation_differential_log_drift(pi_us, pi_ez, years)
+            # Trailing-five-year relative inflation benchmark. Both CPI
+            # observations come from the same common reference month and
+            # were available at this origin; no future inflation is used.
+            if len(origin_frame) < 61:
+                skipped_origins += 1
+                continue
+            cpi_start = origin_frame.iloc[-61]
+            cpi_end = origin_frame.iloc[-1]
+            trailing_relative_inflation = (
+                math.log(float(cpi_end["us_cpi"]) / float(cpi_start["us_cpi"]))
+                - math.log(float(cpi_end["ez_cpi"]) / float(cpi_start["ez_cpi"]))
+            ) / 5.0
+            ppp_log_change = trailing_relative_inflation * years
 
             predictions["macro_model"].append(math.log(forecast["median_rate"]))
             predictions["random_walk"].append(origin_log)
-            predictions["relative_ppp"].append(origin_log + inflation_drift)
+            predictions["relative_ppp"].append(origin_log + ppp_log_change)
             actuals.append(actual_log)
             origin_spots.append(origin_log)
             p_up_values.append(float(forecast["p_up"]))
@@ -368,8 +380,9 @@ def evaluate_macro_forecasts(
         "inflation_assumptions": {
             "us_annual": float(pi_us),
             "euro_area_annual": float(pi_ez),
-            "method": "fixed assumptions identical to the production request defaults",
+            "method": "fixed assumptions supplied to the macro model; not used by the historical trailing-inflation PPP benchmark",
         },
+        "relative_ppp_benchmark": "Trailing 5-year annualized log inflation differential, using only same-month US CPI and euro-area HICP available at each origin",
         "minimum_training_months": int(min_train_months),
         "step_months": int(step_months),
         "horizons": reports,

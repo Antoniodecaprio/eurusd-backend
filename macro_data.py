@@ -7,13 +7,15 @@ using only releases whose realtime_start is on or before that origin.
 from __future__ import annotations
 
 
+import math
+
 import numpy as np
 import pandas as pd
 
 
 SERIES = {
     "spot": "DEXUSEU",
-    "us_cpi": "CPIAUCSL",
+    "us_cpi": "CPIAUCNS",
     "ez_cpi": "CP0000EZ19M086NEST",
 }
 
@@ -99,18 +101,39 @@ def _monthly_cpi_snapshot(
         .sort_values("month_ord")
         .copy()
     )
-    return monthly.rename(
+    reference_date = f"{prefix}_cpi_reference_date"
+    release_date = f"{prefix}_cpi_release_date"
+    raw_name = f"{prefix}_cpi_raw"
+    normalized_name = f"{prefix}_cpi"
+    monthly = monthly.rename(
         columns={
-            "date": f"{prefix}_cpi_reference_date",
-            "realtime_start": f"{prefix}_cpi_release_date",
-            "value": f"{prefix}_cpi",
+            "date": reference_date,
+            "realtime_start": release_date,
+            "value": raw_name,
         }
-    )[
+    )
+    # The US CPI and euro-area HICP have different published index base
+    # periods. Rebase both to their own 2000 calendar-year average (=100)
+    # using only the vintage available at this forecast origin. All 12 base
+    # months must be present; no extrapolation is allowed.
+    base_rows = monthly.loc[monthly[reference_date].dt.year == 2000, raw_name]
+    if len(base_rows) != 12:
+        raise ValueError(
+            f"{prefix} CPI does not have all 12 observations for common base year 2000."
+        )
+    base_value = float(base_rows.mean())
+    if not math.isfinite(base_value) or base_value <= 0:
+        raise ValueError(f"{prefix} CPI common-base value is invalid.")
+    monthly[normalized_name] = monthly[raw_name] / base_value * 100.0
+    monthly[f"{prefix}_cpi_base_value_2000"] = base_value
+    return monthly[
         [
             "month_ord",
-            f"{prefix}_cpi_reference_date",
-            f"{prefix}_cpi_release_date",
-            f"{prefix}_cpi",
+            reference_date,
+            release_date,
+            raw_name,
+            normalized_name,
+            f"{prefix}_cpi_base_value_2000",
         ]
     ]
 
@@ -186,6 +209,10 @@ def build_macro_vintage_frame(
     frame.attrs["as_of_date"] = as_of.date().isoformat()
     frame.attrs["vintage_method"] = (
         "ALFRED latest release available on or before each forecast origin"
+    )
+    frame.attrs["cpi_common_base_year"] = 2000
+    frame.attrs["cpi_base_method"] = (
+        "US CPI and euro-area HICP independently rebased to 2000 annual mean = 100"
     )
     return frame
 

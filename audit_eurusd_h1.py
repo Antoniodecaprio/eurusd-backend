@@ -128,8 +128,13 @@ def audit_csv(path: str) -> dict:
         with open(manifest_path, "rb") as handle:
             manifest_bytes = handle.read()
         manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         result["errors"].append(f"Acquisition manifest cannot be read: {type(exc).__name__}.")
+        result["status"] = "failed"
+        result["training_ready"] = False
+        return result
+    if not isinstance(manifest, dict):
+        result["errors"].append("Acquisition manifest must be a JSON object.")
         result["status"] = "failed"
         result["training_ready"] = False
         return result

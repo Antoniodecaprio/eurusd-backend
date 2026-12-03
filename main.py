@@ -27,6 +27,8 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_math import ppp_implied_usd_per_eur, inflation_differential_log_drift
+from macro_validation import evaluate_macro_forecasts
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -551,7 +553,7 @@ def fetch_macro_data_cached(cache_buster: str):
     df['s'] = np.log(df['spot'])
     df['p_us'] = np.log(df['us_cpi'])
     df['p_ez'] = np.log(df['ez_cpi'])
-    df['q'] = df['s'] + df['p_us'] - df['p_ez']
+    df['q'] = df['s'] + df['p_ez'] - df['p_us']
     return df
 
 def get_macro_state(df):
@@ -1007,11 +1009,11 @@ def get_forecast(req: ForecastRequest):
         deviation, _, phi, q_bar, model_type, sigma_eps = get_macro_state(df)
 
         if model_type == "AR(1)_mean_reverting":
-            current_q = np.log(current_spot) + df['p_us'].iloc[-1] - df['p_ez'].iloc[-1]
+            current_q = float(df['q'].iloc[-1])
             half_life = np.log(0.5) / np.log(phi) / 12
             phi_n = phi ** (req.horizon_years * 12)
             drift_q = (phi_n - 1) * (current_q - q_bar)
-            ppp_anchor = float(np.exp(q_bar - df['p_us'].iloc[-1] + df['p_ez'].iloc[-1]))
+            ppp_anchor = ppp_implied_usd_per_eur(q_bar, df['us_cpi'].iloc[-1], df['ez_cpi'].iloc[-1])
             var_q = (sigma_eps ** 2) * (1 - phi ** (2 * req.horizon_years * 12)) / (1 - phi ** 2)
         else:
             half_life = None
@@ -1019,7 +1021,7 @@ def get_forecast(req: ForecastRequest):
             ppp_anchor = None
             var_q = (sigma_eps ** 2) * req.horizon_years
 
-        drift_infl = (req.pi_ez - req.pi_us) * req.horizon_years
+        drift_infl = inflation_differential_log_drift(req.pi_us, req.pi_ez, req.horizon_years)
         mean_delta = drift_q + drift_infl
         std_delta = np.sqrt(var_q)
         p_up = norm.cdf(mean_delta / std_delta) if std_delta > 0 else 0.5
@@ -1055,6 +1057,30 @@ def get_forecast(req: ForecastRequest):
     except Exception as e:
         logger.exception("Macro Forecast Error")
         raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
+
+
+@app.get("/macro_backtest")
+def macro_backtest():
+    """Evaluate long-horizon macro forecasts on expanding historical origins."""
+    try:
+        cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
+        frame = fetch_macro_data_cached(cache_key).copy()
+        result = evaluate_macro_forecasts(frame, horizons_years=(1, 3, 5))
+        result["data"] = {
+            "source": "FRED",
+            "observations": int(len(frame)),
+            "start_utc": frame.index[0].isoformat(),
+            "end_utc": frame.index[-1].isoformat(),
+            "cpi_release_lag_months": 1,
+        }
+        return result
+    except Exception as exc:
+        logger.exception("Macro backtest failed")
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "unavailable", "message": "Macro backtest data or evaluation unavailable."},
+        ) from exc
+
 
 def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
     """Normalize and validate completed H1 EUR/USD candles before model use."""

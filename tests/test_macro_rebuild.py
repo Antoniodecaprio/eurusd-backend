@@ -10,6 +10,7 @@ import main
 from main import get_macro_context, validate_macro_spot_freshness
 from macro_data import (
     EUROSTAT_RELEASE_LAG_DAYS,
+    _monthly_cpi_snapshot,
     _parse_eurostat_jsonstat,
     build_macro_vintage_frame,
 )
@@ -140,9 +141,20 @@ def test_vintage_frame_never_uses_cpi_before_release_date():
     may_row = frame.loc[pd.Timestamp("2001-05-31")]
     assert may_row["us_cpi_reference_date"] == pd.Timestamp("2001-03-01")
     assert may_row["ez_cpi_reference_date"] == pd.Timestamp("2001-03-01")
-    base_year = frame.loc["1996-01-31":"1996-12-31"]
-    assert base_year["us_cpi"].mean() == pytest.approx(100.0)
-    assert base_year["ez_cpi"].mean() == pytest.approx(100.0)
+    us_snapshot = _monthly_cpi_snapshot(
+        releases["us_cpi"], pd.Timestamp("2001-05-31"), "us"
+    )
+    ez_snapshot = _monthly_cpi_snapshot(
+        releases["ez_cpi"], pd.Timestamp("2001-05-31"), "ez"
+    )
+    us_base = us_snapshot.loc[
+        us_snapshot["us_cpi_reference_date"].dt.year == 1996, "us_cpi"
+    ]
+    ez_base = ez_snapshot.loc[
+        ez_snapshot["ez_cpi_reference_date"].dt.year == 1996, "ez_cpi"
+    ]
+    assert us_base.mean() == pytest.approx(100.0)
+    assert ez_base.mean() == pytest.approx(100.0)
 
 
 def test_vintage_frame_uses_only_revisions_published_by_origin():

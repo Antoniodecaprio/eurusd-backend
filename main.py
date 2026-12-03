@@ -27,6 +27,9 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_data import (build_macro_vintage_frame, fetch_all_macro_releases, latest_available_spot_release)
+from macro_math import forecast_macro_from_history
+from macro_validation import evaluate_macro_forecasts
 from accuracy_engine import build_features as build_accuracy_features, load_artifact as load_accuracy_artifact, predict_artifact as predict_accuracy_artifact
 from functools import lru_cache
 from gap_register import get_gap_register_payload
@@ -539,60 +542,21 @@ def send_telegram_alert(message: str):
         return False
 
 @lru_cache(maxsize=1)
-def fetch_macro_data_cached(cache_buster: str):
+def fetch_macro_releases_cached(cache_buster: str):
+    """Fetch release histories once per cache window for point-in-time replay."""
     if not FRED_API_KEY:
         raise ValueError("FRED_API_KEY not set")
     fred = Fred(api_key=FRED_API_KEY)
-    def to_month_end(series):
-        series = pd.Series(series).dropna()
-        series.index = pd.to_datetime(series.index).tz_localize(None)
-        return series.resample('ME').last()
+    return fetch_all_macro_releases(fred)
 
-    spot = to_month_end(fred.get_series('DEXUSEU'))
-    us_cpi = to_month_end(fred.get_series('CPIAUCSL')).shift(1)
-    ez_cpi = to_month_end(fred.get_series('CP0000EZ19M086NEST')).shift(1)
 
-    df = pd.DataFrame({'spot': spot, 'us_cpi': us_cpi, 'ez_cpi': ez_cpi}).dropna()
-    df = df[df.index >= '1999-01-01']
-    df['s'] = np.log(df['spot'])
-    df['p_us'] = np.log(df['us_cpi'])
-    df['p_ez'] = np.log(df['ez_cpi'])
-    df['q'] = df['s'] + df['p_us'] - df['p_ez']
-    return df
-
-def get_macro_state(df):
-    df['q_lag'] = df['q'].shift(1)
-    df_ols = df.dropna().copy()
-    slope, intercept, _, _, _ = linregress(df_ols['q_lag'], df_ols['q'])
-
-    try:
-        adf_p = adfuller(df['q'], regression="c", autolag="AIC")[1]
-    except:
-        adf_p = 1.0
-
-    df_ols['residuals'] = df_ols['q'] - (intercept + slope * df_ols['q_lag'])
-    gmm = GaussianMixture(n_components=2, random_state=42)
-    valid_resids = df_ols['residuals'].dropna()
-    gmm.fit(valid_resids.values.reshape(-1, 1))
-    regimes = gmm.predict(valid_resids.values.reshape(-1, 1))
-    current_regime = int(regimes[-1])
-
-    if 0.0 < slope < 1.0 and adf_p < 0.05:
-        phi = slope
-        q_bar = intercept / (1 - phi)
-        deviation = df['q'].iloc[-1] - q_bar
-        model_type = "AR(1)_mean_reverting"
-        df_ols['regime'] = regimes
-        current_resids = df_ols[df_ols['regime'] == current_regime]['residuals']
-        sigma_eps = current_resids.std() if len(current_resids) > 10 else df_ols['residuals'].std()
-    else:
-        phi = 1.0
-        q_bar = None
-        deviation = 0.0
-        model_type = "random_walk_fallback"
-        sigma_eps = df['q'].diff().std() * np.sqrt(12)
-    return deviation, current_regime, phi, q_bar, model_type, sigma_eps
-
+@lru_cache(maxsize=1)
+def fetch_macro_data_cached(cache_buster: str):
+    """Build the latest completed-month macro frame from available ALFRED vintages."""
+    releases = fetch_macro_releases_cached(cache_buster)
+    return build_macro_vintage_frame(
+        releases, datetime.datetime.now(datetime.timezone.utc)
+    )
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
     """
     Fetch an indicative EUR/USD bid/ask snapshot from BiQuote.
@@ -1007,60 +971,118 @@ def read_root():
 @app.post("/forecast")
 def get_forecast(req: ForecastRequest):
     try:
-        cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cache_key = now.strftime("%Y-%m-%d-%H")
+        releases = fetch_macro_releases_cached(cache_key)
         df = fetch_macro_data_cached(cache_key).copy()
-        current_spot = float(df['spot'].iloc[-1])
-        deviation, _, phi, q_bar, model_type, sigma_eps = get_macro_state(df)
+        if df.empty:
+            raise ValueError("No completed monthly macro observations are available.")
 
-        if model_type == "AR(1)_mean_reverting":
-            current_q = np.log(current_spot) + df['p_us'].iloc[-1] - df['p_ez'].iloc[-1]
-            half_life = np.log(0.5) / np.log(phi) / 12
-            phi_n = phi ** (req.horizon_years * 12)
-            drift_q = (phi_n - 1) * (current_q - q_bar)
-            ppp_anchor = float(np.exp(q_bar - df['p_us'].iloc[-1] + df['p_ez'].iloc[-1]))
-            var_q = (sigma_eps ** 2) * (1 - phi ** (2 * req.horizon_years * 12)) / (1 - phi ** 2)
-        else:
-            half_life = None
-            drift_q = df['q'].diff().mean() * (req.horizon_years * 12)
-            ppp_anchor = None
-            var_q = (sigma_eps ** 2) * req.horizon_years
-
-        drift_infl = (req.pi_ez - req.pi_us) * req.horizon_years
-        mean_delta = drift_q + drift_infl
-        std_delta = np.sqrt(var_q)
-        p_up = norm.cdf(mean_delta / std_delta) if std_delta > 0 else 0.5
-        median_rate = float(np.exp(np.log(current_spot) + mean_delta))
-        expected_rate = float(np.exp(np.log(current_spot) + mean_delta + (var_q / 2)))
-        historical_data = [{"date": d.strftime("%Y-%m-%d"), "price": float(r['spot'])} for d, r in df.tail(60).iterrows()]
+        spot_quote = latest_available_spot_release(releases["spot"], now)
+        latest_macro = df.iloc[-1]
+        current_spot = float(spot_quote["spot"])
+        macro = forecast_macro_from_history(
+            spot=current_spot,
+            us_cpi=float(latest_macro["us_cpi"]),
+            euro_cpi=float(latest_macro["ez_cpi"]),
+            q_history=df["q"].to_numpy(dtype=float),
+            horizon_years=req.horizon_years,
+            pi_us=req.pi_us,
+            pi_euro=req.pi_ez,
+        )
 
         macro_bias = "Neutral"
-        if model_type == "AR(1)_mean_reverting":
-            macro_bias = "Bearish" if deviation > 0 else "Bullish"
+        if macro["macro_model"] == "AR(1)_mean_reverting":
+            if macro["deviation_q"] > 0:
+                macro_bias = "Bearish"
+            elif macro["deviation_q"] < 0:
+                macro_bias = "Bullish"
 
+        historical_data = [
+            {"date": date.strftime("%Y-%m-%d"), "price": float(row["spot"])}
+            for date, row in df.tail(60).iterrows()
+        ]
         raw_response = {
             "current_state": {
                 "spot_rate": current_spot,
-                "ppp_equilibrium_estimate": ppp_anchor,
-                "deviation_q": float(deviation),
-                "half_life_years": half_life,
-                "macro_model": model_type,
+                "spot_observation_date": spot_quote["observation_date"],
+                "macro_data_month": df.index[-1].strftime("%Y-%m-%d"),
+                "ppp_equilibrium_estimate": macro["ppp_equilibrium_estimate"],
+                "deviation_q": float(macro["deviation_q"]),
+                "half_life_years": macro["half_life_years"],
+                "macro_model": macro["macro_model"],
                 "macro_bias": macro_bias,
-                "data_source_warning": "FRED API used."
+                "data_vintage_method": df.attrs.get("vintage_method", "ALFRED"),
+                "data_source_warning": (
+                    "FRED/ALFRED observations are restricted to releases available "
+                    "at the forecast origin. The forecast interval excludes parameter, "
+                    "future-inflation and structural-break uncertainty."
+                ),
             },
             "forecast": {
-                "p_up": float(p_up),
-                "expected_rate": expected_rate,
-                "median_rate": median_rate,
-                "ci_90_low": float(np.exp(np.log(current_spot) + mean_delta - 1.645 * std_delta)),
-                "ci_90_high": float(np.exp(np.log(current_spot) + mean_delta + 1.645 * std_delta))
+                "p_up": float(macro["p_up"]),
+                "expected_rate": float(macro["expected_rate"]),
+                "median_rate": float(macro["median_rate"]),
+                "ci_90_low": float(macro["ci_90_low"]),
+                "ci_90_high": float(macro["ci_90_high"]),
+                "ci_50_low": float(macro["ci_50_low"]),
+                "ci_50_high": float(macro["ci_50_high"]),
+                "expected_change_pct": float(
+                    (macro["expected_rate"] / current_spot - 1.0) * 100.0
+                ),
+                "median_change_pct": float(
+                    (macro["median_rate"] / current_spot - 1.0) * 100.0
+                ),
             },
-            "historical_data": historical_data
+            "macro_diagnostics": macro["macro_diagnostics"],
+            "historical_data": historical_data,
         }
-
         return short_term_api_response("success", raw_response)
-    except Exception as e:
+    except Exception as exc:
         logger.exception("Macro Forecast Error")
-        raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unavailable",
+                "message": "Macro forecast data or calculation unavailable.",
+            },
+        ) from exc
+
+
+@app.get("/macro_backtest")
+def macro_backtest():
+    """Replay 1-, 3- and 5-year macro forecasts against historical outcomes."""
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cache_key = now.strftime("%Y-%m-%d-%H")
+        releases = fetch_macro_releases_cached(cache_key)
+        frame = fetch_macro_data_cached(cache_key).copy()
+        result = evaluate_macro_forecasts(
+            releases,
+            horizons_years=(1, 3, 5),
+            min_train_months=120,
+            step_months=1,
+            pi_us=0.02,
+            pi_ez=0.02,
+            as_of_date=now,
+        )
+        result["data"] = {
+            "source": "FRED/ALFRED",
+            "observations": int(len(frame)),
+            "start_month": frame.index[0].strftime("%Y-%m-%d"),
+            "end_month": frame.index[-1].strftime("%Y-%m-%d"),
+            "vintage_reconstruction": frame.attrs.get("vintage_method"),
+        }
+        return result
+    except Exception as exc:
+        logger.exception("Macro backtest failed")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unavailable",
+                "message": "Macro backtest data or evaluation unavailable.",
+            },
+        ) from exc
 
 def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
     """Normalize and validate completed H1 EUR/USD candles before model use."""

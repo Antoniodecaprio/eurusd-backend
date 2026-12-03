@@ -5,10 +5,13 @@ import math
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 
 from macro_data import build_macro_vintage_frame
-from macro_math import forecast_macro_from_history, inflation_differential_log_drift
+from macro_math import (
+    fit_real_rate_dynamics,
+    forecast_macro_from_history,
+    inflation_differential_log_drift,
+)
 
 
 def _log_score(actual: np.ndarray, predicted: np.ndarray, origin: np.ndarray) -> dict:
@@ -51,7 +54,7 @@ def _block_bootstrap_skill(
             "status": "insufficient_effective_blocks",
             "lower_95": None,
             "upper_95": None,
-            "block_length_months": int(block_length),
+            "block_length_origins": int(block_length),
             "approximate_non_overlapping_blocks": float(n / block_length),
         }
 
@@ -130,6 +133,7 @@ def evaluate_macro_forecasts(
 
     reports = {}
     origin_frame_cache = {}
+    origin_fit_cache = {}
     for years in normalized_horizons:
         horizon_months = years * 12
         predictions = {"macro_model": [], "random_walk": [], "relative_ppp": []}
@@ -157,6 +161,10 @@ def evaluate_macro_forecasts(
             origin_row = origin_frame.iloc[-1]
             origin_spot = float(origin_row["spot"])
             try:
+                if origin_date not in origin_fit_cache:
+                    origin_fit_cache[origin_date] = fit_real_rate_dynamics(
+                        origin_frame["q"].to_numpy(dtype=float)
+                    )
                 forecast = forecast_macro_from_history(
                     spot=origin_spot,
                     us_cpi=float(origin_row["us_cpi"]),
@@ -165,6 +173,7 @@ def evaluate_macro_forecasts(
                     horizon_years=years,
                     pi_us=pi_us,
                     pi_euro=pi_ez,
+                    fitted_dynamics=origin_fit_cache[origin_date],
                 )
             except (ValueError, ArithmeticError, np.linalg.LinAlgError):
                 skipped_origins += 1
@@ -222,6 +231,10 @@ def evaluate_macro_forecasts(
         low50 = np.asarray(lower50_values, dtype=float)
         high50 = np.asarray(upper50_values, dtype=float)
 
+        block_length_origins = max(1, int(math.ceil(horizon_months / step_months)))
+        approximate_non_overlapping = int(
+            math.floor(max(n - 1, 0) * step_months / horizon_months) + 1
+        )
         reports[str(years)] = {
             "status": "scored",
             "horizon_months": int(horizon_months),
@@ -240,10 +253,10 @@ def evaluate_macro_forecasts(
             ),
             "mae_skill_uncertainty": {
                 "vs_random_walk": _block_bootstrap_skill(
-                    model_error, rw_error, horizon_months
+                    model_error, rw_error, block_length_origins
                 ),
                 "vs_relative_ppp": _block_bootstrap_skill(
-                    model_error, ppp_error, horizon_months
+                    model_error, ppp_error, block_length_origins
                 ),
             },
             "probability_diagnostics": _probability_scores(probabilities, outcomes),
@@ -257,7 +270,8 @@ def evaluate_macro_forecasts(
                 ),
                 "pinball_q90_log_bps": _pinball(actual_array, high90, 0.90),
             },
-            "approximate_non_overlapping_origin_count": int(n // horizon_months),
+            "approximate_non_overlapping_origin_count": approximate_non_overlapping,
+            "bootstrap_block_length_origins": block_length_origins,
             "inference_warning": (
                 "Monthly forecast origins overlap. Block-bootstrap uncertainty uses "
                 "a block equal to the forecast horizon; the effective number of "

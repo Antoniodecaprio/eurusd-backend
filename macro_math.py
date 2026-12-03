@@ -97,9 +97,15 @@ def fit_real_rate_dynamics(
                 message="adfuller currently returns a plain tuple",
                 category=FutureWarning,
             )
-            adf_result = adfuller(
-                q, regression="c", autolag="AIC", result_object=False
-            )
+            try:
+                adf_result = adfuller(
+                    q, regression="c", autolag="AIC", result_object=False
+                )
+            except TypeError as exc:
+                # statsmodels 0.14 does not expose result_object yet.
+                if "result_object" not in str(exc):
+                    raise
+                adf_result = adfuller(q, regression="c", autolag="AIC")
         adf_p = float(adf_result[1])
     except (ValueError, np.linalg.LinAlgError):
         adf_p = 1.0

@@ -71,7 +71,7 @@ jobs:
             --start-date "$START_DATE" \
             --end-date "$END_DATE" \
             --chunk-days 30 \
-            --sleep-seconds 65 \
+            --sleep-seconds 9.5 \
             --output artifacts/refetched_eurusd_h1.csv
 
       - name: Diagnose fresh-download timestamp gaps

@@ -175,12 +175,12 @@ def audit_csv(path: str) -> dict:
     result["training_ready"] = (
         not failed_checks
         and not result["errors"]
-        and result["estimated_missing_intraday_hours"] == 0
+        and result["short_gap_count"] == 0
         and result["hourly_return_outliers_over_2pct"] == 0
     )
     if not result["training_ready"] and not failed_checks and not result["errors"]:
         result["training_blockers"] = []
-        if result["estimated_missing_intraday_hours"]:
+        if result["short_gap_count"]:
             result["training_blockers"].append("unresolved_intraday_gaps")
         if result["hourly_return_outliers_over_2pct"]:
             result["training_blockers"].append("unverified_large_hourly_returns")

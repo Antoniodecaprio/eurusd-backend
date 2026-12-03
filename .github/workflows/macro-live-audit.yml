@@ -1,0 +1,105 @@
+name: EURUSD macro live-data audit
+
+on:
+  push:
+    branches: [macro-forecast-rebuild]
+    paths:
+      - "macro_data.py"
+      - "macro_math.py"
+      - "macro_validation.py"
+      - "main.py"
+      - "MACRO_FORECAST_REBUILD.md"
+      - ".github/workflows/macro-live-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  live-macro-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: macro-forecast-rebuild
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install macro dependencies
+        run: python -m pip install --upgrade fredapi pandas numpy scipy statsmodels
+      - name: Fetch ALFRED vintages and evaluate macro model
+        run: |
+          python - <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+
+          import pandas as pd
+          from fredapi import Fred
+
+          from macro_data import SERIES, build_macro_vintage_frame, fetch_all_macro_releases
+          from macro_validation import evaluate_macro_forecasts
+
+          key = os.environ.get("FRED_API_KEY")
+          if not key:
+              print("FRED_API_KEY is not configured; live macro audit cannot run.")
+              sys.exit(2)
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          releases = fetch_all_macro_releases(Fred(api_key=key))
+          frame = build_macro_vintage_frame(releases, now)
+
+          source_report = {}
+          for name, series_id in SERIES.items():
+              rows = releases[name]
+              source_report[name] = {
+                  "series_id": series_id,
+                  "release_rows": int(len(rows)),
+                  "first_release_date": rows["realtime_start"].min().date().isoformat(),
+                  "last_release_date": rows["realtime_start"].max().date().isoformat(),
+                  "first_observation": rows["date"].min().date().isoformat(),
+                  "last_observation": rows["date"].max().date().isoformat(),
+              }
+
+          report = evaluate_macro_forecasts(
+              releases,
+              horizons_years=(1, 3, 5),
+              min_train_months=120,
+              step_months=1,
+              pi_us=0.02,
+              pi_ez=0.02,
+              as_of_date=now,
+          )
+
+          compact = {}
+          for horizon, result in report["horizons"].items():
+              compact[horizon] = {
+                  "status": result["status"],
+                  "sample_count": result["sample_count"],
+                  "skipped_origins": result["skipped_origins"],
+                  "skipped_origin_reasons": result.get("skipped_origin_reasons", {}),
+                  "models": result.get("models", {}),
+                  "mae_skill_vs_random_walk": result.get("mae_skill_vs_random_walk"),
+                  "mae_skill_vs_relative_ppp": result.get("mae_skill_vs_relative_ppp"),
+                  "mae_skill_uncertainty": result.get("mae_skill_uncertainty"),
+                  "probability_diagnostics": result.get("probability_diagnostics"),
+                  "interval_diagnostics": result.get("interval_diagnostics"),
+                  "approximate_non_overlapping_origin_count": result.get("approximate_non_overlapping_origin_count"),
+              }
+
+          output = {
+              "audit_timestamp_utc": now.isoformat(),
+              "source_series": source_report,
+              "aligned_monthly_observations": int(len(frame)),
+              "first_month": frame.index[0].strftime("%Y-%m-%d"),
+              "last_month": frame.index[-1].strftime("%Y-%m-%d"),
+              "cpi_common_base_year": frame.attrs.get("cpi_common_base_year"),
+              "cpi_base_method": frame.attrs.get("cpi_base_method"),
+              "data_vintage_method": frame.attrs.get("vintage_method"),
+              "horizons": compact,
+          }
+          print(json.dumps(output, indent=2, allow_nan=False))
+          PY

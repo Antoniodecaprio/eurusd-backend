@@ -125,7 +125,18 @@ def fit_real_rate_dynamics(
     differences = np.diff(q)
     drift = float(np.mean(differences))
     difference_std = float(np.std(differences, ddof=1))
-    standard_error = difference_std / math.sqrt(len(differences)) if difference_std > 0 else 0.0
+    # Newey-West HAC uncertainty for the mean monthly change. Macro q changes
+    # can be serially correlated; an iid standard error would overstate drift
+    # significance and make the random-walk fallback too trend-sensitive.
+    n_diff = len(differences)
+    centered = differences - drift
+    max_lag = min(12, n_diff - 1)
+    long_run_variance = float(np.dot(centered, centered) / n_diff)
+    for lag in range(1, max_lag + 1):
+        weight = 1.0 - lag / (max_lag + 1.0)
+        autocovariance = float(np.dot(centered[lag:], centered[:-lag]) / n_diff)
+        long_run_variance += 2.0 * weight * autocovariance
+    standard_error = math.sqrt(max(long_run_variance, 0.0) / n_diff)
     drift_t = abs(drift / standard_error) if standard_error > 0 else 0.0
     if drift_t <= 1.96:
         drift = 0.0

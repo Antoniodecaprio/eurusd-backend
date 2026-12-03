@@ -96,6 +96,10 @@ jobs:
               "non_missing_observations": len(time_values),
               "first_observation": time_values[0],
               "last_observation": time_values[-1],
+              "first_ten_observations": time_values[:10],
+              "response_url": response.url,
+              "payload_keys": sorted(payload.keys()),
+              "raw_value_preview": values[:20],
           }, indent=2))
           PY
 

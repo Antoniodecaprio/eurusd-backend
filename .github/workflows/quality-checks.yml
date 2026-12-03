@@ -46,6 +46,60 @@ jobs:
       - name: Run unit tests
         run: pytest -q
 
+      - name: Audit Eurostat first-released HICP source
+        if: ${{ github.ref == 'refs/heads/macro-forecast-rebuild' }}
+        run: |
+          python - <<'PY'
+          import json
+          import requests
+
+          url = "https://ec.europa.eu/eurostat/api/dissemination/tables/prc_hicp_fpd/data"
+          params = {
+              "lang": "en",
+              "outputFormat": "json-stat2",
+              "valueCodes[freq]": "M",
+              "valueCodes[unit]": "I15",
+              "valueCodes[release]": "FIN",
+              "valueCodes[geo]": "EA",
+              "valueCodes[coicop]": "CP00",
+          }
+          response = requests.get(url, params=params, timeout=90)
+          response.raise_for_status()
+          payload = response.json()
+          dimensions = payload.get("id", [])
+          sizes = payload.get("size", [])
+          values = payload.get("value", [])
+          if not dimensions or not sizes or not values:
+              raise SystemExit("Eurostat returned an empty or unexpected JSON-stat2 response.")
+          if len(values) != __import__("math").prod(sizes):
+              raise SystemExit("Eurostat JSON-stat2 value count does not match dimensions.")
+          categories = payload.get("dimension", {}).get("time", {}).get("category", {}).get("index", {})
+          if not categories:
+              raise SystemExit("Eurostat response is missing the time dimension.")
+          time_position = dimensions.index("time")
+          time_codes = [None] * sizes[time_position]
+          for code, index in categories.items():
+              time_codes[int(index)] = code
+          stride = __import__("math").prod(sizes[time_position + 1:])
+          time_values = []
+          for flat_index, value in enumerate(values):
+              if value is None:
+                  continue
+              time_index = (flat_index // stride) % sizes[time_position]
+              time_values.append((time_codes[time_index], float(value)))
+          if not time_values:
+              raise SystemExit("Eurostat returned no non-missing HICP values.")
+          print(json.dumps({
+              "dataset": "prc_hicp_fpd",
+              "series": "freq=M, unit=I15, release=FIN, geo=EA, coicop=CP00",
+              "returned_dimensions": dimensions,
+              "dimension_sizes": dict(zip(dimensions, sizes)),
+              "non_missing_observations": len(time_values),
+              "first_observation": time_values[0],
+              "last_observation": time_values[-1],
+          }, indent=2))
+          PY
+
       - name: Validate acquisition input
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
         env:

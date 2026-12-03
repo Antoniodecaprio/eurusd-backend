@@ -155,6 +155,7 @@ def forecast_macro_from_history(
     horizon_years: float,
     pi_us: float = 0.02,
     pi_euro: float = 0.02,
+    fitted_dynamics: dict | None = None,
 ) -> dict:
     """Produce a conditional lognormal macro forecast and explicit diagnostics."""
     spot_value = _finite_number(spot, "Spot")
@@ -165,7 +166,7 @@ def forecast_macro_from_history(
         raise ValueError("Spot, CPI levels and forecast horizon must be positive.")
 
     current_q = real_exchange_rate_log(spot_value, us_value, euro_value)
-    fit = fit_real_rate_dynamics(q_history)
+    fit = fitted_dynamics if fitted_dynamics is not None else fit_real_rate_dynamics(q_history)
     months = years * 12.0
 
     if fit["stationary"]:

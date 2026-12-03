@@ -59,3 +59,15 @@ def test_macro_backtest_rejects_bad_horizon_or_training_window():
         evaluate_macro_forecasts(frame, horizons_years=(0,))
     with pytest.raises(ValueError):
         evaluate_macro_forecasts(frame, min_train_months=12)
+
+
+def test_macro_backtest_rejects_nonfinite_levels_and_missing_months():
+    frame = synthetic_macro()
+    frame.iloc[10, frame.columns.get_loc("spot")] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        evaluate_macro_forecasts(frame)
+
+    frame = synthetic_macro()
+    frame = frame.drop(frame.index[50])
+    with pytest.raises(ValueError, match="contiguous monthly"):
+        evaluate_macro_forecasts(frame)

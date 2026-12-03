@@ -91,7 +91,16 @@ def fit_real_rate_dynamics(
     innovation_std = float(np.std(residuals, ddof=2)) if len(residuals) > 2 else float("nan")
 
     try:
-        adf_p = float(adfuller(q, regression="c", autolag="AIC")[1])
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="adfuller currently returns a plain tuple",
+                category=FutureWarning,
+            )
+            adf_result = adfuller(
+                q, regression="c", autolag="AIC", result_object=False
+            )
+        adf_p = float(adf_result[1])
     except (ValueError, np.linalg.LinAlgError):
         adf_p = 1.0
 

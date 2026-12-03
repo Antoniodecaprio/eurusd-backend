@@ -107,7 +107,7 @@ def release_frame(dates, release_dates, values):
 
 
 def synthetic_releases(n=180):
-    periods = pd.period_range("2000-01", periods=n, freq="M")
+    periods = pd.period_range("1999-12", periods=n, freq="M")
     spot_dates = periods.to_timestamp(how="end").normalize()
     spot_values = 1.10 + np.arange(n) * 0.0001
     spot = release_frame(spot_dates, spot_dates, spot_values)

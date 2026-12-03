@@ -84,7 +84,23 @@ jobs:
             --input artifacts/completed_eurusd_h1.csv \
             --output artifacts/eurusd_h1_audit.json
 
-      - name: Record acquisition failure diagnostic\n        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome != 'success' }}\n        run: |\n          mkdir -p artifacts\n          python - <<'PY'\n          import json\n          from pathlib import Path\n          report = {\n              'status': 'download_failed',\n              'download_step_outcome': '${{ steps.h1_download.outcome }}',\n              'message': 'Twelve Data acquisition failed before a CSV and manifest were created. Inspect the workflow download-step log for the provider HTTP status and diagnostic.',\n              'training_ready': False,\n          }\n          Path('artifacts/acquisition_failure.json').write_text(json.dumps(report, indent=2), encoding='utf-8')\n          PY\n\n      - name: Upload H1 data and audit report
+      - name: Record acquisition failure diagnostic
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 && steps.h1_download.outcome != 'success' }}
+        run: |
+          mkdir -p artifacts
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = {
+              'status': 'download_failed',
+              'download_step_outcome': '${{ steps.h1_download.outcome }}',
+              'message': 'Twelve Data acquisition failed before a CSV and manifest were created. Inspect the workflow download-step log for the provider HTTP status and diagnostic.',
+              'training_ready': False,
+          }
+          Path('artifacts/acquisition_failure.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+          PY
+
+      - name: Upload H1 data and audit report
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.acquire_h1 }}
         uses: actions/upload-artifact@v4
         with:

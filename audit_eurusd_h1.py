@@ -104,8 +104,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         errors.append("Rows violate OHLC high/low geometry.")
     if unsorted:
         warnings.append("Input timestamps were not sorted; audit sorted them for analysis.")
-    if missing_hour_estimate:
-        warnings.append("Short intraday gaps were found; inspect before training.")
+    if unresolved_gap_count:
+        warnings.append("Missing H1 candle opens inside the expected FX trading session were found.")
     if return_outliers:
         warnings.append("Large absolute hourly returns (>2%) found; verify against source data.")
     if len(long_closures):
@@ -125,7 +125,10 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "nonpositive_ohlc_rows": nonpositive_rows,
         "invalid_ohlc_geometry_rows": geometry_invalid_rows,
         "short_gap_count": int(len(short_gaps)),
-        "estimated_missing_intraday_hours": missing_hour_estimate,
+        "estimated_missing_intraday_hours": int(np.maximum(np.ceil(deltas - 1.0), 0).clip(upper=24).sum()) if len(deltas) else 0,
+        "unresolved_session_gap_count": int(unresolved_gap_count),
+        "missing_expected_session_hours": int(missing_session_hours),
+        "session_calendar": "Sunday 17:00-Friday 17:00 America/New_York",
         "long_closure_count": int(len(long_closures)),
         "max_short_gap_hours": float(short_gaps.max()) if len(short_gaps) else 0.0,
         "max_long_closure_hours": float(long_closures.max()) if len(long_closures) else 0.0,
@@ -208,8 +211,8 @@ def audit_csv(path: str) -> dict:
         blockers.append("invalid_acquisition_manifest")
     if result["errors"]:
         blockers.append("data_integrity_errors")
-    if result["short_gap_count"]:
-        blockers.append("unresolved_intraday_gaps")
+    if result.get("unresolved_session_gap_count", 0):
+        blockers.append("unresolved_fx_session_gaps")
     if result["hourly_return_outliers_over_2pct"]:
         blockers.append("unverified_large_hourly_returns")
     result["training_blockers"] = blockers

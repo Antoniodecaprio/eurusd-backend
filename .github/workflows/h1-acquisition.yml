@@ -59,10 +59,11 @@ jobs:
         continue-on-error: true
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+          START_DATE: ${{ inputs.start_date }}
         run: |
           mkdir -p artifacts
           python download_eurusd_h1.py \
-            --start-date "${{ inputs.start_date }}" \
+            --start-date "$START_DATE" \
             --sleep-seconds 9.5 \
             --output artifacts/completed_eurusd_h1.csv
 

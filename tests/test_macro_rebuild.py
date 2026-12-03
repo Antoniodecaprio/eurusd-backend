@@ -4,7 +4,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from main import get_macro_context
+from fastapi.testclient import TestClient
+
+import main
+from main import get_macro_context, validate_macro_spot_freshness
 from macro_data import build_macro_vintage_frame
 from macro_validation import evaluate_macro_forecasts
 from macro_math import (
@@ -205,3 +208,100 @@ def test_short_term_macro_context_requires_confirmed_stationarity():
     unavailable = get_macro_context(pd.DataFrame({"q": random_walk}))
     assert unavailable["available"] is False
     assert unavailable["bias"] == "Unavailable"
+
+
+
+def test_macro_spot_freshness_accepts_recent_and_rejects_stale_quotes():
+    assert validate_macro_spot_freshness(
+        {"observation_date": "2026-12-02"},
+        now_utc="2026-12-03T12:00:00Z",
+        max_age_days=7,
+    ) == 1
+    with pytest.raises(ValueError, match="stale"):
+        validate_macro_spot_freshness(
+            {"observation_date": "2026-11-20"},
+            now_utc="2026-12-03T12:00:00Z",
+            max_age_days=7,
+        )
+
+
+def test_macro_forecast_endpoint_preserves_response_contract(monkeypatch):
+    index = pd.date_range("2026-11-30", periods=1, freq="ME")
+    frame = pd.DataFrame(
+        {
+            "spot": [1.15],
+            "us_cpi": [100.0],
+            "ez_cpi": [100.0],
+            "q": [math.log(1.15)],
+        },
+        index=index,
+    )
+    frame.attrs["vintage_method"] = "ALFRED point-in-time"
+    frame.attrs["cpi_common_base_year"] = 2000
+    frame.attrs["cpi_base_method"] = "Common base"
+    monkeypatch.setattr(main, "fetch_macro_releases_cached", lambda key: {"spot": pd.DataFrame()})
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame)
+    monkeypatch.setattr(
+        main,
+        "latest_available_spot_release",
+        lambda releases, now: {
+            "spot": 1.15,
+            "observation_date": "2026-12-02",
+            "release_date": "2026-12-02",
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "forecast_macro_from_history",
+        lambda **kwargs: {
+            "p_up": 0.57,
+            "expected_rate": 1.18,
+            "median_rate": 1.17,
+            "ci_90_low": 1.10,
+            "ci_90_high": 1.24,
+            "ci_50_low": 1.14,
+            "ci_50_high": 1.20,
+            "expected_change_pct": 2.6,
+            "median_change_pct": 1.7,
+            "ppp_equilibrium_estimate": 1.16,
+            "deviation_q": 0.01,
+            "half_life_years": 2.0,
+            "macro_model": "AR(1)_mean_reverting",
+            "macro_diagnostics": {"stationarity_confirmed": True},
+        },
+    )
+    response = TestClient(main.app).post(
+        "/forecast",
+        json={"horizon_years": 3.0, "pi_us": 0.02, "pi_ez": 0.02},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["data"]["current_state"]["spot_rate"] == pytest.approx(1.15)
+    assert payload["data"]["current_state"]["spot_observation_age_days"] <= 7
+    assert payload["data"]["forecast"]["median_rate"] == pytest.approx(1.17)
+    assert payload["data"]["forecast"]["ci_50_low"] == pytest.approx(1.14)
+    assert payload["data"]["forecast"]["ci_90_high"] == pytest.approx(1.24)
+    assert payload["data"]["macro_diagnostics"]["stationarity_confirmed"] is True
+
+
+def test_macro_forecast_endpoint_fails_closed_on_stale_fred_spot(monkeypatch):
+    index = pd.date_range("2026-11-30", periods=1, freq="ME")
+    frame = pd.DataFrame(
+        {"spot": [1.15], "us_cpi": [100.0], "ez_cpi": [100.0], "q": [math.log(1.15)]},
+        index=index,
+    )
+    monkeypatch.setattr(main, "fetch_macro_releases_cached", lambda key: {"spot": pd.DataFrame()})
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame)
+    monkeypatch.setattr(
+        main,
+        "latest_available_spot_release",
+        lambda releases, now: {
+            "spot": 1.15,
+            "observation_date": "2026-11-20",
+            "release_date": "2026-11-20",
+        },
+    )
+    response = TestClient(main.app).post("/forecast", json={"horizon_years": 3.0})
+    assert response.status_code == 503
+    assert response.json()["detail"]["status"] == "unavailable"

@@ -28,7 +28,7 @@ import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from macro_data import (build_macro_vintage_frame, fetch_all_macro_releases, latest_available_spot_release)
-from macro_math import forecast_macro_from_history
+from macro_math import fit_real_rate_dynamics, forecast_macro_from_history
 from macro_validation import evaluate_macro_forecasts
 from accuracy_engine import build_features as build_accuracy_features, load_artifact as load_accuracy_artifact, predict_artifact as predict_accuracy_artifact
 from functools import lru_cache
@@ -557,6 +557,34 @@ def fetch_macro_data_cached(cache_buster: str):
     return build_macro_vintage_frame(
         releases, datetime.datetime.now(datetime.timezone.utc)
     )
+
+
+def get_macro_context(df_macro: pd.DataFrame) -> dict:
+    """Return a conservative macro regime context for the short-term endpoint."""
+    if "q" not in df_macro.columns or df_macro.empty:
+        return {"available": False, "bias": "Unavailable", "deviation_q": 0.0}
+    fit = fit_real_rate_dynamics(df_macro["q"].to_numpy(dtype=float))
+    if not fit["stationary"]:
+        return {
+            "available": False,
+            "bias": "Unavailable",
+            "deviation_q": 0.0,
+            "model_type": fit["model_type"],
+            "adf_p_value": fit["adf_p_value"],
+            "kpss_p_value": fit["kpss_p_value"],
+        }
+    deviation = float(df_macro["q"].iloc[-1] - fit["q_equilibrium"])
+    bias = "Neutral" if abs(deviation) <= 1e-12 else (
+        "Bearish" if deviation > 0 else "Bullish"
+    )
+    return {
+        "available": True,
+        "bias": bias,
+        "deviation_q": deviation,
+        "model_type": fit["model_type"],
+        "adf_p_value": fit["adf_p_value"],
+        "kpss_p_value": fit["kpss_p_value"],
+    }
 
 
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
@@ -1137,11 +1165,11 @@ def get_short_term_forecast(req: ShortTermRequest):
         try:
             cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
             df_macro = fetch_macro_data_cached(cache_key).copy()
-            macro_dev_temp, _, _, _, macro_model, _ = get_macro_state(df_macro)
-            if macro_model == "AR(1)_mean_reverting":
+            macro_context = get_macro_context(df_macro)
+            if macro_context["available"]:
                 macro_available = True
-                macro_dev = macro_dev_temp
-                macro_bias = "Bearish" if macro_dev > 0 else "Bullish"
+                macro_dev = macro_context["deviation_q"]
+                macro_bias = macro_context["bias"]
         except Exception:
             pass
 

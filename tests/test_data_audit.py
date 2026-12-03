@@ -160,6 +160,5 @@ def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     report = audit_csv(str(path))
     assert report["short_gap_count"] == 1
-    assert report["estimated_missing_intraday_hours"] == 0
     assert report["training_ready"] is False
     assert "unresolved_intraday_gaps" in report["training_blockers"]

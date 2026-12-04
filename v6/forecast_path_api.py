@@ -7,7 +7,7 @@ position sizing or order execution is implied.
 from __future__ import annotations
 
 import logging
-from datetime import time
+from datetime import datetime, time, timedelta
 from typing import Optional
 
 import numpy as np
@@ -57,8 +57,11 @@ def _next_fx_bar_close(previous_close: pd.Timestamp, timeframe: str) -> pd.Times
     )
     if closed:
         days_to_sunday = (6 - new_york.weekday()) % 7
-        sunday = new_york.normalize() + pd.DateOffset(days=days_to_sunday)
-        reopen = sunday + pd.Timedelta(hours=17)
+        sunday_date = new_york.date() + timedelta(days=days_to_sunday)
+        reopen = pd.Timestamp(
+            datetime.combine(sunday_date, time(17, 0)),
+            tz=ZoneInfo("America/New_York"),
+        )
         candidate = reopen.tz_convert("UTC") + delta
     return candidate
 

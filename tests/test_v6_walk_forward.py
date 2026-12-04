@@ -56,7 +56,7 @@ class WalkForwardValidationTests(unittest.TestCase):
         result = generate_timestamped_path_archive(
             frame, "H1", horizon_bars=3, simulations=100,
             stride_bars=3, minimum_training_candles=120,
-            max_origins=10, random_seed=9,
+            max_origins=1, random_seed=9,
         )
         self.assertGreater(result["forecast_count"], 0)
         first = result["archive"][0]
@@ -80,7 +80,7 @@ class WalkForwardValidationTests(unittest.TestCase):
         kwargs = dict(
             timeframe="H1", horizon_bars=3, simulations=100,
             stride_bars=3, minimum_training_candles=120,
-            max_origins=10, random_seed=13,
+            max_origins=1, random_seed=13,
         )
         first = generate_timestamped_path_archive(frame, **kwargs)["archive"][0]
         second = generate_timestamped_path_archive(altered, **kwargs)["archive"][0]

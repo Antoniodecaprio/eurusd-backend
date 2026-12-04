@@ -322,3 +322,122 @@ def score_ohlc_barrier_outcome(
         "method": "historical_ohlc_barrier_touch_conservative_same_candle_stop_first",
         "probability_interpretation": "single_realised_setup_outcome_not_a_probability",
     }
+
+
+
+def evaluate_walk_forward_archive(
+    forecasts: list[dict[str, Any]],
+    actual_prices: pd.Series,
+) -> dict[str, Any]:
+    """Evaluate frozen chronological forecasts by lead step against exact actuals.
+
+    Each archive item must contain forecast_origin, reference_price and a
+    forecast_path list. No model is refit here: this scores already-frozen
+    forecasts, so callers are responsible for creating them without lookahead.
+    Results are grouped by forecast lead (bar number), not calendar duration.
+    Overlapping origins are retained and should be treated as correlated samples.
+    """
+    if not forecasts or not isinstance(actual_prices, pd.Series) or actual_prices.empty:
+        raise ForecastProductError("forecast_archive_and_actual_series_required")
+    actual = actual_prices.copy()
+    actual.index = pd.to_datetime(actual.index, utc=True, errors="coerce")
+    actual = pd.to_numeric(actual, errors="coerce")
+    actual = actual.loc[actual.index.notna() & np.isfinite(actual) & (actual > 0)].sort_index()
+    if actual.index.has_duplicates:
+        actual = actual[~actual.index.duplicated(keep="last")]
+
+    by_horizon: dict[int, list[dict[str, Any]]] = {}
+    forecasts_used = 0
+    for forecast in sorted(forecasts, key=lambda item: _utc(item["forecast_origin"])):
+        origin = _utc(forecast["forecast_origin"])
+        reference = float(forecast["reference_price"])
+        path = forecast.get("forecast_path")
+        if not np.isfinite(reference) or reference <= 0 or not isinstance(path, list) or not path:
+            raise ForecastProductError("archive_item_requires_positive_reference_and_nonempty_path")
+        matched_any = False
+        previous_stamp = origin
+        for lead, point in enumerate(path, start=1):
+            stamp = _utc(point["timestamp"])
+            if stamp <= origin or stamp <= previous_stamp:
+                raise ForecastProductError("archive_forecast_timestamps_must_follow_origin_and_increase")
+            previous_stamp = stamp
+            if stamp not in actual.index:
+                continue
+            observed = float(actual.loc[stamp])
+            median = float(point["median_price"])
+            if not np.isfinite(median) or median <= 0:
+                raise ForecastProductError("archive_median_price_must_be_positive_and_finite")
+            row = {
+                "actual": observed,
+                "median": median,
+                "reference": reference,
+                "absolute_error_pips": abs(median - observed) * 10000.0,
+                "signed_error_pips": (median - observed) * 10000.0,
+                "naive_absolute_error_pips": abs(reference - observed) * 10000.0,
+                "direction_correct": bool((median > reference) == (observed > reference)),
+            }
+            probability = point.get("probability_up")
+            if probability is not None:
+                probability = float(probability)
+                if not np.isfinite(probability) or not 0 <= probability <= 1:
+                    raise ForecastProductError("archive_probability_up_must_be_between_zero_and_one")
+                row["probability_up"] = probability
+                row["actual_up"] = float(observed > reference)
+            for level in (50, 90):
+                lower, upper = point.get(f"lower_{level}"), point.get(f"upper_{level}")
+                if lower is not None and upper is not None:
+                    lower, upper = float(lower), float(upper)
+                    if not np.isfinite([lower, upper]).all() or lower > upper:
+                        raise ForecastProductError("archive_interval_bounds_invalid")
+                    row[f"covered_{level}"] = bool(lower <= observed <= upper)
+            by_horizon.setdefault(lead, []).append(row)
+            matched_any = True
+        forecasts_used += int(matched_any)
+
+    if not by_horizon:
+        raise ForecastProductError("no_archive_forecasts_matched_actual_timestamps")
+
+    metrics: dict[str, Any] = {}
+    for lead, rows in sorted(by_horizon.items()):
+        errors = np.asarray([row["signed_error_pips"] for row in rows], dtype=float)
+        naive_errors = np.asarray([row["naive_absolute_error_pips"] for row in rows], dtype=float)
+        mae = float(np.mean(np.abs(errors)))
+        naive_mae = float(naive_errors.mean())
+        item: dict[str, Any] = {
+            "sample_count": len(rows),
+            "status": "provisional" if len(rows) < 30 else "evaluated",
+            "mae_pips": mae,
+            "rmse_pips": float(np.sqrt(np.mean(errors ** 2))),
+            "mean_signed_error_pips": float(errors.mean()),
+            "naive_random_walk_mae_pips": naive_mae,
+            "mae_skill_vs_random_walk": float(1.0 - mae / naive_mae) if naive_mae > 0 else None,
+            "directional_accuracy": float(np.mean([row["direction_correct"] for row in rows])),
+        }
+        for level in (50, 90):
+            available = [row[f"covered_{level}"] for row in rows if f"covered_{level}" in row]
+            if available:
+                item[f"interval_{level}_coverage"] = float(np.mean(available))
+                item[f"interval_{level}_nominal"] = level / 100.0
+        probability_rows = [row for row in rows if "probability_up" in row]
+        if probability_rows:
+            probabilities = np.asarray([row["probability_up"] for row in probability_rows], dtype=float)
+            labels = np.asarray([row["actual_up"] for row in probability_rows], dtype=float)
+            clipped = np.clip(probabilities, 1e-6, 1.0 - 1e-6)
+            item["brier_score"] = float(np.mean((probabilities - labels) ** 2))
+            item["log_loss"] = float(-np.mean(labels * np.log(clipped) + (1.0 - labels) * np.log(1.0 - clipped)))
+            item["probability_sample_count"] = int(len(probability_rows))
+        metrics[str(lead)] = item
+
+    return {
+        "status": "provisional" if sum(len(v) for v in by_horizon.values()) < 30 else "evaluated",
+        "forecasts_with_at_least_one_match": forecasts_used,
+        "matched_forecast_points": int(sum(len(v) for v in by_horizon.values())),
+        "horizon_unit": "forecast_bars",
+        "horizons": metrics,
+        "method": "frozen_forecast_archive_exact_timestamp_scoring",
+        "limitations": [
+            "This function scores forecasts; it does not create the walk-forward train/test splits.",
+            "Forecast origins may overlap, so samples across origins are statistically dependent.",
+            "Use point-in-time data and refit only on observations available before each forecast origin.",
+        ],
+    }

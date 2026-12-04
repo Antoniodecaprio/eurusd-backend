@@ -10,11 +10,13 @@ import logging
 from typing import Optional
 
 import numpy as np
+import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
 from .market_data import fetch_timeframe
 from .probabilistic_forecast import BAR_MINUTES, ForecastModelError, fit_adaptive
 from .forecast_products import derive_trade_plan, summarise_simulated_paths
+from .technical_context import build_technical_context
 
 logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
@@ -104,12 +106,30 @@ def timestamped_forecast_path(
         summary = summarise_simulated_paths(
             paths, timestamps=future_times, reference_price=reference,
         )
-        # Volatility-scaled provisional barriers. The strategy is only surfaced
-        # when simulated first-touch evidence and net reward/risk both clear gates.
-        per_bar_sigma = float(np.sqrt(fit["innovation_variance"]))
-        stop_pips = max(5.0, reference * per_bar_sigma * np.sqrt(horizon_bars) * 10000.0)
-        stop_pips = float(np.clip(stop_pips, 5.0, 100.0))
-        target_pips = 1.5 * stop_pips
+        # Add path-local momentum separately from probability relative to the
+        # origin. These are empirical model-conditional frequencies, not
+        # calibrated real-world probabilities.
+        previous_prices = np.column_stack((np.full(simulations, reference), paths[:, :-1]))
+        for step, row in enumerate(summary["path"]):
+            step_changes = paths[:, step] - previous_prices[:, step]
+            row["probability_next_bar_up"] = float(np.mean(step_changes > 0))
+            row["probability_next_bar_down"] = float(np.mean(step_changes < 0))
+            row["median_step_change_pips"] = float(np.median(step_changes) * 10000.0)
+            row["path_dispersion_pips_90"] = float(
+                (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
+            )
+
+        technical = build_technical_context(frame)
+        # Use completed-candle ATR for barriers. This is more interpretable than
+        # multiplying one-bar innovation sigma by the entire forecast horizon.
+        atr_pips = float(technical["volatility"]["atr_14_pips"])
+        stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
+        target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
+        entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
+        entry_zone = [
+            float(reference - entry_buffer_pips / 10000.0),
+            float(reference + entry_buffer_pips / 10000.0),
+        ]
         plans = {}
         for direction in ("BUY", "SELL"):
             plans[direction] = derive_trade_plan(
@@ -142,16 +162,36 @@ def timestamped_forecast_path(
                 "up": terminal["probability_up"],
                 "down": terminal["probability_down"],
             },
+            "path_dynamics": {
+                "terminal_median_change_pips": float((terminal["median_price"] - reference) * 10000.0),
+                "terminal_probability_up": terminal["probability_up"],
+                "average_probability_next_bar_up": float(np.mean([r["probability_next_bar_up"] for r in summary["path"]])),
+                "interpretation": "conditional simulation path statistics; not calibrated live-market probabilities",
+            },
+            "technical_context": technical,
             "trade_plan": {
                 "signal": signal,
+                "status": "provisional_research_candidate" if selected else "no_trade",
                 "selected": selected,
                 "candidates": plans,
-                "entry_note": "Reference close only; obtain current executable bid/ask before any trade decision.",
+                "entry_zone_reference": entry_zone,
+                "entry_zone_half_width_pips": entry_buffer_pips,
+                "entry_note": "Research-feed reference zone, not an executable order. Recheck live broker bid/ask, spread and slippage; wait if price is outside the zone.",
+                "barrier_basis": "completed_candle_ATR_14",
+                "stop_distance_pips": stop_pips,
+                "target_distance_pips": target_pips,
+                "first_touch_method": "sampled_simulated_closes_only",
+                "intrabar_sequence": "not_available_from_close_only_simulations",
             },
             "simulation": {
                 "count": simulations,
                 "seed": seed,
                 "method": "conditional_gaussian_innovation_paths_from_selected_adaptive_model",
+                "limitations": [
+                    "Gaussian innovations are a modelling assumption; fat tails and volatility clustering are not yet represented.",
+                    "First-touch estimates inspect sampled simulated closes, not intrabar high/low or tick sequencing.",
+                    "Indicators are descriptive context and are not independent votes or calibrated probabilities.",
+                ],
             },
             "calibration_status": "unverified_until_chronological_walk_forward_path_and_first_touch_scoring",
             "data": {

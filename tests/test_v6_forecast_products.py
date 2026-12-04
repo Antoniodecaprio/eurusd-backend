@@ -7,6 +7,7 @@ from v6.forecast_products import (
     ForecastProductError,
     derive_trade_plan,
     score_timestamped_forecast,
+    score_ohlc_barrier_outcome,
     summarise_simulated_paths,
 )
 
@@ -66,6 +67,34 @@ class ForecastProductsTests(unittest.TestCase):
         self.assertEqual(result["matched_timestamps"], 1)
         self.assertAlmostEqual(result["mae_pips"], 2.0)
         self.assertEqual(result["interval_90_coverage"], 1.0)
+
+    def test_ohlc_barrier_scoring_marks_same_candle_double_touch_ambiguous(self):
+        index = pd.date_range("2026-12-04T11:00:00Z", periods=2, freq="1h")
+        candles = pd.DataFrame(
+            {"high": [1.0820, 1.0830], "low": [1.0780, 1.0810]},
+            index=index,
+        )
+        result = score_ohlc_barrier_outcome(
+            candles, entry_timestamp="2026-12-04T10:00:00Z",
+            direction="BUY", entry_price=1.0800, stop_pips=10, target_pips=10,
+        )
+        self.assertEqual(result["outcome"], "sl_first_conservative_ambiguous")
+        self.assertEqual(result["ambiguous_candles"], 1)
+        self.assertEqual(result["candles_examined"], 1)
+        self.assertEqual(result["probability_interpretation"], "single_realised_setup_outcome_not_a_probability")
+
+    def test_ohlc_barrier_scoring_ignores_entry_candle(self):
+        index = pd.date_range("2026-12-04T10:00:00Z", periods=2, freq="1h")
+        candles = pd.DataFrame(
+            {"high": [1.0830, 1.0815], "low": [1.0770, 1.0805]},
+            index=index,
+        )
+        result = score_ohlc_barrier_outcome(
+            candles, entry_timestamp="2026-12-04T10:00:00Z",
+            direction="BUY", entry_price=1.0800, stop_pips=10, target_pips=10,
+        )
+        self.assertEqual(result["outcome"], "unresolved")
+        self.assertEqual(result["candles_examined"], 1)
 
     def test_invalid_path_shape_rejected(self):
         with self.assertRaises(ForecastProductError):

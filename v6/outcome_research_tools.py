@@ -134,8 +134,8 @@ def align_yield_spread(
     for source in (us, de):
         column = source.name
         frame[column] = source.reindex(target, method="ffill")
-        last_observation = target_series.where(target_series.isin(source.index))
-        last_observation = last_observation.reindex(target, method="ffill")
+        observation_clock = pd.Series(source.index, index=source.index)
+        last_observation = observation_clock.reindex(target, method="ffill")
         frame[f"{column}_age_days"] = (
             (target_series - last_observation).dt.total_seconds() / 86400.0
         )

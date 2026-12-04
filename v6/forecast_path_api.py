@@ -198,14 +198,24 @@ def timestamped_forecast_path(
         # origin. These are empirical model-conditional frequencies, not
         # calibrated real-world probabilities.
         previous_prices = np.column_stack((np.full(simulations, reference), paths[:, :-1]))
+        previous_median_price = reference
         for step, row in enumerate(summary["path"]):
             step_changes = paths[:, step] - previous_prices[:, step]
             row["probability_next_bar_up"] = float(np.mean(step_changes > 0))
             row["probability_next_bar_down"] = float(np.mean(step_changes < 0))
-            row["median_step_change_pips"] = float(np.median(step_changes) * 10000.0)
+            # Keep the displayed median-path slope distinct from the median
+            # of paired path-level increments. In general these statistics
+            # differ because median(a-b) != median(a)-median(b).
+            row["median_step_change_pips"] = float(
+                (row["median_price"] - previous_median_price) * 10000.0
+            )
+            row["median_simulated_increment_pips"] = float(
+                np.median(step_changes) * 10000.0
+            )
             row["path_dispersion_pips_90"] = float(
                 (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
             )
+            previous_median_price = row["median_price"]
 
         technical = build_technical_context(frame)
         # Use completed-candle ATR for barriers. This is more interpretable than

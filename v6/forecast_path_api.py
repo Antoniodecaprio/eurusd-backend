@@ -15,7 +15,11 @@ from fastapi import APIRouter, HTTPException, Query
 
 from .market_data import fetch_timeframe
 from .probabilistic_forecast import BAR_MINUTES, ForecastModelError, fit_adaptive
-from .forecast_products import derive_trade_plan, summarise_simulated_paths
+from .forecast_products import (
+    derive_trade_plan,
+    simulate_ohlc_excursions,
+    summarise_simulated_paths,
+)
 from .technical_context import build_technical_context
 
 logger = logging.getLogger("eurusd_v6.forecast_path")

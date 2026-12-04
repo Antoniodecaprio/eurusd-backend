@@ -198,6 +198,10 @@ def expanding_window_beat_evaluation(
         raise MacroEventError("insufficient_chronological_rows_for_walk_forward")
     if minimum_training_rows < 30 or step < 1 or not np.isin(y, [0.0, 1.0]).all():
         raise MacroEventError("invalid_walk_forward_configuration")
+    if isinstance(features.index, pd.DatetimeIndex) and (
+        not features.index.is_monotonic_increasing or features.index.has_duplicates
+    ):
+        raise MacroEventError("walk_forward_index_must_be_unique_and_chronological")
     numeric = features.select_dtypes(include=[np.number]).to_numpy(dtype=float)
     if not np.isfinite(numeric).all():
         raise MacroEventError("walk_forward_features_contain_non_finite_values")
@@ -242,7 +246,11 @@ def expanding_window_reaction_evaluation(
         raise MacroEventError("insufficient_chronological_rows_for_reaction_walk_forward")
     if minimum_training_rows < 30 or step < 1 or not np.isfinite(y).all():
         raise MacroEventError("invalid_reaction_walk_forward_configuration")
-    predicted, actual = [], []
+    if isinstance(features.index, pd.DatetimeIndex) and (
+        not features.index.is_monotonic_increasing or features.index.has_duplicates
+    ):
+        raise MacroEventError("reaction_walk_forward_index_must_be_unique_and_chronological")
+    predicted, actual, baseline = [], [], []
     for test_index in range(minimum_training_rows, len(y), step):
         model = fit_market_reaction_model(
             features.iloc[:test_index], y[:test_index],
@@ -251,15 +259,26 @@ def expanding_window_reaction_evaluation(
         output = predict_market_reaction(model, features.iloc[[test_index]])
         predicted.append(output["predicted_forward_return"])
         actual.append(float(y[test_index]))
-    pred, truth = np.asarray(predicted), np.asarray(actual)
+        baseline.append(float(np.mean(y[:test_index])))
+    pred, truth, base_pred = np.asarray(predicted), np.asarray(actual), np.asarray(baseline)
     if len(truth) == 0:
         raise MacroEventError("reaction_walk_forward_produced_no_predictions")
-    mae, zero_mae = float(np.mean(np.abs(pred-truth))), float(np.mean(np.abs(truth)))
+    mae = float(np.mean(np.abs(pred-truth)))
+    zero_mae = float(np.mean(np.abs(truth)))
+    mean_baseline_mae = float(np.mean(np.abs(base_pred-truth)))
+    directional_accuracy = float(np.mean(np.sign(pred) == np.sign(truth)))
+    baseline_directional_accuracy = float(np.mean(np.sign(base_pred) == np.sign(truth)))
     return {
         "status": "evaluated", "method": "expanding_window_prequential",
         "predictions": int(len(truth)), "challenger_mae": mae,
         "zero_return_baseline_mae": zero_mae,
         "mae_skill_vs_zero": float(1.0-mae/zero_mae) if zero_mae > 0 else None,
-        "directional_accuracy": float(np.mean(np.sign(pred) == np.sign(truth))),
+        "historical_mean_baseline_mae": mean_baseline_mae,
+        "mae_skill_vs_historical_mean": (
+            float(1.0-mae/mean_baseline_mae) if mean_baseline_mae > 0 else None
+        ),
+        "directional_accuracy": directional_accuracy,
+        "historical_mean_baseline_directional_accuracy": baseline_directional_accuracy,
+        "directional_skill_vs_historical_mean": directional_accuracy-baseline_directional_accuracy,
         "warning": "Use one fixed event-to-return horizon and include realistic spread/slippage in strategy evaluation.",
     }

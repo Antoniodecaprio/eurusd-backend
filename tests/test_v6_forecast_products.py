@@ -63,8 +63,9 @@ class ForecastProductsTests(unittest.TestCase):
         )
         self.assertEqual(high.shape, self.paths.shape)
         self.assertEqual(low.shape, self.paths.shape)
-        self.assertTrue((high >= np.maximum(self.paths, np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])).all())
-        self.assertTrue((low <= np.minimum(self.paths, np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])).all())
+        previous = np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])
+        self.assertTrue((high >= np.maximum(self.paths, previous)).all())
+        self.assertTrue((low <= np.minimum(self.paths, previous)).all())
 
     def test_ohlc_trade_plan_uses_candle_range_and_marks_double_touch(self):
         paths = np.full((100, 1), 1.0801)

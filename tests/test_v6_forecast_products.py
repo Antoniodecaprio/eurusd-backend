@@ -35,7 +35,7 @@ class ForecastProductsTests(unittest.TestCase):
             self.paths, timestamps=self.timestamps, reference_price=1.08,
             direction="BUY", entry_price=1.08, stop_pips=8, target_pips=12,
             round_trip_cost_pips=1.0,
-            minimum_tp_before_sl_probability=0.0,
+            minimum_tp_before_sl_probability=0.01,
             minimum_net_reward_risk=0.1,
         )
         self.assertIn(result["status"], {"candidate", "no_trade"})
@@ -45,14 +45,14 @@ class ForecastProductsTests(unittest.TestCase):
         )
         self.assertAlmostEqual(result["net_reward_risk"], 11/9)
 
-    def test_ambiguous_same_sample_touch_is_not_counted_as_tp(self):
-        paths = np.array([[1.0815], [1.0815]] * 50)
+    def test_first_sampled_stop_touch_is_not_counted_as_tp(self):
+        paths = np.full((100, 1), 1.078)
         result = derive_trade_plan(
             paths, timestamps=["2026-12-04T11:00:00Z"], reference_price=1.08,
             direction="BUY", entry_price=1.08, stop_pips=10, target_pips=10,
-            minimum_tp_before_sl_probability=0.0, minimum_net_reward_risk=0.1,
+            minimum_tp_before_sl_probability=0.01, minimum_net_reward_risk=0.1,
         )
-        self.assertEqual(result["probability_ambiguous"], 1.0)
+        self.assertEqual(result["probability_sl_before_tp"], 1.0)
         self.assertEqual(result["probability_tp_before_sl"], 0.0)
 
     def test_forecast_scoring_matches_only_exact_timestamps(self):

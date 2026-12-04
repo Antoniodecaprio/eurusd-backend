@@ -98,7 +98,7 @@ def timestamped_forecast_path(
         else:
             origin = origin.tz_convert("UTC")
         future_times = [
-            origin + __import__("pandas").Timedelta(minutes=BAR_MINUTES[tf] * step)
+            origin + pd.Timedelta(minutes=BAR_MINUTES[tf] * step)
             for step in range(1, horizon_bars + 1)
         ]
         summary = summarise_simulated_paths(

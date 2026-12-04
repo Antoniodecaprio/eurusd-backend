@@ -51,13 +51,13 @@ def _next_fx_bar_close(previous_close: pd.Timestamp, timeframe: str) -> pd.Times
     new_york = candidate.tz_convert(ZoneInfo("America/New_York"))
     local_clock = new_york.time().replace(tzinfo=None)
     closed = (
-        (new_york.weekday() == 4 and local_clock >= time(17, 0))
+        (new_york.weekday() == 4 and local_clock > time(17, 0))
         or new_york.weekday() == 5
         or (new_york.weekday() == 6 and local_clock <= time(17, 0))
     )
     if closed:
         days_to_sunday = (6 - new_york.weekday()) % 7
-        sunday = new_york.normalize() + pd.Timedelta(days=days_to_sunday)
+        sunday = new_york.normalize() + pd.DateOffset(days=days_to_sunday)
         reopen = sunday + pd.Timedelta(hours=17)
         candidate = reopen.tz_convert("UTC") + delta
     return candidate

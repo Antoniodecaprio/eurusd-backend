@@ -338,3 +338,68 @@ def timestamped_forecast_path(
     except Exception as exc:
         logger.exception("Timestamped forecast path failed")
         raise HTTPException(status_code=502, detail=f"Forecast path failure: {type(exc).__name__}") from exc
+
+
+
+@router.get("/walk-forward-path-backtest")
+def get_walk_forward_path_backtest(
+    timeframe: str = Query("H1"),
+    horizon_bars: int = Query(24, ge=1, le=168),
+    simulations: int = Query(500, ge=100, le=5000),
+    stride_bars: Optional[int] = Query(None, ge=1, le=1000),
+    minimum_training_candles: int = Query(240, ge=120, le=2000),
+    max_origins: int = Query(20, ge=1, le=100),
+    round_trip_cost_pips: float = Query(1.2, ge=0, le=20),
+    include_archive: bool = Query(False),
+):
+    """Run a point-in-time historical path and OHLC trade-plan evaluation."""
+    tf = timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise HTTPException(status_code=422, detail="unsupported_timeframe")
+    try:
+        candles, metadata = fetch_timeframe(
+            tf,
+            minimum_candles=minimum_training_candles + horizon_bars + 1,
+        )
+        quality = metadata.get("quality", {})
+        if quality.get("ready") is False or quality.get("stale") is True:
+            raise ForecastModelError("market_data_quality_gate_failed")
+        # Lazy import avoids a module cycle: the walk-forward generator reuses
+        # the path simulator from this module after the router is initialised.
+        from .walk_forward import generate_timestamped_path_archive
+
+        result = generate_timestamped_path_archive(
+            candles,
+            tf,
+            horizon_bars=horizon_bars,
+            simulations=simulations,
+            stride_bars=stride_bars,
+            minimum_training_candles=minimum_training_candles,
+            max_origins=max_origins,
+            round_trip_cost_pips=round_trip_cost_pips,
+        )
+        if not include_archive:
+            result["archive_omitted"] = True
+            result.pop("archive", None)
+        result["data"] = {
+            "source": metadata.get("source"),
+            "quality": quality,
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "limitations": metadata.get("limitations", []),
+        }
+        result["trading_enabled"] = False
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "backtest_unavailable",
+            "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Timestamped walk-forward path backtest failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Walk-forward backtest failure: {type(exc).__name__}",
+        ) from exc

@@ -9,6 +9,7 @@ from v6.forecast_products import (
     evaluate_walk_forward_archive,
     score_timestamped_forecast,
     score_ohlc_barrier_outcome,
+    simulate_ohlc_excursions,
     summarise_simulated_paths,
 )
 
@@ -46,6 +47,38 @@ class ForecastProductsTests(unittest.TestCase):
             + result["probability_ambiguous"] + result["probability_unresolved"], 1.0
         )
         self.assertAlmostEqual(result["net_reward_risk"], 11/9)
+
+    def test_ohlc_excursion_simulation_produces_ordered_ranges(self):
+        rng = np.random.default_rng(19)
+        close = 1.08 * np.exp(np.cumsum(rng.normal(0, 0.00008, 320)))
+        open_ = np.r_[close[0], close[:-1]]
+        wick_up = rng.uniform(0.0, 0.00008, len(close))
+        wick_down = rng.uniform(0.0, 0.00008, len(close))
+        candles = pd.DataFrame({
+            "open": open_, "high": np.maximum(open_, close) + wick_up,
+            "low": np.minimum(open_, close) - wick_down, "close": close,
+        }, index=pd.date_range("2026-01-01", periods=len(close), freq="1h", tz="UTC"))
+        high, low = simulate_ohlc_excursions(
+            self.paths, candles, reference_price=1.08, seed=8
+        )
+        self.assertEqual(high.shape, self.paths.shape)
+        self.assertEqual(low.shape, self.paths.shape)
+        self.assertTrue((high >= np.maximum(self.paths, np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])).all())
+        self.assertTrue((low <= np.minimum(self.paths, np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])).all())
+
+    def test_ohlc_trade_plan_uses_candle_range_and_marks_double_touch(self):
+        paths = np.full((100, 1), 1.0801)
+        highs = np.full((100, 1), 1.0820)
+        lows = np.full((100, 1), 1.0780)
+        result = derive_trade_plan(
+            paths, timestamps=["2026-12-04T11:00:00Z"], reference_price=1.08,
+            direction="BUY", entry_price=1.08, stop_pips=10, target_pips=10,
+            high_paths=highs, low_paths=lows,
+            minimum_tp_before_sl_probability=0.01, minimum_net_reward_risk=0.1,
+        )
+        self.assertEqual(result["probability_ambiguous"], 1.0)
+        self.assertEqual(result["probability_tp_before_sl"], 0.0)
+        self.assertEqual(result["outcome_method"], "empirical_atr_normalised_simulated_ohlc_ranges")
 
     def test_first_sampled_stop_touch_is_not_counted_as_tp(self):
         paths = np.full((100, 1), 1.078)

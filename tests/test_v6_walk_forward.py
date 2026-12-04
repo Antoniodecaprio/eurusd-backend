@@ -79,7 +79,24 @@ class WalkForwardValidationTests(unittest.TestCase):
         self.assertEqual(result["evaluation"]["horizon_unit"], "forecast_bars")
         self.assertGreater(result["evaluation"]["matched_forecast_points"], 0)
         self.assertIn("selected_trade_count", result["trade_evaluation"])
+        self.assertIn("candidate_rejection_counts", result["trade_evaluation"])
+        self.assertEqual(
+            set(result["trade_evaluation"]["candidate_rejection_counts"]),
+            {"BUY", "SELL"},
+        )
+        self.assertIn("direction_gate_pass_counts", result["trade_evaluation"])
         self.assertIn("sl_first_conservative_ambiguous", result["trade_evaluation"]["outcome_counts"])
+        diagnostics = first["decision_diagnostics"]
+        self.assertIn("terminal_probability_up", diagnostics)
+        self.assertIn("recent_probability_next_bar_up", diagnostics)
+        self.assertEqual(
+            set(diagnostics["candidate_diagnostics"]),
+            {"BUY", "SELL"},
+        )
+        self.assertTrue(all(
+            "rejection_reasons" in item
+            for item in diagnostics["candidate_diagnostics"].values()
+        ))
         trade_metrics = result["trade_evaluation"]
         self.assertIn("configured_cost_performance", trade_metrics)
         self.assertIn("cost_sensitivity", trade_metrics)

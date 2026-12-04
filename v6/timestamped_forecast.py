@@ -113,22 +113,45 @@ def build_nfp_release_features(
             raise ForecastPathError(f"missing_valid_historical_error_scale:{name}")
         actual, consensus, prior = (float(row[k]) for k in ("actual", "consensus", "prior"))
         scale = float(error_scales[name])
-        # Direction is normalised so positive means stronger-than-expected USD
-        # impulse for every component; unemployment is therefore sign-inverted.
-        sign = -1.0 if name == "unemployment_rate" else 1.0
+        if not np.isfinite([actual, consensus, prior]).all():
+            raise ForecastPathError(f"non_finite_nfp_value:{name}")
+        raw_surprise = (actual-consensus)/scale
+        raw_momentum = (actual-prior)/scale
         item = {
-            "surprise_z": sign * (actual-consensus)/scale,
-            "momentum_z": sign * (actual-prior)/scale,
+            "raw_surprise_z": float(raw_surprise),
+            "raw_momentum_z": float(raw_momentum),
             "available_at": row["available_at"].isoformat(),
         }
+        # Only the headline payroll count and unemployment rate receive a
+        # provisional labour-strength polarity. Wages, participation and hours
+        # are kept separate: their FX effect is conditional on inflation and
+        # labour-supply context, so assigning a universal USD sign is unsafe.
+        if name == "payrolls":
+            item["labour_strength_surprise_z"] = float(raw_surprise)
+            item["labour_strength_momentum_z"] = float(raw_momentum)
+        elif name == "unemployment_rate":
+            item["labour_strength_surprise_z"] = float(-raw_surprise)
+            item["labour_strength_momentum_z"] = float(-raw_momentum)
+        elif name == "average_hourly_earnings":
+            item["wage_pressure_surprise_z"] = float(raw_surprise)
+            item["wage_pressure_momentum_z"] = float(raw_momentum)
+        elif name == "average_workweek":
+            item["hours_demand_surprise_z"] = float(raw_surprise)
+            item["hours_demand_momentum_z"] = float(raw_momentum)
+        else:
+            item["participation_surprise_z"] = float(raw_surprise)
+            item["participation_momentum_z"] = float(raw_momentum)
         if "revised_prior" in frame.columns and pd.notna(row.get("revised_prior")):
-            item["revision_z"] = sign * (float(row["revised_prior"])-prior)/scale
+            revised = float(row["revised_prior"])
+            if not np.isfinite(revised):
+                raise ForecastPathError(f"non_finite_nfp_revision:{name}")
+            item["revision_z"] = float((revised-prior)/scale)
         features[name] = item
     return {
         "status": "point_in_time_nfp_features",
         "forecast_origin": origin.isoformat(),
         "components": features,
         "component_count": len(features),
-        "interpretation": "positive surprise_z denotes stronger-than-consensus USD impulse; component effects require empirical EURUSD calibration",
+        "interpretation": "component z-scores are separate; only payrolls and unemployment have provisional labour-strength polarity; FX effects require empirical calibration",
         "missing_components": sorted(supported-set(features)),
     }

@@ -6,11 +6,17 @@ import pandas as pd
 from v6.forecast_path_api import (
     completed_bar_close_time,
     future_bar_close_times,
+    router,
     simulate_adaptive_paths,
 )
 
 
 class ForecastPathApiTests(unittest.TestCase):
+    def test_walk_forward_backtest_route_is_registered_under_v6(self):
+        paths = {route.path for route in router.routes}
+        self.assertIn("/v6/forecast-path", paths)
+        self.assertIn("/v6/walk-forward-path-backtest", paths)
+
     def test_forecast_timestamps_start_after_latest_completed_candle_close(self):
         last_open = "2026-12-04T10:00:00Z"
         origin = completed_bar_close_time(last_open, "H1")

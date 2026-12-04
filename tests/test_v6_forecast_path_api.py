@@ -46,6 +46,43 @@ class ForecastPathApiTests(unittest.TestCase):
         self.assertEqual(future[0], pd.Timestamp("2026-12-04T22:00:00Z"))
         self.assertEqual(future[1], pd.Timestamp("2026-12-06T23:00:00Z"))
 
+    def test_median_path_step_is_distinct_from_median_simulated_increment(self):
+        from v6.forecast_path_api import add_path_step_metrics
+
+        paths = np.array([
+            [1.0800, 1.0802],
+            [1.0801, 1.0803],
+            [1.0804, 1.0801],
+            [1.0805, 1.0800],
+        ])
+        summary = {
+            "path": [
+                {"median_price": 1.08025},
+                {"median_price": 1.08015},
+            ]
+        }
+        result = add_path_step_metrics(summary, paths, 1.08025)
+        first, second = result["path"]
+        self.assertAlmostEqual(first["median_step_change_pips"], 0.0, places=8)
+        self.assertAlmostEqual(
+            second["median_step_change_pips"],
+            (1.08015 - 1.08025) * 10000.0,
+            places=8,
+        )
+        self.assertIn("median_simulated_increment_pips", first)
+        self.assertIn("median_simulated_increment_pips", second)
+        self.assertNotAlmostEqual(
+            second["median_step_change_pips"],
+            second["median_simulated_increment_pips"],
+            places=5,
+        )
+
+    def test_path_step_metrics_reject_mismatched_horizon(self):
+        from v6.forecast_path_api import add_path_step_metrics
+
+        with self.assertRaises(ValueError):
+            add_path_step_metrics({"path": [{"median_price": 1.08}]}, np.ones((100, 2)), 1.08)
+
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
             "model": "random_walk",

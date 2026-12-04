@@ -162,10 +162,31 @@ def timestamped_forecast_path(
                 minimum_net_reward_risk=1.25,
             )
         terminal = summary["path"][-1]
+        recent_window = summary["path"][-max(2, int(np.ceil(horizon_bars * 0.25))):]
+        recent_up_persistence = float(np.mean([row["probability_next_bar_up"] for row in recent_window]))
+        midpoint = max(1, horizon_bars // 2)
+        first_leg = paths[:, midpoint - 1] - reference
+        second_leg = paths[:, -1] - paths[:, midpoint - 1]
+        non_flat = (np.abs(first_leg) > 1e-12) & (np.abs(second_leg) > 1e-12)
+        path_reversal_probability = (
+            float(np.mean(first_leg[non_flat] * second_leg[non_flat] < 0))
+            if non_flat.any() else None
+        )
         selected = None
-        if terminal["probability_up"] >= 0.55 and plans["BUY"]["status"] == "candidate":
+        # Require terminal displacement and late-horizon path persistence to
+        # agree. This filters single-endpoint excursions without using indicator
+        # votes; thresholds remain research heuristics pending walk-forward tests.
+        if (
+            terminal["probability_up"] >= 0.55
+            and recent_up_persistence >= 0.52
+            and plans["BUY"]["status"] == "candidate"
+        ):
             selected = plans["BUY"]
-        elif terminal["probability_up"] <= 0.45 and plans["SELL"]["status"] == "candidate":
+        elif (
+            terminal["probability_up"] <= 0.45
+            and recent_up_persistence <= 0.48
+            and plans["SELL"]["status"] == "candidate"
+        ):
             selected = plans["SELL"]
         signal = selected["direction"] if selected else "HOLD"
         return {
@@ -187,6 +208,9 @@ def timestamped_forecast_path(
                 "terminal_median_change_pips": float((terminal["median_price"] - reference) * 10000.0),
                 "terminal_probability_up": terminal["probability_up"],
                 "average_probability_next_bar_up": float(np.mean([r["probability_next_bar_up"] for r in summary["path"]])),
+                "recent_probability_next_bar_up": recent_up_persistence,
+                "probability_half_path_reversal": path_reversal_probability,
+                "trade_direction_persistence_gate": {"buy_minimum": 0.52, "sell_maximum": 0.48},
                 "interpretation": "conditional simulation path statistics; not calibrated live-market probabilities",
             },
             "technical_context": technical,

@@ -53,6 +53,20 @@ class ForecastPathApiTests(unittest.TestCase):
         np.testing.assert_allclose(first, second)
         self.assertTrue(np.isfinite(first).all())
 
+    def test_missing_or_constant_residuals_fall_back_safely(self):
+        for residuals in (None, [0.0] * 40):
+            fit = {
+                "model": "random_walk",
+                "innovation_variance": 1e-7,
+                "drift_per_bar": 0.0,
+                "innovation_residuals": residuals,
+            }
+            paths = simulate_adaptive_paths(
+                fit, reference_price=1.08, steps=4, simulations=500, seed=11
+            )
+            self.assertEqual(paths.shape, (500, 4))
+            self.assertTrue(np.isfinite(paths).all())
+
     def test_unknown_model_rejected(self):
         with self.assertRaises(ValueError):
             simulate_adaptive_paths(

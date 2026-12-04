@@ -16,6 +16,7 @@ class ForecastPathApiTests(unittest.TestCase):
         paths = {route.path for route in router.routes}
         self.assertIn("/v6/forecast-path", paths)
         self.assertIn("/v6/walk-forward-path-backtest", paths)
+        self.assertIn("/v6/walk-forward-model-validation", paths)
 
     def test_forecast_timestamps_start_after_latest_completed_candle_close(self):
         last_open = "2026-12-04T10:00:00Z"

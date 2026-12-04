@@ -341,6 +341,63 @@ def timestamped_forecast_path(
 
 
 
+@router.get("/v6/walk-forward-model-validation")
+def get_walk_forward_model_validation(
+    timeframe: str = Query("H1"),
+    minimum_training_candles: int = Query(300, ge=120, le=5000),
+    max_origins: int = Query(100, ge=1, le=1000),
+):
+    """Compare OU, zero-drift random walk and drift on identical historical origins."""
+    tf = timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise HTTPException(status_code=422, detail="unsupported_timeframe")
+    try:
+        # Request enough history for the configured minimum plus a useful
+        # evaluation tail. The provider may return more than this minimum.
+        candles, metadata = fetch_timeframe(
+            tf,
+            minimum_candles=minimum_training_candles + 100,
+        )
+        quality = metadata.get("quality", {})
+        if quality.get("ready") is False or quality.get("stale") is True:
+            raise ForecastModelError("market_data_quality_gate_failed")
+        from .walk_forward import walk_forward_validation
+
+        result = walk_forward_validation(
+            candles,
+            tf,
+            min_train=minimum_training_candles,
+            max_origins=max_origins,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "quality": quality,
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "limitations": metadata.get("limitations", []),
+        }
+        result["comparison_policy"] = {
+            "models": ["random_walk", "drift", "ou"],
+            "paired_ou_comparison": "OU and random walk are compared on identical successful OU origins; OU availability is reported separately.",
+            "winner_selection": "none; compare MAE, RMSE, bias, Brier/log loss, interval coverage and width together.",
+        }
+        result["trading_enabled"] = False
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "model_validation_unavailable",
+            "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Walk-forward model comparison failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Walk-forward model validation failure: {type(exc).__name__}",
+        ) from exc
+
+
 @router.get("/v6/walk-forward-path-backtest")
 def get_walk_forward_path_backtest(
     timeframe: str = Query("H1"),

@@ -107,7 +107,7 @@ Example:
 GET /v6/walk-forward-path-backtest?timeframe=H1&horizon_bars=24&simulations=500&max_origins=20
 ```
 
-The endpoint returns horizon-wise MAE/RMSE, skill against a random-walk carry-forward baseline, directional accuracy, interval coverage, Brier score and log loss. Trade outcomes include TP-first, SL-first, same-candle ambiguous and unresolved counts. `include_archive=true` optionally returns the full per-origin forecast archive; by default only summary metrics are returned.
+The endpoint returns horizon-wise MAE/RMSE, skill against a random-walk carry-forward baseline, directional accuracy, interval coverage, Brier score and log loss. Trade outcomes include TP-first, SL-first, same-candle ambiguous and unresolved counts. The evaluator also reports barrier-price net P&L after the configured round-trip cost, average net pips, net win rate, profit factor when defined, and net R-multiple. A cost-sensitivity table re-scores the same selected trades at 0, configured, 2, 3 and 5 pip costs; it does not re-run candidate selection at each cost, so it is a sensitivity diagnostic rather than a separate strategy backtest. Ambiguous double touches are treated as stop losses, while unresolved trades are excluded from resolved-trade P&L. Fill prices are assumed at the barrier; gap-through slippage and broker-specific execution are not modelled. `include_archive=true` optionally returns the full per-origin forecast archive; by default only summary metrics are returned.
 
 Origins are horizon-spaced by default to reduce target overlap. Overlapping origins, if explicitly requested with a shorter stride, remain statistically dependent. The evaluator does not automatically promote a model or enable trading.
 

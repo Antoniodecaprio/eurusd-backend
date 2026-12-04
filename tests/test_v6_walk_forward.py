@@ -64,6 +64,8 @@ class WalkForwardValidationTests(unittest.TestCase):
         self.assertGreater(pd.Timestamp(first["forecast_path"][0]["timestamp"]), origin)
         self.assertEqual(result["evaluation"]["horizon_unit"], "forecast_bars")
         self.assertGreater(result["evaluation"]["matched_forecast_points"], 0)
+        self.assertIn("selected_trade_count", result["trade_evaluation"])
+        self.assertIn("sl_first_conservative_ambiguous", result["trade_evaluation"]["outcome_counts"])
 
     def test_future_price_changes_do_not_change_first_origin_forecast(self):
         frame = make_frame("random_walk", n=150, seed=21)

@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from v6.market_data import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
-from v6.forecast_api import router as forecast_router
+from v6.forecast_api import router as forecast_router\nfrom v6.forecast_path_api import router as forecast_path_router
 from v6.aire import AIRE_VERSION, MODEL_SPECS
 from v6.intelligence.api import router as intelligence_router
 from v6.aire.api import router as aire_readonly_router
@@ -29,7 +29,7 @@ app = FastAPI(
     ),
 )
 
-app.include_router(forecast_router)
+app.include_router(forecast_router)\napp.include_router(forecast_path_router)
 app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)
 

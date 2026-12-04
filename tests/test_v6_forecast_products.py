@@ -60,13 +60,16 @@ class ForecastProductsTests(unittest.TestCase):
         forecast = [{
             "timestamp": self.timestamps[0].isoformat(),
             "median_price": 1.081, "lower_50": 1.0805, "upper_50": 1.0815,
-            "lower_90": 1.080, "upper_90": 1.082,
+            "lower_90": 1.080, "upper_90": 1.082, "probability_up": 0.8,
         }]
         actual = pd.Series([1.0812], index=[self.timestamps[0]])
         result = score_timestamped_forecast(forecast, actual, reference_price=1.08)
         self.assertEqual(result["matched_timestamps"], 1)
         self.assertAlmostEqual(result["mae_pips"], 2.0)
         self.assertEqual(result["interval_90_coverage"], 1.0)
+        self.assertAlmostEqual(result["probability_scoring"]["brier_score"], 0.04)
+        self.assertEqual(result["probability_scoring"]["sample_count"], 1)
+        self.assertAlmostEqual(result["probability_scoring"]["log_loss"], -np.log(0.8))
 
     def test_ohlc_barrier_scoring_marks_same_candle_double_touch_ambiguous(self):
         index = pd.date_range("2026-12-04T11:00:00Z", periods=2, freq="1h")

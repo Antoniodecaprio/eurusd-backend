@@ -70,8 +70,9 @@ class WalkForwardValidationTests(unittest.TestCase):
 
     def test_future_price_changes_do_not_change_first_origin_forecast(self):
         frame = make_frame("random_walk", n=150, seed=21)
-        frame["high"] = frame["close"] + 0.0002
-        frame["low"] = frame["close"] - 0.0002
+        frame["open"] = frame["close"].shift(1).fillna(frame["close"])
+        frame["high"] = np.maximum(frame["open"], frame["close"]) + 0.0002
+        frame["low"] = np.minimum(frame["open"], frame["close"]) - 0.0002
         altered = frame.copy()
         altered.iloc[120:, altered.columns.get_loc("close")] *= 1.08
         altered.iloc[120:, altered.columns.get_loc("high")] *= 1.08

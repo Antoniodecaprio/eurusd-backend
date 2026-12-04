@@ -133,3 +133,20 @@ This endpoint evaluates close-price distributions, not executable trades. Use th
 - Render all timestamps in the user's selected timezone while retaining the UTC timestamp as the source value.
 - Display BUY/SELL/HOLD separately from the forecast direction. A directional forecast can still have a no-trade plan.
 - Preserve the source, quality, calibration and execution limitations in the UI. Never convert unavailable values to apparently meaningful zeroes.
+
+
+## Adaptive accuracy engine
+
+`GET /v6/adaptive-accuracy` runs a nested chronological evaluation. At each outer origin, it uses only the historical prefix to tune drift shrinkage and the volatility-estimation window on an earlier inner validation segment. It then fits a probability calibration map on those inner forecasts and scores the selected configuration on the next unseen outer horizon. The same outer origins are scored by a zero-drift random-walk baseline.
+
+Example:
+
+```http
+GET /v6/adaptive-accuracy?timeframe=H1&minimum_training_candles=400&max_origins=80
+```
+
+The candidate grid tests drift shrinkage values 0, 0.25, 0.50, 0.75 and 1.00, paired with 50, 100 and 200-return volatility windows. Selection minimises inner-validation price MAE, using Brier score as a tie-break. Volatility estimates winsorise the training sample's outer 5% tails. Probability calibration uses regularised Platt scaling fitted only to inner validation forecasts; when fewer than 30 inner forecasts are available it falls back to the unmodified probability.
+
+The response reports outer-sample MAE, RMSE, bias, Brier score, log loss, directional accuracy, 50%/90% interval coverage and widths, reliability bins, selected-configuration frequencies, and relative skill against the random-walk baseline. Positive skill indicates lower error than the baseline. Adaptive and baseline scores use identical outer origins.
+
+This is a controlled first optimisation stage, not an unrestricted hyperparameter search. It does not alter the live forecast model, persist or automatically promote selected parameters, or enable trading. A later promotion process should require a separate untouched holdout and repeatable improvement across multiple horizons and market regimes.

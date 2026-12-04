@@ -121,7 +121,7 @@ Example:
 GET /v6/walk-forward-model-validation?timeframe=H1&minimum_training_candles=300&max_origins=100
 ```
 
-The response reports horizon-wise median-price MAE, RMSE, bias, Brier score, log loss, 50%/90% interval coverage and interval width. It also reports OU rejection reasons and operational availability. The paired OU-versus-random-walk section scores both models on exactly the same origins where OU was estimable, avoiding a misleading comparison across different test samples. No model is automatically declared the winner: lower point error must be considered alongside probability calibration and interval coverage/width.
+The response reports horizon-wise median-price MAE, RMSE, bias, Brier score, log loss, 50%/90% interval coverage and interval width. It also reports OU rejection reasons and operational availability. Drift-versus-random-walk metrics use the same origins; the paired OU-versus-random-walk section scores both models on exactly the same origins where OU was estimable. Relative MAE, RMSE and Brier skill scores are reported against the random-walk baseline (positive values indicate improvement; negative values indicate degradation). This avoids misleading comparisons across different test samples. No model is automatically declared the winner: lower point error must be considered alongside probability calibration and interval coverage/width.
 
 This endpoint evaluates close-price distributions, not executable trades. Use the timestamped path backtest for first-touch and cost-adjusted trade-plan evaluation. Both endpoints are research-only and return `trading_enabled=false`.
 

@@ -72,6 +72,75 @@ def summarise_simulated_paths(
     }
 
 
+
+def simulate_ohlc_excursions(
+    close_paths: np.ndarray,
+    candles: pd.DataFrame,
+    *,
+    reference_price: float,
+    seed: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Create conditional future high/low paths from empirical ATR-normalised excursions.
+
+    Historical upper/lower wick excursions are sampled as paired observations,
+    preserving their within-candle relationship. Excursions are scaled by the
+    latest completed-candle ATR. This is a practical range model, not tick data
+    and not a claim that the intrabar path/order is known.
+    """
+    closes = np.asarray(close_paths, dtype=float)
+    if closes.ndim != 2 or closes.shape[0] < 100 or closes.shape[1] < 1:
+        raise ForecastProductError("close_paths_require_100_simulations_and_one_or_more_steps")
+    if not np.isfinite(closes).all() or (closes <= 0).any():
+        raise ForecastProductError("close_paths_must_be_positive_and_finite")
+    if not np.isfinite(reference_price) or reference_price <= 0:
+        raise ForecastProductError("reference_price_must_be_positive_and_finite")
+    if not isinstance(candles, pd.DataFrame) or not {"high", "low", "close"}.issubset(candles.columns):
+        raise ForecastProductError("ohlc_history_requires_high_low_close")
+    frame = candles.copy().sort_index()
+    for col in ("high", "low", "close"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if "open" in frame:
+        frame["open"] = pd.to_numeric(frame["open"], errors="coerce")
+    else:
+        frame["open"] = frame["close"].shift(1)
+    frame = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=["open", "high", "low", "close"])
+    frame = frame.loc[
+        (frame["open"] > 0) & (frame["close"] > 0)
+        & (frame["high"] >= frame[["open", "close", "low"]].max(axis=1))
+        & (frame["low"] <= frame[["open", "close", "high"]].min(axis=1))
+    ]
+    if len(frame) < 30:
+        raise ForecastProductError("ohlc_excursion_model_requires_30_valid_candles")
+    previous_close = frame["close"].shift(1)
+    true_range = pd.concat([
+        frame["high"] - frame["low"],
+        (frame["high"] - previous_close).abs(),
+        (frame["low"] - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    atr = true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    atr_now = float(atr.iloc[-1])
+    if not np.isfinite(atr_now) or atr_now <= 0:
+        raise ForecastProductError("ohlc_excursion_atr_not_estimable")
+    upper = (frame["high"] - frame[["open", "close"]].max(axis=1)) / atr
+    lower = (frame[["open", "close"]].min(axis=1) - frame["low"]) / atr
+    ratios = np.column_stack([upper.to_numpy(dtype=float), lower.to_numpy(dtype=float)])
+    ratios = ratios[np.isfinite(ratios).all(axis=1)]
+    ratios = np.clip(ratios, 0.0, 3.0)
+    if len(ratios) < 30:
+        raise ForecastProductError("ohlc_excursion_history_insufficient")
+    rng = np.random.default_rng(seed)
+    selected = ratios[rng.integers(0, len(ratios), size=(closes.shape[0], closes.shape[1]))]
+    previous = np.column_stack((np.full(closes.shape[0], reference_price), closes[:, :-1]))
+    candle_open = previous
+    candle_body_high = np.maximum(candle_open, closes)
+    candle_body_low = np.minimum(candle_open, closes)
+    high_paths = candle_body_high + selected[:, :, 0] * atr_now
+    low_paths = candle_body_low - selected[:, :, 1] * atr_now
+    if not np.isfinite(high_paths).all() or not np.isfinite(low_paths).all():
+        raise ForecastProductError("simulated_ohlc_paths_not_finite")
+    return high_paths, low_paths
+
+
 def derive_trade_plan(
     paths: np.ndarray,
     *,
@@ -85,11 +154,14 @@ def derive_trade_plan(
     round_trip_cost_pips: float = 1.2,
     minimum_tp_before_sl_probability: float = 0.60,
     minimum_net_reward_risk: float = 1.25,
+    high_paths: np.ndarray | None = None,
+    low_paths: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Derive a research trade plan from simulated price paths and first touches.
 
-    These are sampled-close barrier outcomes, not OHLC intrabar first touches.
-    The round_trip_cost_pips input is deducted from gross reward/risk; users
+    If high_paths and low_paths are supplied, barriers are checked against
+    simulated candle ranges. A same-candle double touch is marked ambiguous.
+    Without them, outcomes use sampled closes only. The round_trip_cost_pips input is deducted from gross reward/risk; users
     must calibrate spread, commission and slippage for their broker. Use
     score_ohlc_barrier_outcome for historical candle-level first-touch checks.
     """
@@ -107,13 +179,28 @@ def derive_trade_plan(
     sign = 1.0 if direction == "BUY" else -1.0
     stop = entry_price - sign*stop_pips*pip_size
     target = entry_price + sign*target_pips*pip_size
+    use_ohlc = high_paths is not None or low_paths is not None
+    if use_ohlc:
+        highs = np.asarray(high_paths, dtype=float)
+        lows = np.asarray(low_paths, dtype=float)
+        if highs.shape != values.shape or lows.shape != values.shape:
+            raise ForecastProductError("simulated_high_low_paths_must_match_close_path_shape")
+        if not np.isfinite(highs).all() or not np.isfinite(lows).all() or (highs < lows).any():
+            raise ForecastProductError("simulated_high_low_paths_must_be_finite_and_ordered")
+    else:
+        highs = lows = None
     # First sampled timestamp is the first possible decision point after origin.
     outcomes = []
-    for path in values:
+    for path_index, path in enumerate(values):
         outcome = "unresolved"
-        for price in path:
-            tp_hit = price >= target if direction == "BUY" else price <= target
-            sl_hit = price <= stop if direction == "BUY" else price >= stop
+        for step, price in enumerate(path):
+            if use_ohlc:
+                high, low = highs[path_index, step], lows[path_index, step]
+                tp_hit = high >= target if direction == "BUY" else low <= target
+                sl_hit = low <= stop if direction == "BUY" else high >= stop
+            else:
+                tp_hit = price >= target if direction == "BUY" else price <= target
+                sl_hit = price <= stop if direction == "BUY" else price >= stop
             if tp_hit and sl_hit:
                 outcome = "ambiguous"
                 break
@@ -149,7 +236,7 @@ def derive_trade_plan(
         "probability_ambiguous": float(p_ambiguous),
         "probability_unresolved": float(p_unresolved),
         "simulation_count": int(count),
-        "outcome_method": "sampled_simulated_closes_only",
+        "outcome_method": "empirical_atr_normalised_simulated_ohlc_ranges" if use_ohlc else "sampled_simulated_closes_only",
         "intrabar_order_observable": False,
         "decision_rule": {
             "minimum_tp_before_sl_probability": minimum_tp_before_sl_probability,

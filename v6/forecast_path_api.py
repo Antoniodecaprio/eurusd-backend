@@ -165,6 +165,14 @@ def timestamped_forecast_path(
             float(reference - entry_buffer_pips / 10000.0),
             float(reference + entry_buffer_pips / 10000.0),
         ]
+        high_paths, low_paths = simulate_ohlc_excursions(
+            paths, frame, reference_price=reference, seed=seed,
+        )
+        for step, row in enumerate(summary["path"]):
+            row["median_high_price"] = float(np.median(high_paths[:, step]))
+            row["median_low_price"] = float(np.median(low_paths[:, step]))
+            row["high_price_90"] = float(np.quantile(high_paths[:, step], 0.90))
+            row["low_price_10"] = float(np.quantile(low_paths[:, step], 0.10))
         plans = {}
         for direction in ("BUY", "SELL"):
             plans[direction] = derive_trade_plan(
@@ -174,6 +182,7 @@ def timestamped_forecast_path(
                 round_trip_cost_pips=round_trip_cost_pips,
                 minimum_tp_before_sl_probability=0.60,
                 minimum_net_reward_risk=1.25,
+                high_paths=high_paths, low_paths=low_paths,
             )
         terminal = summary["path"][-1]
         recent_window = summary["path"][-max(2, int(np.ceil(horizon_bars * 0.25))):]
@@ -239,8 +248,8 @@ def timestamped_forecast_path(
                 "barrier_basis": "completed_candle_ATR_14",
                 "stop_distance_pips": stop_pips,
                 "target_distance_pips": target_pips,
-                "first_touch_method": "sampled_simulated_closes_only",
-                "intrabar_sequence": "not_available_from_close_only_simulations",
+                "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
+                "intrabar_sequence": "same_candle_double_touches_are_ambiguous_and_not_counted_as_tp_first",
             },
             "simulation": {
                 "count": simulations,
@@ -252,11 +261,12 @@ def timestamped_forecast_path(
                 ),
                 "limitations": [
                     "Moving-block bootstrap preserves empirical innovation tails and short blocks of dependence, but is not a fitted GARCH or stochastic-volatility model.",
-                    "First-touch estimates inspect sampled simulated closes, not intrabar high/low or tick sequencing.",
+                    "Future candle ranges are generated from paired historical ATR-normalised wick excursions; they are not tick paths and do not identify intrabar ordering.",
                     "Indicators are descriptive context and are not independent votes or calibrated probabilities.",
                 ],
             },
             "calibration_status": "unverified_until_chronological_walk_forward_path_and_first_touch_scoring",
+            "future_ohlc_method": "paired_empirical_upper_lower_wick_excursions_scaled_by_latest_completed_atr",
             "data": {
                 "source": metadata.get("source"),
                 "quality": quality,

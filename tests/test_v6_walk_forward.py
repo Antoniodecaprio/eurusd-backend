@@ -43,6 +43,18 @@ class WalkForwardValidationTests(unittest.TestCase):
             self.assertEqual(row["models"]["random_walk"]["n"], row["origins_attempted"])
             self.assertEqual(row["models"]["drift"]["n"], row["origins_attempted"])
             self.assertIn("ou_rejections", row)
+            drift_comparison = row["drift_vs_random_walk_common_origins"]
+            self.assertEqual(
+                drift_comparison["drift"]["n"],
+                drift_comparison["random_walk"]["n"],
+            )
+            self.assertIn("mae_skill", drift_comparison["drift"]["skill_vs_random_walk"])
+            ou_comparison = row["ou_vs_random_walk_common_origins"]
+            self.assertEqual(
+                ou_comparison["ou"]["n"],
+                ou_comparison["random_walk"]["n"],
+            )
+            self.assertIn("rmse_skill", ou_comparison["ou"]["skill_vs_random_walk"])
             self.assertGreaterEqual(row["models"]["random_walk"]["mae_pips"], 0)
             self.assertGreaterEqual(row["models"]["random_walk"]["coverage_90"], 0)
             self.assertLessEqual(row["models"]["random_walk"]["coverage_90"], 1)

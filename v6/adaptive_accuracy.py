@@ -220,13 +220,18 @@ def adaptive_accuracy_validation(
 
             # Calibrator is fitted only on the inner validation forecasts, all of
             # which precede the outer test target.
-            raw_probs, inner_outcomes = [], []
+            raw_probs, rw_raw_probs, inner_outcomes = [], [], []
             for inner in inner_origins:
                 _, _, p = _forecast(prefix[:inner], horizon, best_shrinkage, best_vol_window)
+                _, _, rw_p = _forecast(prefix[:inner], horizon, 0.0, best_vol_window)
                 raw_probs.append(p)
+                rw_raw_probs.append(rw_p)
                 inner_outcomes.append(float(prefix[inner + horizon - 1] > prefix[inner - 1]))
             calibration = _platt_fit(raw_probs, inner_outcomes)
-            calibration_methods[calibration["method"]] = calibration_methods.get(calibration["method"], 0) + 1
+            rw_calibration = _platt_fit(rw_raw_probs, inner_outcomes)
+            for fitted_calibration in (calibration, rw_calibration):
+                method = fitted_calibration["method"]
+                calibration_methods[method] = calibration_methods.get(method, 0) + 1
 
             mean, variance, raw_probability = _forecast(
                 prefix, horizon, best_shrinkage, best_vol_window
@@ -239,7 +244,8 @@ def adaptive_accuracy_validation(
                 "probability": probability,
                 "outcome": float(actual_log > prefix[-1]),
             })
-            rw_mean, rw_variance, rw_probability = _forecast(prefix, horizon, 0.0, best_vol_window)
+            rw_mean, rw_variance, rw_raw_probability = _forecast(prefix, horizon, 0.0, best_vol_window)
+            rw_probability = _calibrate(rw_raw_probability, rw_calibration)
             baseline_records.append({
                 "actual_price": exp(actual_log), "predicted_price": exp(rw_mean),
                 "mean_log": rw_mean, "variance": rw_variance,

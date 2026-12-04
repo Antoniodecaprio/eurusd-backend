@@ -623,6 +623,23 @@ def generate_timestamped_path_archive(
                     max_bars=horizon_bars,
                     include_entry_timestamp_candle=True,
                 )
+                realised_label = realised_trade_outcome["outcome"]
+                if realised_label != "unresolved":
+                    # Historical OHLC only identifies barrier touches, not exact
+                    # executable fills. Use the barrier price and deduct the
+                    # configured round-trip cost; gap-through fills are not modelled.
+                    gross_pips = (
+                        target_pips if realised_label == "tp_first" else -stop_pips
+                    )
+                    realised_trade_outcome["gross_pips_at_barrier"] = float(gross_pips)
+                    realised_trade_outcome["round_trip_cost_assumption_pips"] = float(round_trip_cost_pips)
+                    realised_trade_outcome["net_pips_at_barrier"] = float(gross_pips - round_trip_cost_pips)
+                    realised_trade_outcome["net_r_multiple"] = float(
+                        (gross_pips - round_trip_cost_pips) / (stop_pips + round_trip_cost_pips)
+                    )
+                    realised_trade_outcome["fill_assumption"] = (
+                        "barrier_price_fill; gap-through slippage not modelled"
+                    )
             archive.append({
                 "forecast_origin": origin.isoformat(),
                 "training_last_candle_open": training.index[-1].isoformat(),
@@ -677,6 +694,42 @@ def generate_timestamped_path_archive(
         "tp_first", "sl_first", "sl_first_conservative_ambiguous"
     ))
     conservative_wins = outcome_counts["tp_first"]
+    resolved_rows = [
+        item for item in trade_rows
+        if item["realised_trade_outcome"]["outcome"] != "unresolved"
+    ]
+
+    def _net_performance(cost_pips: float) -> dict[str, Any]:
+        pnl = []
+        for item in resolved_rows:
+            outcome = item["realised_trade_outcome"]["outcome"]
+            gross = (
+                item["trade_plan"]["target_distance_pips"]
+                if outcome == "tp_first"
+                else -item["trade_plan"]["stop_distance_pips"]
+            )
+            pnl.append(float(gross - cost_pips))
+        values = np.asarray(pnl, dtype=float)
+        gains = float(values[values > 0].sum()) if values.size else 0.0
+        losses = float(-values[values < 0].sum()) if values.size else 0.0
+        return {
+            "round_trip_cost_pips": float(cost_pips),
+            "resolved_trade_count": int(values.size),
+            "total_net_pips_at_barrier": float(values.sum()) if values.size else None,
+            "average_net_pips_per_resolved_trade": float(values.mean()) if values.size else None,
+            "net_win_rate": float(np.mean(values > 0)) if values.size else None,
+            "profit_factor": float(gains / losses) if losses > 0 else (None if gains == 0 else float("inf")),
+            "average_net_r_multiple": (
+                float(np.mean([
+                    values[i] / (
+                        item["trade_plan"]["stop_distance_pips"] + cost_pips
+                    )
+                    for i, item in enumerate(resolved_rows)
+                ])) if values.size else None
+            ),
+        }
+
+    sensitivity_costs = sorted(set([0.0, float(round_trip_cost_pips), 2.0, 3.0, 5.0]))
     trade_evaluation = {
         "selected_trade_count": int(len(trade_rows)),
         "no_trade_count": int(len(archive) - len(trade_rows)),
@@ -688,7 +741,17 @@ def generate_timestamped_path_archive(
             float(outcome_counts["sl_first_conservative_ambiguous"] / scored_trades)
             if scored_trades else None
         ),
-        "interpretation": "Ambiguous same-candle double touches are not credited as wins; unresolved outcomes are reported separately.",
+        "configured_cost_performance": _net_performance(float(round_trip_cost_pips)),
+        "cost_sensitivity": [_net_performance(cost) for cost in sensitivity_costs],
+        "cost_sensitivity_note": (
+            "Sensitivity re-scores the same selected trades at alternative costs; "
+            "it does not re-run candidate selection at each cost. Barrier-price fills "
+            "are assumed and gap-through slippage is not modelled."
+        ),
+        "interpretation": (
+            "Ambiguous same-candle double touches are treated as stop losses; "
+            "unresolved outcomes are excluded from resolved-trade P&L and reported separately."
+        ),
     }
     return {
         "status": "provisional" if evaluation["matched_forecast_points"] < 30 else "evaluated",

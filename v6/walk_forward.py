@@ -483,3 +483,127 @@ def walk_forward_msm_validation(
         ],
         "trading_enabled": False,
     }
+
+
+
+def generate_timestamped_path_archive(
+    candles: pd.DataFrame,
+    timeframe: str,
+    *,
+    horizon_bars: int = 24,
+    simulations: int = 500,
+    stride_bars: int | None = None,
+    minimum_training_candles: int = 240,
+    max_origins: int = 100,
+    random_seed: int = 2026,
+) -> dict[str, Any]:
+    """Generate genuinely point-in-time timestamped path forecasts and score them.
+
+    Candle indices are candle-open times. Each model fit sees only the expanding
+    prefix through the origin candle. The origin is the close time of that
+    completed candle. Future realised candle timestamps are used only to label
+    forecast steps; their OHLC/close values are not used until scoring.
+    """
+    tf = str(timeframe).upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise ValueError("timeframe must be M15, H1, H4 or D1")
+    if not isinstance(candles, pd.DataFrame) or not {"high", "low", "close"}.issubset(candles.columns):
+        raise ForecastModelError("walk_forward_requires_high_low_close")
+    if horizon_bars < 1 or simulations < 100 or minimum_training_candles < 120 or max_origins < 1:
+        raise ForecastModelError("invalid_walk_forward_limits")
+    stride = horizon_bars if stride_bars is None else stride_bars
+    if stride < 1:
+        raise ForecastModelError("stride_bars_must_be_positive")
+
+    frame = candles.copy()
+    frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
+    frame = frame.loc[frame.index.notna()].sort_index()
+    if frame.index.has_duplicates:
+        raise ForecastModelError("walk_forward_timestamps_must_be_unique")
+    for column in ("high", "low", "close"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=["high", "low", "close"])
+    frame = frame.loc[
+        (frame["close"] > 0) & (frame["high"] >= frame["low"])
+        & (frame["high"] >= frame["close"]) & (frame["low"] <= frame["close"])
+    ]
+    if len(frame) < minimum_training_candles + horizon_bars:
+        raise ForecastModelError("insufficient_candles_for_timestamped_walk_forward")
+
+    # Import lazily to avoid coupling the analytical walk-forward module to the
+    # FastAPI router during normal distribution-validation imports.
+    from .forecast_path_api import simulate_adaptive_paths
+    from .forecast_products import evaluate_walk_forward_archive, summarise_simulated_paths
+    from .probabilistic_forecast import BAR_MINUTES, fit_adaptive
+
+    delta = pd.Timedelta(minutes=BAR_MINUTES[tf])
+    final_origin = len(frame) - horizon_bars - 1
+    positions = list(range(minimum_training_candles - 1, final_origin + 1, stride))
+    if len(positions) > max_origins:
+        selection_stride = int(np.ceil(len(positions) / max_origins))
+        positions = positions[::selection_stride]
+
+    archive: list[dict[str, Any]] = []
+    rejected: list[dict[str, str]] = []
+    for position in positions:
+        training = frame.iloc[: position + 1]
+        future = frame.iloc[position + 1 : position + horizon_bars + 1]
+        if len(future) != horizon_bars:
+            continue
+        reference = float(training["close"].iloc[-1])
+        origin = training.index[-1] + delta
+        target_times = [stamp + delta for stamp in future.index]
+        try:
+            fit = fit_adaptive(training["close"].to_numpy(dtype=float))
+            simulated = simulate_adaptive_paths(
+                fit,
+                reference_price=reference,
+                steps=horizon_bars,
+                simulations=simulations,
+                seed=random_seed + position,
+            )
+            summary = summarise_simulated_paths(
+                simulated,
+                timestamps=target_times,
+                reference_price=reference,
+            )
+            archive.append({
+                "forecast_origin": origin.isoformat(),
+                "training_last_candle_open": training.index[-1].isoformat(),
+                "training_candle_count": int(len(training)),
+                "reference_price": reference,
+                "selected_model": fit["model"],
+                "forecast_path": summary["path"],
+                "simulation_method": (
+                    "empirical_moving_block_bootstrap"
+                    if np.asarray(fit.get("innovation_residuals", []), dtype=float).size >= 30
+                    else "gaussian_innovation_fallback"
+                ),
+            })
+        except (ForecastModelError, ValueError, FloatingPointError) as exc:
+            rejected.append({"origin": origin.isoformat(), "reason": str(exc)})
+
+    if not archive:
+        raise ForecastModelError("no_timestamped_walk_forward_forecasts_generated")
+    actual = frame["close"].copy()
+    actual.index = actual.index + delta
+    evaluation = evaluate_walk_forward_archive(archive, actual)
+    return {
+        "status": "provisional" if evaluation["matched_forecast_points"] < 30 else "evaluated",
+        "timeframe": tf,
+        "horizon_bars": int(horizon_bars),
+        "stride_bars": int(stride),
+        "simulations_per_origin": int(simulations),
+        "forecast_count": int(len(archive)),
+        "rejected_origins": rejected,
+        "archive": archive,
+        "evaluation": evaluation,
+        "method": "expanding_window_point_in_time_fit_frozen_timestamped_paths_then_exact_close_timestamp_scoring",
+        "trading_enabled": False,
+        "limitations": [
+            "Each fit uses only the completed-candle prefix at its forecast origin.",
+            "Future OHLC values are used only for realised scoring after the forecasts are frozen.",
+            "Overlapping origins are statistically dependent; horizon-spaced origins are the default.",
+            "The archive evaluates close-price distributions; barrier outcomes require a separate OHLC outcome evaluation.",
+        ],
+    }

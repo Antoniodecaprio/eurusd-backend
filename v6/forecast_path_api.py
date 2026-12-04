@@ -265,6 +265,30 @@ def timestamped_forecast_path(
         ):
             selected = plans["SELL"]
         signal = selected["direction"] if selected else "HOLD"
+        candidate_diagnostics = {}
+        for candidate_direction, candidate in plans.items():
+            rule = candidate["decision_rule"]
+            rejection_reasons = []
+            if candidate["probability_tp_before_sl"] < rule["minimum_tp_before_sl_probability"]:
+                rejection_reasons.append("tp_probability_below_threshold")
+            if candidate["net_reward_risk"] < rule["minimum_net_reward_risk"]:
+                rejection_reasons.append("net_reward_risk_below_threshold")
+            if candidate["target_distance_pips"] - candidate["round_trip_cost_assumption_pips"] <= 0:
+                rejection_reasons.append("net_reward_non_positive")
+            candidate_diagnostics[candidate_direction] = {
+                "status": candidate["status"],
+                "rejection_reasons": rejection_reasons,
+            }
+        decision_diagnostics = {
+            "terminal_probability_up": float(terminal["probability_up"]),
+            "recent_probability_next_bar_up": recent_up_persistence,
+            "terminal_buy_gate_passed": bool(terminal["probability_up"] >= 0.55),
+            "terminal_sell_gate_passed": bool(terminal["probability_up"] <= 0.45),
+            "persistence_buy_gate_passed": bool(recent_up_persistence >= 0.52),
+            "persistence_sell_gate_passed": bool(recent_up_persistence <= 0.48),
+            "candidate_diagnostics": candidate_diagnostics,
+            "selected_direction": selected["direction"] if selected else None,
+        }
         return {
             "status": "success",
             "symbol": "EUR/USD",
@@ -290,6 +314,7 @@ def timestamped_forecast_path(
                 "interpretation": "conditional simulation path statistics; not calibrated live-market probabilities",
             },
             "technical_context": technical,
+            "decision_diagnostics": decision_diagnostics,
             "trade_plan": {
                 "signal": signal,
                 "status": "provisional_research_candidate" if selected else "no_trade",

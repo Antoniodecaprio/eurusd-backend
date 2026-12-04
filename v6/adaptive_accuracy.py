@@ -193,6 +193,7 @@ def adaptive_accuracy_validation(
         adaptive_records: list[dict[str, float]] = []
         baseline_records: list[dict[str, float]] = []
         selected_counts: dict[str, int] = {}
+        selected_by_origin: list[dict[str, Any]] = []
         calibration_methods: dict[str, int] = {}
         tuning_failures = 0
 
@@ -247,6 +248,11 @@ def adaptive_accuracy_validation(
             })
             key = f"drift_shrinkage={best_shrinkage:.2f};volatility_window={best_vol_window}"
             selected_counts[key] = selected_counts.get(key, 0) + 1
+            selected_by_origin.append({
+                "forecast_origin": timestamps[outer].isoformat(),
+                "drift_shrinkage": float(best_shrinkage),
+                "volatility_window": int(best_vol_window),
+            })
 
         adaptive_metrics = _metrics(adaptive_records)
         baseline_metrics = _metrics(baseline_records)
@@ -268,6 +274,7 @@ def adaptive_accuracy_validation(
                 "positive_means_improvement": True,
             },
             "selected_configuration_counts": selected_counts,
+            "selected_configuration_by_origin": selected_by_origin,
             "probability_calibration": {
                 "methods": calibration_methods,
                 "reliability_bins": _reliability(adaptive_records),

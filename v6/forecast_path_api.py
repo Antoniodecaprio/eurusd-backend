@@ -341,7 +341,7 @@ def timestamped_forecast_path(
 
 
 
-@router.get("/walk-forward-path-backtest")
+@router.get("/v6/walk-forward-path-backtest")
 def get_walk_forward_path_backtest(
     timeframe: str = Query("H1"),
     horizon_bars: int = Query(24, ge=1, le=168),

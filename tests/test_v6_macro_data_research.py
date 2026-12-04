@@ -10,6 +10,7 @@ from v6.macro_data_research import (
     expanding_window_beat_evaluation,
     expanding_window_reaction_evaluation,
     load_official_yield_csv,
+    payroll_changes_from_vintages,
 )
 
 
@@ -62,6 +63,34 @@ class MacroDataResearchTests(unittest.TestCase):
         )
         self.assertEqual(result["predictions"], 13)
         self.assertIn("challenger_mae", result)
+
+    def test_payroll_changes_use_same_vintage_for_both_months(self):
+        vintages = pd.DataFrame({
+            "observation_date": [
+                "2026-01-01", "2026-02-01", "2026-01-01",
+                "2026-02-01", "2026-03-01",
+            ],
+            "value": [100.0, 110.0, 102.0, 112.0, 120.0],
+            "vintage_date": [
+                "2026-02-01", "2026-02-01", "2026-03-01",
+                "2026-03-01", "2026-03-01",
+            ],
+        })
+        result = payroll_changes_from_vintages(vintages)
+        feb_first = result[
+            (result["observation_date"] == pd.Timestamp("2026-02-01T00:00:00Z"))
+            & (result["available_at"] == pd.Timestamp("2026-02-02T00:00:00Z"))
+        ]
+        feb_revised = result[
+            (result["observation_date"] == pd.Timestamp("2026-02-01T00:00:00Z"))
+            & (result["available_at"] == pd.Timestamp("2026-03-02T00:00:00Z"))
+        ]
+        self.assertAlmostEqual(float(feb_first.iloc[0]["payroll_change_thousands"]), 10.0)
+        self.assertAlmostEqual(float(feb_revised.iloc[0]["payroll_change_thousands"]), 10.0)
+        self.assertEqual(
+            feb_revised.iloc[0]["prior_observation_date"],
+            pd.Timestamp("2026-01-01T00:00:00Z"),
+        )
 
 
 if __name__ == "__main__":

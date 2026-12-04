@@ -82,6 +82,32 @@ def future_bar_close_times(last_bar_open: Any, timeframe: str, steps: int) -> li
     return result
 
 
+def add_path_step_metrics(summary: dict, paths: np.ndarray, reference_price: float) -> dict:
+    """Attach local path probabilities and unambiguous median-step metrics."""
+    values = np.asarray(paths, dtype=float)
+    rows = summary.get("path")
+    if values.ndim != 2 or not isinstance(rows, list) or values.shape[1] != len(rows):
+        raise ValueError("path_metrics_require_matching_simulation_steps")
+    if values.shape[0] < 1 or not np.isfinite(values).all():
+        raise ValueError("path_metrics_require_finite_simulations")
+    previous_prices = np.column_stack((np.full(values.shape[0], reference_price), values[:, :-1]))
+    previous_median_price = float(reference_price)
+    for step, row in enumerate(rows):
+        step_changes = values[:, step] - previous_prices[:, step]
+        row["probability_next_bar_up"] = float(np.mean(step_changes > 0))
+        row["probability_next_bar_down"] = float(np.mean(step_changes < 0))
+        # median(a-b) is not generally median(a)-median(b). Keep both.
+        row["median_step_change_pips"] = float(
+            (float(row["median_price"]) - previous_median_price) * 10000.0
+        )
+        row["median_simulated_increment_pips"] = float(np.median(step_changes) * 10000.0)
+        row["path_dispersion_pips_90"] = float(
+            (np.quantile(values[:, step], 0.95) - np.quantile(values[:, step], 0.05)) * 10000.0
+        )
+        previous_median_price = float(row["median_price"])
+    return summary
+
+
 def _usable_innovation_residuals(fit: dict) -> np.ndarray:
     """Return finite, non-degenerate empirical innovations or an empty array."""
     raw = fit.get("innovation_residuals")
@@ -197,25 +223,7 @@ def timestamped_forecast_path(
         # Add path-local momentum separately from probability relative to the
         # origin. These are empirical model-conditional frequencies, not
         # calibrated real-world probabilities.
-        previous_prices = np.column_stack((np.full(simulations, reference), paths[:, :-1]))
-        previous_median_price = reference
-        for step, row in enumerate(summary["path"]):
-            step_changes = paths[:, step] - previous_prices[:, step]
-            row["probability_next_bar_up"] = float(np.mean(step_changes > 0))
-            row["probability_next_bar_down"] = float(np.mean(step_changes < 0))
-            # Keep the displayed median-path slope distinct from the median
-            # of paired path-level increments. In general these statistics
-            # differ because median(a-b) != median(a)-median(b).
-            row["median_step_change_pips"] = float(
-                (row["median_price"] - previous_median_price) * 10000.0
-            )
-            row["median_simulated_increment_pips"] = float(
-                np.median(step_changes) * 10000.0
-            )
-            row["path_dispersion_pips_90"] = float(
-                (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
-            )
-            previous_median_price = row["median_price"]
+        summary = add_path_step_metrics(summary, paths, reference)
 
         technical = build_technical_context(frame)
         # Use completed-candle ATR for barriers. This is more interpretable than

@@ -38,17 +38,28 @@ def fetch_fred_vintages(
         raise MacroDataError("fred_api_key_missing")
     params: dict[str, Any] = {
         "series_id": series_id, "api_key": key, "file_type": "json",
-        "realtime_start": "1770-01-01", "realtime_end": "9999-12-31",
-        "limit": 100000, "sort_order": "asc",
+        "realtime_start": "1776-07-04", "realtime_end": "9999-12-31",
+        "limit": 100000, "sort_order": "asc", "offset": 0,
     }
     if observation_start:
         params["observation_start"] = observation_start
     if observation_end:
         params["observation_end"] = observation_end
     try:
-        response = requests.get(FRED_OBSERVATIONS_URL, params=params, timeout=timeout)
-        response.raise_for_status()
-        payload = response.json()
+        all_rows: list[dict[str, Any]] = []
+        while True:
+            response = requests.get(FRED_OBSERVATIONS_URL, params=params, timeout=timeout)
+            response.raise_for_status()
+            payload = response.json()
+            page_rows = payload.get("observations")
+            if not isinstance(page_rows, list):
+                raise MacroDataError("fred_observations_missing")
+            all_rows.extend(page_rows)
+            total_count = int(payload.get("count", len(all_rows)))
+            if len(all_rows) >= total_count or not page_rows:
+                break
+            params["offset"] = len(all_rows)
+        payload = {"observations": all_rows}
     except Exception as exc:
         raise MacroDataError(f"fred_request_failed:{type(exc).__name__}") from exc
     rows = payload.get("observations")
@@ -83,6 +94,58 @@ def fetch_us_2y_yield_vintages(**kwargs: Any) -> pd.DataFrame:
 def fetch_us_payroll_vintages(**kwargs: Any) -> pd.DataFrame:
     """US total nonfarm payroll level (PAYEMS); calculate changes within vintage."""
     return fetch_fred_vintages("PAYEMS", **kwargs)
+
+
+def payroll_changes_from_vintages(vintages: pd.DataFrame) -> pd.DataFrame:
+    """Reconstruct monthly PAYEMS changes from internally consistent ALFRED snapshots.
+
+    Each output row is calculated from two adjacent payroll levels that were both
+    valid in the same vintage. This avoids differencing a revised current month
+    against an older, unrevised prior month. Availability remains conservative:
+    vintage date plus one UTC day.
+    """
+    required = {"observation_date", "value", "vintage_date"}
+    if vintages is None or vintages.empty or not required.issubset(vintages.columns):
+        raise MacroDataError("payroll_vintages_missing_required_columns")
+    frame = vintages.copy()
+    for col in ("observation_date", "vintage_date"):
+        frame[col] = pd.to_datetime(frame[col], utc=True, errors="coerce")
+    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    if "realtime_end" in frame.columns:
+        frame["realtime_end"] = pd.to_datetime(frame["realtime_end"], utc=True, errors="coerce")
+    else:
+        frame["realtime_end"] = pd.Timestamp("9999-12-31", tz="UTC")
+    frame = frame.loc[
+        frame["observation_date"].notna() & frame["vintage_date"].notna()
+        & frame["realtime_end"].notna() & np.isfinite(frame["value"])
+    ].copy()
+    if frame.empty:
+        raise MacroDataError("no_valid_payroll_vintages")
+    snapshots = []
+    for vintage in sorted(frame["vintage_date"].drop_duplicates()):
+        known = frame.loc[
+            (frame["vintage_date"] <= vintage) & (frame["realtime_end"] >= vintage)
+        ].sort_values(["observation_date", "vintage_date"])
+        snapshot = known.drop_duplicates("observation_date", keep="last").sort_values("observation_date")
+        if len(snapshot) < 2:
+            continue
+        snapshot = snapshot.copy()
+        snapshot["payroll_change_thousands"] = snapshot["value"].diff()
+        snapshot["prior_observation_date"] = snapshot["observation_date"].shift(1)
+        snapshot = snapshot.dropna(subset=["payroll_change_thousands", "prior_observation_date"])
+        snapshot["vintage_date"] = vintage
+        snapshot["available_at"] = vintage + pd.Timedelta(days=1)
+        snapshots.append(snapshot[[
+            "observation_date", "prior_observation_date", "value",
+            "payroll_change_thousands", "vintage_date", "available_at",
+        ]])
+    if not snapshots:
+        return pd.DataFrame(columns=[
+            "observation_date", "prior_observation_date", "value",
+            "payroll_change_thousands", "vintage_date", "available_at",
+        ])
+    result = pd.concat(snapshots, ignore_index=True)
+    return result.sort_values(["available_at", "observation_date"]).reset_index(drop=True)
 
 
 def load_official_yield_csv(

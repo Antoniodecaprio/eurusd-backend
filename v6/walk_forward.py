@@ -327,6 +327,7 @@ def walk_forward_msm_validation(
     max_origins: int = 40,
     n_starts: int = 8,
     random_seed: int = 2026,
+    round_trip_cost_pips: float = 1.2,
 ) -> dict[str, Any]:
     """Leakage-safe expanding-window MSM vs random-walk validation.
 
@@ -533,8 +534,15 @@ def generate_timestamped_path_archive(
     # Import lazily to avoid coupling the analytical walk-forward module to the
     # FastAPI router during normal distribution-validation imports.
     from .forecast_path_api import simulate_adaptive_paths
-    from .forecast_products import evaluate_walk_forward_archive, summarise_simulated_paths
+    from .forecast_products import (
+        derive_trade_plan,
+        evaluate_walk_forward_archive,
+        score_ohlc_barrier_outcome,
+        simulate_ohlc_excursions,
+        summarise_simulated_paths,
+    )
     from .probabilistic_forecast import BAR_MINUTES, fit_adaptive
+    from .technical_context import build_technical_context
 
     delta = pd.Timedelta(minutes=BAR_MINUTES[tf])
     final_origin = len(frame) - horizon_bars - 1
@@ -567,6 +575,53 @@ def generate_timestamped_path_archive(
                 timestamps=target_times,
                 reference_price=reference,
             )
+            previous_prices = np.column_stack((np.full(simulations, reference), simulated[:, :-1]))
+            for step, row in enumerate(summary["path"]):
+                changes = simulated[:, step] - previous_prices[:, step]
+                row["probability_next_bar_up"] = float(np.mean(changes > 0))
+                row["probability_next_bar_down"] = float(np.mean(changes < 0))
+                row["median_step_change_pips"] = float(np.median(changes) * 10000.0)
+
+            technical = build_technical_context(training)
+            atr_pips = float(technical["volatility"]["atr_14_pips"])
+            stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
+            target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
+            simulated_highs, simulated_lows = simulate_ohlc_excursions(
+                simulated, training, reference_price=reference,
+                seed=random_seed + position,
+            )
+            plans = {
+                direction: derive_trade_plan(
+                    simulated, timestamps=target_times, reference_price=reference,
+                    direction=direction, entry_price=reference,
+                    stop_pips=stop_pips, target_pips=target_pips,
+                    round_trip_cost_pips=round_trip_cost_pips,
+                    minimum_tp_before_sl_probability=0.60,
+                    minimum_net_reward_risk=1.25,
+                    high_paths=simulated_highs, low_paths=simulated_lows,
+                )
+                for direction in ("BUY", "SELL")
+            }
+            terminal = summary["path"][-1]
+            recent = summary["path"][-max(2, int(np.ceil(horizon_bars * 0.25))):]
+            persistence = float(np.mean([row["probability_next_bar_up"] for row in recent]))
+            selected_plan = None
+            if terminal["probability_up"] >= 0.55 and persistence >= 0.52 and plans["BUY"]["status"] == "candidate":
+                selected_plan = plans["BUY"]
+            elif terminal["probability_up"] <= 0.45 and persistence <= 0.48 and plans["SELL"]["status"] == "candidate":
+                selected_plan = plans["SELL"]
+            realised_trade_outcome = None
+            if selected_plan is not None:
+                realised_trade_outcome = score_ohlc_barrier_outcome(
+                    future,
+                    entry_timestamp=origin,
+                    direction=selected_plan["direction"],
+                    entry_price=reference,
+                    stop_pips=stop_pips,
+                    target_pips=target_pips,
+                    max_bars=horizon_bars,
+                    include_entry_timestamp_candle=True,
+                )
             archive.append({
                 "forecast_origin": origin.isoformat(),
                 "training_last_candle_open": training.index[-1].isoformat(),
@@ -576,9 +631,22 @@ def generate_timestamped_path_archive(
                 "forecast_path": summary["path"],
                 "simulation_method": (
                     "empirical_moving_block_bootstrap"
-                    if np.asarray(fit.get("innovation_residuals", []), dtype=float).size >= 30
+                    if fit.get("innovation_residuals") is not None
+                    and np.asarray(fit.get("innovation_residuals"), dtype=float).size >= 30
                     else "gaussian_innovation_fallback"
                 ),
+                "technical_context": technical,
+                "trade_plan": {
+                    "signal": selected_plan["direction"] if selected_plan else "HOLD",
+                    "status": "provisional_research_candidate" if selected_plan else "no_trade",
+                    "selected": selected_plan,
+                    "candidates": plans,
+                    "stop_distance_pips": stop_pips,
+                    "target_distance_pips": target_pips,
+                    "round_trip_cost_assumption_pips": round_trip_cost_pips,
+                    "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
+                },
+                "realised_trade_outcome": realised_trade_outcome,
             })
         except (ForecastModelError, ValueError, FloatingPointError) as exc:
             rejected.append({"origin": origin.isoformat(), "reason": str(exc)})
@@ -588,6 +656,32 @@ def generate_timestamped_path_archive(
     actual = frame["close"].copy()
     actual.index = actual.index + delta
     evaluation = evaluate_walk_forward_archive(archive, actual)
+    trade_rows = [
+        item for item in archive
+        if item.get("trade_plan", {}).get("selected") is not None
+        and item.get("realised_trade_outcome") is not None
+    ]
+    outcome_counts = {
+        name: sum(item["realised_trade_outcome"]["outcome"] == name for item in trade_rows)
+        for name in ("tp_first", "sl_first", "sl_first_conservative_ambiguous", "unresolved")
+    }
+    scored_trades = sum(outcome_counts[name] for name in (
+        "tp_first", "sl_first", "sl_first_conservative_ambiguous"
+    ))
+    conservative_wins = outcome_counts["tp_first"]
+    trade_evaluation = {
+        "selected_trade_count": int(len(trade_rows)),
+        "no_trade_count": int(len(archive) - len(trade_rows)),
+        "outcome_counts": outcome_counts,
+        "conservative_tp_first_rate": (
+            float(conservative_wins / scored_trades) if scored_trades else None
+        ),
+        "ambiguous_rate": (
+            float(outcome_counts["sl_first_conservative_ambiguous"] / scored_trades)
+            if scored_trades else None
+        ),
+        "interpretation": "Ambiguous same-candle double touches are not credited as wins; unresolved outcomes are reported separately.",
+    }
     return {
         "status": "provisional" if evaluation["matched_forecast_points"] < 30 else "evaluated",
         "timeframe": tf,
@@ -598,7 +692,8 @@ def generate_timestamped_path_archive(
         "rejected_origins": rejected,
         "archive": archive,
         "evaluation": evaluation,
-        "method": "expanding_window_point_in_time_fit_frozen_timestamped_paths_then_exact_close_timestamp_scoring",
+        "trade_evaluation": trade_evaluation,
+        "method": "expanding_window_point_in_time_fit_frozen_timestamped_paths_then_exact_close_timestamp_scoring_and_ohlc_trade_outcomes",
         "trading_enabled": False,
         "limitations": [
             "Each fit uses only the completed-candle prefix at its forecast origin.",

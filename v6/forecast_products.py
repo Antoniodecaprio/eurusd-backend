@@ -343,11 +343,14 @@ def score_ohlc_barrier_outcome(
     target_pips: float,
     pip_size: float = 0.0001,
     max_bars: int | None = None,
+    include_entry_timestamp_candle: bool = False,
 ) -> dict[str, Any]:
     """Score one historical barrier setup using subsequent OHLC candles.
 
-    Only candles strictly after entry_timestamp are considered. If one candle's
-    high/low range touches both barriers, intrabar ordering is unknowable from
+    By default only candles strictly after entry_timestamp are considered.
+    Set include_entry_timestamp_candle=True when entry occurs at the opening
+    instant of the candle indexed by that timestamp. If one candle's high/low
+    range touches both barriers, intrabar ordering is unknowable from
     OHLC; this function applies a conservative stop-first classification and
     reports the ambiguous count separately. The result is a single historical
     setup outcome, not a probability estimate.
@@ -368,7 +371,8 @@ def score_ohlc_barrier_outcome(
     frame["low"] = pd.to_numeric(frame["low"], errors="coerce")
     frame = frame.loc[frame.index.notna()].sort_index()
     frame = frame.loc[~frame.index.duplicated(keep="last")]
-    frame = frame.loc[(frame.index > _utc(entry_timestamp)) & np.isfinite(frame["high"]) & np.isfinite(frame["low"])]
+    time_mask = frame.index >= _utc(entry_timestamp) if include_entry_timestamp_candle else frame.index > _utc(entry_timestamp)
+    frame = frame.loc[time_mask & np.isfinite(frame["high"]) & np.isfinite(frame["low"])]
     if (frame["high"] < frame["low"]).any():
         raise ForecastProductError("ohlc_high_must_be_greater_than_or_equal_to_low")
     if max_bars is not None:
@@ -407,6 +411,7 @@ def score_ohlc_barrier_outcome(
         "candles_examined": int(observed),
         "last_examined_timestamp": frame.index[observed - 1].isoformat() if observed else None,
         "method": "historical_ohlc_barrier_touch_conservative_same_candle_stop_first",
+        "entry_timestamp_candle_included": bool(include_entry_timestamp_candle),
         "probability_interpretation": "single_realised_setup_outcome_not_a_probability",
     }
 

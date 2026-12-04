@@ -1,0 +1,78 @@
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from v6.forecast_products import (
+    ForecastProductError,
+    derive_trade_plan,
+    score_timestamped_forecast,
+    summarise_simulated_paths,
+)
+
+
+class ForecastProductsTests(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(123)
+        self.timestamps = pd.date_range("2026-12-04T10:00:00Z", periods=4, freq="1h").tolist()
+        increments = rng.normal(0.00008, 0.00012, size=(500, 4))
+        self.paths = 1.08 * np.exp(np.cumsum(increments, axis=1))
+
+    def test_empirical_path_has_quantile_bands_and_probabilities(self):
+        result = summarise_simulated_paths(
+            self.paths, timestamps=self.timestamps, reference_price=1.08
+        )
+        self.assertEqual(len(result["path"]), 4)
+        row = result["path"][0]
+        self.assertLess(row["lower_50"], row["median_price"])
+        self.assertLess(row["lower_90"], row["lower_50"])
+        self.assertGreater(row["upper_90"], row["upper_50"])
+        self.assertGreaterEqual(row["probability_up"], 0)
+        self.assertLessEqual(row["probability_up"], 1)
+
+    def test_trade_plan_uses_first_touch_and_costs(self):
+        result = derive_trade_plan(
+            self.paths, timestamps=self.timestamps, reference_price=1.08,
+            direction="BUY", entry_price=1.08, stop_pips=8, target_pips=12,
+            round_trip_cost_pips=1.0,
+            minimum_tp_before_sl_probability=0.0,
+            minimum_net_reward_risk=0.1,
+        )
+        self.assertIn(result["status"], {"candidate", "no_trade"})
+        self.assertAlmostEqual(
+            result["probability_tp_before_sl"] + result["probability_sl_before_tp"]
+            + result["probability_ambiguous"] + result["probability_unresolved"], 1.0
+        )
+        self.assertAlmostEqual(result["net_reward_risk"], 11/9)
+
+    def test_ambiguous_same_sample_touch_is_not_counted_as_tp(self):
+        paths = np.array([[1.0815], [1.0815]] * 50)
+        result = derive_trade_plan(
+            paths, timestamps=["2026-12-04T11:00:00Z"], reference_price=1.08,
+            direction="BUY", entry_price=1.08, stop_pips=10, target_pips=10,
+            minimum_tp_before_sl_probability=0.0, minimum_net_reward_risk=0.1,
+        )
+        self.assertEqual(result["probability_ambiguous"], 1.0)
+        self.assertEqual(result["probability_tp_before_sl"], 0.0)
+
+    def test_forecast_scoring_matches_only_exact_timestamps(self):
+        forecast = [{
+            "timestamp": self.timestamps[0].isoformat(),
+            "median_price": 1.081, "lower_50": 1.0805, "upper_50": 1.0815,
+            "lower_90": 1.080, "upper_90": 1.082,
+        }]
+        actual = pd.Series([1.0812], index=[self.timestamps[0]])
+        result = score_timestamped_forecast(forecast, actual, reference_price=1.08)
+        self.assertEqual(result["matched_timestamps"], 1)
+        self.assertAlmostEqual(result["mae_pips"], 2.0)
+        self.assertEqual(result["interval_90_coverage"], 1.0)
+
+    def test_invalid_path_shape_rejected(self):
+        with self.assertRaises(ForecastProductError):
+            summarise_simulated_paths(
+                np.ones((20, 2)), timestamps=self.timestamps[:2], reference_price=1.08
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

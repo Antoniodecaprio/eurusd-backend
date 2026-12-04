@@ -699,6 +699,6 @@ def generate_timestamped_path_archive(
             "Each fit uses only the completed-candle prefix at its forecast origin.",
             "Future OHLC values are used only for realised scoring after the forecasts are frozen.",
             "Overlapping origins are statistically dependent; horizon-spaced origins are the default.",
-            "The archive evaluates close-price distributions; barrier outcomes require a separate OHLC outcome evaluation.",
+            "Trade outcomes are scored on historical OHLC ranges; same-candle double touches are treated conservatively as ambiguous.",
         ],
     }

@@ -24,6 +24,16 @@ class ForecastPathApiTests(unittest.TestCase):
         self.assertEqual(future[0], pd.Timestamp("2026-12-04T10:30:00Z"))
         self.assertEqual(future[1], pd.Timestamp("2026-12-04T10:45:00Z"))
 
+    def test_future_h1_timestamps_skip_weekend_fx_closure(self):
+        future = future_bar_close_times("2026-12-04T21:00:00Z", "H1", 3)
+        # Latest candle closes Friday 17:00 New York; the next H1 close is
+        # Sunday 18:00 New York (23:00 UTC in December).
+        self.assertEqual(future[0], pd.Timestamp("2026-12-06T23:00:00Z"))
+        for stamp in future:
+            local = stamp.tz_convert("America/New_York")
+            self.assertFalse(local.weekday() == 5)
+            self.assertFalse(local.weekday() == 6 and local.time().hour < 18)
+
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
             "model": "random_walk",

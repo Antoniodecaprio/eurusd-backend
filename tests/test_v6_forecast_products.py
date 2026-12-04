@@ -6,6 +6,7 @@ import pandas as pd
 from v6.forecast_products import (
     ForecastProductError,
     derive_trade_plan,
+    evaluate_walk_forward_archive,
     score_timestamped_forecast,
     score_ohlc_barrier_outcome,
     summarise_simulated_paths,
@@ -98,6 +99,52 @@ class ForecastProductsTests(unittest.TestCase):
         )
         self.assertEqual(result["outcome"], "unresolved")
         self.assertEqual(result["candles_examined"], 1)
+
+    def test_walk_forward_archive_scores_by_forecast_lead_and_naive_baseline(self):
+        origin1 = pd.Timestamp("2026-12-04T10:00:00Z")
+        origin2 = pd.Timestamp("2026-12-04T11:00:00Z")
+        actual = pd.Series(
+            [1.0810, 1.0820, 1.0830],
+            index=pd.to_datetime([
+                "2026-12-04T11:00:00Z",
+                "2026-12-04T12:00:00Z",
+                "2026-12-04T13:00:00Z",
+            ]),
+        )
+        forecasts = [
+            {
+                "forecast_origin": origin1.isoformat(),
+                "reference_price": 1.0800,
+                "forecast_path": [
+                    {"timestamp": "2026-12-04T11:00:00Z", "median_price": 1.0808, "probability_up": 0.8},
+                    {"timestamp": "2026-12-04T12:00:00Z", "median_price": 1.0818, "probability_up": 0.8},
+                ],
+            },
+            {
+                "forecast_origin": origin2.isoformat(),
+                "reference_price": 1.0810,
+                "forecast_path": [
+                    {"timestamp": "2026-12-04T12:00:00Z", "median_price": 1.0818, "probability_up": 0.8},
+                    {"timestamp": "2026-12-04T13:00:00Z", "median_price": 1.0828, "probability_up": 0.8},
+                ],
+            },
+        ]
+        result = evaluate_walk_forward_archive(forecasts, actual)
+        self.assertEqual(result["forecasts_with_at_least_one_match"], 2)
+        self.assertEqual(result["horizons"]["1"]["sample_count"], 2)
+        self.assertEqual(result["horizons"]["2"]["sample_count"], 2)
+        self.assertGreater(result["horizons"]["1"]["mae_skill_vs_random_walk"], 0)
+        self.assertAlmostEqual(result["horizons"]["1"]["brier_score"], 0.04)
+
+    def test_walk_forward_archive_rejects_forecast_points_at_or_before_origin(self):
+        actual = pd.Series([1.081], index=pd.to_datetime(["2026-12-04T10:00:00Z"]))
+        forecasts = [{
+            "forecast_origin": "2026-12-04T10:00:00Z",
+            "reference_price": 1.08,
+            "forecast_path": [{"timestamp": "2026-12-04T10:00:00Z", "median_price": 1.081}],
+        }]
+        with self.assertRaises(ForecastProductError):
+            evaluate_walk_forward_archive(forecasts, actual)
 
     def test_invalid_path_shape_rejected(self):
         with self.assertRaises(ForecastProductError):

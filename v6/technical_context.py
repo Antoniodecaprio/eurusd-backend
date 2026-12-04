@@ -54,7 +54,7 @@ def build_technical_context(candles: pd.DataFrame) -> dict[str, Any]:
 
     ema20 = close.ewm(span=20, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
-    ema200 = close.ewm(span=200, adjust=False, min_periods=60).mean()
+    ema200 = close.ewm(span=200, adjust=False, min_periods=200).mean()
     rsi = _rsi(close)
     macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_signal = macd_line.ewm(span=9, adjust=False).mean()
@@ -73,10 +73,9 @@ def build_technical_context(candles: pd.DataFrame) -> dict[str, Any]:
     bb_mid = close.rolling(20, min_periods=20).mean()
     bb_std = close.rolling(20, min_periods=20).std(ddof=0)
     bb_upper, bb_lower = bb_mid + 2 * bb_std, bb_mid - 2 * bb_std
-    latest = len(frame) - 1
     price = float(close.iloc[-1])
     atr_now = float(atr.iloc[-1])
-    if not np.isfinite([price, atr_now]) .all() or atr_now <= 0:
+    if not np.isfinite([price, atr_now]).all() or atr_now <= 0:
         raise TechnicalFeatureError("technical_indicators_not_estimable")
 
     def value(series: pd.Series) -> float | None:

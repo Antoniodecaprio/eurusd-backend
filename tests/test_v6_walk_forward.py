@@ -59,6 +59,7 @@ class WalkForwardValidationTests(unittest.TestCase):
             max_origins=1, random_seed=9,
         )
         self.assertGreater(result["forecast_count"], 0)
+        self.assertEqual(sum(result["selected_model_counts"].values()), result["forecast_count"])
         first = result["archive"][0]
         self.assertEqual(first["training_candle_count"], 120)
         origin = pd.Timestamp(first["forecast_origin"])

@@ -129,15 +129,15 @@ def align_yield_spread(
     de = clean(de_2y, "German 2Y").rename("de_2y")
     target = price_index
     target = target.tz_convert("UTC").tz_localize(None) if target.tz is not None else target
-    frame = pd.concat([us, de], axis=1).sort_index().reindex(target, method="ffill")
-    age = pd.Series(target, index=target).to_frame("timestamp")
-    for col in ("us_2y", "de_2y"):
-        last_dates = pd.Series(
-            np.where(frame[col].notna(), frame.index.astype("datetime64[ns]"), np.datetime64("NaT")),
-            index=frame.index,
-        )
-        frame[f"{col}_age_days"] = (
-            (pd.Series(frame.index, index=frame.index) - pd.to_datetime(last_dates)).dt.total_seconds() / 86400
+    frame = pd.DataFrame(index=target)
+    target_series = pd.Series(target, index=target)
+    for source in (us, de):
+        column = source.name
+        frame[column] = source.reindex(target, method="ffill")
+        last_observation = target_series.where(target_series.isin(source.index))
+        last_observation = last_observation.reindex(target, method="ffill")
+        frame[f"{column}_age_days"] = (
+            (target_series - last_observation).dt.total_seconds() / 86400.0
         )
     frame["spread_us_minus_de_2y"] = frame["us_2y"] - frame["de_2y"]
     frame["spread_change_1d"] = frame["spread_us_minus_de_2y"].diff()

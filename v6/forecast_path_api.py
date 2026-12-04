@@ -22,6 +22,21 @@ logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
 
 
+def _usable_innovation_residuals(fit: dict) -> np.ndarray:
+    """Return finite, non-degenerate empirical innovations or an empty array."""
+    raw = fit.get("innovation_residuals")
+    if raw is None:
+        return np.asarray([], dtype=float)
+    try:
+        residuals = np.asarray(raw, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return np.asarray([], dtype=float)
+    residuals = residuals[np.isfinite(residuals)]
+    if residuals.size < 30 or float(np.var(residuals)) <= 1e-14:
+        return np.asarray([], dtype=float)
+    return residuals
+
+
 def simulate_adaptive_paths(
     fit: dict,
     *,
@@ -39,9 +54,8 @@ def simulate_adaptive_paths(
     variance = float(fit["innovation_variance"])
     if not np.isfinite(variance) or variance <= 0:
         raise ValueError("invalid_innovation_variance")
-    residuals = np.asarray(fit.get("innovation_residuals", []), dtype=float)
-    residuals = residuals[np.isfinite(residuals)]
-    if residuals.size >= 30 and float(np.var(residuals)) > 1e-14:
+    residuals = _usable_innovation_residuals(fit)
+    if residuals.size:
         # Circular moving-block bootstrap preserves empirical tails and short
         # runs of dependent shocks better than independent Gaussian draws.
         # It is still not a full conditional-volatility model.
@@ -233,7 +247,7 @@ def timestamped_forecast_path(
                 "seed": seed,
                 "method": (
                     "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
-                    if len(fit.get("innovation_residuals", [])) >= 30
+                    if _usable_innovation_residuals(fit).size
                     else "conditional_adaptive_model_with_gaussian_innovations"
                 ),
                 "limitations": [

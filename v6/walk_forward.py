@@ -644,6 +644,27 @@ def generate_timestamped_path_archive(
                 selected_plan = plans["BUY"]
             elif terminal["probability_up"] <= 0.45 and persistence <= 0.48 and plans["SELL"]["status"] == "candidate":
                 selected_plan = plans["SELL"]
+            # Preserve why an origin did not produce a trade. This makes
+            # HOLD/no-trade outcomes auditable instead of treating them as a
+            # single unexplained class.
+            candidate_diagnostics = {}
+            for candidate_direction, candidate in plans.items():
+                rule = candidate["decision_rule"]
+                reasons = []
+                if candidate["probability_tp_before_sl"] < rule["minimum_tp_before_sl_probability"]:
+                    reasons.append("tp_probability_below_threshold")
+                if candidate["net_reward_risk"] < rule["minimum_net_reward_risk"]:
+                    reasons.append("net_reward_risk_below_threshold")
+                if candidate["target_distance_pips"] - candidate["round_trip_cost_assumption_pips"] <= 0:
+                    reasons.append("net_reward_non_positive")
+                candidate_diagnostics[candidate_direction] = {
+                    "status": candidate["status"],
+                    "rejection_reasons": reasons,
+                }
+            terminal_up_gate = terminal["probability_up"] >= 0.55
+            terminal_down_gate = terminal["probability_up"] <= 0.45
+            persistence_buy_gate = persistence >= 0.52
+            persistence_sell_gate = persistence <= 0.48
             realised_trade_outcome = None
             if selected_plan is not None:
                 realised_trade_outcome = score_ohlc_barrier_outcome(
@@ -696,6 +717,16 @@ def generate_timestamped_path_archive(
                     "target_distance_pips": target_pips,
                     "round_trip_cost_assumption_pips": round_trip_cost_pips,
                     "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
+                },
+                "decision_diagnostics": {
+                    "terminal_probability_up": float(terminal["probability_up"]),
+                    "recent_probability_next_bar_up": persistence,
+                    "terminal_buy_gate_passed": bool(terminal_up_gate),
+                    "terminal_sell_gate_passed": bool(terminal_down_gate),
+                    "persistence_buy_gate_passed": bool(persistence_buy_gate),
+                    "persistence_sell_gate_passed": bool(persistence_sell_gate),
+                    "candidate_diagnostics": candidate_diagnostics,
+                    "selected_direction": selected_plan["direction"] if selected_plan else None,
                 },
                 "realised_trade_outcome": realised_trade_outcome,
             })
@@ -766,8 +797,30 @@ def generate_timestamped_path_archive(
         }
 
     sensitivity_costs = sorted(set([0.0, float(round_trip_cost_pips), 2.0, 3.0, 5.0]))
+    candidate_rejections = {
+        direction: {
+            reason: int(sum(
+                reason in item.get("decision_diagnostics", {}).get("candidate_diagnostics", {}).get(direction, {}).get("rejection_reasons", [])
+                for item in archive
+            ))
+            for reason in (
+                "tp_probability_below_threshold",
+                "net_reward_risk_below_threshold",
+                "net_reward_non_positive",
+            )
+        }
+        for direction in ("BUY", "SELL")
+    }
+    direction_gate_counts = {
+        "terminal_buy_gate_passed": int(sum(item["decision_diagnostics"]["terminal_buy_gate_passed"] for item in archive)),
+        "terminal_sell_gate_passed": int(sum(item["decision_diagnostics"]["terminal_sell_gate_passed"] for item in archive)),
+        "persistence_buy_gate_passed": int(sum(item["decision_diagnostics"]["persistence_buy_gate_passed"] for item in archive)),
+        "persistence_sell_gate_passed": int(sum(item["decision_diagnostics"]["persistence_sell_gate_passed"] for item in archive)),
+    }
     trade_evaluation = {
         "selected_trade_count": int(len(trade_rows)),
+        "candidate_rejection_counts": candidate_rejections,
+        "direction_gate_pass_counts": direction_gate_counts,
         "no_trade_count": int(len(archive) - len(trade_rows)),
         "outcome_counts": outcome_counts,
         "conservative_tp_first_rate": (

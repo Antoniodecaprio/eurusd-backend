@@ -56,9 +56,9 @@ class TimestampedForecastTests(unittest.TestCase):
             error_scales={"payrolls": 20, "unemployment_rate": 0.1, "average_hourly_earnings": 0.1},
         )
         components = result["components"]
-        self.assertAlmostEqual(components["payrolls"]["surprise_z"], 1.0)
-        self.assertAlmostEqual(components["unemployment_rate"]["surprise_z"], 1.0)
-        self.assertAlmostEqual(components["average_hourly_earnings"]["surprise_z"], -1.0)
+        self.assertAlmostEqual(components["payrolls"]["raw_surprise_z"], 1.0)\n        self.assertAlmostEqual(components["payrolls"]["labour_strength_surprise_z"], 1.0)
+        self.assertAlmostEqual(components["unemployment_rate"]["raw_surprise_z"], -1.0)\n        self.assertAlmostEqual(components["unemployment_rate"]["labour_strength_surprise_z"], 1.0)
+        self.assertAlmostEqual(components["average_hourly_earnings"]["raw_surprise_z"], -1.0)\n        self.assertNotIn("labour_strength_surprise_z", components["average_hourly_earnings"])\n        self.assertAlmostEqual(components["average_hourly_earnings"]["wage_pressure_surprise_z"], -1.0)
         self.assertEqual(result["component_count"], 3)
 
     def test_nfp_excludes_future_components(self):

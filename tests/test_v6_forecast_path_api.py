@@ -34,6 +34,11 @@ class ForecastPathApiTests(unittest.TestCase):
             self.assertFalse(local.weekday() == 5)
             self.assertFalse(local.weekday() == 6 and local.time().hour < 18)
 
+    def test_last_friday_hourly_close_is_kept_before_weekend(self):
+        future = future_bar_close_times("2026-12-04T20:00:00Z", "H1", 2)
+        self.assertEqual(future[0], pd.Timestamp("2026-12-04T22:00:00Z"))
+        self.assertEqual(future[1], pd.Timestamp("2026-12-06T23:00:00Z"))
+
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
             "model": "random_walk",

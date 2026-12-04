@@ -1,11 +1,29 @@
 import unittest
 
 import numpy as np
+import pandas as pd
 
-from v6.forecast_path_api import simulate_adaptive_paths
+from v6.forecast_path_api import (
+    completed_bar_close_time,
+    future_bar_close_times,
+    simulate_adaptive_paths,
+)
 
 
 class ForecastPathApiTests(unittest.TestCase):
+    def test_forecast_timestamps_start_after_latest_completed_candle_close(self):
+        last_open = "2026-12-04T10:00:00Z"
+        origin = completed_bar_close_time(last_open, "H1")
+        self.assertEqual(origin, pd.Timestamp("2026-12-04T11:00:00Z"))
+        future = future_bar_close_times(last_open, "H1", 3)
+        self.assertEqual(future[0], pd.Timestamp("2026-12-04T12:00:00Z"))
+        self.assertEqual(future[-1], pd.Timestamp("2026-12-04T14:00:00Z"))
+
+    def test_m15_forecast_timestamps_use_fifteen_minute_close_steps(self):
+        future = future_bar_close_times("2026-12-04T10:00:00Z", "M15", 2)
+        self.assertEqual(future[0], pd.Timestamp("2026-12-04T10:30:00Z"))
+        self.assertEqual(future[1], pd.Timestamp("2026-12-04T10:45:00Z"))
+
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
             "model": "random_walk",

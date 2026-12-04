@@ -63,6 +63,11 @@ class ForecastProductsTests(unittest.TestCase):
         )
         self.assertEqual(high.shape, self.paths.shape)
         self.assertEqual(low.shape, self.paths.shape)
+        high_again, low_again = simulate_ohlc_excursions(
+            self.paths, candles, reference_price=1.08, seed=8
+        )
+        np.testing.assert_allclose(high, high_again)
+        np.testing.assert_allclose(low, low_again)
         previous = np.column_stack([np.full(500, 1.08), self.paths[:, :-1]])
         self.assertTrue((high >= np.maximum(self.paths, previous)).all())
         self.assertTrue((low <= np.minimum(self.paths, previous)).all())

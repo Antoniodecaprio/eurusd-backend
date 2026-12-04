@@ -1,7 +1,7 @@
 """EUR/USD v6 staging API.
 
-This first hosted milestone exposes market-data readiness and diagnostics.
-It intentionally does not manufacture trading forecasts or execute trades.
+The V6 staging API exposes market-data readiness, timestamped research forecast
+paths and historical walk-forward diagnostics. It does not execute trades.
 """
 from datetime import datetime, timezone
 import logging
@@ -25,8 +25,8 @@ app = FastAPI(
     title="EUR/USD Distribution Forecaster v6",
     version="6.0.0-dev",
     description=(
-        "v6 research/staging API. Market-data diagnostics only; "
-        "forecast signals and trade execution are not enabled in this milestone."
+        "v6 research/staging API. Timestamped forecast paths and trade-plan "
+        "candidates are research outputs; broker execution is not enabled."
     ),
 )
 

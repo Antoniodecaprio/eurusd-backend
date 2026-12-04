@@ -129,7 +129,15 @@ def simulate_ohlc_excursions(
     if len(ratios) < 30:
         raise ForecastProductError("ohlc_excursion_history_insufficient")
     rng = np.random.default_rng(seed)
-    selected = ratios[rng.integers(0, len(ratios), size=(closes.shape[0], closes.shape[1]))]
+    # Resample paired wick excursions in short circular blocks so clustered
+    # range behaviour is not destroyed by independent per-candle sampling.
+    block_length = int(np.clip(round(np.sqrt(len(ratios))), 2, 8))
+    blocks_per_path = int(np.ceil(closes.shape[1] / block_length))
+    starts = rng.integers(0, len(ratios), size=(closes.shape[0], blocks_per_path))
+    offsets = np.arange(block_length)
+    sample_indices = ((starts[:, :, None] + offsets[None, None, :]) % len(ratios))
+    sample_indices = sample_indices.reshape(closes.shape[0], -1)[:, :closes.shape[1]]
+    selected = ratios[sample_indices]
     previous = np.column_stack((np.full(closes.shape[0], reference_price), closes[:, :-1]))
     candle_open = previous
     candle_body_high = np.maximum(candle_open, closes)

@@ -201,10 +201,43 @@ def walk_forward_validation(
             if "ou" in origin_rows and "random_walk" in origin_rows:
                 common_ou_records.append(origin_rows["ou"])
                 common_rw_records.append(origin_rows["random_walk"])
+        model_metrics = {name: _metrics(rows) for name, rows in records.items()}
+        drift_rw_common = {
+            "drift": _metrics(records["drift"]),
+            "random_walk": _metrics(records["random_walk"]),
+        }
+        ou_rw_common = {
+            "ou": _metrics(common_ou_records),
+            "random_walk": _metrics(common_rw_records),
+        }
+
+        def _relative_skill(candidate: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+            pairs = (
+                ("mae_pips", "mae_skill"),
+                ("rmse_pips", "rmse_skill"),
+                ("brier_score_above_origin", "brier_skill"),
+            )
+            result: dict[str, Any] = {"comparison_sample_count": int(candidate.get("n", 0))}
+            for metric, label in pairs:
+                value, reference = candidate.get(metric), baseline.get(metric)
+                result[label] = (
+                    float(1.0 - value / reference)
+                    if value is not None and reference is not None and reference > 0
+                    else None
+                )
+            return result
+
+        drift_rw_common["drift"]["skill_vs_random_walk"] = _relative_skill(
+            drift_rw_common["drift"], drift_rw_common["random_walk"]
+        )
+        ou_rw_common["ou"]["skill_vs_random_walk"] = _relative_skill(
+            ou_rw_common["ou"], ou_rw_common["random_walk"]
+        )
         output[str(horizon)] = {
             "horizon_bars": horizon,
             "origins_attempted": len(origins),
-            "models": {name: _metrics(rows) for name, rows in records.items()},
+            "models": model_metrics,
+            "drift_vs_random_walk_common_origins": drift_rw_common,
             "ou_rejections": ou_rejections,
             "ou_operational_availability": {
                 "attempted_origins": int(len(origins)),
@@ -217,8 +250,8 @@ def walk_forward_validation(
             },
             "ou_vs_random_walk_common_origins": {
                 "common_origin_count": int(len(common_ou_records)),
-                "ou": _metrics(common_ou_records),
-                "random_walk": _metrics(common_rw_records),
+                "ou": ou_rw_common["ou"],
+                "random_walk": ou_rw_common["random_walk"],
                 "comparison_note": (
                     "Both models are scored on exactly the same origins where OU "
                     "produced a valid forecast; operational availability is reported separately."

@@ -26,6 +26,25 @@ logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
 
 
+def completed_bar_close_time(last_bar_open: Any, timeframe: str) -> pd.Timestamp:
+    """Convert a provider candle-open timestamp to its completed close time."""
+    tf = timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise ForecastModelError(f"unsupported_timeframe: {timeframe}")
+    stamp = pd.Timestamp(last_bar_open)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return stamp + pd.Timedelta(minutes=BAR_MINUTES[tf])
+
+
+def future_bar_close_times(last_bar_open: Any, timeframe: str, steps: int) -> list[pd.Timestamp]:
+    """Return close timestamps for future bars after the latest completed candle."""
+    if not isinstance(steps, int) or steps < 1:
+        raise ForecastModelError("steps_must_be_positive_integer")
+    origin = completed_bar_close_time(last_bar_open, timeframe)
+    delta = pd.Timedelta(minutes=BAR_MINUTES[timeframe.upper()])
+    return [origin + delta * step for step in range(1, steps + 1)]
+
+
 def _usable_innovation_residuals(fit: dict) -> np.ndarray:
     """Return finite, non-degenerate empirical innovations or an empty array."""
     raw = fit.get("innovation_residuals")
@@ -133,15 +152,8 @@ def timestamped_forecast_path(
             fit, reference_price=reference, steps=horizon_bars,
             simulations=simulations, seed=seed,
         )
-        origin = frame.index[-1]
-        if origin.tzinfo is None:
-            origin = origin.tz_localize("UTC")
-        else:
-            origin = origin.tz_convert("UTC")
-        future_times = [
-            origin + pd.Timedelta(minutes=BAR_MINUTES[tf] * step)
-            for step in range(1, horizon_bars + 1)
-        ]
+        origin = completed_bar_close_time(frame.index[-1], tf)
+        future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
         summary = summarise_simulated_paths(
             paths, timestamps=future_times, reference_price=reference,
         )

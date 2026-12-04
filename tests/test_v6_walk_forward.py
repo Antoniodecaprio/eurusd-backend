@@ -50,8 +50,9 @@ class WalkForwardValidationTests(unittest.TestCase):
     def test_timestamped_archive_is_point_in_time_and_scores_future_closes(self):
         frame = make_frame("random_walk", n=150, seed=19)
         # Supply valid high/low ranges around each close.
-        frame["high"] = frame["close"] + 0.0002
-        frame["low"] = frame["close"] - 0.0002
+        frame["open"] = frame["close"].shift(1).fillna(frame["close"])
+        frame["high"] = np.maximum(frame["open"], frame["close"]) + 0.0002
+        frame["low"] = np.minimum(frame["open"], frame["close"]) - 0.0002
         result = generate_timestamped_path_archive(
             frame, "H1", horizon_bars=3, simulations=100,
             stride_bars=3, minimum_training_candles=120,

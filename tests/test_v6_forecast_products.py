@@ -86,7 +86,7 @@ class ForecastProductsTests(unittest.TestCase):
     def test_ohlc_barrier_scoring_ignores_entry_candle(self):
         index = pd.date_range("2026-12-04T10:00:00Z", periods=2, freq="1h")
         candles = pd.DataFrame(
-            {"high": [1.0830, 1.0815], "low": [1.0770, 1.0805]},
+            {"high": [1.0830, 1.0808], "low": [1.0770, 1.0805]},
             index=index,
         )
         result = score_ohlc_barrier_outcome(

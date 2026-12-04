@@ -111,6 +111,20 @@ The endpoint returns horizon-wise MAE/RMSE, skill against a random-walk carry-fo
 
 Origins are horizon-spaced by default to reduce target overlap. Overlapping origins, if explicitly requested with a shorter stride, remain statistically dependent. The evaluator does not automatically promote a model or enable trading.
 
+## Timestamped model-comparison endpoint
+
+`GET /v6/walk-forward-model-validation` compares the zero-drift random walk, estimated drift and admissible OU model on expanding-window historical origins using the configured candle feed.
+
+Example:
+
+```http
+GET /v6/walk-forward-model-validation?timeframe=H1&minimum_training_candles=300&max_origins=100
+```
+
+The response reports horizon-wise median-price MAE, RMSE, bias, Brier score, log loss, 50%/90% interval coverage and interval width. It also reports OU rejection reasons and operational availability. The paired OU-versus-random-walk section scores both models on exactly the same origins where OU was estimable, avoiding a misleading comparison across different test samples. No model is automatically declared the winner: lower point error must be considered alongside probability calibration and interval coverage/width.
+
+This endpoint evaluates close-price distributions, not executable trades. Use the timestamped path backtest for first-touch and cost-adjusted trade-plan evaluation. Both endpoints are research-only and return `trading_enabled=false`.
+
 ## Frontend contract guidance
 
 - Plot `median_price` as the primary forecast line.

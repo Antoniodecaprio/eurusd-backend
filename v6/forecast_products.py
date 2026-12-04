@@ -189,6 +189,13 @@ def score_timestamped_forecast(
                "median_price": median, "absolute_error_pips": abs(median-observed)*10000.0,
                "signed_error_pips": (median-observed)*10000.0,
                "direction_correct": bool((median > reference_price) == (observed > reference_price))}
+        probability_up = item.get("probability_up")
+        if probability_up is not None:
+            probability_up = float(probability_up)
+            if not np.isfinite(probability_up) or not 0.0 <= probability_up <= 1.0:
+                raise ForecastProductError("probability_up_must_be_between_zero_and_one")
+            row["probability_up"] = probability_up
+            row["actual_up"] = bool(observed > reference_price)
         for level in (50, 90):
             lower, upper = item.get(f"lower_{level}"), item.get(f"upper_{level}")
             if lower is not None and upper is not None:
@@ -211,6 +218,30 @@ def score_timestamped_forecast(
         if available:
             result[f"interval_{level}_coverage"] = float(np.mean(available))
             result[f"interval_{level}_nominal"] = level/100.0
+
+    probability_rows = [r for r in rows if "probability_up" in r]
+    if probability_rows:
+        probabilities = np.asarray([r["probability_up"] for r in probability_rows], dtype=float)
+        labels = np.asarray([r["actual_up"] for r in probability_rows], dtype=float)
+        clipped = np.clip(probabilities, 1e-6, 1.0 - 1e-6)
+        result["probability_scoring"] = {
+            "sample_count": int(len(probability_rows)),
+            "brier_score": float(np.mean((probabilities - labels) ** 2)),
+            "log_loss": float(-np.mean(labels * np.log(clipped) + (1.0 - labels) * np.log(1.0 - clipped))),
+            "calibration_bins": [],
+            "target": "actual_price_above_reference_at_each_forecast_timestamp",
+        }
+        for lower in np.linspace(0.0, 0.8, 5):
+            upper = lower + 0.2
+            mask = (probabilities >= lower) & ((probabilities < upper) if upper < 1.0 else (probabilities <= upper))
+            if mask.any():
+                result["probability_scoring"]["calibration_bins"].append({
+                    "lower_probability": float(lower),
+                    "upper_probability": float(upper),
+                    "sample_count": int(mask.sum()),
+                    "mean_forecast_probability": float(probabilities[mask].mean()),
+                    "observed_up_frequency": float(labels[mask].mean()),
+                })
     return result
 
 

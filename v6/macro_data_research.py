@@ -114,7 +114,7 @@ def payroll_changes_from_vintages(vintages: pd.DataFrame) -> pd.DataFrame:
     if "realtime_end" in frame.columns:
         frame["realtime_end"] = pd.to_datetime(frame["realtime_end"], utc=True, errors="coerce")
     else:
-        frame["realtime_end"] = pd.Timestamp("9999-12-31", tz="UTC")
+        frame["realtime_end"] = pd.Timestamp.max.tz_localize("UTC")
     frame = frame.loc[
         frame["observation_date"].notna() & frame["vintage_date"].notna()
         & frame["realtime_end"].notna() & np.isfinite(frame["value"])

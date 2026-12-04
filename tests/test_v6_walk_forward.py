@@ -3,7 +3,11 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from v6.walk_forward import walk_forward_validation, _distribution
+from v6.walk_forward import (
+    _distribution,
+    generate_timestamped_path_archive,
+    walk_forward_validation,
+)
 
 
 def make_frame(kind="ou", n=1400, seed=41):
@@ -42,6 +46,42 @@ class WalkForwardValidationTests(unittest.TestCase):
             self.assertGreaterEqual(row["models"]["random_walk"]["mae_pips"], 0)
             self.assertGreaterEqual(row["models"]["random_walk"]["coverage_90"], 0)
             self.assertLessEqual(row["models"]["random_walk"]["coverage_90"], 1)
+
+    def test_timestamped_archive_is_point_in_time_and_scores_future_closes(self):
+        frame = make_frame("random_walk", n=150, seed=19)
+        # Supply valid high/low ranges around each close.
+        frame["high"] = frame["close"] + 0.0002
+        frame["low"] = frame["close"] - 0.0002
+        result = generate_timestamped_path_archive(
+            frame, "H1", horizon_bars=3, simulations=100,
+            stride_bars=3, minimum_training_candles=120,
+            max_origins=10, random_seed=9,
+        )
+        self.assertGreater(result["forecast_count"], 0)
+        first = result["archive"][0]
+        self.assertEqual(first["training_candle_count"], 120)
+        origin = pd.Timestamp(first["forecast_origin"])
+        self.assertGreater(pd.Timestamp(first["forecast_path"][0]["timestamp"]), origin)
+        self.assertEqual(result["evaluation"]["horizon_unit"], "forecast_bars")
+        self.assertGreater(result["evaluation"]["matched_forecast_points"], 0)
+
+    def test_future_price_changes_do_not_change_first_origin_forecast(self):
+        frame = make_frame("random_walk", n=150, seed=21)
+        frame["high"] = frame["close"] + 0.0002
+        frame["low"] = frame["close"] - 0.0002
+        altered = frame.copy()
+        altered.iloc[120:, altered.columns.get_loc("close")] *= 1.08
+        altered.iloc[120:, altered.columns.get_loc("high")] *= 1.08
+        altered.iloc[120:, altered.columns.get_loc("low")] *= 1.08
+        kwargs = dict(
+            timeframe="H1", horizon_bars=3, simulations=100,
+            stride_bars=3, minimum_training_candles=120,
+            max_origins=10, random_seed=13,
+        )
+        first = generate_timestamped_path_archive(frame, **kwargs)["archive"][0]
+        second = generate_timestamped_path_archive(altered, **kwargs)["archive"][0]
+        self.assertEqual(first["forecast_origin"], second["forecast_origin"])
+        self.assertEqual(first["forecast_path"], second["forecast_path"])
 
     def test_random_walk_and_drift_baselines_are_always_evaluated(self):
         result = walk_forward_validation(make_frame("random_walk"), "H1", horizons=[1], min_train=300)

@@ -1,0 +1,50 @@
+name: MSM historical validation
+
+# MSM historical validation is intentionally manual: it is a long-running
+# research job and must not be coupled to routine model-development pushes.
+on:
+  workflow_dispatch:
+
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msm-historical-validation
+  cancel-in-progress: false
+
+jobs:
+  historical-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out V6 research branch
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Restore historical EUR/USD H1 candle cache
+        uses: actions/cache@v4
+        with:
+          path: cache/eurusd_h1.csv
+          key: eurusd-h1-v1-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            eurusd-h1-v1-${{ runner.os }}-${{ github.ref_name }}-
+      - name: Install V6 dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-v6.txt
+      - name: Run historical MSM validation
+        run: python scripts/run_msm_historical_validation.py
+      - name: Upload full validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msm-historical-validation
+          path: |
+            msm_historical_validation.json
+            msm_historical_validation.md
+          if-no-files-found: warn
+          retention-days: 30

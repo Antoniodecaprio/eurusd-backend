@@ -141,6 +141,9 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         "timeframe": tf,
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
         "providers": providers,
+        # Internal-only complete cleaned observations for the V6 data fabric.
+        # The API removes this field before returning the response to clients.
+        "_source_snapshots": full_rows,
         "comparison": {
             "status": comparison_status,
             "matched_candles": len(common),

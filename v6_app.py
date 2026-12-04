@@ -1,7 +1,7 @@
 """EUR/USD v6 staging API.
 
-This first hosted milestone exposes market-data readiness and diagnostics.
-It intentionally does not manufacture trading forecasts or execute trades.
+The V6 staging API exposes market-data readiness, timestamped research forecast
+paths and historical walk-forward diagnostics. It does not execute trades.
 """
 from datetime import datetime, timezone
 import logging
@@ -13,6 +13,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from v6.market_data import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
 from v6.forecast_api import router as forecast_router
+from v6.forecast_path_api import router as forecast_path_router
+from v6.aire import AIRE_VERSION, MODEL_SPECS
+from v6.intelligence.api import router as intelligence_router
+from v6.aire.api import router as aire_readonly_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -21,12 +25,15 @@ app = FastAPI(
     title="EUR/USD Distribution Forecaster v6",
     version="6.0.0-dev",
     description=(
-        "v6 research/staging API. Market-data diagnostics only; "
-        "forecast signals and trade execution are not enabled in this milestone."
+        "v6 research/staging API. Timestamped forecast paths and trade-plan "
+        "candidates are research outputs; broker execution is not enabled."
     ),
 )
 
 app.include_router(forecast_router)
+app.include_router(forecast_path_router)
+app.include_router(intelligence_router)
+app.include_router(aire_readonly_router)
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(
@@ -65,12 +72,64 @@ def status():
         "mode": "research_only",
         "supported_timeframes": ["M15", "H1", "H4", "D1"],
         "market_data_provider": ("Twelve Data primary; Yahoo Finance fallback" if os.getenv("TWELVE_DATA_KEY", "").strip() else "Yahoo Finance (research feed; Twelve Data key not configured)"),
-        "forecast_models_enabled": False,
+        "forecast_models_enabled": True,
+        "forecast_arena_enabled": True,
+        "aire_architecture_registered": True,
+        "aire_runtime_enabled": True,
+        "aire_scheduler_enabled": False,
+        "aire_reflection_enabled": True,
+        "stacked_intelligence_enabled": True,
+        "intelligence_memory": "supabase_persistent_snapshots",
+        "focus_engine_enabled": True,
+        "forecast_arena_horizon_hours": 72,
+        "forecast_arena_refresh_hours": 6,
+        "forecast_arena_review_days": 28,
+        "forecast_arena_models": [spec.model_id for spec in MODEL_SPECS],
         "calendar_verified": False,
         "mt5_execution_enabled": False,
         "live_trading_enabled": False,
         "demo_risk_limit_pct": 0.5,
     }
+
+@app.get("/v6/aire/architecture")
+def aire_architecture():
+    """Expose the registered system architecture without running models."""
+    return {
+        "service": "EUR/USD AIRE",
+        "architecture_version": AIRE_VERSION,
+        "status": "architecture_and_observability_registered_scheduler_not_activated",
+        "autonomous_scheduler_enabled": False,
+        "reflection_mode": "read_only",
+        "automatic_model_promotion": False,
+        "trading_enabled": False,
+        "cadence": {
+            "forecast_refresh_hours": 6,
+            "settlement_horizon_hours": 72,
+            "reflection_hours": 24,
+            "model_review_days": 28,
+        },
+        "systems": [
+            {
+                "model_id": spec.model_id,
+                "role": spec.role,
+                "enabled": spec.enabled,
+                "consumes_matured_evidence": spec.consumes_matured_evidence,
+                "description": spec.description,
+            }
+            for spec in MODEL_SPECS
+        ],
+        "layers": [
+            "data_acquisition_and_provenance", "persistent_intelligence_memory",
+            "market_context_and_features", "independent_forecast_compute",
+            "forecast_fusion", "aire_reflection_and_evaluation", "intelligence_focus_engine",
+        ],
+        "governance": {
+            "independent_model_failure_isolation": True,
+            "reflection_can_mutate_production": False,
+            "promotion_requires_validation_and_approval": True,
+        },
+    }
+
 
 @app.get("/v6/market-snapshot")
 def market_snapshot():
@@ -201,7 +260,25 @@ def provider_evidence(
     if requested not in {"M15", "H1"}:
         raise HTTPException(status_code=400, detail="Use M15 or H1")
     try:
-        return fetch_provider_evidence(requested)
+        result = fetch_provider_evidence(requested)
+        # Full source observations are an internal persistence payload, not a
+        # mobile API response. Preserve both feeds independently in V6 memory.
+        try:
+            from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
+            from v6.intelligence.store import IntelligenceStore
+            source_snapshots = build_provider_data_snapshots(result)
+            result["_intelligence_snapshot_ids"] = []
+            memory = IntelligenceStore()
+            for snapshot in source_snapshots.values():
+                memory.save_snapshot(snapshot_payload(snapshot))
+                result["_intelligence_snapshot_ids"].append(snapshot.snapshot_id)
+            result["intelligence_memory_status"] = "persisted" if source_snapshots else "no_provider_observations"
+        except Exception as memory_exc:
+            logger.exception("Provider evidence memory persistence unavailable")
+            result["intelligence_memory_status"] = "unavailable"
+            result["intelligence_memory_error"] = type(memory_exc).__name__
+        result.pop("_source_snapshots", None)
+        return result
     except Exception as exc:
         logger.exception("Unexpected provider evidence failure")
         raise HTTPException(

@@ -497,6 +497,7 @@ def generate_timestamped_path_archive(
     minimum_training_candles: int = 240,
     max_origins: int = 100,
     random_seed: int = 2026,
+    round_trip_cost_pips: float = 1.2,
 ) -> dict[str, Any]:
     """Generate genuinely point-in-time timestamped path forecasts and score them.
 

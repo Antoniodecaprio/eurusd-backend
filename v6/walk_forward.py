@@ -763,6 +763,10 @@ def generate_timestamped_path_archive(
         "stride_bars": int(stride),
         "simulations_per_origin": int(simulations),
         "forecast_count": int(len(archive)),
+        "selected_model_counts": {
+            model: int(sum(item.get("selected_model") == model for item in archive))
+            for model in sorted({str(item.get("selected_model")) for item in archive})
+        },
         "rejected_origins": rejected,
         "archive": archive,
         "evaluation": evaluation,

@@ -67,6 +67,16 @@ class WalkForwardValidationTests(unittest.TestCase):
         self.assertGreater(result["evaluation"]["matched_forecast_points"], 0)
         self.assertIn("selected_trade_count", result["trade_evaluation"])
         self.assertIn("sl_first_conservative_ambiguous", result["trade_evaluation"]["outcome_counts"])
+        trade_metrics = result["trade_evaluation"]
+        self.assertIn("configured_cost_performance", trade_metrics)
+        self.assertIn("cost_sensitivity", trade_metrics)
+        self.assertTrue(all(
+            "total_net_pips_at_barrier" in item
+            and "average_net_pips_per_resolved_trade" in item
+            and "profit_factor_status" in item
+            for item in trade_metrics["cost_sensitivity"]
+        ))
+        self.assertIn("does not re-run candidate selection", trade_metrics["cost_sensitivity_note"])
 
     def test_future_price_changes_do_not_change_first_origin_forecast(self):
         frame = make_frame("random_walk", n=150, seed=21)

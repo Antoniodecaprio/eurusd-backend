@@ -121,6 +121,20 @@ class ForecastProductsTests(unittest.TestCase):
         self.assertEqual(result["candles_examined"], 1)
         self.assertEqual(result["probability_interpretation"], "single_realised_setup_outcome_not_a_probability")
 
+    def test_ohlc_barrier_scoring_can_include_candle_open_at_entry_time(self):
+        index = pd.date_range("2026-12-04T10:00:00Z", periods=2, freq="1h")
+        candles = pd.DataFrame(
+            {"high": [1.0820, 1.0830], "low": [1.0780, 1.0810]},
+            index=index,
+        )
+        result = score_ohlc_barrier_outcome(
+            candles, entry_timestamp="2026-12-04T10:00:00Z",
+            direction="BUY", entry_price=1.0800, stop_pips=10, target_pips=10,
+            include_entry_timestamp_candle=True,
+        )
+        self.assertEqual(result["outcome"], "sl_first_conservative_ambiguous")
+        self.assertTrue(result["entry_timestamp_candle_included"])
+
     def test_ohlc_barrier_scoring_ignores_entry_candle(self):
         index = pd.date_range("2026-12-04T10:00:00Z", periods=2, freq="1h")
         candles = pd.DataFrame(

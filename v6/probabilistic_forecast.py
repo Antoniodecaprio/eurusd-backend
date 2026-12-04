@@ -79,6 +79,7 @@ def fit_ou_candidate(prices: Sequence[float], *, min_observations: int = 120) ->
     supported = not reasons
     return {"model": MODEL, "intercept": intercept, "phi": phi, "theta_log": theta,
             "innovation_variance": variance, "last_log_price": float(x[-1]),
+            "innovation_residuals": residuals.tolist(),
             "diagnostics": diagnostics, "admissible": supported,
             "rejection_reason": ";".join(reasons) if reasons else None,
             "fit_status": "supported_with_caveats" if supported else "candidate_only_not_admissible"}
@@ -113,6 +114,7 @@ def fit_baseline(prices: Sequence[float], *, allow_drift: bool = True) -> dict[s
         "model": "drift" if use_drift else "random_walk",
         "drift_per_bar": drift if use_drift else 0.0,
         "innovation_variance": variance,
+        "innovation_residuals": (returns - (drift if use_drift else 0.0)).tolist(),
         "last_log_price": float(x[-1]),
         "diagnostics": {"observations": int(len(x)), "estimated_drift_log_per_bar": drift,
                         "drift_z_score": z, "first_half_drift": first,

@@ -88,11 +88,10 @@ def derive_trade_plan(
 ) -> dict[str, Any]:
     """Derive a research trade plan from simulated price paths and first touches.
 
-    Path prices are assumed to be executable mid-price approximations. The
-    round_trip_cost_pips input is deducted from gross reward/risk; users must
-    calibrate spread, commission and slippage for their broker. If both levels
-    are crossed between sampled timestamps, the result is ambiguous and is
-    conservatively counted as not reaching TP first.
+    These are sampled-close barrier outcomes, not OHLC intrabar first touches.
+    The round_trip_cost_pips input is deducted from gross reward/risk; users
+    must calibrate spread, commission and slippage for their broker. Use
+    score_ohlc_barrier_outcome for historical candle-level first-touch checks.
     """
     values, iso_times = _validate_paths(paths, timestamps)
     if direction not in {"BUY", "SELL"}:
@@ -150,6 +149,8 @@ def derive_trade_plan(
         "probability_ambiguous": float(p_ambiguous),
         "probability_unresolved": float(p_unresolved),
         "simulation_count": int(count),
+        "outcome_method": "sampled_simulated_closes_only",
+        "intrabar_order_observable": False,
         "decision_rule": {
             "minimum_tp_before_sl_probability": minimum_tp_before_sl_probability,
             "minimum_net_reward_risk": minimum_net_reward_risk,
@@ -211,3 +212,82 @@ def score_timestamped_forecast(
             result[f"interval_{level}_coverage"] = float(np.mean(available))
             result[f"interval_{level}_nominal"] = level/100.0
     return result
+
+
+
+def score_ohlc_barrier_outcome(
+    candles: pd.DataFrame,
+    *,
+    entry_timestamp: Any,
+    direction: str,
+    entry_price: float,
+    stop_pips: float,
+    target_pips: float,
+    pip_size: float = 0.0001,
+    max_bars: int | None = None,
+) -> dict[str, Any]:
+    """Score one historical barrier setup using subsequent OHLC candles.
+
+    Only candles strictly after entry_timestamp are considered. If one candle's
+    high/low range touches both barriers, intrabar ordering is unknowable from
+    OHLC; this function applies a conservative stop-first classification and
+    reports the ambiguous count separately. The result is a single historical
+    setup outcome, not a probability estimate.
+    """
+    if not isinstance(candles, pd.DataFrame) or not {"high", "low"}.issubset(candles.columns):
+        raise ForecastProductError("ohlc_candles_require_high_low_columns")
+    if direction not in {"BUY", "SELL"}:
+        raise ForecastProductError("direction_must_be_BUY_or_SELL")
+    numeric = (entry_price, stop_pips, target_pips, pip_size)
+    if not all(np.isfinite(v) for v in numeric) or entry_price <= 0 or min(stop_pips, target_pips, pip_size) <= 0:
+        raise ForecastProductError("ohlc_barrier_inputs_must_be_positive_and_finite")
+    if max_bars is not None and max_bars < 1:
+        raise ForecastProductError("max_bars_must_be_positive")
+
+    frame = candles.copy()
+    frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
+    frame["high"] = pd.to_numeric(frame["high"], errors="coerce")
+    frame["low"] = pd.to_numeric(frame["low"], errors="coerce")
+    frame = frame.loc[frame.index.notna()].sort_index()
+    frame = frame.loc[~frame.index.duplicated(keep="last")]
+    frame = frame.loc[(frame.index > _utc(entry_timestamp)) & np.isfinite(frame["high"]) & np.isfinite(frame["low"])]
+    if (frame["high"] < frame["low"]).any():
+        raise ForecastProductError("ohlc_high_must_be_greater_than_or_equal_to_low")
+    if max_bars is not None:
+        frame = frame.iloc[:max_bars]
+
+    sign = 1.0 if direction == "BUY" else -1.0
+    stop = float(entry_price - sign * stop_pips * pip_size)
+    target = float(entry_price + sign * target_pips * pip_size)
+    ambiguous = 0
+    outcome = "unresolved"
+    observed = 0
+    for timestamp, candle in frame.iterrows():
+        observed += 1
+        high, low = float(candle["high"]), float(candle["low"])
+        tp_hit = high >= target if direction == "BUY" else low <= target
+        sl_hit = low <= stop if direction == "BUY" else high >= stop
+        if tp_hit and sl_hit:
+            ambiguous += 1
+            outcome = "sl_first_conservative_ambiguous"
+            break
+        if tp_hit:
+            outcome = "tp_first"
+            break
+        if sl_hit:
+            outcome = "sl_first"
+            break
+    return {
+        "status": "scored" if outcome != "unresolved" else "unresolved",
+        "direction": direction,
+        "entry_timestamp": _utc(entry_timestamp).isoformat(),
+        "entry_price": float(entry_price),
+        "stop_loss": stop,
+        "take_profit": target,
+        "outcome": outcome,
+        "ambiguous_candles": int(ambiguous),
+        "candles_examined": int(observed),
+        "last_examined_timestamp": frame.index[observed - 1].isoformat() if observed else None,
+        "method": "historical_ohlc_barrier_touch_conservative_same_candle_stop_first",
+        "probability_interpretation": "single_realised_setup_outcome_not_a_probability",
+    }

@@ -7,10 +7,12 @@ position sizing or order execution is implied.
 from __future__ import annotations
 
 import logging
+from datetime import time
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Query
 
 from .market_data import fetch_timeframe
@@ -36,13 +38,45 @@ def completed_bar_close_time(last_bar_open: Any, timeframe: str) -> pd.Timestamp
     return stamp + pd.Timedelta(minutes=BAR_MINUTES[tf])
 
 
+def _next_fx_bar_close(previous_close: pd.Timestamp, timeframe: str) -> pd.Timestamp:
+    """Advance one EUR/USD bar close while skipping the weekly FX market closure."""
+    tf = timeframe.upper()
+    delta = pd.Timedelta(minutes=BAR_MINUTES[tf])
+    candidate = previous_close + delta
+    if tf == "D1":
+        while candidate.weekday() >= 5:
+            candidate += delta
+        return candidate
+
+    new_york = candidate.tz_convert(ZoneInfo("America/New_York"))
+    local_clock = new_york.time().replace(tzinfo=None)
+    closed = (
+        (new_york.weekday() == 4 and local_clock >= time(17, 0))
+        or new_york.weekday() == 5
+        or (new_york.weekday() == 6 and local_clock <= time(17, 0))
+    )
+    if closed:
+        days_to_sunday = (6 - new_york.weekday()) % 7
+        sunday = new_york.normalize() + pd.Timedelta(days=days_to_sunday)
+        reopen = sunday + pd.Timedelta(hours=17)
+        candidate = reopen.tz_convert("UTC") + delta
+    return candidate
+
+
 def future_bar_close_times(last_bar_open: Any, timeframe: str, steps: int) -> list[pd.Timestamp]:
-    """Return close timestamps for future bars after the latest completed candle."""
+    """Return future bar-close timestamps, skipping the normal weekend FX closure."""
+    tf = timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise ForecastModelError(f"unsupported_timeframe: {timeframe}")
     if not isinstance(steps, int) or steps < 1:
         raise ForecastModelError("steps_must_be_positive_integer")
-    origin = completed_bar_close_time(last_bar_open, timeframe)
-    delta = pd.Timedelta(minutes=BAR_MINUTES[timeframe.upper()])
-    return [origin + delta * step for step in range(1, steps + 1)]
+    origin = completed_bar_close_time(last_bar_open, tf)
+    result = []
+    current = origin
+    for _ in range(steps):
+        current = _next_fx_bar_close(current, tf)
+        result.append(current)
+    return result
 
 
 def _usable_innovation_residuals(fit: dict) -> np.ndarray:

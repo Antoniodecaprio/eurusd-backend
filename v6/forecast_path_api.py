@@ -36,8 +36,29 @@ def simulate_adaptive_paths(
     if steps < 1 or simulations < 100:
         raise ValueError("invalid_simulation_dimensions")
     rng = np.random.default_rng(seed)
-    sigma = float(np.sqrt(fit["innovation_variance"]))
-    shocks = rng.normal(0.0, sigma, size=(simulations, steps))
+    variance = float(fit["innovation_variance"])
+    if not np.isfinite(variance) or variance <= 0:
+        raise ValueError("invalid_innovation_variance")
+    residuals = np.asarray(fit.get("innovation_residuals", []), dtype=float)
+    residuals = residuals[np.isfinite(residuals)]
+    if residuals.size >= 30 and float(np.var(residuals)) > 1e-14:
+        # Circular moving-block bootstrap preserves empirical tails and short
+        # runs of dependent shocks better than independent Gaussian draws.
+        # It is still not a full conditional-volatility model.
+        residuals = residuals - float(np.mean(residuals))
+        residuals *= np.sqrt(variance / float(np.var(residuals)))
+        block_length = min(8, max(2, int(round(np.sqrt(residuals.size)))))
+        shocks = np.empty((simulations, steps), dtype=float)
+        blocks = int(np.ceil(steps / block_length))
+        starts = rng.integers(0, residuals.size, size=(simulations, blocks))
+        for block in range(blocks):
+            left = block * block_length
+            width = min(block_length, steps - left)
+            offsets = np.arange(width)
+            indices = (starts[:, block, None] + offsets[None, :]) % residuals.size
+            shocks[:, left:left + width] = residuals[indices]
+    else:
+        shocks = rng.normal(0.0, np.sqrt(variance), size=(simulations, steps))
     log_paths = np.empty((simulations, steps), dtype=float)
     previous = np.full(simulations, np.log(reference_price), dtype=float)
     model = fit.get("model")
@@ -186,9 +207,13 @@ def timestamped_forecast_path(
             "simulation": {
                 "count": simulations,
                 "seed": seed,
-                "method": "conditional_gaussian_innovation_paths_from_selected_adaptive_model",
+                "method": (
+                    "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
+                    if len(fit.get("innovation_residuals", [])) >= 30
+                    else "conditional_adaptive_model_with_gaussian_innovations"
+                ),
                 "limitations": [
-                    "Gaussian innovations are a modelling assumption; fat tails and volatility clustering are not yet represented.",
+                    "Moving-block bootstrap preserves empirical innovation tails and short blocks of dependence, but is not a fitted GARCH or stochastic-volatility model.",
                     "First-touch estimates inspect sampled simulated closes, not intrabar high/low or tick sequencing.",
                     "Indicators are descriptive context and are not independent votes or calibrated probabilities.",
                 ],

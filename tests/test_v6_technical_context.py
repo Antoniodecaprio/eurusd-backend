@@ -29,6 +29,7 @@ class TechnicalContextTests(unittest.TestCase):
             "bullish_alignment", "bearish_alignment",
             "mixed_timeframe_alignment", "range_or_transition",
         })
+        self.assertGreater(result["trend"]["ema_200"], 0)
         self.assertGreater(result["volatility"]["atr_14_pips"], 0)
         self.assertGreaterEqual(result["momentum"]["rsi_14"], 0)
         self.assertLessEqual(result["momentum"]["rsi_14"], 100)

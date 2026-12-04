@@ -36,6 +36,23 @@ class ForecastPathApiTests(unittest.TestCase):
         self.assertEqual(paths.shape, (500, 2))
         self.assertTrue(np.isfinite(paths).all())
 
+    def test_empirical_residual_blocks_are_reproducible(self):
+        fit = {
+            "model": "random_walk",
+            "innovation_variance": 1e-7,
+            "drift_per_bar": 0.0,
+            "innovation_residuals": np.sin(np.arange(120) / 3).tolist(),
+        }
+        first = simulate_adaptive_paths(
+            fit, reference_price=1.08, steps=24, simulations=500, seed=7
+        )
+        second = simulate_adaptive_paths(
+            fit, reference_price=1.08, steps=24, simulations=500, seed=7
+        )
+        self.assertEqual(first.shape, (500, 24))
+        np.testing.assert_allclose(first, second)
+        self.assertTrue(np.isfinite(first).all())
+
     def test_unknown_model_rejected(self):
         with self.assertRaises(ValueError):
             simulate_adaptive_paths(

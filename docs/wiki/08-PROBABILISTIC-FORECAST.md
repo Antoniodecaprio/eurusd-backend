@@ -74,7 +74,7 @@ GET /v6/forecast-path?timeframe=H1&horizon_bars=72&simulations=5000
 
 ### Forecast path fields
 
-Each `forecast_path[]` row contains the timestamp, median price, central 50% and 90% price bands, probability above/below the origin reference, next-bar up/down frequencies, median one-bar price change in pips, and 90th-to-10th path dispersion in pips.
+Each `forecast_path[]` row contains the timestamp, median price, central 50% and 90% price bands, probability above/below the origin reference, next-bar up/down frequencies, median one-bar price change in pips, and 95th-to-5th path dispersion in pips.
 
 It also includes simulated candle-range descriptors: median high, median low, 90th-percentile high and 10th-percentile low. These are range references, not additional close-price confidence intervals.
 

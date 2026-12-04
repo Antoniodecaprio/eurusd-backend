@@ -648,11 +648,18 @@ def generate_timestamped_path_archive(
                 },
                 "realised_trade_outcome": realised_trade_outcome,
             })
-        except (ForecastModelError, ValueError, FloatingPointError) as exc:
-            rejected.append({"origin": origin.isoformat(), "reason": str(exc)})
+        except Exception as exc:
+            rejected.append({
+                "origin": origin.isoformat(),
+                "reason": f"{type(exc).__name__}: {str(exc)}",
+            })
 
     if not archive:
-        raise ForecastModelError("no_timestamped_walk_forward_forecasts_generated")
+        detail = "; ".join(item["reason"] for item in rejected[:3])
+        raise ForecastModelError(
+            "no_timestamped_walk_forward_forecasts_generated"
+            + (f": {detail}" if detail else "")
+        )
     actual = frame["close"].copy()
     actual.index = actual.index + delta
     evaluation = evaluate_walk_forward_archive(archive, actual)

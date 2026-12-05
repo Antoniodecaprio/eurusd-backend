@@ -815,3 +815,24 @@ At comparison: 4 commits ahead / 41 behind. Its distinct diagnostic metrics were
 
 ### 21.5 Research boundary
 These dispositions distinguish capability integration from source-branch merges. A model candidate is not promoted merely because it is present on a branch or has a passing synthetic test suite. Forecast-skill promotion requires chronological, leakage-safe evaluation on actual market observations, with a suitable past-only baseline and sufficient non-overlapping evidence.
+
+
+## 20. Live execution calibration branch disposition (2026-12-05)
+
+Source: `v4.4-live-execution-calibration`, source `main.py` blob SHA `08cf67a53a4d7e093a45084065e26f187a83f405`. Compared with `integration-platform` at the review point: 4 commits ahead, 55 behind, common merge base `022bb17009a4de49309e2c5405527cf1dd91d731`; its only changed file was `main.py` (+194/-14).
+
+The branch's principal proposed addition is chronological Platt scaling over pooled walk-forward predictions. It splits those OOF predictions into an earlier calibration segment and later holdout, then only fits/applies a live calibrator if holdout Brier improves. This is a sounder gate than in-sample calibration, but the implementation belongs to an older, two-model XGBoost/Random Forest pipeline and cannot be transplanted into the current nested multi-layer probability engine as-is.
+
+The current `probability_engine.py` already implements a more conservative purged three-way calibration process: cross-fitted meta-level predictions, a later untouched holdout, a calibration improvement gate, and attenuation under covariate drift. It also reports calibration status, sample counts, holdout Brier/log loss and gate strength. This is a stronger architectural successor to the candidate's calibration idea. The candidate's old entry-price construction and macro/data path are also superseded by the current integration implementation and its BiQuote provenance restrictions.
+
+**Disposition:** superseded by the named implementation `probability_engine.py` on `integration-platform`; no source code port or wholesale merge. Preserve the source branch for historical reference. Its calibration concept is retained in a more leakage-resistant implementation; do not claim its old Platt calibrator was merged.
+
+## 21. Audit-hardening branch disposition (2026-12-05)
+
+Source: `audit-hardening-dec-2026`. Compared with `integration-platform` at the review point: 16 commits ahead, 53 behind, common merge base `fa1082df6174d621e234b49bbe203d821db5bd09`; changed files were the workflow, `main.py`, and `tests/test_main.py`.
+
+The source workflow compiles only `main.py`, runs pytest, and omits the integration branch's explicit Ruff undefined-name/use-before-assignment checks and compilation of the macro/probability modules. Its `main.py` is based on an older application architecture and does not include the current nested probability engine and later safety changes. Its test file is a shorter subset of tests already present in `integration-platform/tests/test_main.py`; those checks are retained in the current, expanded suite. Therefore neither the old application file nor its workflow should replace the integration versions.
+
+The branch's test coverage for entry geometry, spread rejection, candle freshness, purged folds, cache identity and endpoint runtime is already represented in the current suite, with additional integration-specific tests for BiQuote provenance, macro path/convention, missing DXY and probability diagnostics.
+
+**Disposition:** superseded by the current `integration-platform/main.py`, `tests/test_main.py`, and stricter `.github/workflows/quality-checks.yml`. No source code port or wholesale merge is warranted. This is not a rejection of the hardening work: the applicable safeguards and tests are already integrated in the newer implementation.

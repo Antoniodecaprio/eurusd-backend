@@ -521,3 +521,71 @@ High-priority overlapping PR groups:
 6. The integration branch currently contains only the master-plan documentation commit beyond `main`; no application code has been merged yet.
 
 **Phase 0 status:** branch and PR name/state inventory refreshed; broad ancestry comparisons completed. Exact per-branch head SHAs and complete PR patch/CI audit remain to be captured at the point each capability is selected. Endpoint fixtures and dependency-lock audit are also outstanding.
+
+
+## 14. Phase 0 baseline and first Phase 1 inspection
+
+### 14.1 Production dependencies and quality workflow
+
+Inspected `main` files:
+- `main.py` imports `probability_engine.py` and `macro_math.py`; FastAPI application version is `4.4.0`.
+- `requirements.txt` currently uses bounded major-version ranges for FastAPI, Uvicorn, pandas, NumPy, SciPy, fredapi, scikit-learn, XGBoost, yfinance, requests, statsmodels and Pydantic. It is not a fully pinned lockfile.
+- `.github/workflows/quality-checks.yml` runs Python 3.11, installs the requirements plus pytest/httpx/ruff, compiles `main.py`, runs Ruff F821/F823 checks on `main.py`, `probability_engine.py` and tests, then runs `pytest -q`.
+- The workflow's explicit compile command does not separately compile every module; pytest/import coverage is therefore important for modules imported by the application.
+
+### 14.2 Existing production API compatibility surface
+
+Confirmed in `main.py`:
+- Application title: `EUR/USD Quant Forecaster`; application version: `4.4.0`.
+- Request models: `ShortTermRequest.forecast_days` defaults to 3 and is bounded 1–7; `ForecastRequest.horizon_years` defaults to 3.0 and is bounded above zero through 10 years, with annual US/EZ inflation assumptions defaulting to 2% and bounded from -5% to 25%.
+- Short-term response adapter `short_term_api_response` preserves a `{status, schema_version, data}` envelope and flat aliases for compatibility.
+- `adapt_for_flutter` may encode missing numeric fields as 0.0 only with an explicit `<field>_available: false`; clients must respect availability flags.
+- Macro path/reference fields are separate from the short-term execution fields. The macro engine uses a monthly FRED reference observation, not a live broker quote.
+- The main application currently imports the macro maths and probability engine as modules; this is a useful seam for future extraction without changing route contracts.
+
+**Still required:** capture exact route paths, representative success/error payloads, OpenAPI output and regression fixtures from the complete `main.py` and live/staging responses. This has not yet been completed, so no route schema migration is authorized.
+
+### 14.3 Macro mathematics inspected
+
+`macro_math.py` explicitly defines FRED DEXUSEU as USD per EUR and implements:
+
+`q = log(USD_per_EUR) + log(EUR_CPI) - log(US_CPI)`
+
+The PPP inversion is:
+
+`USD_per_EUR = exp(q_equilibrium) * US_CPI / EUR_CPI`
+
+The inflation drift uses compounded annual rates through `log1p(pi_us) - log1p(pi_euro)`, multiplied by horizon years. The real-rate fit requires both ADF and KPSS stationarity evidence plus a stable AR coefficient before using AR(1) mean reversion; otherwise it uses a random-walk fallback and retains drift only when its estimated t-statistic exceeds 1.96.
+
+The forecast's uncertainty interval is explicitly described as conditional real-rate-process uncertainty; it excludes parameter, future-inflation and structural-break uncertainty. This limitation must remain visible in frontend and documentation.
+
+### 14.4 V6 data foundation inspected
+
+Files inspected on `v6-development`:
+- `v6/market_data.py`: Twelve Data is preferred when configured; Yahoo Finance is the fallback. Provider source labels are retained. The module explicitly warns that these are research candles, not broker quotes or executable fills. H4 is derived from H1.
+- `v6/data_quality.py`: validates OHLC, removes incomplete bars, checks staleness, duplicates and invalid rows. Its own serialized quality metadata explicitly says its missing-interval count is raw elapsed-time gaps and is not session-aware; normal FX closures may be counted as gaps. This is a known limitation and must be resolved or clearly scoped before treating the gap count as a feed-integrity failure.
+- `v6/intelligence/data_fabric.py`: creates content-addressed snapshots with provider family, upstream sources and an independence status. BiQuote with unknown lineage is explicitly marked unknown rather than independent. This is a sound design to retain.
+- `v6/aire/registry.py`: registers four standalone models (ARIMA, MSM, TAR_SETAR, MACRO_FAIR_VALUE) and two supplementary combinations (BMA, AFC).
+- `v6/forecast_arena.py`: its `MODEL_IDS` additionally includes `CURRENCY_DERIVED`, which is not present in the AIRE registry. This is a real model-catalogue contract inconsistency to resolve before Arena activation.
+- `v6/forecast_path_api.py`: timestamped path endpoint is explicitly research-only and its code labels probabilities as empirical model-conditional frequencies, not calibrated real-world probabilities. It calculates candidate trade plans from research-feed reference prices; this must not be confused with broker-validated executable entries.
+- `docs/sql/forecast_arena.sql`: creates the Arena table and enables RLS; it does not itself define client policies. Backend access and service-role handling require isolated validation.
+- `docs/sql/aire.sql`: creates model-run, reflection and lease tables, explicitly prevents `promotion_authorized` from becoming true, restricts table grants to `service_role`, and defines lease functions. Validate function ownership, execution privileges and concurrency on an isolated database before applying.
+- `requirements-v6.txt` is a separate, smaller dependency set for the research/staging API. Do not merge it blindly into production requirements.
+
+### 14.5 First integration decisions
+
+1. Reuse the V6 data-quality and data-fabric concepts, but fix the session-aware gap interpretation before using gap counts as a hard quality gate.
+2. Preserve the provider source distinction: Twelve Data primary, Yahoo fallback, no synthetic consensus price.
+3. Preserve explicit broker quote separation. V6 forecast paths may be useful for research and path analysis, but a trade plan must only be promoted to a client-facing execution candidate after a separately verified broker quote, spread and market-state gate.
+4. Resolve `CURRENCY_DERIVED` registry/arena mismatch before enabling the Arena.
+5. Validate the complete Supabase SQL set and REST behavior in isolation before any migration.
+6. Keep production requirements and V6 research requirements separate until dependency compatibility is tested.
+
+### 14.6 Current execution status
+
+- Phase 0 branch and PR inventory: completed as a refreshed snapshot, with exact head SHAs and complete patch review still pending per selected feature.
+- Production baseline code/dependency inspection: partially complete.
+- Exact endpoint/OpenAPI fixtures: pending.
+- Full baseline test execution: not run from this connector session; the inspected GitHub Actions run for the baseline commit was successful.
+- Phase 1 provider/data-fabric inspection: started; no application code has been merged or modified.
+- No production database migrations or deployments have been performed.

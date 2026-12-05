@@ -589,3 +589,83 @@ Files inspected on `v6-development`:
 - Full baseline test execution: not run from this connector session; the inspected GitHub Actions run for the baseline commit was successful.
 - Phase 1 provider/data-fabric inspection: started; no application code has been merged or modified.
 - No production database migrations or deployments have been performed.
+
+
+## 15. Branch recovery and evidence-completion policy (2026-12-05)
+
+### 15.1 Governing rule
+
+A branch being behind `main` is not a rejection criterion. Every branch with potentially useful work must receive a disposition based on its unique changes, current relevance, correctness, tests and evidence. We will not abandon work solely because it is stale, nor merge it solely because it exists.
+
+No new branches are to be created. All recovery, adaptation, tests and integration work will take place on `integration-platform`. `main` remains protected; `v6-development` remains a separate research application and source of optional, independently validated capabilities.
+
+### 15.2 Recovery lifecycle
+
+Every candidate follows this sequence:
+
+1. **Identify:** capture exact branch head SHA, base/merge-base, ahead/behind counts, PR relationship and current status.
+2. **Diff:** inspect all unique commits and changed files against current `main`, not just the branch name or PR title.
+3. **Classify:** identify whether the work is a bug fix, production capability, research-only model, test/evaluation, provider integration, migration, workflow/tooling or obsolete duplicate.
+4. **Recover:** port only the necessary changes onto `integration-platform`; update imports, schemas, dependencies and tests to the current production baseline.
+5. **Prove:** run unit, regression, static, leakage, reproducibility and relevant historical/live-data tests. Record sample sizes, evaluation periods, baselines and limitations.
+6. **Integrate:** mark merge-ready only when its acceptance criteria pass and it does not regress existing API contracts or production behavior.
+7. **Disposition:** merge-ready, needs-fix, research-only, superseded-by-specific-commit, duplicate, rejected-with-reason, or blocked-on-evidence. A branch is not considered resolved while its useful work is unaccounted for.
+
+### 15.3 Minimum evidence by candidate type
+
+| Candidate type | Evidence required before production integration |
+|---|---|
+| Bug fix | Reproduction test that fails before the fix and passes after; regression coverage |
+| Forecast/model | Leakage-safe chronological evaluation; realistic baseline; sample size; Brier/log loss and calibration where probabilistic; directional and horizon-specific metrics; stability by regime |
+| Data/provider | Timestamp, timezone, source lineage, freshness, missingness, duplicate and outlier tests; fallback behavior; no false independence |
+| Execution/signal | Side-aware Bid/Ask, quote freshness, spread/session gates, valid SL/TP geometry, explicit HOLD on unsafe/missing data; no implication that research price is executable |
+| Runtime/performance | Before/after latency and provider-call measurements; timeout, cache and failure-path tests |
+| Database/persistence | Reviewed migration, RLS/grants, service-role isolation, idempotency, concurrency and rollback/restore plan |
+| API/frontend contract | Schema snapshots, backward-compatibility tests, null/availability semantics, representative success and failure fixtures |
+| Workflow/tooling | Reproducible run, permissions/secrets review, bounded scope, no accidental production side effects |
+
+Passing CI is necessary but not sufficient evidence of forecast accuracy. Synthetic tests do not establish live-market performance.
+
+### 15.4 First recovery queue
+
+The following stale or divergent production-line branches remain candidates and must be explicitly resolved:
+
+| Candidate | Recorded relation to main | Recovery focus | Initial state |
+|---|---:|---|---|
+| `audit-hardening-dec-2026` | 16 ahead / 19 behind | audit fixes, data integrity and tests | Needs unique-diff review |
+| `audit-incorporation-phase-1` | 18 / 12 | probability/data audit changes | Needs overlap review |
+| `audit-short-term-runtime-and-cache` | 6 / 14 | runtime, caching and provider behavior | Needs benchmark/repro tests |
+| `brier-ensemble-calibration-upgrade` | 13 / 17 | probability calibration and ensemble scoring | Needs chronological validation |
+| `data-quality-freshness-gate` | 7 / 18 | data quality/freshness controls | Needs gap/freshness tests |
+| `feature/arima-independent-engine` | 4 / 21 | isolated ARIMA engine | Needs independent evaluation |
+| `long-horizon-ppp-audit` | 18 / 12 | macro historical evaluation | Recover validation only; PPP sign fix already in main |
+| `macro-v2-forecast-fix` | 2 / 6 | macro forecast correction | Compare to current macro maths/tests |
+| `v4.4-forecast-entry-monitor` | 6 / 20 | entry monitoring and signal safety | Needs current API and broker-quote tests |
+| `v4.4-live-execution-calibration` | 4 / 21 | execution-side calibration | Needs provenance and out-of-sample proof |
+| `v4.4-phase1-diagnostics` | 4 / 12 | probability diagnostics | Reconcile with PR #22/#23, avoid duplication |
+
+Branches with 0 ahead commits in the earlier comparison (`macro-and-calibration-data-integrity` and `perf/dxy-cache-and-stage-timing-pr22`) still require a final tree/commit check. If they contain no unique commits, record them as already represented or superseded rather than silently dropping them.
+
+The V6 snapshot family is handled as a separate research-source queue. It is not required to become production code to be useful. Recover individual mature capabilities (for example timestamped paths, adaptive accuracy, data fabric, Arena scoring) only after their contracts and evaluation evidence are satisfied.
+
+### 15.5 Integration status correction
+
+The integration branch is no longer documentation-only. It contains a BiQuote provenance safeguard and tests:
+- BiQuote is labelled `source_independence="unverified"` and `independent_confirmation_eligible=false`.
+- It is restricted to an indicative quote snapshot / sanity-check role, not independent provider consensus or a verified Headway execution quote.
+- BUY/SELL is changed to HOLD if the indicative quote is unavailable or fails the existing feed-consistency check.
+- Tests cover successful quote parsing and provider failure provenance.
+- CI now includes `integration-platform` push events and compiles/lints the macro and probability modules.
+
+Latest recorded integration commit at the time of this update: `f419bf6f602684ccf5eb2f1c3b373550084e488b`. The workflow run was not yet visible in GitHub at inspection time; test status remains pending. This code is not yet approved for production.
+
+### 15.6 Immediate next work
+
+1. Complete and run the BiQuote regression tests; inspect the test fixture against the actual response adapter and signal gate.
+2. Recover `long-horizon-ppp-audit` validation code/tests, adapting it to the current corrected macro maths without copying the old sign correction.
+3. Reconcile `v4.4-phase1-diagnostics`, PR #22 and PR #23 into one evidence-backed implementation.
+4. Recover the unique runtime/cache and data-quality fixes from their stale branches, with FX-session-aware gaps and reproducible benchmarks.
+5. Review the entry-monitor/live-calibration candidates after quote-safety tests are complete.
+6. Keep ARIMA and V6 research modules shadow-only until chronological evidence supports them.
+
+**No candidate will be silently discarded because it is behind. No candidate will be promoted because it has a large commit count.**

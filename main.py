@@ -399,6 +399,37 @@ def load_active_entry_setup():
         return None
 
 
+def is_entry_setup_fresh(setup, now_utc=None, max_candle_age_minutes=135):
+    """Fail closed for expired setups or setups based on stale/future H1 candles."""
+    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
+        return False
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        return False
+    try:
+        created = datetime.datetime.fromisoformat(
+            str(setup.get("created_at", "")).replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            return False
+        horizon_days = int(setup.get("forecast_days", 0))
+        if horizon_days < 1 or horizon_days > 7:
+            return False
+        if now >= created + datetime.timedelta(days=horizon_days):
+            return False
+        candle_time = pd.to_datetime(
+            setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
+        )
+        if pd.isna(candle_time):
+            return False
+        age_minutes = (pd.Timestamp(now).tz_convert("UTC") - candle_time).total_seconds() / 60.0
+        if not np.isfinite(age_minutes) or age_minutes < 0 or age_minutes > max_candle_age_minutes:
+            return False
+        return True
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _entry_monitor_message(stage, setup, quote, distance_pips):
     direction = setup["signal"]
     return (
@@ -420,36 +451,11 @@ async def entry_price_monitor():
     while True:
         try:
             setup = load_active_entry_setup()
-            if setup:
-                try:
-                    created = datetime.datetime.fromisoformat(setup.get("created_at", "").replace("Z", "+00:00"))
-                    expiry = created + datetime.timedelta(days=int(setup.get("forecast_days", 3)))
-                    if datetime.datetime.now(datetime.timezone.utc) >= expiry:
-                        logger.info("Expiring stale Telegram entry setup created at %s", setup.get("created_at"))
-                        if os.path.exists(ENTRY_STATE_FILE):
-                            os.remove(ENTRY_STATE_FILE)
-                        setup = None
-                except Exception:
-                    logger.warning("Discarding entry setup with invalid creation timestamp")
-                    if os.path.exists(ENTRY_STATE_FILE):
-                        os.remove(ENTRY_STATE_FILE)
-                    setup = None
-            if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
-                # Entry alerts are valid only while the H1 candle that produced the
-                # setup remains recent. This prevents a persisted Render file from
-                # triggering alerts days after its source data became stale.
-                setup_candle_time = pd.to_datetime(
-                    setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
-                )
-                setup_age_minutes = (
-                    (pd.Timestamp.now(tz="UTC") - setup_candle_time).total_seconds() / 60.0
-                    if not pd.isna(setup_candle_time) else float("inf")
-                )
-                if not np.isfinite(setup_age_minutes) or setup_age_minutes > 135:
-                    logger.info("Discarding entry setup because its source H1 candle is stale or missing")
-                    if os.path.exists(ENTRY_STATE_FILE):
-                        os.remove(ENTRY_STATE_FILE)
-                    setup = None
+            if setup and not is_entry_setup_fresh(setup):
+                logger.info("Discarding expired, malformed, stale or future-dated entry setup")
+                if os.path.exists(ENTRY_STATE_FILE):
+                    os.remove(ENTRY_STATE_FILE)
+                setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):

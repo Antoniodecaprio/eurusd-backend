@@ -27,6 +27,11 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_math import (
+    fit_real_rate_dynamics,
+    forecast_macro_from_history,
+    real_exchange_rate_log,
+)
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -551,7 +556,8 @@ def fetch_macro_data_cached(cache_buster: str):
     df['s'] = np.log(df['spot'])
     df['p_us'] = np.log(df['us_cpi'])
     df['p_ez'] = np.log(df['ez_cpi'])
-    df['q'] = df['s'] + df['p_us'] - df['p_ez']
+    # FRED DEXUSEU is USD per EUR: q = log(S * EUR_CPI / US_CPI).
+    df['q'] = df['s'] + df['p_ez'] - df['p_us']
     return df
 
 def get_macro_state(df):
@@ -998,63 +1004,164 @@ def build_journal_csv_response(rows):
 def read_root():
     return {"status": "API is running - Quant v4.4.0"}
 
+def macro_flutter_response(payload: dict) -> dict:
+    """Adapt nested macro numeric fields without changing short-term response handling."""
+    def adapt(value):
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                if isinstance(item, (dict, list)):
+                    result[key] = adapt(item)
+                elif item is None and key in {
+                    "ppp_equilibrium_estimate", "half_life_years",
+                    "deviation_q", "ci_50_low", "ci_50_high",
+                    "ci_90_low", "ci_90_high", "expected_rate",
+                    "median_rate", "p_up",
+                }:
+                    result[key] = 0.0
+                    result[key + "_available"] = False
+                elif isinstance(item, (int, float, np.number)):
+                    valid = bool(np.isfinite(float(item)))
+                    result[key] = float(item) if valid else 0.0
+                    result[key + "_available"] = valid
+                else:
+                    result[key] = item
+            return result
+        if isinstance(value, list):
+            return [adapt(item) for item in value]
+        return value
+
+    normalized = adapt(payload)
+    return {
+        "status": "success",
+        "schema_version": "1.2",
+        "data": normalized,
+        **normalized,
+    }
+
+
 @app.post("/forecast")
 def get_forecast(req: ForecastRequest):
+    """Long-horizon macro forecast using one consistent USD-per-EUR convention."""
     try:
-        cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
+        cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
         df = fetch_macro_data_cached(cache_key).copy()
-        current_spot = float(df['spot'].iloc[-1])
-        deviation, _, phi, q_bar, model_type, sigma_eps = get_macro_state(df)
+        if len(df) < 120:
+            raise ValueError("At least 120 aligned monthly FRED observations are required.")
 
-        if model_type == "AR(1)_mean_reverting":
-            current_q = np.log(current_spot) + df['p_us'].iloc[-1] - df['p_ez'].iloc[-1]
-            half_life = np.log(0.5) / np.log(phi) / 12
-            phi_n = phi ** (req.horizon_years * 12)
-            drift_q = (phi_n - 1) * (current_q - q_bar)
-            ppp_anchor = float(np.exp(q_bar - df['p_us'].iloc[-1] + df['p_ez'].iloc[-1]))
-            var_q = (sigma_eps ** 2) * (1 - phi ** (2 * req.horizon_years * 12)) / (1 - phi ** 2)
-        else:
-            half_life = None
-            drift_q = df['q'].diff().mean() * (req.horizon_years * 12)
-            ppp_anchor = None
-            var_q = (sigma_eps ** 2) * req.horizon_years
+        spot = float(df["spot"].iloc[-1])
+        us_cpi = float(df["us_cpi"].iloc[-1])
+        euro_cpi = float(df["ez_cpi"].iloc[-1])
+        q_history = df["q"].to_numpy(dtype=float)
+        fitted = fit_real_rate_dynamics(q_history)
 
-        drift_infl = (req.pi_ez - req.pi_us) * req.horizon_years
-        mean_delta = drift_q + drift_infl
-        std_delta = np.sqrt(var_q)
-        p_up = norm.cdf(mean_delta / std_delta) if std_delta > 0 else 0.5
-        median_rate = float(np.exp(np.log(current_spot) + mean_delta))
-        expected_rate = float(np.exp(np.log(current_spot) + mean_delta + (var_q / 2)))
-        historical_data = [{"date": d.strftime("%Y-%m-%d"), "price": float(r['spot'])} for d, r in df.tail(60).iterrows()]
+        terminal = forecast_macro_from_history(
+            spot=spot,
+            us_cpi=us_cpi,
+            euro_cpi=euro_cpi,
+            q_history=q_history,
+            horizon_years=req.horizon_years,
+            pi_us=req.pi_us,
+            pi_euro=req.pi_ez,
+            fitted_dynamics=fitted,
+        )
 
-        macro_bias = "Neutral"
-        if model_type == "AR(1)_mean_reverting":
-            macro_bias = "Bearish" if deviation > 0 else "Bullish"
+        # Build one point for every forecast month. Each point is derived from
+        # the same fitted origin state and the same CPI/inflation assumptions.
+        origin_date = pd.Timestamp(df.index[-1])
+        forecast_path = []
+        for month in range(1, int(round(req.horizon_years * 12)) + 1):
+            horizon = month / 12.0
+            point = forecast_macro_from_history(
+                spot=spot,
+                us_cpi=us_cpi,
+                euro_cpi=euro_cpi,
+                q_history=q_history,
+                horizon_years=horizon,
+                pi_us=req.pi_us,
+                pi_euro=req.pi_ez,
+                fitted_dynamics=fitted,
+            )
+            forecast_path.append({
+                "timestamp": (origin_date + pd.DateOffset(months=month)).strftime("%Y-%m-%d"),
+                "month": month,
+                "horizon_years": float(horizon),
+                "median_rate": point["median_rate"],
+                "expected_rate": point["expected_rate"],
+                "ci_50_low": point["ci_50_low"],
+                "ci_50_high": point["ci_50_high"],
+                "ci_90_low": point["ci_90_low"],
+                "ci_90_high": point["ci_90_high"],
+                "p_up": point["p_up"],
+            })
 
-        raw_response = {
-            "current_state": {
-                "spot_rate": current_spot,
-                "ppp_equilibrium_estimate": ppp_anchor,
-                "deviation_q": float(deviation),
-                "half_life_years": half_life,
-                "macro_model": model_type,
-                "macro_bias": macro_bias,
-                "data_source_warning": "FRED API used."
-            },
-            "forecast": {
-                "p_up": float(p_up),
-                "expected_rate": expected_rate,
-                "median_rate": median_rate,
-                "ci_90_low": float(np.exp(np.log(current_spot) + mean_delta - 1.645 * std_delta)),
-                "ci_90_high": float(np.exp(np.log(current_spot) + mean_delta + 1.645 * std_delta))
-            },
-            "historical_data": historical_data
+        observation_date = origin_date.strftime("%Y-%m-%d")
+        observation_age_days = max(
+            0, (pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() -
+                origin_date.normalize()).days
+        )
+        current_state = {
+            # Retained for backward compatibility; this is a monthly FRED
+            # reference observation, not a live executable market quote.
+            "spot_rate": spot,
+            "reference_rate": spot,
+            "reference_observation_date": observation_date,
+            "reference_observation_age_days": int(observation_age_days),
+            "quote_convention": "USD per EUR",
+            "live_quote_available": False,
+            "ppp_equilibrium_estimate": terminal["ppp_equilibrium_estimate"],
+            "deviation_q": terminal["deviation_q"],
+            "half_life_years": terminal["half_life_years"],
+            "macro_model": terminal["macro_model"],
+            "macro_bias": (
+                "Bearish" if terminal["deviation_q"] > 0 else "Bullish"
+            ) if fitted["stationary"] else "Neutral",
+            "data_source_warning": (
+                "FRED monthly reference data; not a live quote or executable price."
+            ),
+            "macro_diagnostics": terminal["macro_diagnostics"],
         }
-
-        return short_term_api_response("success", raw_response)
-    except Exception as e:
+        forecast = {
+            "horizon_years": float(req.horizon_years),
+            "p_up": terminal["p_up"],
+            "expected_rate": terminal["expected_rate"],
+            "median_rate": terminal["median_rate"],
+            "ci_50_low": terminal["ci_50_low"],
+            "ci_50_high": terminal["ci_50_high"],
+            "ci_90_low": terminal["ci_90_low"],
+            "ci_90_high": terminal["ci_90_high"],
+            "variance_log_change": terminal["variance_log_change"],
+            "std_log_change": terminal["std_log_change"],
+        }
+        historical_data = [
+            {"date": d.strftime("%Y-%m-%d"), "price": float(row["spot"])}
+            for d, row in df.tail(120).iterrows()
+        ]
+        raw_response = {
+            "current_state": current_state,
+            "forecast": forecast,
+            "forecast_path": forecast_path,
+            "historical_data": historical_data,
+            "tp_sl_available": False,
+            "tp_sl_status": "not_applicable_macro_horizon",
+            "trend_direction": (
+                "Up" if terminal["p_up"] > 0.55 else
+                "Down" if terminal["p_up"] < 0.45 else "Unknown"
+            ),
+        }
+        return macro_flutter_response(raw_response)
+    except ValueError as exc:
+        logger.warning("Macro forecast input/data validation failed: %s", exc)
+        raise HTTPException(
+            status_code=422,
+            detail={"status": "error", "message": str(exc)}
+        )
+    except Exception:
         logger.exception("Macro Forecast Error")
-        raise HTTPException(status_code=500, detail={"status": "error", "message": "Internal calculation error"})
+        raise HTTPException(
+            status_code=500,
+            detail={"status": "error", "message": "Internal calculation error"}
+        )
 
 def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_rows=200):
     """Normalize and validate completed H1 EUR/USD candles before model use."""

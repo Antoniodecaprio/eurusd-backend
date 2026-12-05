@@ -105,6 +105,18 @@ def run_probability_engine_cached(df_train, features, x_live, outer_folds, forec
             _PROBABILITY_CACHE.pop(oldest_key, None)
     return result, False
 
+def short_term_feature_columns(dxy_available: bool) -> list[str]:
+    """Return model inputs; DXY is included only when its feed passed quality checks."""
+    features = [
+        "ret_1h", "ret_24h", "dist_sma", "rsi", "rsi_extreme_low",
+        "rsi_extreme_high", "range_spike", "net_sweep", "near_swing_high",
+        "near_swing_low", "trend_direction", "z_score",
+    ]
+    if dxy_available:
+        features.extend(["dxy_ret_1h", "dxy_corr"])
+    return features
+
+
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
 
@@ -1406,8 +1418,10 @@ def get_short_term_forecast(req: ShortTermRequest):
                 dxy_available = False
 
         if not dxy_available:
-            df['dxy_ret_1h'] = 0.0
-            df['dxy_corr'] = 0.0
+            # Missing DXY is unavailable information, not a measured zero move.
+            # Keep it missing and exclude these columns from EUR/USD-only training.
+            df['dxy_ret_1h'] = np.nan
+            df['dxy_corr'] = np.nan
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
@@ -1499,11 +1513,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             np.nan
         )
 
-        features = ['ret_1h', 'ret_24h', 'dist_sma', 'rsi', 'rsi_extreme_low', 'rsi_extreme_high',
-                    'range_spike', 'net_sweep', 'near_swing_high', 'near_swing_low', 'trend_direction', 'z_score']
-
-        if dxy_available:
-            features.extend(['dxy_ret_1h', 'dxy_corr'])
+        features = short_term_feature_columns(dxy_available)
 
         X_live = df[features].iloc[-1:].copy()
         if X_live.isna().any().any() or not np.isfinite(X_live).all().all():

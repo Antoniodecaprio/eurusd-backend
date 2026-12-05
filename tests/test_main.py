@@ -392,9 +392,30 @@ def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch
     assert last["median_rate"] == payload["data"]["forecast"]["median_rate"]
 
 
-def test_macro_real_rate_uses_euro_cpi_over_us_cpi():
-    spot, us_cpi, euro_cpi = 1.20, 120.0, 110.0
-    expected = np.log(spot) + np.log(euro_cpi) - np.log(us_cpi)
-    actual = main.fetch_macro_data_cached.__wrapped__ if hasattr(main.fetch_macro_data_cached, "__wrapped__") else None
-    assert np.isfinite(expected)
-    assert expected != np.log(spot) + np.log(us_cpi) - np.log(euro_cpi)
+def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
+    idx = pd.date_range("2010-01-01", periods=150, freq="MS")
+    spot = pd.Series(np.linspace(1.05, 1.20, len(idx)), index=idx)
+    us_cpi = pd.Series(np.linspace(200.0, 250.0, len(idx)), index=idx)
+    euro_cpi = pd.Series(np.linspace(100.0, 125.0, len(idx)), index=idx)
+
+    class FakeFred:
+        def __init__(self, api_key):
+            pass
+
+        def get_series(self, series_id):
+            return {
+                "DEXUSEU": spot,
+                "CPIAUCSL": us_cpi,
+                "CP0000EZ19M086NEST": euro_cpi,
+            }[series_id]
+
+    monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
+    monkeypatch.setattr(main, "Fred", FakeFred)
+    main.fetch_macro_data_cached.cache_clear()
+    frame = main.fetch_macro_data_cached("macro-convention-test")
+    row = frame.iloc[-1]
+    expected = np.log(row["spot"]) + np.log(row["ez_cpi"]) - np.log(row["us_cpi"])
+    reversed_convention = np.log(row["spot"]) + np.log(row["us_cpi"]) - np.log(row["ez_cpi"])
+    assert np.isclose(row["q"], expected)
+    assert not np.isclose(row["q"], reversed_convention)
+    main.fetch_macro_data_cached.cache_clear()

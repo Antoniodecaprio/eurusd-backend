@@ -722,3 +722,33 @@ The unique diagnostic portion of `v4.4-phase1-diagnostics` has now been ported i
 - Scored results add precision, recall, ROC-AUC (only when both classes exist), predicted/actual up rates, probability dispersion, calibration gap, confusion matrix and calibration bins.
 - Added `tests/test_probability_diagnostics.py` for empty data, standard metrics, single-class ROC-AUC, non-finite exclusions, mismatched arrays and invalid labels.
 - This helper is used by the existing probability engine for proper scores; no live model architecture or probability calibration rule was changed. CI is being rerun after the import and tests were committed. No result is assumed until GitHub reports completion.
+
+
+## 18. Mandatory integration and merge directive
+
+**The purpose of `integration-platform` is to integrate the repository's useful, validated work and prepare a coherent release for `main`. Branch recovery is not a substitute for eventual integration.**
+
+Every relevant feature branch, pull request, and research branch must receive an explicit final disposition. When an identified problem has been corrected and the recovered changes satisfy the evidence and compatibility gates below, the work must be integrated into `integration-platform`. Do not leave completed, approved work permanently stranded on a source branch.
+
+### 18.1 Required path to integration
+
+1. **Inspect:** Record the source branch/PR head SHA, merge base, ahead/behind counts, changed files, unique commits, dependencies, and overlap with current integration code.
+2. **Diagnose:** Identify concrete defects, stale assumptions, security/data-quality risks, duplicated work, and incompatibilities. Record each issue and the proposed correction.
+3. **Correct:** Fix the identified issues on the source branch when that is safe and maintainable, or selectively port/rebuild the valuable capability on `integration-platform` when the source branch is too divergent, obsolete, or architecturally incompatible.
+4. **Verify:** Add reproducible regression tests for corrected defects and run the relevant full CI suite. Forecast/model changes additionally require leakage-safe chronological evaluation against appropriate baselines; data/provider changes require provenance, freshness and failure-path tests; execution changes require quote-side, spread, timestamp and valid-risk-geometry tests. A green CI run alone does not prove forecast skill.
+5. **Integrate:** Once the applicable gates pass, merge the corrected source branch if it is cleanly compatible, or merge/commit the selectively recovered implementation on `integration-platform`. Resolve overlap deliberately and preserve the current production API contract unless a versioned change is explicitly approved.
+6. **Close the loop:** Record the integrated commit/PR, tests and evidence, and mark the source branch as merged, superseded, or retained for research with a specific reason. Do not leave the recovery queue indefinitely marked as pending after the work has been integrated.
+
+### 18.2 When a branch is far behind or divergent
+
+A high behind-count is a risk indicator, not an automatic rejection. First determine whether the branch's unique work can be reconciled safely. If it can, correct conflicts and merge it after tests. If a wholesale merge would reintroduce obsolete code, regress corrected production logic, duplicate current functionality, or create excessive integration risk, do not force that merge. Instead, port or rebuild the useful capability against the current integration architecture, test it, and commit the recovered implementation to `integration-platform`. This counts as integration of the capability, but must be documented as a selective recovery rather than falsely described as a merge of the original branch.
+
+### 18.3 No permanent parking of resolved work
+
+- Do not reject or abandon useful work solely because its branch is old, behind, or inconvenient to merge.
+- Do not merge unresolved defects merely to reduce the branch list.
+- Do not keep a corrected, validated capability isolated once its integration gates pass.
+- Do not merge research-only model changes into live forecasting or execution paths without the required out-of-sample evidence.
+- Do not merge directly into protected `main` during this integration phase. Complete and validate the work on `integration-platform`; production promotion remains a separately reviewed release step.
+
+**Completion standard:** every candidate must end in one of these explicit states: integrated by merge; integrated by selective port/rebuild; retained as research with a documented promotion gate; superseded by a named implementation; or rejected with a concrete reason. “Too divergent” by itself is not a sufficient final disposition.

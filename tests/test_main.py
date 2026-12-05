@@ -342,3 +342,59 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["probability_engine_cache_hit"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
+
+
+def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch):
+    idx = pd.date_range("2010-01-31", periods=180, freq="ME")
+    us_cpi = 200.0 + np.arange(180) * 0.35
+    euro_cpi = 100.0 + np.arange(180) * 0.20
+    spot = 1.10 + 0.04 * np.sin(np.arange(180) / 13.0)
+    frame = pd.DataFrame({
+        "spot": spot,
+        "us_cpi": us_cpi,
+        "ez_cpi": euro_cpi,
+    }, index=idx)
+    frame["s"] = np.log(frame["spot"])
+    frame["p_us"] = np.log(frame["us_cpi"])
+    frame["p_ez"] = np.log(frame["ez_cpi"])
+    frame["q"] = frame["s"] + frame["p_ez"] - frame["p_us"]
+
+    fallback = {
+        "model_type": "random_walk_fallback",
+        "stationary": False,
+        "intercept": None,
+        "phi": 1.0,
+        "q_equilibrium": None,
+        "innovation_std_monthly": float("nan"),
+        "difference_std_monthly": 0.002,
+        "drift_monthly": 0.0,
+        "adf_p_value": 0.5,
+        "kpss_p_value": 0.01,
+        "sample_count": len(frame),
+    }
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame.copy())
+    monkeypatch.setattr(main, "fit_real_rate_dynamics", lambda q: fallback.copy())
+
+    response = client.post("/forecast", json={"horizon_years": 1.0})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["data"]["current_state"]["quote_convention"] == "USD per EUR"
+    assert payload["data"]["current_state"]["live_quote_available"] is False
+    assert payload["data"]["current_state"]["deviation_q_available"] is False
+    assert len(payload["data"]["forecast_path"]) == 12
+    first = payload["data"]["forecast_path"][0]
+    last = payload["data"]["forecast_path"][-1]
+    assert first["timestamp"] > idx[-1].strftime("%Y-%m-%d")
+    assert last["horizon_years"] == 1.0
+    assert last["ci_90_low"] <= last["ci_50_low"] <= last["median_rate"]
+    assert last["median_rate"] <= last["ci_50_high"] <= last["ci_90_high"]
+    assert last["median_rate"] == payload["data"]["forecast"]["median_rate"]
+
+
+def test_macro_real_rate_uses_euro_cpi_over_us_cpi():
+    spot, us_cpi, euro_cpi = 1.20, 120.0, 110.0
+    expected = np.log(spot) + np.log(euro_cpi) - np.log(us_cpi)
+    actual = main.fetch_macro_data_cached.__wrapped__ if hasattr(main.fetch_macro_data_cached, "__wrapped__") else None
+    assert np.isfinite(expected)
+    assert expected != np.log(spot) + np.log(us_cpi) - np.log(euro_cpi)

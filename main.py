@@ -588,8 +588,9 @@ def get_macro_state(df):
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
     """
     Fetch an indicative EUR/USD bid/ask snapshot from BiQuote.
-    BiQuote's upstream execution venue is not verified as the user's MT5 broker;
-    this quote is never treated as a Headway fill or historical consensus source.
+    Upstream lineage and execution venue are unverified. This is not an
+    independent confirmation source, a Headway quote, or a broker fill.
+    It may only provide an indicative quote snapshot and a price-sanity check.
     """
     url = "https://biquote.io/api/EURUSD"
     try:
@@ -661,7 +662,10 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
             "market_state": market_state,
             "source": "BiQuote",
             "source_verified_as_execution_broker": False,
-            "execution_warning": "Indicative quote only. Confirm Bid/Ask in your MT5 demo broker before placing an order."
+            "source_independence": "unverified",
+            "independent_confirmation_eligible": False,
+            "quote_role": "indicative_snapshot_and_price_sanity_check_only",
+            "execution_warning": "Indicative quote only; upstream lineage and broker identity are unverified. Confirm Bid/Ask in your MT5 demo broker before execution."
         }
     except Exception as exc:
         logger.warning("BiQuote quote unavailable: %s", exc)
@@ -669,7 +673,10 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
             "available": False,
             "source": "BiQuote",
             "error": str(exc),
-            "source_verified_as_execution_broker": False
+            "source_verified_as_execution_broker": False,
+            "source_independence": "unverified",
+            "independent_confirmation_eligible": False,
+            "quote_role": "indicative_snapshot_and_price_sanity_check_only"
         }
 
 
@@ -1438,9 +1445,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             raise ValueError("Latest completed H1 ATR is unavailable or invalid.")
         current_atr = float(atr_latest)
 
-        # Compare the completed H1 candle close with the independent indicative
-        # BiQuote snapshot. Missing quote blocks executable signals, but must
-        # not erase a valid model forecast.
+        # Compare the completed H1 candle close with the indicative BiQuote
+        # snapshot as a price-sanity check only. Provider independence and
+        # upstream lineage are unverified; this is not cross-provider consensus.
+        # Missing quote blocks an actionable setup, but must not erase a valid
+        # model forecast.
         feed_discrepancy_pips = None
         feed_tolerance_pips = max(
             5.0,
@@ -1720,11 +1729,14 @@ def get_short_term_forecast(req: ShortTermRequest):
             "feed_tolerance_pips": feed_tolerance_pips,
             "feed_warning": (
                 None if feed_consistency else
-                "BiQuote quote unavailable; executable signal generation is blocked."
+                "Indicative BiQuote snapshot unavailable; actionable setup generation is blocked."
                 if not biquote_quote.get("available") else
-                "H1 candle close and BiQuote live mid disagree beyond the ATR/spread tolerance. Signal generation is blocked until feeds agree."
+                "H1 candle close and indicative BiQuote mid differ beyond the sanity-check tolerance. This is not an independent-provider consensus test."
             ),
             "biquote_quote": biquote_quote,
+            "biquote_source_independence": biquote_quote.get("source_independence", "unverified"),
+            "biquote_independent_confirmation_eligible": False,
+            "feed_consistency_method": "indicative_price_sanity_check_not_independent_confirmation",
             "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
             "rsi_timeframe": "H1 completed candles",
             "rsi_method": "Wilder RMA(14)",

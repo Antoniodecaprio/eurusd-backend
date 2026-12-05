@@ -1,0 +1,386 @@
+# EUR/USD Backend — Integration Master Plan
+
+**Status:** Active integration specification  
+**Integration branch:** `integration-platform`  
+**Production baseline:** `main` at `fa93ddb1c6044a2583f6e9ba301f4c0947ad0c5e`  
+**Reference development line:** `v6-development`  
+**Scope:** Consolidate the EUR/USD forecasting project into one coherent backend while preserving the current production service until the replacement passes release gates.
+
+> This document is the working source of truth for integration decisions. It distinguishes verified repository observations from proposed architecture. Branch and PR inventories must be refreshed before merging any contribution; branch names alone are not evidence that code is complete or safe.
+
+---
+
+## 1. Mission and non-negotiable principles
+
+Build one maintainable forecasting platform with independently testable macro and short-term forecasting engines, auditable data, honest evaluation, governed model selection, timestamped forecast paths, and stable API contracts.
+
+Rules:
+
+1. Do not merge experimental branches directly into production `main`.
+2. Do not merge every branch or PR wholesale. Integrate capabilities after inspecting diffs, ancestry, tests, dependencies and overlap.
+3. Preserve the long-horizon macro engine and short-term trading engine as separate analytical products.
+4. Macro forecasts must not be presented as executable entry, stop-loss or take-profit instructions.
+5. No model is promoted because it produces an attractive backtest or a high in-sample score.
+6. No future observations, revised future data or matured outcomes may leak into historical model fitting, calibration, feature selection or model weighting.
+7. Missing, stale, invalid or unverified data must remain explicitly missing/invalid. Never silently replace it with zero or another provider's value without recording provenance.
+8. Provider names do not prove provider independence. Record upstream lineage where known; treat BiQuote as indicative/non-independent of Yahoo or Twelve Data unless lineage is verified.
+9. Every forecast and score must identify its issue time, target horizon, data vintage, source, model version and evaluation sample.
+10. Brier score and other metrics must be reported with sample count, evaluation period, benchmark and methodology. Small or overlapping samples must not be represented as conclusive evidence.
+11. Do not change an established endpoint's response contract without tests and a documented compatibility plan.
+12. No database migration, secret change, scheduled job activation or production deployment without explicit review and verification.
+13. The phone app and web app are distinct clients. Do not assume the phone app currently makes API calls.
+14. Keep automated live order execution out of scope. Forecast and trade-plan generation are analytical outputs, not broker order submission.
+
+## 2. Repository baseline and architecture status
+
+### 2.1 Verified baseline observations
+
+- Production branch: `main`.
+- Production baseline commit recorded for this audit: `fa93ddb1c6044a2583f6e9ba301f4c0947ad0c5e`.
+- Latest quality-check workflow run inspected for that commit completed successfully.
+- `main` contains the v4.4 FastAPI application and the existing `/forecast`, `/short_term_forecast` and `/backtest` workflow.
+- Corrected macro PPP convention is already present in `main`'s `macro_math.py`. FRED DEXUSEU is USD per EUR; the real-exchange-rate construction must consistently respect that quote convention.
+- `main` has a separate `probability_engine.py` and existing data/runtime safeguards.
+- `v6-development` has a separate V6 application entry point and `requirements-v6.txt`, plus research modules for data quality, probabilistic forecasts, forecast paths, adaptive accuracy, Forecast Arena and AIRE.
+- Git comparison showed the two lines diverged: V6 was 69 commits ahead and 25 commits behind main at the inspected point, with a common merge base. This is not a safe fast-forward merge.
+- The V6 branch includes SQL migration material for Arena, AIRE and the intelligence fabric. These migrations have not been applied or production-validated as part of this audit.
+
+### 2.2 Target architecture
+
+The target is a single deployable backend with clearly separated modules:
+
+```text
+app/
+  api/                 # stable public API and response adapters
+  data/
+    providers/         # Twelve Data, Yahoo, FRED, ECB, calendar, broker
+    integrity/         # validation, freshness, gaps, provenance
+    fabric/            # canonical observations and immutable vintages
+  engines/
+    macro/             # long-horizon macro/PPP forecast
+    short_term/        # short-horizon market forecast
+    arena/             # independent research models
+  intelligence/
+    aire/              # orchestration, reflection and governance
+    memory/            # matured evidence and immutable forecast vintages
+  evaluation/          # walk-forward, calibration, benchmarks and drift
+  decision/            # signal eligibility and trade-plan derivation
+  schemas/             # typed request/response contracts
+  services/            # scheduling, persistence and shared services
+tests/
+docs/
+migrations/
+main.py
+requirements.txt
+```
+
+This is a target layout, not a claim that these directories already exist. Refactor incrementally; do not move files merely to make the tree look complete.
+
+### 2.3 Engine boundaries
+
+**Macro engine**
+- Long-horizon forecast using macroeconomic observations and PPP/real-exchange-rate dynamics.
+- Timestamped monthly path, median/expected values, uncertainty bands and directional probabilities.
+- Explicit reference observation date and age.
+- Clearly distinguish monthly reference rates from live executable prices.
+- No entry, SL or TP.
+
+**Short-term engine**
+- Market-timeframe forecasts, direction probabilities and calibrated uncertainty.
+- Technical/volatility/event context and source freshness.
+- Trade-plan eligibility, side-aware entry reference, stop and target only when a valid broker-side quote and required risk inputs exist.
+- Explicit HOLD/no-signal state when evidence is insufficient, quote is stale, market is closed or spread is unacceptable.
+
+**Research engines / Arena**
+- Independent candidates run separately and are scored only after their target outcomes mature.
+- Supplementary combinations (BMA/AFC) are not independent models and must be labelled accordingly.
+- Candidate outputs cannot silently change production decisions.
+
+## 3. Capability integration register
+
+Disposition is provisional until the exact branch/PR diff and tests are inspected.
+
+| Capability / source | Current understanding | Decision |
+|---|---|---|
+| v4.4 production application | Active in `main` | Preserve as compatibility baseline |
+| PPP sign/convention correction | Already in `main` | Retain; do not reapply duplicate patch |
+| Long-horizon macro evaluation, PR #25 / `long-horizon-ppp-audit` | Expanding-origin comparison against random-walk and relative-PPP baselines | Extract validation capability; test leakage and sample handling |
+| Probability diagnostics, PR #22 | Calibration, discrimination and confusion metrics | Reconcile with PR #23 into one implementation |
+| Audit/shadow challengers, PR #23 | Shadow model, shrinkage and feature-ablation diagnostics | Keep research-only until held-out evidence supports promotion |
+| Accuracy-first 72h challenger, PR #24 | Causal H1 features, purged walk-forward, probabilistic return distributions and calibration | Retain as shadow challenger; no automatic promotion |
+| ARIMA efficiency / independent execution, PRs #9, #12 and related branches | Optimisation and independent statistical model work | Compare implementations; retain tested improvements only |
+| DXY caching/runtime work, PRs #11 and #23 | Cache/cooldown and latency safeguards | Reuse where not already in production; benchmark |
+| Data integrity/freshness work | Existing safeguards plus audit branches | Consolidate into common data-integrity layer |
+| Calendar/entry hardening, merged PR #15 | Event gates, DST handling, side-aware eligibility and related safeguards | Preserve; document incomplete calendar coverage and test |
+| Forecast Arena, PR #8 / V6 | Independent research models, matured outcomes, BMA/AFC | Retain as research subsystem; verify persistence and scoring |
+| AIRE, PR #10 / V6 | Independent model orchestration and governance | Retain; verify failure isolation, timeout behavior and audit trail |
+| V6 data fabric | Provider snapshots, provenance and historical evidence | Make the canonical data foundation after schema review |
+| V6 adaptive accuracy | Nested chronological tuning/calibration research | Retain research-only; verify nested split and calibration evidence |
+| V6 timestamped forecast path | Probabilistic path and simulated excursions | Retain; correct step-change vs simulated-increment metrics |
+| PR #34 | Clarifies median path step metrics | Integrate with path contract and tests |
+| PR #31 | Next-day edge validation and volatility-aware outcomes | Integrate after independent-touch and ambiguity tests |
+| Currency-derived research forecast | Separate V6 research endpoint/model | Keep outside the accepted Arena set until independence and evidence are demonstrated |
+| BiQuote | Indicative quote source with potential upstream overlap | Never count as independent market confirmation without lineage proof |
+
+### 3.1 PR inventory status
+
+The audit identified PR work through #34. The following are specifically relevant to the first integration passes:
+
+- Open: #8, #10, #11, #12, #22, #23, #24, #25, #31, #34.
+- Closed/merged work with relevant capabilities includes #1, #2, #9, #13, #15 and #26.
+- Other PRs and branches must be re-queried from GitHub at the time they are evaluated. This list is a snapshot, not a substitute for checking current state.
+
+Before taking any PR:
+1. Refresh PR state, base/head refs and latest commit.
+2. Inspect all changed files and the actual patch.
+3. Compare its head with the current integration branch.
+4. Identify overlap with already merged work and other PRs.
+5. Run the relevant tests on the proposed combined implementation.
+6. Record the disposition and reason here.
+
+### 3.2 Branch families observed
+
+The audit encountered these development lines and branch families (not all are necessarily still active):
+
+- Production and primary integration: `main`, `integration-platform`.
+- V6: `v6-development`, `feature/forecast-arena-aire-foundation`, `feature/forecast-arena-six-models`, `feature/v6-adaptive-accuracy-engine`, `feature/v6-next-day-edge-validation`, `feature/v6-outcome-yields-edge`.
+- Accuracy/calibration: `accuracy-first-v4.4`, `brier-ensemble-calibration-upgrade`, `feature/currency-forecast-performance-calibration`, `feature/walkforward-calibration-regime`, `v4.4-live-execution-calibration`, `v4.4-phase1-diagnostics`.
+- Data/audit/runtime: `audit-hardening-dec-2026`, `audit-incorporation-phase-1`, `audit-short-term-runtime-and-cache`, `data-quality-freshness-gate`, `fix-fx-session-gap-audit`, `fix-refetch-workflow-validation`, `fix-short-term-forecast-runtime`, `historical-h1-refetch-diagnostic`, `incremental-market-data-journal`, `perf/dxy-cache-and-stage-timing-pr22`.
+- Macro: `long-horizon-ppp-audit`, `macro-and-calibration-data-integrity`, `macro-forecast-rebuild`, `macro-v2-forecast-fix`.
+- Provider acquisition/integration: `h1-acquisition-dispatch-bootstrap`, `phase-1a-mobile-response-cap-200`, `phase-1a-provider-evidence`, `phase-1b-three-provider-consensus`, `phase-1c-biquote-live-feed`, `phase-2-integration-biQuote`, `phase-2-probabilistic-engine`.
+- Other fixes: `fix/adaptive-forecast-models`, `fix/arima-independent-upgrade`, `fix/ou-candidate-reporting`, `fix/v6-path-step-metrics`, `fix/validation-fold-purge-pr21`, `fix-feed-consistency-undefined`, `integrate-gap-register-api`, `v4.4-forecast-entry-monitor`.
+
+The live branch list must be refreshed; branches may have been added, deleted or renamed.
+
+## 4. Canonical data contract
+
+Every market/macro observation should carry, where applicable:
+
+- `instrument`, `provider`, `provider_instrument`, `timeframe`
+- `observed_at`, `received_at`, `bar_open_at`, `bar_close_at`
+- `is_completed`, `is_valid`, `quality_status`
+- `bid`, `ask`, `mid`, `open`, `high`, `low`, `close`, `volume`
+- `source_lineage`, `upstream_provider`, `fallback_reason`
+- `raw_snapshot_id` or content hash / immutable vintage identifier
+
+Requirements:
+- Normalize timestamps to timezone-aware UTC internally.
+- Preserve source timestamps and original payloads for audit where feasible.
+- Distinguish candle-open timestamps from completed candle-close timestamps.
+- Reject duplicate, out-of-order, malformed and impossible observations.
+- Track gaps, stale data, weekend/holiday closures and provider throttling.
+- A fallback must change the source label and provenance; it must not masquerade as provider consensus.
+- Do not average disagreeing providers into an unlabelled synthetic spot price.
+- Macro CPI/HICP/FX reference observations must retain publication/observation dates and vintage availability.
+- Broker quotes are required for executable entry/SL/TP calculations. Research-feed candles are not broker fills.
+
+## 5. Forecast and evaluation contracts
+
+### 5.1 Forecast record
+
+Each forecast vintage should record:
+- Unique forecast ID and model/version.
+- Instrument and quote convention.
+- Issued-at timestamp and data-vintage cutoff.
+- Reference price and source, with quote age.
+- Timeframe and explicit target timestamps/horizon.
+- Forecast median/mean and quantiles or intervals.
+- Probability definitions (for example, probability target price exceeds origin price).
+- Model diagnostics and limitations.
+- Data-quality status and provenance.
+- Whether the output is research-only, eligible for a signal, or ineligible.
+
+### 5.2 Evaluation
+
+- Use chronological expanding or rolling-origin evaluation.
+- Purge/embargo overlapping target horizons where required.
+- Calibrators and model weights may use only outcomes matured before the forecast issue time.
+- Compare with simple baselines, including random walk / zero-return or climatology as appropriate.
+- Report Brier score, log loss, directional accuracy, MAE/RMSE, interval coverage and calibration diagnostics only where mathematically appropriate.
+- Include sample size, dates, target definition and benchmark.
+- Preserve null/not-evaluable results; do not convert them to zero.
+- Keep synthetic tests separate from real-market historical evidence.
+- Never call a model accurate based solely on training performance or a small overlapping sample.
+
+## 6. API strategy
+
+Do not add parallel endpoints simply to avoid reconciling the existing contract.
+
+Keep the macro and short-term engines distinct behind stable API routes. Reuse existing endpoints where compatible; if a schema change is necessary, document it, version it deliberately and provide a compatibility adapter.
+
+Expected output responsibilities:
+
+**Macro response**
+- Reference rate and observation date/age.
+- Quote convention.
+- Forecast summary and timestamped monthly path.
+- Median, expected value, 50% and 90% intervals.
+- Directional probability and macro bias.
+- Availability flags for all optional values.
+- Explicit statement that the reference observation is not a live executable quote.
+
+**Short-term response**
+- Current validated market reference and quote source/age.
+- Forecast path indexed by actual future timestamps.
+- Direction probability and calibrated probability where eligible.
+- Volatility/range and event context.
+- Signal: BUY, SELL or HOLD.
+- Entry, stop and target only if all quote/risk/market-state gates pass.
+- Reasons for HOLD or signal unavailability.
+- Explicit data-quality and model limitations.
+
+No endpoint should imply an order has been placed.
+
+## 7. Persistence and migrations
+
+V6 currently includes SQL migration material for:
+- Forecast Arena history.
+- AIRE model runs, reflection reports and job leases.
+- Intelligence/data-fabric storage.
+
+Before applying any migration:
+1. Read the complete SQL and referenced functions/triggers.
+2. Check idempotency and compatibility with existing Supabase objects.
+3. Verify primary keys, indexes, RLS, grants and service-role-only access.
+4. Test against an isolated Supabase project or disposable schema.
+5. Test inserts, reads, updates, maturity scoring and concurrent job leases.
+6. Document rollback/restore procedure.
+7. Never expose the service-role key to a client app.
+
+Do not enable recurring Arena/AIRE jobs until persistence, idempotency and lease tests pass.
+
+## 8. Environment and deployment controls
+
+Inventory and document all required environment variables by service. Known variable families include:
+
+- FRED and Twelve Data provider credentials.
+- Supabase URL and service-role key for backend-only persistence.
+- Telegram notification credentials, if notifications remain enabled.
+- V6 scheduler/cron authentication secret.
+- Any broker quote credentials introduced for executable quote validation.
+
+Rules:
+- Never commit secrets or place service-role credentials in FlutterFlow/mobile/web clients.
+- Provide a safe `.env.example` with names and descriptions only.
+- Validate configuration at startup or when a feature is invoked.
+- A missing optional provider must produce an explicit degraded status, not an invented value.
+- Deploy V6/integration to staging separately from production.
+- Verify health, forecast, data freshness, latency, persistence and logs after deployment.
+- Do not change Render production service settings until the staging gate passes.
+
+## 9. Phased execution plan
+
+### Phase 0 — Inventory and baseline (current)
+- [x] Create `integration-platform` from production `main`.
+- [ ] Commit this master plan.
+- [ ] Refresh the complete branch and PR inventories.
+- [ ] Record exact branch SHAs, PR heads/bases, changed files and CI status.
+- [ ] Capture baseline endpoint payloads and test results.
+- [ ] Identify existing tests, dependencies, secrets and migrations.
+
+**Exit gate:** repeatable inventory and a reproducible production baseline.
+
+### Phase 1 — Data foundation
+- [ ] Compare main and V6 provider implementations.
+- [ ] Define canonical schemas and provenance fields.
+- [ ] Unify freshness, completed-candle, gap and source-lineage checks.
+- [ ] Keep Twelve Data and Yahoo evidence distinct.
+- [ ] Define BiQuote's restricted role.
+- [ ] Add provider contract and failure/fallback tests.
+
+**Exit gate:** all engines consume validated, timestamped, provenance-bearing observations.
+
+### Phase 2 — Forecast engine consolidation
+- [ ] Preserve macro mathematics and integrate leakage-aware macro backtesting.
+- [ ] Reconcile short-term probability diagnostics and calibration.
+- [ ] Integrate the 72h challenger as shadow-only.
+- [ ] Keep macro and short-term engine contracts separate.
+- [ ] Add common typed forecast interfaces without forcing model internals into one algorithm.
+
+**Exit gate:** both production engines operate independently with tested contracts and baselines.
+
+### Phase 3 — Research models and Forecast Arena
+- [ ] Audit V6 model registry against implemented runners.
+- [ ] Keep standalone and supplementary models distinct.
+- [ ] Resolve currency-derived model eligibility.
+- [ ] Integrate ARIMA/MSM/TAR-SETAR/macro fair-value candidates only after code and test review.
+- [ ] Validate immutable forecast vintages and maturity scoring.
+- [ ] Fix forecast path median-step metrics.
+
+**Exit gate:** independent candidate execution and leakage-safe scoring are reproducible.
+
+### Phase 4 — AIRE and model governance
+- [ ] Integrate time-boxed, failure-isolated orchestration.
+- [ ] Verify model identity/horizon/timestamp contracts.
+- [ ] Ensure AIRE proposals cannot promote a model automatically.
+- [ ] Store evidence and reflection outputs with immutable provenance.
+- [ ] Add tests for timeouts, duplicate jobs and partial failures.
+
+**Exit gate:** AIRE can observe and report but cannot silently alter production behavior.
+
+### Phase 5 — Forecast products and decision layer
+- [ ] Build timestamped paths for each relevant timeframe.
+- [ ] Define median path vs simulated path increment semantics.
+- [ ] Add BUY/SELL/HOLD eligibility rules to short-term forecasts only.
+- [ ] Require valid side-aware broker quote for entry/SL/TP.
+- [ ] Add explicit no-signal reasons and risk constraints.
+- [ ] Verify all frontend fields and availability flags.
+
+**Exit gate:** output is understandable, time-aligned, honest about uncertainty and safe from false execution claims.
+
+### Phase 6 — Persistence and API
+- [ ] Reconcile migrations and test in isolated Supabase.
+- [ ] Implement durable forecast vintages, outcome scoring and audit records.
+- [ ] Verify RLS, grants, leases, idempotency and recovery.
+- [ ] Consolidate route registration and stable response schemas.
+- [ ] Generate API contract examples for web frontend integration.
+
+**Exit gate:** stable APIs and verified persistence with no client-side secrets.
+
+### Phase 7 — Staging, release and frontend handoff
+- [ ] Run full unit, integration, regression and leakage tests.
+- [ ] Run real historical backtests with documented data lineage.
+- [ ] Benchmark latency and provider request volume.
+- [ ] Deploy to isolated staging.
+- [ ] Verify Render health and endpoint behavior.
+- [ ] Verify Supabase and scheduler behavior.
+- [ ] Freeze API contract and prepare frontend integration guide.
+- [ ] Obtain explicit approval before production release.
+
+**Exit gate:** all tests and staging checks pass; no unresolved critical data, calibration, security or migration issues.
+
+## 10. Immediate implementation queue
+
+Work in this order on `integration-platform`:
+
+1. Refresh GitHub branch/PR inventory and record exact SHAs.
+2. Fetch and compare the complete V6 tree against main; identify shared modules, duplicated code and dependency conflicts.
+3. Capture main endpoint contracts and tests as regression fixtures.
+4. Compare the data-fabric provider schemas and the main data adapters.
+5. Reconcile the probability diagnostics PRs (#22/#23) against current main.
+6. Integrate macro historical validation from PR #25 without reapplying the PPP sign fix.
+7. Reconcile the timestamped path and metric corrections (#31/#34).
+8. Only then begin broader V6 module integration.
+
+No merge to `main` is authorized by this plan. The integration branch is the work area; production remains untouched until a separately reviewed release decision.
+
+## 11. Decision log and unresolved questions
+
+| ID | Question / risk | Current decision | Status |
+|---|---|---|---|
+| D-01 | Should V6 replace v4.4 wholesale? | No; capability integration with compatibility preservation | Decided |
+| D-02 | Should macro and short-term forecasting become one model? | No; separate engines with common data and API conventions | Decided |
+| D-03 | Is BiQuote an independent provider? | Not until upstream lineage is verified | Decided |
+| D-04 | Is currency-derived eligible for Arena? | Not yet; research-only pending independence/evidence review | Provisional |
+| D-05 | Can AIRE promote models automatically? | No | Decided |
+| D-06 | Are V6 SQL migrations production-ready? | Not established; isolated validation required | Open |
+| D-07 | Are historical forecast scores real-market and leakage-safe? | Must be established per evaluation, not inferred from CI | Open |
+| D-08 | Does every production short-term signal use broker-valid quotes? | Must be verified end-to-end | Open |
+| D-09 | Is the complete live branch/PR inventory represented here? | Needs refresh and exact SHA capture | Open |
+| D-10 | Is V6's API ready to replace existing endpoints? | No; contract and staging gates required | Open |
+
+## 12. Change log
+
+- Initial plan created on `integration-platform` from the recorded production baseline.
+- Initial audit findings and provisional dispositions recorded.
+- Update this section whenever an integration decision, test gate or migration status changes.

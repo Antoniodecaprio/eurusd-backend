@@ -873,3 +873,20 @@ Rather than copying the old branch's macro implementation and its separate schem
 - CI run 47555171356 was still running at documentation time; do not claim a pass until it completes.
 
 **Disposition:** integrated by selective port/rebuild as a versioned route alias; original branch not merged because its old macro engine and response schema are superseded by current macro_math implementation. The existing legacy route remains available.
+
+
+## 25. Independent ARIMA branch disposition (2026-12-05)
+
+Source: `feature/arima-independent-engine`, 4 commits ahead and 60 behind integration at review; merge base `022bb17009a4de49309e2c5405527cf1dd91d731`. The source adds `arima_engine.py`, edits a legacy `main_v5_3.py`, and adds focused tests. The independent engine and its test suite are already present on `integration-platform); the `arima_engine.py` blob SHA is identical to the source branch (`0042f65ae2614dbeae72fc67c1f6441329ee8739)). The workflow compiles the module. The legacy `main_v5_3.py` wiring is not copied into the current v4.4 macro route: the engine remains a standalone independent research/diagnostic engine and is not promoted into live macro probabilities without comparative chronological evidence.
+
+**Disposition:** integrated by selective port/rebuild (already present; identical engine blob); legacy application wiring superseded/not ported. Keep ARIMA independent and non-blocking.
+
+## 26. DXY provider runtime-cache recovery (2026-12-05)
+
+The useful DXY caching/cooldown work from `audit-incorporation-phase-1` has now been selectively rebuilt on the current integration branch. `fetch_dxy_hourly_cached` caches successful hourly DXY history for 20 minutes, uses a five-minute cooldown after provider failures, returns a copy of cached data, and performs the provider request outside the global cache lock. During cooldown/failure, the existing pipeline continues in EUR/USD-only mode; DXY is never fabricated as a zero observation.
+
+- Implementation commit: `49cae88cb5fd6612c8dbbb79e8b291798aee878d`.
+- Added `tests/test_dxy_cache.py` for success-cache reuse/copy isolation, failure cooldown and proving the lock is not held during the provider call.
+- The test commit is `e9faf0cf3ce2efc6c492c0d549d0c90ac66cc3e1`; CI run 47559058486 was in progress when recorded.
+
+**Disposition:** integrated by selective port/rebuild from the useful DXY runtime/cache contribution; the old source `main.py` is not merged.

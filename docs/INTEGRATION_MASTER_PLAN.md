@@ -793,3 +793,25 @@ Source head `77c5f931b23ac69f1b08fd85548dcfdad024de9c`; 2 commits ahead / 34 beh
 **Disposition:** superseded by the current `/forecast` + `macro_math.py` contract. No extra endpoint added; preserve the existing API contract.
 
 These are explicit source-branch dispositions, not claims that every original commit was merged. Each capability was compared against the current integration implementation before being classified.
+
+
+## 21. Macro and probability-engine branch dispositions (2026-12-05)
+
+### 21.1 `long-horizon-ppp-audit`
+At comparison: 18 commits ahead / 41 behind. The source branch introduces the correct USD-per-EUR PPP identity and a historical evaluator. The current integration branch already contains a more complete `macro_math.py` with input validation, AR(1)/random-walk selection and conditional path distributions; it also contains `macro_validation.py` using the macro vintage reconstruction module and expanding-origin evaluation. The source branch's simpler `macro_math.py` and evaluator would be a regression if copied over.
+**Disposition:** superseded by `macro_math.py`, `macro_data.py` and `macro_validation.py` already integrated and tested. No duplicate code port.
+
+### 21.2 `brier-ensemble-calibration-upgrade`
+At comparison: 13 commits ahead / 46 behind. Its probability engine uses the same broad multi-layer stack, but older fold configuration and a less developed diagnostic contract. Current `probability_engine.py` has the nested purged engine, gated calibration, drift attenuation, shadow comparison hooks and explicit metric semantics. Its added test file duplicates current purged-fold, drift and calibration identity tests. No evidence from the branch demonstrates better chronological live-market performance than the current engine.
+**Disposition:** superseded by current `probability_engine.py`; no wholesale merge or replacement.
+
+### 21.3 `audit-incorporation-phase-1`
+At comparison: 18 commits ahead / 41 behind. Its unique additions include a simple shadow challenger, feature-ablation evaluation and shrinkage candidate comparisons. Those are research diagnostics, not automatically eligible to alter live probabilities. Current engine already has a shadow comparison framework and drift-aware gated calibration; current integration also has probability diagnostics and paired-block comparison utilities. The branch's research additions were not shown to improve an independent, sufficiently large chronological holdout in this review.
+**Disposition:** retain source branch as research material only; do not promote challenger, ablation-selected features or shrinkage into live signals without predeclared walk-forward evaluation, sample sufficiency, uncertainty bounds and a reproducible improvement over the current engine.
+
+### 21.4 `v4.4-phase1-diagnostics`
+At comparison: 4 commits ahead / 41 behind. Its distinct diagnostic metrics were selectively ported earlier into current `probability_engine.py` and covered by `tests/test_probability_diagnostics.py` (unevaluable samples, null scores, exclusion counts, proper-score baselines, confusion matrix, ROC-AUC eligibility and calibration bins).
+**Disposition:** integrated by selective port; original branch not merged because the implementation now exists in the current engine and wholesale merge would restore stale surrounding code.
+
+### 21.5 Research boundary
+These dispositions distinguish capability integration from source-branch merges. A model candidate is not promoted merely because it is present on a branch or has a passing synthetic test suite. Forecast-skill promotion requires chronological, leakage-safe evaluation on actual market observations, with a suitable past-only baseline and sufficient non-overlapping evidence.

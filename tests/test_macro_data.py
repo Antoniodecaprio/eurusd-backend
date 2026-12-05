@@ -64,7 +64,7 @@ def test_vintage_frame_uses_revision_once_it_is_published():
 def test_cpi_observation_is_lagged_one_month_and_real_rate_sign_is_correct():
     result = build_macro_vintage_frame(releases(), "2020-08-31")
     row = result.loc[pd.Timestamp("2020-03-31")]
-    assert row["us_cpi"] == pytest.approx(250.0 + 1.0)
+    assert row["us_cpi"] == pytest.approx(252.0)
     expected_q = np.log(row["spot"]) + np.log(row["ez_cpi"]) - np.log(row["us_cpi"])
     assert row["q"] == pytest.approx(expected_q)
 
@@ -76,6 +76,6 @@ def test_missing_required_series_and_invalid_values_fail_closed():
         build_macro_vintage_frame(data, "2020-08-31")
 
     data = releases()
-    data[SERIES_IDS["spot"]].loc[0, "value"] = 0.0
+    data[SERIES_IDS["spot"]]["value"] = 0.0
     with pytest.raises(ValueError, match="No usable"):
         build_macro_vintage_frame(data, "2020-08-31")

@@ -1592,6 +1592,15 @@ def get_short_term_forecast(req: ShortTermRequest):
         elif signal == "BUY":
             if current_trend == -1 or current_z > 2.5: signal = "HOLD"
 
+        # BiQuote is indicative only and its upstream lineage is unverified.
+        # Keep the statistical forecast intact, but fail closed for actionable
+        # BUY/SELL setups unless the quote passes freshness, spread and
+        # candle-price sanity checks.
+        if signal in ("BUY", "SELL") and (
+            not biquote_quote.get("available") or not feed_consistency
+        ):
+            signal = "HOLD"
+
         entry_levels = build_forecast_entry_levels(
             df, current_atr, signal, current_price,
             biquote_quote.get("spread_pips", 0.0)

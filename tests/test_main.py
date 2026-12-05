@@ -342,6 +342,9 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["probability_engine_cache_hit"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
+    assert payload["data"]["signal"] == "HOLD"
+    assert payload["data"]["signal_eligible"] is False
+    assert payload["data"]["tp_sl_available"] is False
 
 
 def test_biquote_is_explicitly_unverified_and_not_independent(monkeypatch):

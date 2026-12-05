@@ -692,3 +692,24 @@ These are newly committed changes on `integration-platform`, not a branch merge.
 - Compare current-vintage and point-in-time results to demonstrate that historical revisions do not leak into earlier forecast origins.
 - Verify actual sample counts and effective independent blocks at each horizon. Overlapping monthly origins are not independent.
 - Keep this evaluator offline/research-only; no API route or production forecast behavior is changed by this recovery.
+
+
+## 17. Probability diagnostics and runtime/data-quality recovery (2026-12-05)
+
+### 17.1 Probability diagnostics branch disposition
+The `v4.4-phase1-diagnostics` candidate is 4 commits ahead and 26 behind `integration-platform`; `audit-incorporation-phase-1` is 18 ahead and 26 behind. Neither is suitable for wholesale merge. Their useful diagnostics include explicit unevaluable states, null Brier/log-loss when no held-out observations exist, proper-score baselines, confusion matrix, ROC-AUC only when both classes exist, calibration bins, and sample/exclusion counts. These can be ported independently. More invasive candidate changes—new challenger models, feature ablations, shrinkage and probability engine refactoring—remain separate experiments and must not alter live probabilities without paired chronological evidence.
+
+### 17.2 Current production gap: missing DXY was zero-filled
+Inspection of current `integration-platform/main.py` showed that absent or unusable DXY was represented by zero-valued `dxy_ret_1h` and `dxy_corr`. This could make missing context appear like observed neutral DXY behaviour. The production feature selector already excludes DXY when `dxy_available` is false, so zero-filling was unnecessary.
+- Replaced those zero values with NaN.
+- Extracted `short_term_feature_columns(dxy_available)` to make optional DXY feature inclusion explicit.
+- Added a regression test confirming DXY columns are absent from EUR/USD-only mode and present only when the DXY feed is eligible.
+- No model weights, probability outputs, thresholds or live execution rules were changed by this port.
+
+### 17.3 Runtime/cache and data-quality candidate review
+`audit-short-term-runtime-and-cache` is 6 commits ahead and 29 behind; `data-quality-freshness-gate` is 7 ahead and 33 behind. Their useful concepts include deterministic exact-input probability caching, completed-candle validation, explicit stale-feed rejection, and avoiding missing-DXY zero imputation. The integration branch already contains exact-input caching and hourly candle validation from earlier integration work; the missing-DXY correction above was extracted. DXY provider cache/cooldown remains a possible follow-up, but it must not hold a network call while a global lock is held or silently serve stale DXY as fresh. FX-session-aware missing-interval accounting still requires separate tests before porting.
+
+### 17.4 Macro evaluator regression status
+- Run #504 passed after correcting the CPI expected value and invalid-series fixture. This covers the macro data module and existing suite at commit `e57ab2f444128dca3a1d81a7aa47ea89830b145a`.
+- The newly added evaluator-level tests initially exposed a test-fixture key mismatch: the evaluator normalizes integer horizons to keys `"1"` and `"3"`, not `"1.0"` and `"3.0"`. The test was corrected. Run #508 is queued/in progress; no pass is claimed until it completes.
+- A successful synthetic evaluator test is only a code/leakage regression check. Actual ALFRED retrieval, data lineage, real historical skill and effective independent sample sizes remain unverified.

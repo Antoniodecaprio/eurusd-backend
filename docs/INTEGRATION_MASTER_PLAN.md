@@ -384,3 +384,140 @@ No merge to `main` is authorized by this plan. The integration branch is the wor
 - Initial plan created on `integration-platform` from the recorded production baseline.
 - Initial audit findings and provisional dispositions recorded.
 - Update this section whenever an integration decision, test gate or migration status changes.
+
+
+## 13. Phase 0 — refreshed GitHub inventory (2026-12-05)
+
+### 13.1 Branch inventory
+
+The refreshed branch search returned 46 branches, including `main` and the newly created `integration-platform`. The following names were returned by GitHub:
+
+```text
+accuracy-first-v4.4
+audit-hardening-dec-2026
+audit-incorporation-phase-1
+audit-short-term-runtime-and-cache
+brier-ensemble-calibration-upgrade
+data-quality-freshness-gate
+feature/arima-accuracy-efficiency
+feature/arima-independent-engine
+feature/currency-forecast-performance-calibration
+feature/forecast-arena-aire-foundation
+feature/forecast-arena-six-models
+feature/v6-adaptive-accuracy-engine
+feature/v6-next-day-edge-validation
+feature/v6-outcome-yields-edge
+feature/walkforward-calibration-regime
+fix/adaptive-forecast-models
+fix/arima-independent-upgrade
+fix/ou-candidate-reporting
+fix/v6-path-step-metrics
+fix/validation-fold-purge-pr21
+fix-feed-consistency-undefined
+fix-fx-session-gap-audit
+fix-refetch-workflow-validation
+fix-short-term-forecast-runtime
+h1-acquisition-dispatch-bootstrap
+historical-h1-refetch-diagnostic
+incremental-market-data-journal
+integrate-gap-register-api
+integration-platform
+long-horizon-ppp-audit
+macro-and-calibration-data-integrity
+macro-forecast-rebuild
+macro-v2-forecast-fix
+main
+perf/dxy-cache-and-stage-timing-pr22
+phase-1a-mobile-response-cap-200
+phase-1a-provider-evidence
+phase-1b-three-provider-consensus
+phase-1c-biquote-live-feed
+phase-2-integration-biQuote
+phase-2-probabilistic-engine
+v4.4-forecast-entry-monitor
+v4.4-live-execution-calibration
+v4.4-phase1-diagnostics
+v6-development
+```
+
+A second page request returned no additional branches. Branch SHAs should be captured from the current GitHub refs before any future cherry-pick or merge; the comparison endpoint used in this audit did not consistently expose the head SHA in its normalized result.
+
+### 13.2 Branch comparison findings against `main`
+
+The comparison API was run against the following branch set. Ahead/behind values are relative to the inspected `main` baseline and can change as branches advance.
+
+| Branch | Ahead | Behind | Initial disposition |
+|---|---:|---:|---|
+| `integration-platform` | 1 | 0 | Current integration workspace |
+| `v6-development` | 69 | 25 | Reference tree; do not merge wholesale |
+| `feature/arima-accuracy-efficiency` | 309 | 25 | Broad V6 snapshot; source for capability extraction |
+| `feature/currency-forecast-performance-calibration` | 309 | 25 | Same broad V6 snapshot family; compare exact tree before use |
+| `feature/forecast-arena-aire-foundation` | 306 | 25 | Earlier broad V6 snapshot |
+| `feature/forecast-arena-six-models` | 138 | 25 | Earlier Arena snapshot |
+| `feature/v6-adaptive-accuracy-engine` | 74 | 25 | V6 snapshot containing adaptive accuracy |
+| `feature/v6-next-day-edge-validation` | 308 | 25 | V6 snapshot containing next-day edge validation |
+| `feature/v6-outcome-yields-edge` | 397 | 25 | Later V6 snapshot; inspect incremental additions |
+| `feature/walkforward-calibration-regime` | 67 | 25 | Earlier V6 snapshot |
+| `fix/adaptive-forecast-models` | 68 | 25 | Earlier V6 snapshot |
+| `fix/arima-independent-upgrade` | 136 | 25 | V6 snapshot with ARIMA/Arena work |
+| `fix/ou-candidate-reporting` | 72 | 25 | Earlier V6 snapshot |
+| `fix/v6-path-step-metrics` | 72 | 25 | V6 snapshot with timestamped path work |
+| `accuracy-first-v4.4` | 214 | 12 | Separate accuracy/data-audit development line |
+| `fix-fx-session-gap-audit` | 224 | 12 | Same audit family; compare with merged gap-audit PRs |
+| `integrate-gap-register-api` | 218 | 12 | Same audit family; avoid duplicate incorporation |
+| `macro-forecast-rebuild` | 277 | 12 | Broad macro/audit snapshot; extract only reviewed capabilities |
+| `audit-hardening-dec-2026` | 16 | 19 | Diverged, inspect selectively |
+| `audit-incorporation-phase-1` | 18 | 12 | Overlaps probability engine and main.py |
+| `audit-short-term-runtime-and-cache` | 6 | 14 | Diverged; compare with merged runtime fixes |
+| `brier-ensemble-calibration-upgrade` | 13 | 17 | Diverged; compare with merged probability work |
+| `data-quality-freshness-gate` | 7 | 18 | Diverged; much of the concern is already addressed in main |
+| `feature/arima-independent-engine` | 4 | 21 | Small isolated ARIMA candidate |
+| `fix/validation-fold-purge-pr21` | 2 | 13 | Historical fix; PR #21 is closed |
+| `fix-feed-consistency-undefined` | 1 | 15 | Historical fix; PR #19 is closed |
+| `fix-refetch-workflow-validation` | 1 | 10 | Historical fix; PR #29 is closed |
+| `fix-short-term-forecast-runtime` | 2 | 16 | Historical fix; PR #18/#20 are closed |
+| `h1-acquisition-dispatch-bootstrap` | 4 | 12 | Workflow-only acquisition tooling |
+| `historical-h1-refetch-diagnostic` | 2 | 11 | Workflow-only diagnostic |
+| `incremental-market-data-journal` | 4 | 12 | Separate persistence proposal; migration review required |
+| `long-horizon-ppp-audit` | 18 | 12 | Macro validation source; do not merge wholesale |
+| `macro-and-calibration-data-integrity` | 0 | 17 | Behind main; no unique changes to merge |
+| `macro-v2-forecast-fix` | 2 | 6 | Diverged; inspect against current macro implementation |
+| `perf/dxy-cache-and-stage-timing-pr22` | 0 | 12 | Behind main; no unique changes to merge |
+| `phase-1a-mobile-response-cap-200` | 66 | 25 | V6 provider evidence snapshot |
+| `phase-1a-provider-evidence` | 70 | 25 | V6 provider evidence snapshot |
+| `phase-1b-three-provider-consensus` | 66 | 25 | V6 snapshot; do not infer source independence |
+| `phase-1c-biquote-live-feed` | 94 | 25 | V6 snapshot; BiQuote lineage restrictions apply |
+| `phase-2-integration-biQuote` | 100 | 25 | V6 snapshot; inspect provider integration |
+| `phase-2-probabilistic-engine` | 83 | 25 | V6 probabilistic engine snapshot |
+| `v4.4-forecast-entry-monitor` | 6 | 20 | Diverged production-line work |
+| `v4.4-live-execution-calibration` | 4 | 21 | Diverged production-line work |
+| `v4.4-phase1-diagnostics` | 4 | 12 | Probability diagnostics source; overlaps PR #22/#23 |
+
+**Interpretation:** many V6 branches are snapshots along one development history, not independent feature branches. Their ahead counts are cumulative and must not be added together. Several similarly named accuracy/audit branches contain large numbers of common files. Use the latest coherent V6 tree as a read-only reference and extract tested modules, not a sequence of whole-branch merges.
+
+### 13.3 PR inventory refreshed
+
+GitHub returned PRs #1–#34. Current state at the time of this query:
+
+- Open: #8, #9, #10, #11, #12, #22, #23, #24, #25, #31, #34.
+- Closed: #1–#7, #13–#21, #26–#30, #32–#33.
+
+PRs #1–#7 and #13–#21/#26–#30/#32–#33 are closed; verify whether each was merged before treating it as production code. The title and state alone do not prove the merge commit is in `main`.
+
+High-priority overlapping PR groups:
+- #22 and #23: diagnostics and probability-engine overlap.
+- #24: independent 72-hour challenger; keep shadow-only.
+- #25: macro historical evaluation; PPP correction itself is already in main.
+- #8–#12: V6 Arena/AIRE/ARIMA foundation; these form a development sequence with overlapping files.
+- #31 and #34: V6 outcome/path semantics; integrate only after checking against the latest V6 tree and closed #32/#33.
+
+### 13.4 Phase 0 decisions
+
+1. Do not merge any of the broad V6 branches into `integration-platform` as a single merge.
+2. Do not merge branches that are behind `main` and contain no unique commits.
+3. Use `long-horizon-ppp-audit` only as a source for macro validation after a direct file/test review.
+4. Reconcile PR #22/#23 as one diagnostics implementation rather than stacking both blindly.
+5. Treat `feature/arima-accuracy-efficiency` and `v6-development` as broad snapshots. Prefer the latest complete V6 tree for reference, then extract the required modules and tests.
+6. The integration branch currently contains only the master-plan documentation commit beyond `main`; no application code has been merged yet.
+
+**Phase 0 status:** branch and PR name/state inventory refreshed; broad ancestry comparisons completed. Exact per-branch head SHAs and complete PR patch/CI audit remain to be captured at the point each capability is selected. Endpoint fixtures and dependency-lock audit are also outstanding.

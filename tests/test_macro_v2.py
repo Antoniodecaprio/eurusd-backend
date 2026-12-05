@@ -18,7 +18,8 @@ def _macro_frame():
     spot = np.exp(q) * us_cpi / euro_cpi
     return pd.DataFrame({
         "spot": spot, "us_cpi": us_cpi, "ez_cpi": euro_cpi,
-        "p_us": np.log(us_cpi), "p_ez": np.log(euro_cpi),\n        "q": np.log(spot) + np.log(euro_cpi) - np.log(us_cpi),
+        "p_us": np.log(us_cpi), "p_ez": np.log(euro_cpi),
+        "q": np.log(spot) + np.log(euro_cpi) - np.log(us_cpi),
     }, index=index)
 
 

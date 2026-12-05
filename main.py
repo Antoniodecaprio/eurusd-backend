@@ -1059,6 +1059,7 @@ def macro_flutter_response(payload: dict) -> dict:
     }
 
 
+@app.post("/forecast/v2")
 @app.post("/forecast")
 def get_forecast(req: ForecastRequest):
     """Long-horizon macro forecast using one consistent USD-per-EUR convention."""
@@ -1124,6 +1125,7 @@ def get_forecast(req: ForecastRequest):
             # reference observation, not a live executable market quote.
             "spot_rate": spot,
             "reference_rate": spot,
+            "reference_rate_type": "latest_completed_monthly_FRED_observation",
             "reference_observation_date": observation_date,
             "reference_observation_age_days": int(observation_age_days),
             "quote_convention": "USD per EUR",

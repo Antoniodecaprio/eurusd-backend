@@ -752,3 +752,19 @@ A high behind-count is a risk indicator, not an automatic rejection. First deter
 - Do not merge directly into protected `main` during this integration phase. Complete and validate the work on `integration-platform`; production promotion remains a separately reviewed release step.
 
 **Completion standard:** every candidate must end in one of these explicit states: integrated by merge; integrated by selective port/rebuild; retained as research with a documented promotion gate; superseded by a named implementation; or rejected with a concrete reason. “Too divergent” by itself is not a sufficient final disposition.
+
+
+
+## 19. Entry-monitor branch disposition (2026-12-05)
+
+Source: `v4.4-forecast-entry-monitor`, source `main.py` blob SHA `43f21613098344c3ff4e15dbbe03a8c0bde67739`. At inspection it was 6 commits ahead and 44 behind `integration-platform`; its unique diff was concentrated in `main.py` (+311/-32) and did not provide a dedicated test file. Wholesale merge is not appropriate because it would reintroduce stale application code over subsequent integration fixes.
+
+The source branch contains useful persistent Telegram entry monitoring, expiry checks, candle freshness checks, entry-zone/crossing alerts and one-alert-per-setup state. The current integration branch already had an entry monitor, atomic state persistence, startup/shutdown task lifecycle, and quote availability safeguards. The selective recovery therefore focuses on the missing stale/future timestamp gate rather than replacing the current monitor with the older implementation.
+
+- Added `is_entry_setup_fresh` to `main.py`. It fails closed unless the setup has BUY/SELL direction, a timezone-aware creation timestamp, a forecast horizon from 1–7 days, and a valid completed-candle timestamp no more than 135 minutes old and not in the future. It also expires setups at the requested horizon.
+- Replaced the inline monitor timestamp checks with this single testable helper.
+- Added `tests/test_entry_monitor.py` covering valid, expired, missing/stale candle, future candle, naive timestamp, invalid signal and invalid horizon cases.
+- Selective recovery commit: `57e705ab237b8ea1ff46a9bc33cd6fae86ef4caa` (helper and monitor wiring); test commit: `224510059cd0c73f4d5db6325559e7663791a241`.
+- CI run 47553548352 was in progress at documentation time; no passing result is claimed until completion.
+
+**Disposition:** integrated by selective port/rebuild on `integration-platform`; original branch not merged because its 44-commit lag makes wholesale replacement unsafe and current integration already contains the monitor foundation. The source branch's alert-crossing behavior is not claimed as integrated. BiQuote remains indicative only and must never be represented as a Headway fill or independent provider confirmation.

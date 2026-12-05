@@ -836,3 +836,40 @@ The source workflow compiles only `main.py`, runs pytest, and omits the integrat
 The branch's test coverage for entry geometry, spread rejection, candle freshness, purged folds, cache identity and endpoint runtime is already represented in the current suite, with additional integration-specific tests for BiQuote provenance, macro path/convention, missing DXY and probability diagnostics.
 
 **Disposition:** superseded by the current `integration-platform/main.py`, `tests/test_main.py`, and stricter `.github/workflows/quality-checks.yml`. No source code port or wholesale merge is warranted. This is not a rejection of the hardening work: the applicable safeguards and tests are already integrated in the newer implementation.
+
+
+## 22. Runtime/cache and data-quality branch dispositions (2026-12-05)
+
+### 22.1 `audit-short-term-runtime-and-cache`
+Compared with integration at review: 6 commits ahead, 49 behind; common merge base `f383d5542652fc66c2194b60c966e35cd539f9f8`. Changes touched the workflow, `main.py`, and `tests/test_main.py`.
+
+The candidate's exact-input probability cache and deep-copy behavior are already present in the current integration branch, including a regression test proving identical-input hits and changed-candle misses. Its H1 completed-candle freshness checks, feed validation, runtime undefined-local regression test, and entry-monitor expiry/candle-age protections are also present in the current implementation and test suite. The candidate's additional DXY caching/cooldown concept was not a safe independent improvement to port from this snapshot: the branch's provider-fetch block still performs provider requests directly and does not provide a distinct, fully tested cache implementation that can be lifted without coupling it to its older endpoint code.
+
+**Disposition:** superseded by the current `main.py` exact-input model cache, `validate_hourly_ohlc`, `is_entry_setup_fresh`, and corresponding tests. No source code port or wholesale merge.
+
+### 22.2 `data-quality-freshness-gate`
+Compared with integration at review: 7 commits ahead, 53 behind; common merge base `0e86c4040b3737dccb1c7a4f19f6075784203965`. Changes were limited to `main.py` and `tests/test_main.py`.
+
+Its core contribution—completed H1 candle validation, rejection of stale/invalid OHLC, and protection against future/overlapping target leakage—is already represented in current integration code and tests. Its older DXY missing-data fallback sets `dxy_ret_1h` and `dxy_corr` to zero, which is specifically incompatible with the current correction that preserves missing values as NaN and excludes unavailable DXY features. It must not be merged.
+
+**Disposition:** superseded by the current freshness validator and missing-DXY-safe feature selection; no source code port or wholesale merge. The zero-imputation behavior is explicitly rejected.
+
+## 23. Brier ensemble calibration branch disposition (2026-12-05)
+
+Source: `brier-ensemble-calibration-upgrade`, 13 commits ahead and 52 behind integration at review; merge base `f88b55e623c55c2c5f6768508bf6c5ecaa39c789`. The branch added a replacement `probability_engine.py` (+521 lines) and changed `main.py`; it is not a clean incremental patch.
+
+The branch's main concepts—purged expanding folds, multiple candidate learners, cross-fitted stacking, a gated calibration layer and covariate-drift attenuation—are already represented in the current integration `probability_engine.py`. The current implementation has deliberately lower model iteration counts and fold settings to reduce request latency while retaining the purged nested validation structure. The branch's replacement module is not merged because it would overwrite the current resource-tuned implementation. Its small direct tests cover purged folds, drift-gate bounds, single-class probability handling and identity calibration; current tests cover the broader probability diagnostics and runtime integration. No claim is made that either branch demonstrates live-market forecast skill; that still requires a real, chronological, independently reproducible evaluation.
+
+**Disposition:** superseded by the named current `probability_engine.py` implementation. No source module merge or live model promotion.
+
+## 24. Macro-v2 route recovery (2026-12-05)
+
+Source: `macro-v2-forecast-fix`, 2 commits ahead and 41 behind integration at review; merge base `3ae702c98bcb5d932afb58a15cdf909c79360849`. The source adds a distinct `POST /forecast/v2` route and route tests. The useful capability is a versioned URL for the current monthly macro path, with explicit metadata that the reference rate is the latest completed monthly FRED observation and is not a live quote.
+
+Rather than copying the old branch's macro implementation and its separate schema/engine, the route was added as an alias to the current `get_forecast` implementation, preserving the existing `macro_math.py` calculations, response adapter and backward-compatible `POST /forecast` contract. The versioned route's test checks the monthly path, confidence-interval ordering, quote convention, non-executable macro status, invalid horizon rejection, and equivalence with the legacy route.
+
+- Route recovery commit: `ee41505eb6cd91d25531a1285d53fa2bfdabdf22`.
+- Test commit: `c185f26fd8a7e1683b6f427a9fc638344536c620`.
+- CI run 47555171356 was still running at documentation time; do not claim a pass until it completes.
+
+**Disposition:** integrated by selective port/rebuild as a versioned route alias; original branch not merged because its old macro engine and response schema are superseded by current macro_math implementation. The existing legacy route remains available.

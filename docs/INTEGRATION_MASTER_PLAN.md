@@ -713,3 +713,12 @@ Inspection of current `integration-platform/main.py` showed that absent or unusa
 - Run #504 passed after correcting the CPI expected value and invalid-series fixture. This covers the macro data module and existing suite at commit `e57ab2f444128dca3a1d81a7aa47ea89830b145a`.
 - The newly added evaluator-level tests initially exposed a test-fixture key mismatch: the evaluator normalizes integer horizons to keys `"1"` and `"3"`, not `"1.0"` and `"3.0"`. The test was corrected. Run #508 is queued/in progress; no pass is claimed until it completes.
 - A successful synthetic evaluator test is only a code/leakage regression check. Actual ALFRED retrieval, data lineage, real historical skill and effective independent sample sizes remain unverified.
+
+
+### 17.5 Selective probability diagnostics implementation
+The unique diagnostic portion of `v4.4-phase1-diagnostics` has now been ported into the existing `probability_engine.py` on `integration-platform`, without importing its challenger models, feature ablation, shrinkage, or calibration/model-selection changes.
+- `_metric_bundle` now validates equal input lengths and binary labels, excludes non-finite aligned rows pairwise, and reports excluded/sample counts.
+- Empty or wholly invalid evaluation returns `status=not_evaluable` and null scores rather than a misleading Brier/log-loss/accuracy of zero.
+- Scored results add precision, recall, ROC-AUC (only when both classes exist), predicted/actual up rates, probability dispersion, calibration gap, confusion matrix and calibration bins.
+- Added `tests/test_probability_diagnostics.py` for empty data, standard metrics, single-class ROC-AUC, non-finite exclusions, mismatched arrays and invalid labels.
+- This helper is used by the existing probability engine for proper scores; no live model architecture or probability calibration rule was changed. CI is being rerun after the import and tests were committed. No result is assumed until GitHub reports completion.

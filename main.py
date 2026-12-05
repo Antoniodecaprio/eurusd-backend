@@ -1012,6 +1012,8 @@ def macro_flutter_response(payload: dict) -> dict:
                 }:
                     result[key] = 0.0
                     result[key + "_available"] = False
+                elif isinstance(item, (bool, np.bool_)):
+                    result[key] = bool(item)
                 elif isinstance(item, (int, float, np.number)):
                     valid = bool(np.isfinite(float(item)))
                     result[key] = float(item) if valid else 0.0

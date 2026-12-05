@@ -587,7 +587,7 @@ Files inspected on `v6-development`:
 - Production baseline code/dependency inspection: partially complete.
 - Exact endpoint/OpenAPI fixtures: pending.
 - Full baseline test execution: not run from this connector session; the inspected GitHub Actions run for the baseline commit was successful.
-- Phase 1 provider/data-fabric inspection: started; no application code has been merged or modified.
+- Phase 1 provider/data-fabric inspection: started; BiQuote provenance safeguards are implemented on the integration branch and remain unapproved for production.
 - No production database migrations or deployments have been performed.
 
 
@@ -657,15 +657,38 @@ The integration branch is no longer documentation-only. It contains a BiQuote pr
 - Tests cover successful quote parsing and provider failure provenance.
 - CI now includes `integration-platform` push events and compiles/lints the macro and probability modules.
 
-Latest recorded integration commit at the time of this update: `f419bf6f602684ccf5eb2f1c3b373550084e488b`. The workflow run was not yet visible in GitHub at inspection time; test status remains pending. This code is not yet approved for production.
+The BiQuote changes are followed by recovery of the current point-in-time macro evaluator's missing data dependency. The workflow run for the latest test commit is in progress; no passing result is claimed yet. This code is not yet approved for production.
 
 ### 15.6 Immediate next work
 
-1. Complete and run the BiQuote regression tests; inspect the test fixture against the actual response adapter and signal gate.
-2. Recover `long-horizon-ppp-audit` validation code/tests, adapting it to the current corrected macro maths without copying the old sign correction.
-3. Reconcile `v4.4-phase1-diagnostics`, PR #22 and PR #23 into one evidence-backed implementation.
-4. Recover the unique runtime/cache and data-quality fixes from their stale branches, with FX-session-aware gaps and reproducible benchmarks.
-5. Review the entry-monitor/live-calibration candidates after quote-safety tests are complete.
-6. Keep ARIMA and V6 research modules shadow-only until chronological evidence supports them.
+1. Inspect the BiQuote CI result and fix any failures before considering that safeguard complete.
+2. Recover `long-horizon-ppp-audit` selectively. The old branch is 18 commits ahead and 21 behind `integration-platform`; its older evaluator is superseded. The current `macro_validation.py` is already present in `main` and `integration-platform`, but imports a missing `macro_data.py`. Added `macro_data.py` to reconstruct ALFRED point-in-time vintages and `tests/test_macro_data.py` to cover revision timing, one-month CPI lag, quote convention and invalid/missing inputs. These additions are synthetic-test scaffolding, not proof of historical forecast skill.
+3. Add evaluator-level tests and verify the ALFRED data contract, including release availability and observation-date alignment, before exposing a macro backtest endpoint.
+4. Reconcile `v4.4-phase1-diagnostics`, PR #22 and PR #23 into one evidence-backed implementation.
+5. Recover unique runtime/cache and data-quality fixes from stale branches, with FX-session-aware gaps and reproducible benchmarks.
+6. Review entry-monitor/live-calibration candidates after quote-safety tests are complete.
+7. Keep ARIMA and V6 research modules shadow-only until chronological evidence supports them.
 
 **No candidate will be silently discarded because it is behind. No candidate will be promoted because it has a large commit count.**
+
+
+## 16. Selective macro validation recovery (2026-12-05)
+
+### 16.1 Branch disposition
+The current comparison against `integration-platform` reports `long-horizon-ppp-audit` as 18 commits ahead and 21 behind. It is divergent and must not be merged wholesale. Its earlier `macro_math.py` contains the older un-compounded inflation-differential approximation and an older real-rate fitting implementation. Current production `macro_math.py` already has the corrected USD-per-EUR convention, compounded relative-PPP drift, and conservative ADF/KPSS model selection. Therefore the old branch's model implementation is superseded; its expanding-origin evaluation concept and validation tests are the recoverable value.
+
+### 16.2 Current evaluator dependency repair
+Current `macro_validation.py` is already present on `main` and `integration-platform`, and uses the current production macro functions. It imports `macro_data.build_macro_vintage_frame`, but `macro_data.py` was missing from both inspected trees. This was a concrete integration defect.
+
+Added on `integration-platform`:
+- `macro_data.py`: reconstructs aligned monthly spot/CPI observations from ALFRED-style release rows, selecting only revisions with `realtime_start <= as_of_date`; shifts CPI observation months forward by one month to match the production loader's conservative lag; computes `q = log(USD_per_EUR) + log(EUR_CPI) - log(US_CPI)`.
+- `tests/test_macro_data.py`: tests future-revision exclusion, revision inclusion after publication, CPI lag/sign convention, and fail-closed handling for missing series/invalid values.
+
+These are newly committed changes on `integration-platform`, not a branch merge. Latest test commit: `94e2ca91574164d1707ca6bc340991a24d1952c8`. GitHub Actions run 501 (`47527013126`) was still in progress at last check. Do not mark tests passed until the run concludes successfully.
+
+### 16.3 Remaining verification before use
+- Confirm ALFRED release files use the supported columns and date semantics; if retrieval includes `realtime_end`, handle vintage intervals explicitly and deterministically.
+- Add evaluator-level tests with synthetic release histories and enough origins to exercise scored and insufficient-origin states.
+- Compare current-vintage and point-in-time results to demonstrate that historical revisions do not leak into earlier forecast origins.
+- Verify actual sample counts and effective independent blocks at each horizon. Overlapping monthly origins are not independent.
+- Keep this evaluator offline/research-only; no API route or production forecast behavior is changed by this recovery.

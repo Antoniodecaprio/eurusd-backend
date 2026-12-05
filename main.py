@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_math import fit_real_rate_dynamics, forecast_macro_from_history
 from functools import lru_cache
 
 logging.basicConfig(level=logging.INFO)
@@ -997,6 +998,135 @@ def build_journal_csv_response(rows):
 @app.get("/")
 def read_root():
     return {"status": "API is running - Quant v4.4.0"}
+
+@app.post("/forecast/v2")
+def get_forecast_v2(req: ForecastRequest):
+    """
+    Versioned macro forecast using the unit-consistent macro_math engine.
+    The reference price is the latest completed monthly FRED observation,
+    never represented as a live executable quote.
+    """
+    try:
+        cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        df = fetch_macro_data_cached(cache_key).copy()
+        if len(df) < 120:
+            raise ValueError("At least 120 aligned monthly observations are required.")
+
+        # FRED DEXUSEU is USD per EUR. Correct real-rate convention:
+        # q = log(USD_per_EUR) + log(Euro-area CPI) - log(US CPI).
+        q_history = (
+            np.log(df["spot"].astype(float))
+            + df["p_ez"].astype(float)
+            - df["p_us"].astype(float)
+        ).to_numpy(dtype=float)
+        fit = fit_real_rate_dynamics(q_history)
+        latest = df.iloc[-1]
+        reference_spot = float(latest["spot"])
+        reference_date = pd.Timestamp(df.index[-1]).date()
+        us_cpi = float(latest["us_cpi"])
+        euro_cpi = float(latest["ez_cpi"])
+
+        terminal = forecast_macro_from_history(
+            spot=reference_spot,
+            us_cpi=us_cpi,
+            euro_cpi=euro_cpi,
+            q_history=q_history,
+            horizon_years=req.horizon_years,
+            pi_us=req.pi_us,
+            pi_euro=req.pi_ez,
+            fitted_dynamics=fit,
+        )
+
+        # Calculate every monthly horizon independently from the same origin
+        # and fitted parameters. This produces a model-derived path, not a
+        # straight-line interpolation between endpoints.
+        step_count = max(1, int(round(req.horizon_years * 12)))
+        forecast_path = []
+        for month in range(1, step_count + 1):
+            years_ahead = month / 12.0
+            step = forecast_macro_from_history(
+                spot=reference_spot,
+                us_cpi=us_cpi,
+                euro_cpi=euro_cpi,
+                q_history=q_history,
+                horizon_years=years_ahead,
+                pi_us=req.pi_us,
+                pi_euro=req.pi_ez,
+                fitted_dynamics=fit,
+            )
+            forecast_path.append({
+                "timestamp": (pd.Timestamp(reference_date) + pd.DateOffset(months=month)).date().isoformat(),
+                "month": month,
+                "horizon_years": years_ahead,
+                "median_rate": step["median_rate"],
+                "expected_rate": step["expected_rate"],
+                "ci_50_low": step["ci_50_low"],
+                "ci_50_high": step["ci_50_high"],
+                "ci_90_low": step["ci_90_low"],
+                "ci_90_high": step["ci_90_high"],
+                "p_up": step["p_up"],
+            })
+
+        now_utc = pd.Timestamp.now(tz="UTC")
+        observation_timestamp = pd.Timestamp(df.index[-1]).tz_localize("UTC")
+        age_days = max(0.0, (now_utc - observation_timestamp).total_seconds() / 86400.0)
+        historical_data = [
+            {"date": pd.Timestamp(date).date().isoformat(), "price": float(row["spot"])}
+            for date, row in df.tail(60).iterrows()
+        ]
+
+        response_data = {
+            "current_state": {
+                "reference_rate": reference_spot,
+                "reference_rate_type": "latest_completed_monthly_FRED_observation",
+                "reference_observation_date": reference_date.isoformat(),
+                "reference_age_days": round(age_days, 2),
+                "live_quote_available": False,
+                "ppp_equilibrium_estimate": terminal["ppp_equilibrium_estimate"],
+                "deviation_q": terminal["deviation_q"],
+                "half_life_years": terminal["half_life_years"],
+                "macro_model": terminal["macro_model"],
+                "macro_bias": (
+                    "Bullish" if terminal["p_up"] > 0.55
+                    else "Bearish" if terminal["p_up"] < 0.45
+                    else "Neutral"
+                ),
+                "quote_convention": "USD per EUR",
+                "real_rate_definition": "log(EURUSD) + log(Euro-area CPI) - log(US CPI)",
+                "data_source": "FRED",
+            },
+            "forecast": {
+                "horizon_years": req.horizon_years,
+                "p_up": terminal["p_up"],
+                "expected_rate": terminal["expected_rate"],
+                "median_rate": terminal["median_rate"],
+                "ci_50_low": terminal["ci_50_low"],
+                "ci_50_high": terminal["ci_50_high"],
+                "ci_90_low": terminal["ci_90_low"],
+                "ci_90_high": terminal["ci_90_high"],
+                "variance_log_change": terminal["variance_log_change"],
+            },
+            "forecast_path": forecast_path,
+            "historical_data": historical_data,
+            "diagnostics": terminal["macro_diagnostics"],
+            "limitations": [
+                "This is a long-horizon macro forecast, not an intraday trading signal.",
+                "The reference rate is a monthly FRED observation, not a live broker quote.",
+                "Intervals are conditional model intervals and exclude parameter, future-inflation and structural-break uncertainty."
+            ],
+        }
+        return {
+            "status": "success",
+            "schema_version": "2.0",
+            "data": response_data,
+        }
+    except Exception as exc:
+        logger.exception("Macro Forecast v2 Error")
+        raise HTTPException(
+            status_code=500,
+            detail={"status": "error", "message": "Macro forecast calculation failed."}
+        )
+
 
 @app.post("/forecast")
 def get_forecast(req: ForecastRequest):

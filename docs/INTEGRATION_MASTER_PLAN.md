@@ -768,3 +768,28 @@ The source branch contains useful persistent Telegram entry monitoring, expiry c
 - CI run 47553548352 was in progress at documentation time; no passing result is claimed until completion.
 
 **Disposition:** integrated by selective port/rebuild on `integration-platform`; original branch not merged because its 44-commit lag makes wholesale replacement unsafe and current integration already contains the monitor foundation. The source branch's alert-crossing behavior is not claimed as integrated. BiQuote remains indicative only and must never be represented as a Headway fill or independent provider confirmation.
+
+
+## 20. Additional execution, audit, runtime and macro branch dispositions (2026-12-05)
+
+### 20.1 `v4.4-live-execution-calibration`
+Source head `08cf67a53a4d7e093a45084065e26f187a83f405`; 4 commits ahead / 49 behind the integration branch at review. Its distinct calibration routine fits Platt scaling to an older two-model XGBoost/RandomForest OOF stream, with a 70/30 chronological split and conditional adoption when holdout Brier improves. The current integration branch has replaced that pipeline with the nested, purged multi-level probability engine, fold-level baseline checks, and gated residual calibration diagnostics. Porting the older calibrator would downgrade the model architecture and duplicate calibration logic. Its entry/SL/TP geometry is also already present in the current API, with additional feed-consistency and spread-cost gates.
+**Disposition:** superseded by the current `probability_engine.py` and current execution gates. No branch merge or calibration port. Its claimed holdout improvement is not independent evidence of live-market profitability.
+
+### 20.2 `audit-hardening-dec-2026`
+Source head `b8391fdaa59aadcba56417d489a2d30f4b6233ed`; 16 commits ahead / 47 behind. Its tests cover request validation, numeric adapters, RSI/ATR/ADX, entry-level geometry, static calendar fields and response compatibility. These behaviors are represented in current code/tests; the source branch's main implementation is an older snapshot and its test suite does not add a distinct security fix or a new independently useful audit gate. The source branch's direct BiQuote/candle checks are superseded by current explicit feed-consistency and BiQuote provenance restrictions.
+**Disposition:** superseded by current integration implementation and existing regression coverage; wholesale merge rejected to avoid restoring old application code. No unique unported capability identified in this review.
+
+### 20.3 `audit-short-term-runtime-and-cache`
+Source head `f4ecdd58a4cdc4c3bb897161b60522ebdcef4d71`; 6 commits ahead / 42 behind. Its exact-input probability cache is already present in `integration-platform/main.py`: key includes forecast horizon, features, training rows/targets/timestamps and live features; model execution occurs outside the cache lock; cached results are deep-copied and bounded to six entries. Its completed-candle validator and provider fallback checks are also present in the current branch.
+**Disposition:** superseded by existing integration code. No duplicate cache or stale-feed implementation ported.
+
+### 20.4 `data-quality-freshness-gate`
+Source head `a78b9cb911337e300f19c850f1fd93c97b02b0f1`; 7 commits ahead / 46 behind. Its completed-candle validator and source fallback logic are present in current `main.py`. The source branch still zero-fills missing DXY features, whereas current integration deliberately preserves missing values and excludes DXY from the feature set when unavailable.
+**Disposition:** freshness capability already integrated; missing-DXY behavior on source branch is explicitly not reintroduced. Branch superseded by current freshness gate plus missing-data regression fix.
+
+### 20.5 `macro-v2-forecast-fix`
+Source head `77c5f931b23ac69f1b08fd85548dcfdad024de9c`; 2 commits ahead / 34 behind. It adds `POST /forecast/v2`, a monthly path endpoint using the corrected real-rate convention and explicitly labels the latest completed monthly FRED observation as a reference rate, not a live quote. Current `/forecast` already uses the dedicated `macro_math.py` implementation and returns the monthly forecast path, reference observation date/age, USD-per-EUR convention, and explicit non-executable macro limitations. A second route would duplicate the same product surface and create unnecessary contract ambiguity. Its focused tests exercise the duplicate endpoint rather than a missing capability.
+**Disposition:** superseded by the current `/forecast` + `macro_math.py` contract. No extra endpoint added; preserve the existing API contract.
+
+These are explicit source-branch dispositions, not claims that every original commit was merged. Each capability was compared against the current integration implementation before being classified.

@@ -30,7 +30,6 @@ from probability_engine import run_probability_engine
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
-    real_exchange_rate_log,
 )
 from functools import lru_cache
 
@@ -1149,7 +1148,11 @@ def get_forecast(req: ForecastRequest):
                 "Down" if terminal["p_up"] < 0.45 else "Unknown"
             ),
         }
-        return macro_flutter_response(raw_response)
+        response = macro_flutter_response(raw_response)
+        if not fitted["stationary"]:
+            response["data"]["current_state"]["deviation_q_available"] = False
+            response["current_state"]["deviation_q_available"] = False
+        return response
     except ValueError as exc:
         logger.warning("Macro forecast input/data validation failed: %s", exc)
         raise HTTPException(

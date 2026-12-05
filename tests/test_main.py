@@ -459,3 +459,13 @@ def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
     assert np.isclose(row["q"], expected)
     assert not np.isclose(row["q"], reversed_convention)
     main.fetch_macro_data_cached.cache_clear()
+
+
+def test_dxy_features_are_excluded_when_feed_is_unavailable():
+    eur_only = main.short_term_feature_columns(False)
+    with_dxy = main.short_term_feature_columns(True)
+    assert "dxy_ret_1h" not in eur_only
+    assert "dxy_corr" not in eur_only
+    assert "dxy_ret_1h" in with_dxy
+    assert "dxy_corr" in with_dxy
+    assert set(eur_only).issubset(with_dxy)

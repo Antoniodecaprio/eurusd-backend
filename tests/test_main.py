@@ -344,6 +344,43 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["response_state"] == "quote_unavailable"
 
 
+def test_biquote_is_explicitly_unverified_and_not_independent(monkeypatch):
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "symbol": "EURUSD",
+                "bid": 1.08000,
+                "ask": 1.08010,
+                "timestamp": pd.Timestamp.now(tz="UTC").isoformat(),
+                "marketState": "open",
+            }
+
+    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: FakeResponse())
+    quote = main.fetch_biquote_quote()
+
+    assert quote["available"] is True
+    assert quote["source"] == "BiQuote"
+    assert quote["source_verified_as_execution_broker"] is False
+    assert quote["source_independence"] == "unverified"
+    assert quote["independent_confirmation_eligible"] is False
+    assert quote["quote_role"] == "indicative_snapshot_and_price_sanity_check_only"
+
+
+def test_biquote_failure_keeps_independence_unverified(monkeypatch):
+    def fail_request(*args, **kwargs):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(main.requests, "get", fail_request)
+    quote = main.fetch_biquote_quote()
+
+    assert quote["available"] is False
+    assert quote["source_independence"] == "unverified"
+    assert quote["independent_confirmation_eligible"] is False
+
+
 def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch):
     idx = pd.date_range("2010-01-31", periods=180, freq="ME")
     us_cpi = 200.0 + np.arange(180) * 0.35

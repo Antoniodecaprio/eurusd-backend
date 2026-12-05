@@ -78,7 +78,7 @@ def test_macro_evaluator_scores_origins_without_using_future_revisions(monkeypat
         as_of_date="2024-12-31",
     )
 
-    report = result["horizons"]["1.0"]
+    report = result["horizons"]["1"]
     assert report["status"] == "scored"
     assert report["sample_count"] >= 20
     assert len(calls) == report["sample_count"]
@@ -121,7 +121,7 @@ def test_macro_evaluator_returns_insufficient_origins_instead_of_fake_scores(mon
         min_train_months=120,
         as_of_date="2024-12-31",
     )
-    report = result["horizons"]["3.0"]
+    report = result["horizons"]["3"]
     assert report["status"] == "insufficient_origins"
     assert report["sample_count"] < report["minimum_required"]
     assert report["models"] == {}

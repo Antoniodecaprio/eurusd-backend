@@ -31,7 +31,7 @@ def test_versioned_macro_route_uses_current_engine_and_monthly_path(monkeypatch)
     })
     assert response.status_code == 200
     payload = response.json()
-    assert payload["schema_version"] == "1.1"
+    assert payload["schema_version"] == "1.2"
     data = payload["data"]
     assert data["current_state"]["live_quote_available"] is False
     assert data["current_state"]["reference_rate_type"] == "latest_completed_monthly_FRED_observation"

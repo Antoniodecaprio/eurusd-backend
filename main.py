@@ -560,37 +560,30 @@ def fetch_macro_data_cached(cache_buster: str):
     return df
 
 def get_macro_state(df):
-    df['q_lag'] = df['q'].shift(1)
-    df_ols = df.dropna().copy()
-    slope, intercept, _, _, _ = linregress(df_ols['q_lag'], df_ols['q'])
-
-    try:
-        adf_p = adfuller(df['q'], regression="c", autolag="AIC")[1]
-    except:
-        adf_p = 1.0
-
-    df_ols['residuals'] = df_ols['q'] - (intercept + slope * df_ols['q_lag'])
-    gmm = GaussianMixture(n_components=2, random_state=42)
-    valid_resids = df_ols['residuals'].dropna()
-    gmm.fit(valid_resids.values.reshape(-1, 1))
-    regimes = gmm.predict(valid_resids.values.reshape(-1, 1))
-    current_regime = int(regimes[-1])
-
-    if 0.0 < slope < 1.0 and adf_p < 0.05:
-        phi = slope
-        q_bar = intercept / (1 - phi)
-        deviation = df['q'].iloc[-1] - q_bar
-        model_type = "AR(1)_mean_reverting"
-        df_ols['regime'] = regimes
-        current_resids = df_ols[df_ols['regime'] == current_regime]['residuals']
-        sigma_eps = current_resids.std() if len(current_resids) > 10 else df_ols['residuals'].std()
-    else:
-        phi = 1.0
-        q_bar = None
-        deviation = 0.0
-        model_type = "random_walk_fallback"
-        sigma_eps = df['q'].diff().std() * np.sqrt(12)
-    return deviation, current_regime, phi, q_bar, model_type, sigma_eps
+    """Return macro context using the same USD-per-EUR real-rate model as /forecast."""
+    q_history = pd.to_numeric(df["q"], errors="coerce").dropna().to_numpy(dtype=float)
+    fit = fit_real_rate_dynamics(q_history)
+    current_q = float(q_history[-1])
+    deviation = (
+        current_q - float(fit["q_equilibrium"])
+        if fit["stationary"] else 0.0
+    )
+    # Keep the legacy six-value return contract for existing short-term callers.
+    # Regime labels are not used as independent model evidence.
+    regime = 0
+    sigma = (
+        float(fit["innovation_std_monthly"])
+        if fit["stationary"]
+        else float(fit["difference_std_monthly"])
+    )
+    return (
+        deviation,
+        regime,
+        float(fit["phi"]),
+        fit["q_equilibrium"],
+        fit["model_type"],
+        sigma,
+    )
 
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
     """

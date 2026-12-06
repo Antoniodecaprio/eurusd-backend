@@ -129,3 +129,49 @@ def test_continuous_euro_area_hicp_series_is_selected():
     from macro_data import SERIES_IDS
 
     assert SERIES_IDS["ez_cpi"] == "CP0000EZCCM086NEST"
+
+
+def test_fetch_all_vintages_counts_but_excludes_fred_dot_missing_values(monkeypatch):
+    def fake_get(url, params, timeout):
+        return FakeResponse({
+            "count": 2,
+            "observations": [
+                {
+                    "date": "2000-01-03",
+                    "realtime_start": "2000-01-04",
+                    "realtime_end": "9999-12-31",
+                    "value": "1.0250",
+                },
+                {
+                    "date": "2000-01-04",
+                    "realtime_start": "2000-01-05",
+                    "realtime_end": "9999-12-31",
+                    "value": ".",
+                },
+            ],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    frame = evaluation.fetch_all_vintages("DEXUSEU", "test-key")
+    assert len(frame) == 1
+    assert frame.iloc[0]["value"] == pytest.approx(1.025)
+    assert frame.attrs["fred_reported_count"] == 2
+    assert frame.attrs["fred_missing_value_count"] == 1
+    assert frame.attrs["fred_usable_value_count"] == 1
+
+
+def test_fetch_all_vintages_rejects_unexpected_nonnumeric_values(monkeypatch):
+    def fake_get(url, params, timeout):
+        return FakeResponse({
+            "count": 1,
+            "observations": [{
+                "date": "2000-01-03",
+                "realtime_start": "2000-01-04",
+                "realtime_end": "9999-12-31",
+                "value": "not-a-number",
+            }],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    with pytest.raises(RuntimeError, match="malformed nonnumeric values"):
+        evaluation.fetch_all_vintages("DEXUSEU", "test-key")

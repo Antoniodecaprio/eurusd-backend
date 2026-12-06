@@ -913,3 +913,14 @@ Source: `v4.4-live-execution-calibration`, source head `08cf67a53a4d7e093a450840
 The calibration concept is already superseded by the current `probability_engine.py`: its nested/purged cross-fit architecture separates meta-model fitting, residual calibration and an untouched chronological holdout; it applies a gated calibrator only when holdout Brier improves, with a conservative sample-size gate. The current engine reports calibration status, holdout Brier/log loss and sample count. This is more leakage-aware than the source branch's simpler 70/30 split. The source branch's entry/stop/target geometry is also already represented in current integration code with completed-candle structure levels, ATR-based risk geometry and feed/calendar/provenance gates.
 
 **Disposition:** superseded by `probability_engine.py`'s purged three-way gated calibration and the current short-term execution safety pipeline. No source code merge or replacement is warranted. Do not interpret historical holdout improvement as proof of future live trading profitability; continue monitoring out-of-sample calibration and realised outcomes.
+
+
+## 29. Audit hardening branch disposition (2026-12-06)
+
+Source: `audit-hardening-dec-2026`, head `b8391fdaa59aadcba56417d489a2d30f4b6233ed`. This is an older application snapshot, not a clean additive patch. Its review confirms useful historical hardening around entry geometry, spread checks, event blocking and endpoint tests, but the current integration implementation has advanced beyond it.
+
+Specific unsafe/stale behavior in the source includes zero-imputing unavailable DXY returns and correlations, and constructing a signal pipeline without the current explicit BiQuote provenance metadata, source-candle freshness gate, exact-input probability-engine cache, DXY provider cache/cooldown, and current probability-engine diagnostics. Its workflow is also less comprehensive than the integration workflow. Replacing current files with this branch would regress data-quality and provenance safeguards.
+
+The current integration code retains the useful entry geometry, spread/ATR gating, calendar blocking and API safety tests while adding the missing-data and provider-failure protections. The source tests are a smaller subset of the expanded integration tests.
+
+**Disposition:** superseded by the current `integration-platform/main.py`, `probability_engine.py`, and `tests/` suite. No wholesale merge and no independent code port required; its applicable protections are already retained in the newer implementation. The source's DXY zero-imputation is explicitly rejected.

@@ -498,3 +498,16 @@ def test_entry_setup_freshness_rejects_stale_missing_future_and_expired_setups()
     assert not main.is_entry_setup_fresh(future, now_utc=now)
     assert not main.is_entry_setup_fresh(expired, now_utc=now)
     assert not main.is_entry_setup_fresh(missing, now_utc=now)
+
+
+def test_openapi_contract_keeps_forecast_and_execution_routes_versioned():
+    schema = main.app.openapi()
+    assert schema["info"]["version"] == "4.4.0"
+    paths = schema["paths"]
+    assert {"/forecast", "/forecast/v2", "/short_term_forecast", "/backtest"} <= set(paths)
+    forecast_fields = schema["components"]["schemas"]["ForecastRequest"]["properties"]
+    assert {"horizon_years", "pi_us", "pi_ez"} <= set(forecast_fields)
+    short_term_fields = schema["components"]["schemas"]["ShortTermRequest"]["properties"]
+    assert "forecast_days" in short_term_fields
+    assert paths["/forecast"]["post"]["requestBody"]
+    assert paths["/short_term_forecast"]["post"]["requestBody"]

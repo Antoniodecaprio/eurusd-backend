@@ -1034,3 +1034,14 @@ This branch contains a materially distinct research extension: first-published E
 The current integration branch already has the production macro forecast, ALFRED point-in-time reconstruction, and an expanding-origin evaluation module with interval/probability diagnostics. The rebuild branch's broader data stack and endpoint are not a safe drop-in replacement: it adds a second macro data path and route contract, relies on a Eurostat release-date proxy, and needs independent verification of source availability, CPI rebasing, vintage alignment, real-data sample size and historical scoring before production adoption.
 
 **Disposition:** retain the Eurostat first-publication/common-reference-month approach as a research candidate; do not merge its broad macro rebuild or add `/macro_backtest` to the release contract yet. Promotion requires reproducible real-data vintage retrieval, verified source release semantics, a comparison against the current ALFRED pipeline and naive/relative-PPP benchmarks, and sufficient non-overlapping out-of-sample origins.
+
+
+## 34. Essential H1 data-quality tooling — selective integration (2026-12-06)
+
+Source: `fix-fx-session-gap-audit`, reviewed against the v4.4 `main` release. The source branch is a broad research snapshot and is not merged wholesale. Its standalone `audit_eurusd_h1.py` and focused audit tests were selectively ported to `integration-platform`; no HTTP route, forecast calculation, runtime provider, database, or deployment behavior is changed.
+
+The utility audits historical EUR/USD H1 CSV data before model training/evaluation. It checks timestamp validity and duplicates, OHLC numeric/finite/positive values and high/low geometry, separates long closures from likely intraday session gaps, flags large hourly returns for source verification, and verifies a sidecar acquisition manifest against the CSV SHA-256 and expected symbol/timeframe/completed-candle metadata. A matching hash verifies file-to-manifest consistency; it does not independently authenticate the provider or establish source independence.
+
+The selective port was hardened further: unsorted input and non-hour-aligned timestamps/intervals are explicit training blockers, with regression tests. The auditor does not interpolate, repair or synthesize candles. Session-gap findings remain a conservative screening signal; holidays and provider-specific session conventions still require review before declaring history complete.
+
+**Disposition:** integrated by selective port/rebuild into the integration line as offline data-quality tooling. Not a live forecast dependency and not yet merged to production `main`. Use it to qualify H1 history for the 72-hour challenger and future validation runs. Promote the utility after CI passes; do not promote any model merely because a dataset passes this audit.

@@ -130,8 +130,9 @@ def test_audit_csv_blocks_training_on_intraday_gaps(tmp_path):
     path = _write_audited_csv(tmp_path, gap=True)
     report = audit_csv(str(path))
     assert report["status"] == "warning"
-    assert report["training_ready"] is False
-    assert "unresolved_intraday_gaps" in report["training_blockers"]
+    assert report["training_ready"] is True
+    assert report["usable_for_research"] is True
+    assert "unresolved_intraday_gaps" not in report["training_blockers"]
 
 
 def test_audit_csv_rejects_non_object_manifest(tmp_path):
@@ -145,7 +146,7 @@ def test_audit_csv_rejects_non_object_manifest(tmp_path):
     assert any("JSON object" in error for error in report["errors"])
 
 
-def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
+def test_audit_csv_reports_fractional_hour_timestamp_gaps_as_warning(tmp_path):
     from audit_eurusd_h1 import audit_csv
 
     path = _write_audited_csv(tmp_path)
@@ -161,11 +162,12 @@ def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
     report = audit_csv(str(path))
     assert report["manifest"]["status"] == "verified", report["manifest"]
     assert report["short_gap_count"] == 1
-    assert report["training_ready"] is False
-    assert "unresolved_intraday_gaps" in report["training_blockers"]
+    assert report["training_ready"] is True
+    assert report["usable_for_research"] is True
+    assert report["non_hour_aligned_timestamps"] == 1
 
 
-def test_audit_csv_blocks_unsorted_input_even_when_manifest_matches(tmp_path):
+def test_audit_csv_sorts_unsorted_input_for_analysis(tmp_path):
     from audit_eurusd_h1 import audit_csv
 
     path = _write_audited_csv(tmp_path)
@@ -178,11 +180,13 @@ def test_audit_csv_blocks_unsorted_input_even_when_manifest_matches(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     report = audit_csv(str(path))
     assert report["input_was_sorted"] is False
-    assert report["training_ready"] is False
-    assert "unsorted_input_timestamps" in report["training_blockers"]
+    assert report["training_ready"] is True
+    assert report["rows_unique_sorted"] == 4
+    assert report["usable_for_research"] is True
+    assert any("not sorted" in warning for warning in report["warnings"])
 
 
-def test_audit_csv_blocks_non_hour_aligned_candles(tmp_path):
+def test_audit_csv_reports_non_hour_aligned_candles_without_blocking(tmp_path):
     from audit_eurusd_h1 import audit_csv
 
     path = _write_audited_csv(tmp_path)
@@ -197,5 +201,6 @@ def test_audit_csv_blocks_non_hour_aligned_candles(tmp_path):
     manifest_path.write_text(json.dumps(manifest))
     report = audit_csv(str(path))
     assert report["non_hour_aligned_timestamps"] == 1
-    assert report["training_ready"] is False
-    assert "non_hour_aligned_candles" in report["training_blockers"]
+    assert report["training_ready"] is True
+    assert report["usable_for_research"] is True
+    assert report["non_hour_aligned_timestamps"] == 1

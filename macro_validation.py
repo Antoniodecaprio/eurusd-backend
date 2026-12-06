@@ -202,7 +202,7 @@ def evaluate_macro_forecasts(
         skipped_origins = 0
         skipped_cpi_vintage = {"us_cpi": 0, "ez_cpi": 0}
 
-        for i in(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
+        for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
             # Use the first date on which every daily FX observation in this
             # reference month had appeared, not a calendar-month heuristic.

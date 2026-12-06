@@ -12,9 +12,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-# When invoked as `python scripts/run_macro_historical_evaluation.py`, Python's
-# import path starts at scripts/. Add the repository root so sibling modules
-# (macro_data.py, macro_validation.py) resolve consistently in CI and locally.
+# When invoked as a script, Python starts with scripts/ on sys.path.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -32,9 +30,11 @@ END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
 
 def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
+    """Fetch every available observation vintage (not initial releases only)."""
     rows = []
     offset = 0
-    while True:
+    total = None
+    while total is None or offset < total:
         response = requests.get(
             API_URL,
             params={
@@ -45,7 +45,9 @@ def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
                 "observation_end": END,
                 "realtime_start": "1776-07-04",
                 "realtime_end": END,
-                "output_type": 4,
+                # FRED: 2 = observations by vintage date, all observations.
+                # 4 = initial release only and is unsuitable for this replay.
+                "output_type": 2,
                 "limit": 100000,
                 "offset": offset,
                 "sort_order": "asc",
@@ -56,11 +58,14 @@ def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
         payload = response.json()
         batch = payload.get("observations")
         if not isinstance(batch, list):
-            raise RuntimeError(f"FRED returned no observations array for {series_id}: {payload}")
+            raise RuntimeError(
+                f"FRED returned no observations array for {series_id}: {payload}"
+            )
+        if total is None:
+            total = int(payload.get("count", len(batch)))
         rows.extend(batch)
-        count = len(batch)
-        offset += count
-        if count == 0 or offset >= int(payload.get("count", offset)) or count < 100000:
+        offset += len(batch)
+        if not batch:
             break
 
     frame = pd.DataFrame(rows)
@@ -115,7 +120,10 @@ def main() -> None:
             "git_commit": os.getenv("GITHUB_SHA"),
             "engine": "main.py v4.4 macro_math.py + macro_validation.py",
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
-            "data_vintage_policy": "all available observation revisions; origin replay uses realtime_start <= origin",
+            "data_vintage_policy": (
+                "output_type=2; all available observation vintages; "
+                "origin replay uses realtime_start <= origin"
+            ),
             "no_synthetic_data": True,
         },
         "source_data": source_manifest,

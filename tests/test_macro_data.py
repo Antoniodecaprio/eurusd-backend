@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from macro_data import SERIES_IDS, build_macro_vintage_frame
+from macro_data import SERIES_IDS, build_macro_vintage_frame, spot_month_availability_dates
 
 
 def releases():
@@ -111,3 +111,16 @@ def test_invalid_realtime_window_fails_closed():
     data[sid]["realtime_end"] = data[sid]["realtime_start"] - pd.Timedelta(days=1)
     with pytest.raises(ValueError, match="reversed"):
         build_macro_vintage_frame(data, "2020-08-31")
+
+
+
+def test_monthly_spot_availability_uses_last_daily_observation_release():
+    daily = pd.DataFrame({
+        "date": pd.to_datetime(["2020-01-30", "2020-01-31", "2020-02-03"]),
+        "realtime_start": pd.to_datetime(["2020-01-30", "2020-02-03", "2020-02-03"]),
+        "realtime_end": pd.to_datetime(["2020-02-02", "2262-04-11", "2262-04-11"]),
+        "value": [1.10, 1.11, 1.12],
+    })
+    availability = spot_month_availability_dates(daily)
+    assert availability.loc[pd.Timestamp("2020-01-31")] == pd.Timestamp("2020-02-03")
+    assert availability.loc[pd.Timestamp("2020-02-29")] == pd.Timestamp("2020-02-03")

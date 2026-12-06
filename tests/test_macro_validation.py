@@ -186,3 +186,18 @@ def test_macro_evaluator_waits_for_actual_monthly_spot_and_cpi_releases(monkeypa
     )
     assert result["horizons"]["1"]["status"] in {"scored", "insufficient_origins"}
     assert observed_origins
+
+
+def test_completed_spot_month_detection_excludes_only_latest_partial_month():
+    daily = pd.DataFrame({
+        "date": pd.to_datetime([
+            "2024-01-02", "2024-01-31",
+            "2024-02-01", "2024-02-29",
+            "2024-03-01", "2024-03-15",
+        ]),
+        "value": [1.1, 1.11, 1.12, 1.13, 1.14, 1.15],
+    })
+    completed = mv._completed_spot_months(daily)
+    assert pd.Period("2024-01", freq="M") in completed
+    assert pd.Period("2024-02", freq="M") in completed
+    assert pd.Period("2024-03", freq="M") not in completed

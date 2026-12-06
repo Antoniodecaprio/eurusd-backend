@@ -50,7 +50,9 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     geometry_invalid_rows = int((high_invalid | low_invalid).sum())
 
     index = valid.index
+    non_hour_aligned_timestamps = int(((index.minute != 0) | (index.second != 0) | (index.microsecond != 0)).sum())
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
+    non_hour_aligned_gaps = int((np.abs(deltas - np.round(deltas)) > 1e-6).sum())
     # Twelve Data's observed H1 series does not have a stable Sunday
     # first-candle timestamp across the sample (it varies around the reopen),
     # and holiday/weekly closures can span >24h. Do not infer missing bars
@@ -101,6 +103,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         errors.append("Rows violate OHLC high/low geometry.")
     if unsorted:
         warnings.append("Input timestamps were not sorted; audit sorted them for analysis.")
+    if non_hour_aligned_timestamps or non_hour_aligned_gaps:
+        warnings.append("Non-hour-aligned timestamps or intervals were found; verify candle boundaries before training.")
     if unresolved_gap_count:
         warnings.append("Missing H1 candle opens inside the expected FX trading session were found.")
     if return_outliers:
@@ -117,6 +121,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "invalid_timestamps": invalid_timestamps,
         "duplicate_timestamp_rows": duplicate_count,
         "input_was_sorted": not unsorted,
+        "non_hour_aligned_timestamps": non_hour_aligned_timestamps,
+        "non_hour_aligned_gaps": non_hour_aligned_gaps,
         "missing_ohlc_rows": missing_ohlc_rows,
         "nonfinite_ohlc_rows": nonfinite_ohlc_rows,
         "nonpositive_ohlc_rows": nonpositive_rows,
@@ -208,6 +214,10 @@ def audit_csv(path: str) -> dict:
         blockers.append("invalid_acquisition_manifest")
     if result["errors"]:
         blockers.append("data_integrity_errors")
+    if not result.get("input_was_sorted", True):
+        blockers.append("unsorted_input_timestamps")
+    if result.get("non_hour_aligned_timestamps", 0) or result.get("non_hour_aligned_gaps", 0):
+        blockers.append("non_hour_aligned_candles")
     if result.get("unresolved_session_gap_count", 0):
         blockers.extend(["unresolved_intraday_gaps", "unresolved_fx_session_gaps"])
     if result["hourly_return_outliers_over_2pct"]:

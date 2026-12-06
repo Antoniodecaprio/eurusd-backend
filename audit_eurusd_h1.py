@@ -152,16 +152,20 @@ def audit_csv(path: str) -> dict:
     raw = pd.read_csv(path)
     if "datetime" not in raw.columns:
         raise ValueError("CSV must contain a datetime column.")
-    timestamps = pd.to_datetime(raw["datetime"], utc=True, errors="coerce")
-    # Calculate alignment directly from the CSV timestamp column. This keeps
-    # the source-label diagnostic independent of index sorting/de-duplication.
-    aligned_mask = (
-        timestamps.notna()
-        & timestamps.dt.minute.eq(0)
-        & timestamps.dt.second.eq(0)
-        & timestamps.dt.microsecond.eq(0)
+    # Parse each source value independently. Pandas may infer one format
+    # from the first CSV row and coerce later ISO variants (space vs "T")
+    # to NaT when a column contains mixed but valid timestamp strings.
+    timestamps = pd.DatetimeIndex([
+        pd.to_datetime(value, utc=True, errors="coerce")
+        for value in raw["datetime"]
+    ])
+    # Count alignment on the original source labels, before sorting or
+    # de-duplication. NaT values are handled separately as invalid timestamps.
+    non_hour_aligned_source_rows = sum(
+        not pd.isna(stamp)
+        and (stamp.minute != 0 or stamp.second != 0 or stamp.microsecond != 0)
+        for stamp in timestamps
     )
-    non_hour_aligned_source_rows = int((timestamps.notna() & ~aligned_mask).sum())
     frame = raw.drop(columns=["datetime"]).copy()
     result = audit_frame(frame, original_index=timestamps)
     result["non_hour_aligned_timestamps"] = non_hour_aligned_source_rows

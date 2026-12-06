@@ -150,22 +150,11 @@ def evaluate_macro_forecasts(
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
-            # The FRED monthly FX observation is dated on the first day of
-            # its reference month. Determine when the completed monthly average
-            # first appeared in ALFRED, rather than assuming a fixed release day.
-            # This avoids both look-ahead and needless skipped origins.
-            spot_releases = releases[SERIES_IDS["spot"]]
-            spot_dates = pd.to_datetime(spot_releases["date"], errors="coerce")
-            vintage_dates = pd.to_datetime(
-                spot_releases["realtime_start"], errors="coerce"
-            )
-            month_mask = spot_dates.dt.to_period("M") == origin_date.to_period("M")
-            after_month_end = vintage_dates > origin_date
-            available_vintages = vintage_dates[month_mask & after_month_end].dropna()
-            if available_vintages.empty:
-                skipped_origins += 1
-                continue
-            origin_available_date = available_vintages.min()
+            # DEXUSEU daily observations are first-published on/near
+            # their observation date. A completed monthly average is usable
+            # only after the reference month ends, so replay at the first
+            # calendar day of the following month.
+            origin_available_date = origin_date + pd.offsets.MonthBegin(1)
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date
@@ -327,10 +316,9 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each monthly observation origin, use the latest revisions "
-            "available by the first day of the following month (when the completed "
-            "monthly FX average is available); CPI reference months are aligned "
-            "backward to the spot month."
+            "For each monthly observation origin, aggregate daily FX observations and use "
+            "releases available by the first day of the following month; CPI "
+            "reference months are aligned backward to the spot month."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

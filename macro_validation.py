@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from macro_data import SERIES_IDS, build_macro_vintage_frame
+from macro_data import SERIES_IDS, build_macro_vintage_frame, spot_month_availability_dates
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -122,6 +122,10 @@ def evaluate_macro_forecasts(
     if as_of_date is None:
         as_of_date = pd.Timestamp.now(tz="UTC")
     evaluation_frame = build_macro_vintage_frame(releases, as_of_date)
+    # A monthly DEXUSEU mean is not usable until the final daily observation
+    # in that month has first appeared in ALFRED. FRED's daily series can be
+    # published after calendar month-end, so MonthBegin(1) is not a safe proxy.
+    spot_availability = spot_month_availability_dates(releases[SERIES_IDS["spot"]])
     if len(evaluation_frame) <= min_train_months:
         raise ValueError("Insufficient completed monthly macro observations.")
 
@@ -150,11 +154,12 @@ def evaluate_macro_forecasts(
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
-            # DEXUSEU daily observations are first-published on/near
-            # their observation date. A completed monthly average is usable
-            # only after the reference month ends, so replay at the first
-            # calendar day of the following month.
-            origin_available_date = origin_date + pd.offsets.MonthBegin(1)
+            # Use the first date on which every daily FX observation in this
+            # reference month had appeared, not a calendar-month heuristic.
+            origin_available_date = spot_availability.get(origin_date)
+            if pd.isna(origin_available_date):
+                skipped_origins += 1
+                continue
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date

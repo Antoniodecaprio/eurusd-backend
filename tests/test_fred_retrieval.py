@@ -98,3 +98,34 @@ def test_fetch_all_vintages_rejects_duplicate_observation_vintage_keys(monkeypat
     monkeypatch.setattr(evaluation.requests, "get", fake_get)
     with pytest.raises(RuntimeError, match="duplicate observation/vintage keys"):
         evaluation.fetch_all_vintages("DEXUSEU", "test-key")
+
+
+def test_fetch_current_snapshot_uses_current_realtime_window_and_preserves_history(monkeypatch):
+    calls = []
+
+    def fake_get(url, params, timeout):
+        calls.append(params.copy())
+        return FakeResponse({
+            "count": 2,
+            "observations": [
+                {"date": "1999-01-04", "value": "1.18"},
+                {"date": "2026-11-23", "value": "1.15"},
+            ],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    frame = evaluation.fetch_current_snapshot("DEXUSEU", "test-key")
+    assert len(calls) == 1
+    assert calls[0]["realtime_start"] == evaluation.END
+    assert calls[0]["realtime_end"] == evaluation.END
+    assert calls[0]["observation_start"] == evaluation.START
+    assert frame["date"].min() == pd.Timestamp("1999-01-04")
+    assert frame["date"].max() == pd.Timestamp("2026-11-23")
+    assert (frame["realtime_start"] == pd.Timestamp(evaluation.END)).all()
+    assert (frame["realtime_end"] == pd.Timestamp("2262-04-11")).all()
+
+
+def test_continuous_euro_area_hicp_series_is_selected():
+    from macro_data import SERIES_IDS
+
+    assert SERIES_IDS["ez_cpi"] == "CP0000EZCCM086NEST"

@@ -266,7 +266,10 @@ def validate_spot_monthly_coverage(frame: pd.DataFrame, start: str, end: str) ->
     counts = data.drop_duplicates("date").groupby(
         data.drop_duplicates("date")["date"].dt.to_period("M")
     )["date"].count()
-    first_complete_month = (requested_start + pd.offsets.MonthBegin(1)).to_period("M")
+    # Begin the month-by-month completeness test at the actual start of
+    # DEXUSEU, not at the broader macro evaluation start (often 1990).
+    coverage_start = max(requested_start, expected_start)
+    first_complete_month = (coverage_start + pd.offsets.MonthBegin(1)).to_period("M")
     last_complete_month = (requested_end - pd.offsets.MonthEnd(1)).to_period("M")
     expected_months = pd.period_range(first_complete_month, last_complete_month, freq="M")
     monthly = counts.reindex(expected_months, fill_value=0)

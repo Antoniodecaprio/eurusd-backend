@@ -53,8 +53,8 @@ jobs:
         shell: bash
         run: |
           if [ -z "$FRED_API_KEY" ]; then
-            echo "::notice::FRED_API_KEY is not configured; live evaluation skipped."
-            exit 0
+            echo "::error::FRED_API_KEY repository secret is required for live evaluation."
+            exit 1
           fi
           python scripts/run_macro_historical_evaluation.py
       - name: Upload historical evaluation report

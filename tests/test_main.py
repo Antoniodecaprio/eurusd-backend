@@ -469,3 +469,32 @@ def test_dxy_features_are_excluded_when_feed_is_unavailable():
     assert "dxy_ret_1h" in with_dxy
     assert "dxy_corr" in with_dxy
     assert set(eur_only).issubset(with_dxy)
+
+
+def test_entry_setup_freshness_accepts_recent_valid_setup():
+    now = pd.Timestamp("2026-12-06T08:00:00Z").to_pydatetime()
+    setup = {
+        "signal": "BUY",
+        "created_at": "2026-12-06T07:30:00+00:00",
+        "forecast_days": 3,
+        "candle_timestamp_utc": "2026-12-06T07:00:00Z",
+    }
+    assert main.is_entry_setup_fresh(setup, now_utc=now)
+
+
+def test_entry_setup_freshness_rejects_stale_missing_future_and_expired_setups():
+    now = pd.Timestamp("2026-12-06T08:00:00Z").to_pydatetime()
+    base = {
+        "signal": "SELL",
+        "created_at": "2026-12-06T07:30:00+00:00",
+        "forecast_days": 3,
+        "candle_timestamp_utc": "2026-12-06T07:00:00Z",
+    }
+    stale = {**base, "candle_timestamp_utc": "2026-12-06T05:00:00Z"}
+    future = {**base, "candle_timestamp_utc": "2026-12-06T09:00:00Z"}
+    expired = {**base, "created_at": "2026-12-01T07:30:00+00:00"}
+    missing = {**base, "candle_timestamp_utc": None}
+    assert not main.is_entry_setup_fresh(stale, now_utc=now)
+    assert not main.is_entry_setup_fresh(future, now_utc=now)
+    assert not main.is_entry_setup_fresh(expired, now_utc=now)
+    assert not main.is_entry_setup_fresh(missing, now_utc=now)

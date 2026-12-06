@@ -342,6 +342,46 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["probability_engine_cache_hit"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
+    assert payload["data"]["signal"] == "HOLD"
+    assert payload["data"]["signal_eligible"] is False
+    assert payload["data"]["tp_sl_available"] is False
+
+
+def test_biquote_is_explicitly_unverified_and_not_independent(monkeypatch):
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "symbol": "EURUSD",
+                "bid": 1.08000,
+                "ask": 1.08010,
+                "timestamp": pd.Timestamp.now(tz="UTC").isoformat(),
+                "marketState": "open",
+            }
+
+    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: FakeResponse())
+    quote = main.fetch_biquote_quote()
+
+    assert quote["available"] is True
+    assert quote["source"] == "BiQuote"
+    assert quote["source_verified_as_execution_broker"] is False
+    assert quote["source_independence"] == "unverified"
+    assert quote["independent_confirmation_eligible"] is False
+    assert quote["quote_role"] == "indicative_snapshot_and_price_sanity_check_only"
+
+
+def test_biquote_failure_keeps_independence_unverified(monkeypatch):
+    def fail_request(*args, **kwargs):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(main.requests, "get", fail_request)
+    quote = main.fetch_biquote_quote()
+
+    assert quote["available"] is False
+    assert quote["source_independence"] == "unverified"
+    assert quote["independent_confirmation_eligible"] is False
 
 
 def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch):
@@ -419,3 +459,55 @@ def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
     assert np.isclose(row["q"], expected)
     assert not np.isclose(row["q"], reversed_convention)
     main.fetch_macro_data_cached.cache_clear()
+
+
+def test_dxy_features_are_excluded_when_feed_is_unavailable():
+    eur_only = main.short_term_feature_columns(False)
+    with_dxy = main.short_term_feature_columns(True)
+    assert "dxy_ret_1h" not in eur_only
+    assert "dxy_corr" not in eur_only
+    assert "dxy_ret_1h" in with_dxy
+    assert "dxy_corr" in with_dxy
+    assert set(eur_only).issubset(with_dxy)
+
+
+def test_entry_setup_freshness_accepts_recent_valid_setup():
+    now = pd.Timestamp("2026-12-06T08:00:00Z").to_pydatetime()
+    setup = {
+        "signal": "BUY",
+        "created_at": "2026-12-06T07:30:00+00:00",
+        "forecast_days": 3,
+        "candle_timestamp_utc": "2026-12-06T07:00:00Z",
+    }
+    assert main.is_entry_setup_fresh(setup, now_utc=now)
+
+
+def test_entry_setup_freshness_rejects_stale_missing_future_and_expired_setups():
+    now = pd.Timestamp("2026-12-06T08:00:00Z").to_pydatetime()
+    base = {
+        "signal": "SELL",
+        "created_at": "2026-12-06T07:30:00+00:00",
+        "forecast_days": 3,
+        "candle_timestamp_utc": "2026-12-06T07:00:00Z",
+    }
+    stale = {**base, "candle_timestamp_utc": "2026-12-06T05:00:00Z"}
+    future = {**base, "candle_timestamp_utc": "2026-12-06T09:00:00Z"}
+    expired = {**base, "created_at": "2026-12-01T07:30:00+00:00"}
+    missing = {**base, "candle_timestamp_utc": None}
+    assert not main.is_entry_setup_fresh(stale, now_utc=now)
+    assert not main.is_entry_setup_fresh(future, now_utc=now)
+    assert not main.is_entry_setup_fresh(expired, now_utc=now)
+    assert not main.is_entry_setup_fresh(missing, now_utc=now)
+
+
+def test_openapi_contract_keeps_forecast_and_execution_routes_versioned():
+    schema = main.app.openapi()
+    assert schema["info"]["version"] == "4.4.0"
+    paths = schema["paths"]
+    assert {"/forecast", "/forecast/v2", "/short_term_forecast", "/backtest"} <= set(paths)
+    forecast_fields = schema["components"]["schemas"]["ForecastRequest"]["properties"]
+    assert {"horizon_years", "pi_us", "pi_ez"} <= set(forecast_fields)
+    short_term_fields = schema["components"]["schemas"]["ShortTermRequest"]["properties"]
+    assert "forecast_days" in short_term_fields
+    assert paths["/forecast"]["post"]["requestBody"]
+    assert paths["/short_term_forecast"]["post"]["requestBody"]

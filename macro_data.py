@@ -1,0 +1,75 @@
+"""Point-in-time macro data reconstruction from ALFRED releases."""
+from __future__ import annotations
+from typing import Mapping
+import numpy as np
+import pandas as pd
+
+SERIES_IDS = {"spot": "DEXUSEU", "us_cpi": "CPIAUCSL", "ez_cpi": "CP0000EZ19M086NEST"}
+
+def _release_frame(value: pd.DataFrame, series_id: str) -> pd.DataFrame:
+    if not isinstance(value, pd.DataFrame):
+        raise TypeError(f"{series_id} releases must be a pandas DataFrame.")
+    frame = value.copy()
+    aliases = {str(c).strip().lower(): c for c in frame.columns}
+    date_col = aliases.get("date") or aliases.get("observation_date")
+    release_col = aliases.get("realtime_start") or aliases.get("release_date")
+    value_col = aliases.get("value")
+    if date_col is None or release_col is None or value_col is None:
+        raise ValueError(f"{series_id} requires date, realtime_start and value.")
+    frame = frame.rename(columns={date_col:"date", release_col:"realtime_start", value_col:"value"})
+    frame = frame[["date", "realtime_start", "value"]]
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.tz_localize(None)
+    frame["realtime_start"] = pd.to_datetime(frame["realtime_start"], errors="coerce").dt.tz_localize(None)
+    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    frame = frame.dropna(subset=["date", "realtime_start", "value"])
+    frame = frame[np.isfinite(frame["value"].to_numpy(dtype=float))]
+    frame = frame[frame["value"] > 0]
+    return frame.sort_values(["date", "realtime_start"], kind="stable")
+
+def _latest_vintage(frame: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
+    available = frame[frame["realtime_start"] <= as_of]
+    if available.empty:
+        return available
+    return available.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+
+def _monthly_last(series: pd.Series) -> pd.Series:
+    if series.empty:
+        return series
+    result = series.groupby(series.index.to_period("M")).last()
+    result.index = result.index.to_timestamp("M")
+    return result
+
+def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=None) -> pd.DataFrame:
+    """Select only revisions released by as_of_date and align lagged CPI to spot months."""
+    if not isinstance(releases, Mapping):
+        raise TypeError("releases must map FRED series IDs to DataFrames.")
+    if as_of_date is None:
+        as_of = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    else:
+        as_of = pd.Timestamp(as_of_date)
+        if as_of.tzinfo is not None:
+            as_of = as_of.tz_convert("UTC").tz_localize(None)
+        as_of = as_of.normalize()
+    missing = [sid for sid in SERIES_IDS.values() if sid not in releases]
+    if missing:
+        raise ValueError(f"Missing required FRED release series: {missing}")
+    vintages = {key: _latest_vintage(_release_frame(releases[sid], sid), as_of)
+                for key, sid in SERIES_IDS.items()}
+    if any(vintages[key].empty for key in SERIES_IDS):
+        raise ValueError("No usable macro releases at requested origin.")
+    spot = _monthly_last(vintages["spot"].set_index("date")["value"])
+    us = _monthly_last(vintages["us_cpi"].set_index("date")["value"])
+    ez = _monthly_last(vintages["ez_cpi"].set_index("date")["value"])
+    us.index = us.index + pd.offsets.MonthEnd(1)
+    ez.index = ez.index + pd.offsets.MonthEnd(1)
+    frame = pd.concat([spot.rename("spot"), us.rename("us_cpi"), ez.rename("ez_cpi")], axis=1)
+    frame = frame.sort_index().dropna()
+    frame = frame[frame.index <= as_of]
+    if frame.empty:
+        raise ValueError("No aligned spot and lagged CPI observations at this origin.")
+    values = frame[["spot", "us_cpi", "ez_cpi"]].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("Aligned spot and CPI values must be finite and positive.")
+    frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
+    frame.index.name = "observation_month"
+    return frame

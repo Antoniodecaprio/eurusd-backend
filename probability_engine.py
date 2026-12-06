@@ -15,7 +15,7 @@ import pandas as pd
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -307,22 +307,79 @@ def _drift_gate(X_train, x_live):
     return float(np.exp(-max(0.0, drift - 2.5) / 2.0)), drift
 
 
-def _metric_bundle(y_true, probabilities, baseline_probabilities):
-    y = np.asarray(y_true, dtype=int)
-    p = np.clip(np.asarray(probabilities, dtype=float), EPS, 1-EPS)
-    b = np.clip(np.asarray(baseline_probabilities, dtype=float), EPS, 1-EPS)
+def _metric_bundle(y_true, probabilities, baseline_probabilities, n_bins=10):
+    """Return proper scores and diagnostics without fabricating unevaluable zeros."""
+    y_raw = np.asarray(y_true, dtype=float).reshape(-1)
+    p_raw = np.asarray(probabilities, dtype=float).reshape(-1)
+    b_raw = np.asarray(baseline_probabilities, dtype=float).reshape(-1)
+    if not (len(y_raw) == len(p_raw) == len(b_raw)):
+        raise ValueError("Metric inputs must have identical lengths.")
+    empty = {
+        "status": "not_evaluable", "reason": "no_validation_observations",
+        "sample_count": 0, "excluded_count": 0, "brier_score": None,
+        "baseline_brier_score": None, "brier_skill_score": None,
+        "log_loss": None, "baseline_log_loss": None, "accuracy": None,
+        "precision": None, "recall": None, "roc_auc": None,
+        "actual_up_rate": None, "predicted_up_rate": None,
+        "mean_predicted_probability": None, "predicted_probability_std": None,
+        "calibration_gap": None, "confusion_matrix": None, "calibration_bins": [],
+    }
+    if len(y_raw) == 0:
+        return empty
+    valid = np.isfinite(y_raw) & np.isfinite(p_raw) & np.isfinite(b_raw)
+    excluded = int(len(y_raw) - valid.sum())
+    if not valid.any():
+        result = dict(empty)
+        result["reason"] = "no_finite_aligned_observations"
+        result["excluded_count"] = excluded
+        return result
+    y_float = y_raw[valid]
+    if not np.isin(y_float, [0.0, 1.0]).all():
+        raise ValueError("Binary evaluation labels must contain only 0 and 1.")
+    y = y_float.astype(int)
+    p = np.clip(p_raw[valid], EPS, 1.0 - EPS)
+    b = np.clip(b_raw[valid], EPS, 1.0 - EPS)
     bs = float(brier_score_loss(y, p))
     base_bs = float(brier_score_loss(y, b))
     ll = float(log_loss(y, p, labels=[0, 1]))
     base_ll = float(log_loss(y, b, labels=[0, 1]))
+    predicted = (p >= 0.5).astype(int)
+    tn = int(np.sum((y == 0) & (predicted == 0)))
+    fp = int(np.sum((y == 0) & (predicted == 1)))
+    fn = int(np.sum((y == 1) & (predicted == 0)))
+    tp = int(np.sum((y == 1) & (predicted == 1)))
+    actual_rate, mean_p = float(np.mean(y)), float(np.mean(p))
+    bins = []
+    edges = np.linspace(0.0, 1.0, max(2, int(n_bins)) + 1)
+    for i in range(len(edges) - 1):
+        lower, upper = float(edges[i]), float(edges[i + 1])
+        mask = (p >= lower) & ((p <= upper) if i == len(edges) - 2 else (p < upper))
+        if mask.any():
+            bins.append({
+                "lower": lower, "upper": upper, "count": int(mask.sum()),
+                "mean_predicted_probability": float(np.mean(p[mask])),
+                "observed_up_rate": float(np.mean(y[mask])),
+            })
+    auc = float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else None
     return {
-        "brier_score": bs,
+        "status": "evaluated", "reason": None, "sample_count": int(len(y)),
+        "excluded_count": excluded, "brier_score": bs,
         "baseline_brier_score": base_bs,
         "brier_skill_score": float(1.0 - bs / base_bs) if base_bs > 0 else None,
-        "log_loss": ll,
-        "baseline_log_loss": base_ll,
-        "accuracy": float(np.mean((p >= 0.5) == y)),
-        "sample_count": int(len(y)),
+        "log_loss": ll, "baseline_log_loss": base_ll,
+        "accuracy": float(np.mean(predicted == y)),
+        "precision": float(tp / (tp + fp)) if tp + fp else 0.0,
+        "recall": float(tp / (tp + fn)) if tp + fn else 0.0,
+        "roc_auc": auc, "actual_up_rate": actual_rate,
+        "predicted_up_rate": float(np.mean(predicted)),
+        "mean_predicted_probability": mean_p,
+        "predicted_probability_std": float(np.std(p)),
+        "calibration_gap": float(mean_p - actual_rate),
+        "confusion_matrix": {
+            "true_negative": tn, "false_positive": fp,
+            "false_negative": fn, "true_positive": tp,
+        },
+        "calibration_bins": bins,
     }
 
 

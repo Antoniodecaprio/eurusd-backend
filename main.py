@@ -74,6 +74,46 @@ _PROBABILITY_CACHE = {}
 _PROBABILITY_CACHE_LOCK = threading.Lock()
 _PROBABILITY_CACHE_MAX_ITEMS = 6
 
+# DXY is contextual only. Cache briefly and cool down after provider failure.
+_DXY_CACHE_LOCK = threading.Lock()
+_DXY_CACHE_TTL_SECONDS = 20 * 60
+_DXY_FAILURE_COOLDOWN_SECONDS = 5 * 60
+_DXY_CACHE_FRAME = None
+_DXY_CACHE_TIME = 0.0
+_DXY_FAILURE_UNTIL = 0.0
+
+
+def fetch_dxy_hourly_cached():
+    """Fetch DXY outside the lock; cache successes and throttle repeated failures."""
+    global _DXY_CACHE_FRAME, _DXY_CACHE_TIME, _DXY_FAILURE_UNTIL
+    now = time.monotonic()
+    with _DXY_CACHE_LOCK:
+        if (_DXY_CACHE_FRAME is not None
+                and now - _DXY_CACHE_TIME <= _DXY_CACHE_TTL_SECONDS):
+            return _DXY_CACHE_FRAME.copy(), "cached"
+        if now < _DXY_FAILURE_UNTIL:
+            return pd.DataFrame(), "cooldown_unavailable"
+
+    try:
+        frame = yf.Ticker("DX-Y.NYB").history(
+            period="90d", interval="1h", timeout=8
+        )
+        if frame is None or frame.empty:
+            raise ValueError("Yahoo returned empty DXY history")
+        frame = frame.copy()
+        frame.index = pd.to_datetime(frame.index, utc=True)
+        with _DXY_CACHE_LOCK:
+            _DXY_CACHE_FRAME = frame.copy()
+            _DXY_CACHE_TIME = time.monotonic()
+            _DXY_FAILURE_UNTIL = 0.0
+        return frame, "fresh"
+    except Exception as exc:
+        with _DXY_CACHE_LOCK:
+            _DXY_FAILURE_UNTIL = time.monotonic() + _DXY_FAILURE_COOLDOWN_SECONDS
+        logger.warning("DXY provider failed; EUR/USD-only mode during cooldown: %s", exc)
+        return pd.DataFrame(), "unavailable"
+
+
 
 def _probability_cache_key(df_train, features, x_live, forecast_days):
     columns = list(features) + ["target", "target_end_time"]
@@ -104,6 +144,18 @@ def run_probability_engine_cached(df_train, features, x_live, outer_folds, forec
             oldest_key = next(iter(_PROBABILITY_CACHE))
             _PROBABILITY_CACHE.pop(oldest_key, None)
     return result, False
+
+def short_term_feature_columns(dxy_available: bool) -> list[str]:
+    """Return model inputs; DXY is included only when its feed passed quality checks."""
+    features = [
+        "ret_1h", "ret_24h", "dist_sma", "rsi", "rsi_extreme_low",
+        "rsi_extreme_high", "range_spike", "net_sweep", "near_swing_high",
+        "near_swing_low", "trend_direction", "z_score",
+    ]
+    if dxy_available:
+        features.extend(["dxy_ret_1h", "dxy_corr"])
+    return features
+
 
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
@@ -387,6 +439,37 @@ def load_active_entry_setup():
         return None
 
 
+def is_entry_setup_fresh(setup, now_utc=None, max_candle_age_minutes=135):
+    """Fail closed for expired setups or setups based on stale/future H1 candles."""
+    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
+        return False
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        return False
+    try:
+        created = datetime.datetime.fromisoformat(
+            str(setup.get("created_at", "")).replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            return False
+        horizon_days = int(setup.get("forecast_days", 0))
+        if horizon_days < 1 or horizon_days > 7:
+            return False
+        if now >= created + datetime.timedelta(days=horizon_days):
+            return False
+        candle_time = pd.to_datetime(
+            setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
+        )
+        if pd.isna(candle_time):
+            return False
+        age_minutes = (pd.Timestamp(now).tz_convert("UTC") - candle_time).total_seconds() / 60.0
+        if not np.isfinite(age_minutes) or age_minutes < 0 or age_minutes > max_candle_age_minutes:
+            return False
+        return True
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _entry_monitor_message(stage, setup, quote, distance_pips):
     direction = setup["signal"]
     return (
@@ -408,36 +491,11 @@ async def entry_price_monitor():
     while True:
         try:
             setup = load_active_entry_setup()
-            if setup:
-                try:
-                    created = datetime.datetime.fromisoformat(setup.get("created_at", "").replace("Z", "+00:00"))
-                    expiry = created + datetime.timedelta(days=int(setup.get("forecast_days", 3)))
-                    if datetime.datetime.now(datetime.timezone.utc) >= expiry:
-                        logger.info("Expiring stale Telegram entry setup created at %s", setup.get("created_at"))
-                        if os.path.exists(ENTRY_STATE_FILE):
-                            os.remove(ENTRY_STATE_FILE)
-                        setup = None
-                except Exception:
-                    logger.warning("Discarding entry setup with invalid creation timestamp")
-                    if os.path.exists(ENTRY_STATE_FILE):
-                        os.remove(ENTRY_STATE_FILE)
-                    setup = None
-            if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
-                # Entry alerts are valid only while the H1 candle that produced the
-                # setup remains recent. This prevents a persisted Render file from
-                # triggering alerts days after its source data became stale.
-                setup_candle_time = pd.to_datetime(
-                    setup.get("candle_timestamp_utc"), utc=True, errors="coerce"
-                )
-                setup_age_minutes = (
-                    (pd.Timestamp.now(tz="UTC") - setup_candle_time).total_seconds() / 60.0
-                    if not pd.isna(setup_candle_time) else float("inf")
-                )
-                if not np.isfinite(setup_age_minutes) or setup_age_minutes > 135:
-                    logger.info("Discarding entry setup because its source H1 candle is stale or missing")
-                    if os.path.exists(ENTRY_STATE_FILE):
-                        os.remove(ENTRY_STATE_FILE)
-                    setup = None
+            if setup and not is_entry_setup_fresh(setup):
+                logger.info("Discarding expired, malformed, stale or future-dated entry setup")
+                if os.path.exists(ENTRY_STATE_FILE):
+                    os.remove(ENTRY_STATE_FILE)
+                setup = None
             if ENABLE_TELEGRAM_ALERTS and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and setup:
                 quote = await asyncio.to_thread(fetch_biquote_quote)
                 if quote.get("available"):
@@ -588,8 +646,9 @@ def get_macro_state(df):
 def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
     """
     Fetch an indicative EUR/USD bid/ask snapshot from BiQuote.
-    BiQuote's upstream execution venue is not verified as the user's MT5 broker;
-    this quote is never treated as a Headway fill or historical consensus source.
+    Upstream lineage and execution venue are unverified. This is not an
+    independent confirmation source, a Headway quote, or a broker fill.
+    It may only provide an indicative quote snapshot and a price-sanity check.
     """
     url = "https://biquote.io/api/EURUSD"
     try:
@@ -661,7 +720,10 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
             "market_state": market_state,
             "source": "BiQuote",
             "source_verified_as_execution_broker": False,
-            "execution_warning": "Indicative quote only. Confirm Bid/Ask in your MT5 demo broker before placing an order."
+            "source_independence": "unverified",
+            "independent_confirmation_eligible": False,
+            "quote_role": "indicative_snapshot_and_price_sanity_check_only",
+            "execution_warning": "Indicative quote only; upstream lineage and broker identity are unverified. Confirm Bid/Ask in your MT5 demo broker before execution."
         }
     except Exception as exc:
         logger.warning("BiQuote quote unavailable: %s", exc)
@@ -669,7 +731,10 @@ def fetch_biquote_quote(max_age_seconds=45, max_spread_pips=5.0):
             "available": False,
             "source": "BiQuote",
             "error": str(exc),
-            "source_verified_as_execution_broker": False
+            "source_verified_as_execution_broker": False,
+            "source_independence": "unverified",
+            "independent_confirmation_eligible": False,
+            "quote_role": "indicative_snapshot_and_price_sanity_check_only"
         }
 
 
@@ -1034,6 +1099,7 @@ def macro_flutter_response(payload: dict) -> dict:
     }
 
 
+@app.post("/forecast/v2")
 @app.post("/forecast")
 def get_forecast(req: ForecastRequest):
     """Long-horizon macro forecast using one consistent USD-per-EUR convention."""
@@ -1099,6 +1165,7 @@ def get_forecast(req: ForecastRequest):
             # reference observation, not a live executable market quote.
             "spot_rate": spot,
             "reference_rate": spot,
+            "reference_rate_type": "latest_completed_monthly_FRED_observation",
             "reference_observation_date": observation_date,
             "reference_observation_age_days": int(observation_age_days),
             "quote_convention": "USD per EUR",
@@ -1275,13 +1342,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         if df_eur.empty:
             raise ValueError("No fresh, valid completed EUR/USD H1 feed. " + " | ".join(data_source_errors))
 
-        try:
-            df_dxy = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1h", timeout=8)
-            if not df_dxy.empty:
-                df_dxy.index = pd.to_datetime(df_dxy.index, utc=True)
-        except Exception as exc:
-            logger.warning("DXY context unavailable; EUR/USD-only model will be used: %s", exc)
-            df_dxy = pd.DataFrame()
+        df_dxy, dxy_fetch_status = fetch_dxy_hourly_cached()
 
         current_price = float(df_eur["Close"].iloc[-1])
         biquote_quote = fetch_biquote_quote()
@@ -1399,8 +1460,10 @@ def get_short_term_forecast(req: ShortTermRequest):
                 dxy_available = False
 
         if not dxy_available:
-            df['dxy_ret_1h'] = 0.0
-            df['dxy_corr'] = 0.0
+            # Missing DXY is unavailable information, not a measured zero move.
+            # Keep it missing and exclude these columns from EUR/USD-only training.
+            df['dxy_ret_1h'] = np.nan
+            df['dxy_corr'] = np.nan
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
@@ -1438,9 +1501,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             raise ValueError("Latest completed H1 ATR is unavailable or invalid.")
         current_atr = float(atr_latest)
 
-        # Compare the completed H1 candle close with the independent indicative
-        # BiQuote snapshot. Missing quote blocks executable signals, but must
-        # not erase a valid model forecast.
+        # Compare the completed H1 candle close with the indicative BiQuote
+        # snapshot as a price-sanity check only. Provider independence and
+        # upstream lineage are unverified; this is not cross-provider consensus.
+        # Missing quote blocks an actionable setup, but must not erase a valid
+        # model forecast.
         feed_discrepancy_pips = None
         feed_tolerance_pips = max(
             5.0,
@@ -1490,11 +1555,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             np.nan
         )
 
-        features = ['ret_1h', 'ret_24h', 'dist_sma', 'rsi', 'rsi_extreme_low', 'rsi_extreme_high',
-                    'range_spike', 'net_sweep', 'near_swing_high', 'near_swing_low', 'trend_direction', 'z_score']
-
-        if dxy_available:
-            features.extend(['dxy_ret_1h', 'dxy_corr'])
+        features = short_term_feature_columns(dxy_available)
 
         X_live = df[features].iloc[-1:].copy()
         if X_live.isna().any().any() or not np.isfinite(X_live).all().all():
@@ -1582,6 +1643,15 @@ def get_short_term_forecast(req: ShortTermRequest):
             if current_trend == 1 or current_z < -2.5: signal = "HOLD"
         elif signal == "BUY":
             if current_trend == -1 or current_z > 2.5: signal = "HOLD"
+
+        # BiQuote is indicative only and its upstream lineage is unverified.
+        # Keep the statistical forecast intact, but fail closed for actionable
+        # BUY/SELL setups unless the quote passes freshness, spread and
+        # candle-price sanity checks.
+        if signal in ("BUY", "SELL") and (
+            not biquote_quote.get("available") or not feed_consistency
+        ):
+            signal = "HOLD"
 
         entry_levels = build_forecast_entry_levels(
             df, current_atr, signal, current_price,
@@ -1720,11 +1790,14 @@ def get_short_term_forecast(req: ShortTermRequest):
             "feed_tolerance_pips": feed_tolerance_pips,
             "feed_warning": (
                 None if feed_consistency else
-                "BiQuote quote unavailable; executable signal generation is blocked."
+                "Indicative BiQuote snapshot unavailable; actionable setup generation is blocked."
                 if not biquote_quote.get("available") else
-                "H1 candle close and BiQuote live mid disagree beyond the ATR/spread tolerance. Signal generation is blocked until feeds agree."
+                "H1 candle close and indicative BiQuote mid differ beyond the sanity-check tolerance. This is not an independent-provider consensus test."
             ),
             "biquote_quote": biquote_quote,
+            "biquote_source_independence": biquote_quote.get("source_independence", "unverified"),
+            "biquote_independent_confirmation_eligible": False,
+            "feed_consistency_method": "indicative_price_sanity_check_not_independent_confirmation",
             "execution_price_warning": "BiQuote is not verified as your MT5 broker feed. Verify the live Ask for BUY and Bid for SELL in MT5 demo before execution.",
             "rsi_timeframe": "H1 completed candles",
             "rsi_method": "Wilder RMA(14)",

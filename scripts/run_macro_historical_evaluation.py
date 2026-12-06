@@ -29,7 +29,7 @@ START = os.getenv("MACRO_EVAL_START", "1990-01-01")
 END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
 
-def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
+def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd.DataFrame:
     """Fetch every available observation vintage (not initial releases only)."""
     rows = []
     offset = 0
@@ -47,7 +47,7 @@ def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
                 "realtime_end": END,
                 # FRED: 2 = observations by vintage date, all observations.
                 # 4 = initial release only and is unsuitable for this replay.
-                "output_type": 2,
+                "output_type": output_type,
                 "limit": 100000,
                 "offset": offset,
                 "sort_order": "asc",
@@ -71,7 +71,10 @@ def fetch_all_vintages(series_id: str, api_key: str) -> pd.DataFrame:
     frame = pd.DataFrame(rows)
     required = {"date", "realtime_start", "value"}
     if frame.empty or not required.issubset(frame.columns):
-        raise RuntimeError(f"Insufficient vintage data for {series_id}")
+        raise RuntimeError(
+            f"No usable observations for {series_id} (output_type={output_type}). "
+            f"FRED response keys: {sorted(payload.keys())}"
+        )
     frame = frame[["date", "realtime_start", "value"]].copy()
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame = frame.dropna(subset=["date", "realtime_start", "value"])
@@ -91,8 +94,12 @@ def main() -> None:
 
     releases = {}
     source_manifest = {}
-    for series_id in SERIES_IDS.values():
-        frame = fetch_all_vintages(series_id, api_key)
+    for series_key, series_id in SERIES_IDS.items():
+        # Daily FX is effectively an unrevised market observation series.
+        # Retrieve its first releases, then aggregate the daily observations
+        # into monthly averages. CPI uses full ALFRED vintage history.
+        output_type = 4 if series_key == "spot" else 2
+        frame = fetch_all_vintages(series_id, api_key, output_type=output_type)
         releases[series_id] = frame
         source_manifest[series_id] = {
             "rows": int(len(frame)),
@@ -121,7 +128,8 @@ def main() -> None:
             "engine": "main.py v4.4 macro_math.py + macro_validation.py",
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
             "data_vintage_policy": (
-                "output_type=2; all available observation vintages; "
+                "DEXUSEU spot: output_type=4 initial daily releases aggregated to monthly "
+                "averages; CPI: output_type=2 all ALFRED vintages; "
                 "origin replay uses realtime_start <= origin"
             ),
             "no_synthetic_data": True,

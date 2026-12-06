@@ -153,8 +153,25 @@ def audit_csv(path: str) -> dict:
     if "datetime" not in raw.columns:
         raise ValueError("CSV must contain a datetime column.")
     timestamps = pd.to_datetime(raw["datetime"], utc=True, errors="coerce")
+    # Calculate alignment directly from the CSV timestamp column. This keeps
+    # the source-label diagnostic independent of index sorting/de-duplication.
+    aligned_mask = (
+        timestamps.notna()
+        & timestamps.dt.minute.eq(0)
+        & timestamps.dt.second.eq(0)
+        & timestamps.dt.microsecond.eq(0)
+    )
+    non_hour_aligned_source_rows = int((timestamps.notna() & ~aligned_mask).sum())
     frame = raw.drop(columns=["datetime"]).copy()
     result = audit_frame(frame, original_index=timestamps)
+    result["non_hour_aligned_timestamps"] = non_hour_aligned_source_rows
+    if non_hour_aligned_source_rows and not any(
+        "Non-hour-aligned" in warning for warning in result["warnings"]
+    ):
+        result["warnings"].append(
+            "Non-hour-aligned source candle labels found; retain provider convention metadata."
+        )
+        result["status"] = "warning"
     with open(path, "rb") as handle:
         result["csv_sha256"] = hashlib.sha256(handle.read()).hexdigest()
     manifest_path = path + ".manifest.json"
@@ -218,18 +235,17 @@ def audit_csv(path: str) -> dict:
     blockers = []
     if failed_checks:
         blockers.append("invalid_acquisition_manifest")
-    fatal_errors = [
-        error for error in result["errors"]
-        if "Invalid timestamps" in error or "Duplicate timestamps" in error
-        or "Acquisition manifest" in error
-    ]
-    if fatal_errors:
-        blockers.append("data_integrity_errors")
-    # Sorting, alignment, gaps and extreme returns are reported as quality
-    # evidence, not automatic reasons to discard otherwise usable history.
-    # Downstream models/evaluators can apply stricter policies where justified.
+    # Keep row-level defects visible in errors and counters, but don't discard
+    # every valid observation because a subset of rows needs quarantine.
+    # Invalid timestamps are excluded by audit_frame; duplicate timestamps
+    # remain a manual-resolution issue because conflicting OHLC values cannot
+    # be safely selected without provider-specific evidence.
+    if result["duplicate_timestamp_rows"] > 0:
+        blockers.append("conflicting_or_duplicate_timestamps")
+    if result["rows_unique_sorted"] <= 0:
+        blockers.append("no_usable_rows")
     result["training_blockers"] = blockers
-    result["training_ready"] = not blockers and result["rows_unique_sorted"] > 0
+    result["training_ready"] = not blockers
     result["usable_for_research"] = result["rows_unique_sorted"] > 0 and not failed_checks
     result["data_quality_mode"] = "recoverable_warnings"
     return result

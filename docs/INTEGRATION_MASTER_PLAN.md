@@ -1025,3 +1025,12 @@ This branch is a broad snapshot of the accuracy-first research engine and H1 aud
 The provider-evidence, three-provider-consensus, BiQuote-live-feed and V6 probabilistic-engine branches are separate V6 research/application workstreams. They are not compatible drop-in updates to the v4.4 release branch. In particular, provider count must not be treated as independent consensus when upstream lineage is unverified; BiQuote remains indicative-only under the v4.4 policy.
 
 **Disposition:** out of scope for this v4.4 release; do not merge these V6 branches into `main`. Their research can be reviewed in a separate V6 integration cycle when explicitly requested.
+
+
+### 33.6 Macro forecast rebuild — `macro-forecast-rebuild`
+
+This branch contains a materially distinct research extension: first-published Eurostat euro-area HICP, ALFRED-vintaged DEXUSEU/US CPI, common CPI reference-month alignment, a four-month maximum CPI age, and an expanded 1/3/5-year historical evaluation endpoint. The use of a first-published euro-area HICP series and explicit common-reference-month policy is worth retaining as a research/data-quality candidate. Its own specification states that it is not a production release and does not claim forecast accuracy or profitability.
+
+The current integration branch already has the production macro forecast, ALFRED point-in-time reconstruction, and an expanding-origin evaluation module with interval/probability diagnostics. The rebuild branch's broader data stack and endpoint are not a safe drop-in replacement: it adds a second macro data path and route contract, relies on a Eurostat release-date proxy, and needs independent verification of source availability, CPI rebasing, vintage alignment, real-data sample size and historical scoring before production adoption.
+
+**Disposition:** retain the Eurostat first-publication/common-reference-month approach as a research candidate; do not merge its broad macro rebuild or add `/macro_backtest` to the release contract yet. Promotion requires reproducible real-data vintage retrieval, verified source release semantics, a comparison against the current ALFRED pipeline and naive/relative-PPP benchmarks, and sufficient non-overlapping out-of-sample origins.

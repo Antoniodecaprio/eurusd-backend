@@ -28,26 +28,52 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     valid = valid.loc[~valid.index.isna()]
     duplicate_count = int(valid.index.duplicated(keep=False).sum())
     unsorted = not valid.index.is_monotonic_increasing
-    # Validate every received row before de-duplication so a bad duplicate
-    # cannot be hidden by whichever provider row happens to be retained.
+
+    # Convert and validate every received candle before any de-duplication.
+    # A malformed row is quarantined from the analytical series, not allowed
+    # to contaminate returns/gap calculations and not allowed to erase good
+    # observations elsewhere in the file.
     raw_valid = valid.copy()
     for column in REQUIRED:
         raw_valid[column] = pd.to_numeric(raw_valid[column], errors="coerce")
-    raw_numeric = raw_valid[list(REQUIRED)]
-    valid = valid.sort_index()
-    valid = valid.loc[~valid.index.duplicated(keep="last")]
-
-    for column in REQUIRED:
-        valid[column] = pd.to_numeric(valid[column], errors="coerce")
-    numeric = raw_numeric
-    missing_ohlc_rows = int(numeric.isna().any(axis=1).sum())
-    nonfinite_ohlc_rows = int(
-        (~np.isfinite(numeric.to_numpy(dtype=float))).any(axis=1).sum()
-    )
-    nonpositive_rows = int((numeric <= 0).any(axis=1).sum())
+    numeric = raw_valid[list(REQUIRED)]
+    values = numeric.to_numpy(dtype=float)
+    finite_rows = np.isfinite(values).all(axis=1)
+    missing_ohlc_mask = numeric.isna().any(axis=1)
+    nonfinite_ohlc_mask = pd.Series(~finite_rows, index=numeric.index) & ~missing_ohlc_mask
+    nonpositive_mask = (numeric <= 0).any(axis=1)
     high_invalid = raw_valid["High"] < raw_valid[["Open", "Close", "Low"]].max(axis=1)
     low_invalid = raw_valid["Low"] > raw_valid[["Open", "Close", "High"]].min(axis=1)
-    geometry_invalid_rows = int((high_invalid | low_invalid).sum())
+    geometry_invalid_mask = (high_invalid | low_invalid).fillna(False)
+
+    missing_ohlc_rows = int(missing_ohlc_mask.sum())
+    nonfinite_ohlc_rows = int(nonfinite_ohlc_mask.sum())
+    nonpositive_rows = int(nonpositive_mask.sum())
+    geometry_invalid_rows = int(geometry_invalid_mask.sum())
+    usable_mask = (
+        ~missing_ohlc_mask
+        & ~nonfinite_ohlc_mask
+        & ~nonpositive_mask
+        & ~geometry_invalid_mask
+    )
+    usable_source = raw_valid.loc[usable_mask].copy()
+
+    # Identical duplicate candles can be safely collapsed. Conflicting
+    # duplicate timestamps cannot be resolved without source/provider evidence.
+    duplicate_groups = raw_valid.loc[raw_valid.index.duplicated(keep=False)]
+    identical_duplicate_groups = 0
+    conflicting_duplicate_groups = 0
+    if len(duplicate_groups):
+        for _, group in duplicate_groups.groupby(level=0, sort=False):
+            if len(group[list(REQUIRED)].drop_duplicates()) == 1:
+                identical_duplicate_groups += 1
+            else:
+                conflicting_duplicate_groups += 1
+
+    valid = valid.sort_index()
+    valid = valid.loc[~valid.index.duplicated(keep="last")]
+    analysis = usable_source.sort_index()
+    analysis = analysis.loc[~analysis.index.duplicated(keep="last")]
 
     index = valid.index
     # Measure timestamp convention on the received timestamps, before sorting
@@ -90,7 +116,7 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
 
     short_gaps = deltas[(deltas > 1.05) & (deltas <= 24.0)]
     long_closures = deltas[deltas > 24.0]
-    returns = np.log(valid["Close"].where(valid["Close"] > 0)).diff()
+    returns = np.log(analysis["Close"]).diff()
     return_outliers = int((returns.abs() > 0.02).sum())
 
     errors = []
@@ -122,6 +148,10 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "status": "failed" if errors else "warning" if warnings else "passed",
         "rows_input": int(len(frame)),
         "rows_unique_sorted": int(len(valid)),
+        "usable_ohlc_rows": int(len(analysis)),
+        "excluded_ohlc_rows": int(len(raw_valid) - int(usable_mask.sum())),
+        "identical_duplicate_groups": int(identical_duplicate_groups),
+        "conflicting_duplicate_groups": int(conflicting_duplicate_groups),
         "start_utc": index.min().isoformat() if len(index) else None,
         "end_utc": index.max().isoformat() if len(index) else None,
         "invalid_timestamps": invalid_timestamps,
@@ -242,15 +272,15 @@ def audit_csv(path: str) -> dict:
     # Keep row-level defects visible in errors and counters, but don't discard
     # every valid observation because a subset of rows needs quarantine.
     # Invalid timestamps are excluded by audit_frame; duplicate timestamps
-    # remain a manual-resolution issue because conflicting OHLC values cannot
-    # be safely selected without provider-specific evidence.
-    if result["duplicate_timestamp_rows"] > 0:
-        blockers.append("conflicting_or_duplicate_timestamps")
-    if result["rows_unique_sorted"] <= 0:
-        blockers.append("no_usable_rows")
+    # are only a blocker when the OHLC values conflict; identical repeats can
+    # be collapsed without changing the observed price history.
+    if result["conflicting_duplicate_groups"] > 0:
+        blockers.append("conflicting_duplicate_timestamps")
+    if result["usable_ohlc_rows"] <= 0:
+        blockers.append("no_usable_ohlc_rows")
     result["training_blockers"] = blockers
     result["training_ready"] = not blockers
-    result["usable_for_research"] = result["rows_unique_sorted"] > 0 and not failed_checks
+    result["usable_for_research"] = result["usable_ohlc_rows"] > 0 and not failed_checks
     result["data_quality_mode"] = "recoverable_warnings"
     return result
 

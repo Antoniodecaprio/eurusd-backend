@@ -200,8 +200,9 @@ def evaluate_macro_forecasts(
         upper50_values = []
         origin_dates = []
         skipped_origins = 0
+        skipped_cpi_vintage = {"us_cpi": 0, "ez_cpi": 0}
 
-        for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
+        for i in(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
             # Use the first date on which every daily FX observation in this
             # reference month had appeared, not a calendar-month heuristic.
@@ -216,13 +217,21 @@ def evaluate_macro_forecasts(
                 _first_release_for_month(releases[series_id], cpi_reference_month)
                 for series_id in (SERIES_IDS["us_cpi"], SERIES_IDS["ez_cpi"])
             ]
-            if any(release_date is None or pd.isna(release_date)
-                   for release_date in cpi_release_dates):
+            # The CPI values must already have been published when the
+            # completed FX month became observable. Moving the forecast date
+            # forward to a much later first ALFRED vintage while retaining this
+            # old origin month would create look-ahead bias.
+            unavailable_cpi = False
+            for series_key, release_date in zip(("us_cpi", "ez_cpi"), cpi_release_dates):
+                if release_date is None or pd.isna(release_date):
+                    skipped_cpi_vintage[series_key] += 1
+                    unavailable_cpi = True
+                elif pd.Timestamp(release_date) > pd.Timestamp(origin_available_date):
+                    skipped_cpi_vintage[series_key] += 1
+                    unavailable_cpi = True
+            if unavailable_cpi:
                 skipped_origins += 1
                 continue
-            origin_available_date = max(
-                [pd.Timestamp(origin_available_date), *map(pd.Timestamp, cpi_release_dates)]
-            )
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date
@@ -336,6 +345,9 @@ def evaluate_macro_forecasts(
             "first_origin": origin_dates[0],
             "last_origin": origin_dates[-1],
             "skipped_origins": int(skipped_origins),
+            "skipped_due_to_unavailable_cpi_vintage": {
+                key: int(value) for key, value in skipped_cpi_vintage.items()
+            },
             "model_selection": "fixed rule; no model selection on evaluation outcomes",
             "models": model_scores,
             "mae_skill_vs_random_walk": (

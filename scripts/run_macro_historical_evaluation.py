@@ -29,8 +29,12 @@ START = os.getenv("MACRO_EVAL_START", "1990-01-01")
 END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
 
-def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd.DataFrame:
-    """Fetch observation values with their historical real-time validity periods."""
+def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd.DataFrame:
+    """Fetch observations with their historical real-time validity periods.
+
+    output_type=1 returns observations by real-time period and preserves the
+    dates on which values became valid. output_type=4 is initial-release-only.
+    """
     rows = []
     offset = 0
     total = None
@@ -99,11 +103,20 @@ def main() -> None:
     releases = {}
     source_manifest = {}
     for series_key, series_id in SERIES_IDS.items():
-        # Daily FX is effectively an unrevised market observation series.
-        # Retrieve its first releases, then aggregate the daily observations
-        # into monthly averages. CPI uses full ALFRED vintage history.
-        output_type = 4 if series_key == "spot" else 1
+        # Use real-time-period output for every series. This preserves the
+        # observation validity windows needed for point-in-time replay and
+        # avoids the initial-release-only coverage restriction of output_type=4.
+        output_type = 1
         frame = fetch_all_vintages(series_id, api_key, output_type=output_type)
+        if series_key == "spot":
+            first_spot = pd.to_datetime(frame["date"], errors="coerce").min()
+            expected_start = pd.Timestamp("2000-01-01")
+            if pd.isna(first_spot) or first_spot > expected_start:
+                raise RuntimeError(
+                    "DEXUSEU history is incomplete: expected observations to begin "
+                    "by 2000-01-01, but FRED returned "
+                    f"{first_spot}. Check output_type=1 retrieval and pagination."
+                )
         releases[series_id] = frame
         source_manifest[series_id] = {
             "rows": int(len(frame)),
@@ -132,9 +145,10 @@ def main() -> None:
             "engine": "main.py v4.4 macro_math.py + macro_validation.py",
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
             "data_vintage_policy": (
-                "DEXUSEU spot: output_type=4 initial daily releases aggregated to monthly "
-                "averages; CPI: output_type=1 historical real-time validity "
-                "periods; origin replay selects the value valid at each origin"
+                "All series retrieved with FRED output_type=1 (observations by "
+                "real-time period); each observation retains realtime_start and "
+                "realtime_end validity windows; origin replay selects the latest "
+                "value valid by the first day after each completed spot month"
             ),
             "no_synthetic_data": True,
         },

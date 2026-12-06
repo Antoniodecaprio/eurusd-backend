@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from macro_data import build_macro_vintage_frame
+from macro_data import SERIES_IDS, build_macro_vintage_frame
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -150,11 +150,22 @@ def evaluate_macro_forecasts(
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
-            # Monthly FX averages are observations for the month that just ended.
-            # Their ALFRED vintage is published at the start of the following
-            # month. Replay the forecast using information available on that
-            # publication date, while retaining the observation-month label.
-            origin_available_date = origin_date + pd.offsets.MonthBegin(1)
+            # The FRED monthly FX observation is dated on the first day of
+            # its reference month. Determine when the completed monthly average
+            # first appeared in ALFRED, rather than assuming a fixed release day.
+            # This avoids both look-ahead and needless skipped origins.
+            spot_releases = releases[SERIES_IDS["spot"]]
+            spot_dates = pd.to_datetime(spot_releases["date"], errors="coerce")
+            vintage_dates = pd.to_datetime(
+                spot_releases["realtime_start"], errors="coerce"
+            )
+            month_mask = spot_dates.dt.to_period("M") == origin_date.to_period("M")
+            after_month_end = vintage_dates > origin_date
+            available_vintages = vintage_dates[month_mask & after_month_end].dropna()
+            if available_vintages.empty:
+                skipped_origins += 1
+                continue
+            origin_available_date = available_vintages.min()
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date

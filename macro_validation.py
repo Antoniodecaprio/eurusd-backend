@@ -150,9 +150,14 @@ def evaluate_macro_forecasts(
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
+            # Monthly FX averages are observations for the month that just ended.
+            # Their ALFRED vintage is published at the start of the following
+            # month. Replay the forecast using information available on that
+            # publication date, while retaining the observation-month label.
+            origin_available_date = origin_date + pd.offsets.MonthBegin(1)
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
-                    releases, origin_date
+                    releases, origin_available_date
                 )
             origin_frame = origin_frame_cache[origin_date]
             if len(origin_frame) < min_train_months or origin_frame.index[-1] != origin_date:
@@ -311,9 +316,10 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each forecast origin, use the latest observation revisions whose "
-            "realtime_start is on or before that origin; CPI reference months are "
-            "aligned backward to the spot month."
+            "For each monthly observation origin, use the latest revisions "
+            "available by the first day of the following month (when the completed "
+            "monthly FX average is available); CPI reference months are aligned "
+            "backward to the spot month."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

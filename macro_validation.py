@@ -126,6 +126,7 @@ def evaluate_macro_forecasts(
     pi_us: float = 0.02,
     pi_ez: float = 0.02,
     as_of_date=None,
+    realized_releases: dict[str, pd.DataFrame] | None = None,
 ) -> dict:
     """Replay the production macro rule using only ALFRED releases known at origin.
 
@@ -138,7 +139,11 @@ def evaluate_macro_forecasts(
         raise ValueError("min_train_months must be >=120 and step_months positive.")
     if as_of_date is None:
         as_of_date = pd.Timestamp.now(tz="UTC")
-    evaluation_frame = build_macro_vintage_frame(releases, as_of_date)
+    # Historical ALFRED vintages may begin later than the current FRED series
+    # history. Use current FRED snapshots only for realized target outcomes;
+    # all forecast inputs continue to come from point-in-time ALFRED vintages.
+    outcome_releases = realized_releases if realized_releases is not None else releases
+    evaluation_frame = build_macro_vintage_frame(outcome_releases, as_of_date)
     # A monthly DEXUSEU mean is not usable until the final daily observation
     # in that month has first appeared in ALFRED. FRED's daily series can be
     # published after calendar month-end, so MonthBegin(1) is not a safe proxy.
@@ -196,6 +201,10 @@ def evaluate_macro_forecasts(
                     releases, origin_available_date
                 )
             origin_frame = origin_frame_cache[origin_date]
+            # At the availability date, some observations from the following
+            # month may already exist. They are partial-month data and must not
+            # enter a model whose origin is the last completed month.
+            origin_frame = origin_frame.loc[origin_frame.index <= origin_date]
             if len(origin_frame) < min_train_months or origin_frame.index[-1] != origin_date:
                 skipped_origins += 1
                 continue
@@ -352,11 +361,12 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each monthly observation origin, use the earliest date on which "
-            "all daily FX observations for that month had been published, and the "
-            "actual first publication dates of the required preceding-month CPI "
-            "observations; reconstruct all series using the latest vintage valid "
-            "at that availability date."
+            "Forecast inputs are reconstructed from ALFRED vintages valid at "
+            "the availability date: after all daily FX observations for the "
+            "completed spot month and the preceding-month CPI releases are "
+            "published. Partial observations from later months are excluded. "
+            "Current FRED snapshots are used only to score realized future FX "
+            "outcomes, never as forecast inputs."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

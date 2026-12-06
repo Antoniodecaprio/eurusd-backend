@@ -131,6 +131,66 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
     return frame
 
 
+def validate_spot_monthly_coverage(frame: pd.DataFrame, start: str, end: str) -> dict:
+    """Reject truncated or suspiciously sparse completed-month DEXUSEU history.
+
+    FRED's DEXUSEU is a daily business-day series beginning 1999-01-04.
+    We require at least 10 valid daily observations in each completed calendar
+    month. The first partial month and the current/incomplete final month are
+    excluded from the monthly threshold.
+    """
+    required = {"date", "value"}
+    if not required.issubset(frame.columns) or frame.empty:
+        raise RuntimeError("DEXUSEU coverage check received no usable daily data.")
+    data = frame.copy()
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data["value"] = pd.to_numeric(data["value"], errors="coerce")
+    data = data.dropna(subset=["date", "value"])
+    data = data[np.isfinite(data["value"].to_numpy(dtype=float))]
+    data = data[data["value"] > 0]
+    if data.empty:
+        raise RuntimeError("DEXUSEU contains no finite positive observations.")
+
+    requested_start = pd.Timestamp(start)
+    requested_end = pd.Timestamp(end)
+    first = data["date"].min()
+    last = data["date"].max()
+    expected_start = pd.Timestamp("1999-01-04")
+    if first > expected_start:
+        raise RuntimeError(
+            "DEXUSEU history is truncated: expected coverage from 1999-01-04, "
+            f"but first usable observation is {first.date()}."
+        )
+    if last < requested_end - pd.Timedelta(days=10):
+        raise RuntimeError(
+            "DEXUSEU history ends unexpectedly early: "
+            f"last usable observation is {last.date()}, requested end is {requested_end.date()}."
+        )
+
+    counts = data.drop_duplicates("date").groupby(
+        data.drop_duplicates("date")["date"].dt.to_period("M")
+    )["date"].count()
+    first_complete_month = (requested_start + pd.offsets.MonthBegin(1)).to_period("M")
+    last_complete_month = (requested_end - pd.offsets.MonthEnd(1)).to_period("M")
+    expected_months = pd.period_range(first_complete_month, last_complete_month, freq="M")
+    monthly = counts.reindex(expected_months, fill_value=0)
+    deficient = monthly[monthly < 10]
+    if not deficient.empty:
+        examples = {str(period): int(count) for period, count in deficient.head(12).items()}
+        raise RuntimeError(
+            "DEXUSEU has missing or suspiciously sparse completed months "
+            f"(minimum 10 valid daily observations): {examples}"
+        )
+    return {
+        "first_observation": first.date().isoformat(),
+        "last_observation": last.date().isoformat(),
+        "completed_months_checked": int(len(monthly)),
+        "minimum_daily_observations_in_month": int(monthly.min()) if len(monthly) else None,
+        "maximum_daily_observations_in_month": int(monthly.max()) if len(monthly) else None,
+        "minimum_required_daily_observations": 10,
+    }
+
+
 def frame_sha256(frame: pd.DataFrame) -> str:
     payload = frame.to_csv(index=False, date_format="%Y-%m-%d").encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -148,14 +208,9 @@ def main() -> None:
         # historical validity windows needed for point-in-time replay.
         # output_type=4 is initial-release-only and is not used here.
         frame = fetch_all_vintages(series_id, api_key, output_type=1)
+        coverage = None
         if series_key == "spot":
-            first_spot = pd.to_datetime(frame["date"], errors="coerce").min()
-            if pd.isna(first_spot) or first_spot > pd.Timestamp("2000-01-01"):
-                raise RuntimeError(
-                    "DEXUSEU history is incomplete: expected the daily series to "
-                    "begin by 2000-01-01, but FRED returned "
-                    f"{first_spot}. Check the API response and pagination."
-                )
+            coverage = validate_spot_monthly_coverage(frame, START, END)
         releases[series_id] = frame
         source_manifest[series_id] = {
             "rows": int(len(frame)),
@@ -164,6 +219,7 @@ def main() -> None:
             "first_vintage": str(frame["realtime_start"].min()),
             "last_vintage": str(frame["realtime_start"].max()),
             "sha256": frame_sha256(frame),
+            **({"coverage": coverage} if coverage is not None else {}),
         }
 
     result = evaluate_macro_forecasts(

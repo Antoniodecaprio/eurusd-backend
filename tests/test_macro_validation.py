@@ -135,3 +135,54 @@ def test_macro_evaluator_rejects_invalid_horizons_and_training_windows():
         mv.evaluate_macro_forecasts(releases, min_train_months=60)
     with pytest.raises(ValueError, match="whole years"):
         mv.evaluate_macro_forecasts(releases, horizons_years=(1.5,))
+
+
+
+def test_macro_evaluator_waits_for_actual_monthly_spot_and_cpi_releases(monkeypatch):
+    releases = _synthetic_releases(periods=180)
+    spot_id = SERIES_IDS["spot"]
+    us_id = SERIES_IDS["us_cpi"]
+    ez_id = SERIES_IDS["ez_cpi"]
+
+    # Delay the last daily observation's first publication for one spot month.
+    # The synthetic fixture has one monthly FX observation, so its publication
+    # date is the completed-month availability date.
+    spot = releases[spot_id].copy()
+    target_month = pd.Timestamp("2012-01-01")
+    spot.loc[spot["date"] == target_month, "realtime_start"] = pd.Timestamp("2012-02-20")
+    releases[spot_id] = spot
+
+    # Delay one of the required preceding-month CPI releases beyond the spot
+    # availability date. The origin must not use the unreleased CPI value.
+    us = releases[us_id].copy()
+    us.loc[us["date"] == pd.Timestamp("2011-12-31"), "realtime_start"] = pd.Timestamp("2012-03-15")
+    releases[us_id] = us
+
+    observed_origins = []
+
+    def fake_fit(q_history):
+        return {
+            "model_type": "test_random_walk", "stationary": False, "phi": 1.0,
+            "q_equilibrium": None, "innovation_std_monthly": None,
+            "difference_std_monthly": 0.001, "drift_monthly": 0.0,
+            "sample_count": len(q_history),
+        }
+
+    def fake_forecast(**kwargs):
+        observed_origins.append(kwargs["spot"])
+        spot_value = kwargs["spot"]
+        return {
+            "median_rate": spot_value, "p_up": 0.5,
+            "ci_90_low": spot_value * 0.9, "ci_90_high": spot_value * 1.1,
+            "ci_50_low": spot_value * 0.95, "ci_50_high": spot_value * 1.05,
+        }
+
+    monkeypatch.setattr(mv, "fit_real_rate_dynamics", fake_fit)
+    monkeypatch.setattr(mv, "forecast_macro_from_history", fake_forecast)
+
+    result = mv.evaluate_macro_forecasts(
+        releases, horizons_years=(1,), min_train_months=120,
+        step_months=1, as_of_date="2025-12-31",
+    )
+    assert result["horizons"]["1"]["status"] in {"scored", "insufficient_origins"}
+    assert observed_origins

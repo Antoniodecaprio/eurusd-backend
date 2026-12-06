@@ -131,6 +131,70 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
     return frame
 
 
+def fetch_current_snapshot(series_id: str, api_key: str) -> pd.DataFrame:
+    """Fetch the complete current FRED history for realized outcome scoring.
+
+    This snapshot is not used to construct historical forecast features. It is
+    deliberately separate from fetch_all_vintages(), which supplies ALFRED
+    point-in-time inputs.
+    """
+    rows = []
+    offset = 0
+    total = None
+    while total is None or offset < total:
+        response = requests.get(
+            API_URL,
+            params={
+                "series_id": series_id,
+                "api_key": api_key,
+                "file_type": "json",
+                "observation_start": START,
+                "observation_end": END,
+                "realtime_start": END,
+                "realtime_end": END,
+                "output_type": 1,
+                "limit": 100000,
+                "offset": offset,
+                "sort_order": "asc",
+            },
+            timeout=90,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        batch = payload.get("observations")
+        if not isinstance(batch, list) or "count" not in payload:
+            raise RuntimeError(f"Malformed current FRED snapshot for {series_id}: {payload}")
+        reported = int(payload["count"])
+        if total is None:
+            total = reported
+        elif reported != total:
+            raise RuntimeError(f"FRED snapshot count changed for {series_id}: {total} -> {reported}")
+        if not batch and offset < total:
+            raise RuntimeError(f"FRED snapshot ended early for {series_id}: {offset}/{total}")
+        rows.extend(batch)
+        offset += len(batch)
+        if offset > total:
+            raise RuntimeError(f"FRED snapshot exceeded reported count for {series_id}.")
+    if offset != total:
+        raise RuntimeError(f"Incomplete current FRED snapshot for {series_id}: {offset}/{total}")
+
+    frame = pd.DataFrame(rows)
+    required = {"date", "value"}
+    if frame.empty or not required.issubset(frame.columns):
+        raise RuntimeError(f"Current FRED snapshot has no usable rows for {series_id}.")
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    frame = frame.dropna(subset=["date", "value"])
+    frame = frame[np.isfinite(frame["value"].to_numpy(dtype=float))]
+    frame = frame[frame["value"] > 0]
+    # Give the snapshot an explicit single current validity interval so it can
+    # pass through the same data-frame reconstruction code. It is only used
+    # for realized outcomes, not historical origin features.
+    frame["realtime_start"] = pd.Timestamp(END)
+    frame["realtime_end"] = pd.Timestamp("2262-04-11")
+    return frame[["date", "realtime_start", "realtime_end", "value"]].sort_values("date")
+
+
 def validate_spot_monthly_coverage(frame: pd.DataFrame, start: str, end: str) -> dict:
     """Reject truncated or suspiciously sparse completed-month DEXUSEU history.
 
@@ -202,25 +266,33 @@ def main() -> None:
         raise SystemExit("FRED_API_KEY is required; no synthetic fallback is permitted.")
 
     releases = {}
+    realized_releases = {}
     source_manifest = {}
     for series_key, series_id in SERIES_IDS.items():
-        # output_type=1 returns observations by real-time period, including
-        # historical validity windows needed for point-in-time replay.
-        # output_type=4 is initial-release-only and is not used here.
-        frame = fetch_all_vintages(series_id, api_key, output_type=1)
-        coverage = None
-        if series_key == "spot":
-            coverage = validate_spot_monthly_coverage(frame, START, END)
-        releases[series_id] = frame
+        # ALFRED archive: historical real-time validity intervals for replay.
+        vintage_frame = fetch_all_vintages(series_id, api_key, output_type=1)
+        # Current FRED history: complete observation history for realized FX
+        # outcomes. Never feed this snapshot into historical model features.
+        current_frame = fetch_current_snapshot(series_id, api_key)
+        releases[series_id] = vintage_frame
+        realized_releases[series_id] = current_frame
         source_manifest[series_id] = {
-            "rows": int(len(frame)),
-            "first_observation": str(frame["date"].min()),
-            "last_observation": str(frame["date"].max()),
-            "first_vintage": str(frame["realtime_start"].min()),
-            "last_vintage": str(frame["realtime_start"].max()),
-            "sha256": frame_sha256(frame),
-            **({"coverage": coverage} if coverage is not None else {}),
+            "alfred_vintage_rows": int(len(vintage_frame)),
+            "alfred_first_observation": str(vintage_frame["date"].min()),
+            "alfred_last_observation": str(vintage_frame["date"].max()),
+            "alfred_first_vintage": str(vintage_frame["realtime_start"].min()),
+            "alfred_last_vintage": str(vintage_frame["realtime_start"].max()),
+            "alfred_sha256": frame_sha256(vintage_frame),
+            "fred_current_rows": int(len(current_frame)),
+            "fred_current_first_observation": str(current_frame["date"].min()),
+            "fred_current_last_observation": str(current_frame["date"].max()),
+            "fred_current_sha256": frame_sha256(current_frame),
         }
+
+    spot_coverage = validate_spot_monthly_coverage(
+        realized_releases[SERIES_IDS["spot"]], START, END
+    )
+    source_manifest[SERIES_IDS["spot"]]["fred_current_coverage"] = spot_coverage
 
     result = evaluate_macro_forecasts(
         releases,
@@ -230,6 +302,7 @@ def main() -> None:
         pi_us=0.02,
         pi_ez=0.02,
         as_of_date=END,
+        realized_releases=realized_releases,
     )
     report = {
         "run_metadata": {
@@ -240,11 +313,11 @@ def main() -> None:
             "engine": "main.py v4.4 macro_math.py + macro_validation.py",
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
             "data_vintage_policy": (
-                "All series retrieved with FRED output_type=1 (observations by "
-                "real-time period); realtime_start identifies the start of each "
-                "value validity interval; origin replay selects the latest value "
-                "valid by the first day after each completed spot month. "
-                "DEXUSEU spot history is checked for coverage back to 2000."
+                "Historical forecast inputs come exclusively from ALFRED "
+                "real-time vintage retrieval (output_type=1). Separate current "
+                "FRED snapshots supply realized outcomes only. Current snapshots "
+                "are never used to build historical forecast features. DEXUSEU "
+                "current history is checked from 1999-01-04 onward."
             ),
             "no_synthetic_data": True,
         },

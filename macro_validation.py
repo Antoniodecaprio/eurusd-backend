@@ -118,6 +118,21 @@ def _first_release_for_month(frame: pd.DataFrame, month: pd.Timestamp):
     return selected["realtime_start"].min()
 
 
+def _completed_spot_months(spot_frame: pd.DataFrame) -> set[pd.Period]:
+    """Identify months followed by an observation in the next calendar month.
+
+    DEXUSEU is a daily business-day series. A monthly mean is not treated as
+    realized until observations from the next month appear, which avoids
+    scoring on a partial current month without imposing an arbitrary freshness
+    cutoff on the latest FRED observation.
+    """
+    if not isinstance(spot_frame, pd.DataFrame) or "date" not in spot_frame.columns:
+        raise ValueError("Spot outcome data must contain a date column.")
+    dates = pd.to_datetime(spot_frame["date"], errors="coerce").dropna()
+    periods = set(dates.dt.to_period("M"))
+    return {period for period in periods if period + 1 in periods}
+
+
 def evaluate_macro_forecasts(
     releases: dict[str, pd.DataFrame],
     horizons_years=(1, 3, 5),
@@ -144,6 +159,18 @@ def evaluate_macro_forecasts(
     # all forecast inputs continue to come from point-in-time ALFRED vintages.
     outcome_releases = realized_releases if realized_releases is not None else releases
     evaluation_frame = build_macro_vintage_frame(outcome_releases, as_of_date)
+    # Score only completed spot months. A new month appearing in the daily
+    # series is evidence that the preceding month's observations are no longer
+    # the latest partial period. The final available month remains in the raw
+    # source manifest but is not scored as a completed monthly outcome.
+    completed_months = _completed_spot_months(
+        outcome_releases[SERIES_IDS["spot"]]
+    )
+    evaluation_frame = evaluation_frame[
+        evaluation_frame.index.to_period("M").isin(completed_months)
+    ]
+    if evaluation_frame.empty:
+        raise ValueError("No completed monthly spot outcomes are available for evaluation.")
     # A monthly DEXUSEU mean is not usable until the final daily observation
     # in that month has first appeared in ALFRED. FRED's daily series can be
     # published after calendar month-end, so MonthBegin(1) is not a safe proxy.

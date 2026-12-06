@@ -900,7 +900,16 @@ The current integration implementation already contains the relevant safer capab
 
 - Added regression coverage for valid recent setups and rejection of stale, future-dated, missing-timestamp and expired setups in `tests/test_main.py`.
 - Test commit: `80aac6f09f0eaa1c0c6841502dff7bfbb707f90f`.
-- The GitHub contents API returned the commit successfully. No workflow run was returned for this contents-API commit at the time of review; therefore the new tests are committed but not yet reported as CI-passing.
+- The GitHub contents API returned the commit successfully. Integration branch quality workflow run #536 completed successfully on branch tip `558c23311c06f3470f912977084700c6ec5ea776`, including these tests.
 - The monitor implementation and freshness helper were verified on `integration-platform` at `b66ced68ff005b55d7aa74ddf713b527152bb3fe`.
 
 **Disposition:** superseded by the current integration monitor implementation, with additional freshness regression tests integrated by selective test port. Do not merge the stale source `main.py`. Require a passing integration CI run before promoting this branch's disposition as fully validated.
+
+
+## 28. Live execution calibration branch disposition (2026-12-06)
+
+Source: `v4.4-live-execution-calibration`, source head `08cf67a53a4d7e093a45084065e26f187a83f405`. The branch adds a chronological Platt-scaling attempt over the older two-model OOF probability pipeline and exposes calibration diagnostics. Its source `main.py` is based on an older pipeline and cannot be merged as a replacement.
+
+The calibration concept is already superseded by the current `probability_engine.py`: its nested/purged cross-fit architecture separates meta-model fitting, residual calibration and an untouched chronological holdout; it applies a gated calibrator only when holdout Brier improves, with a conservative sample-size gate. The current engine reports calibration status, holdout Brier/log loss and sample count. This is more leakage-aware than the source branch's simpler 70/30 split. The source branch's entry/stop/target geometry is also already represented in current integration code with completed-candle structure levels, ATR-based risk geometry and feed/calendar/provenance gates.
+
+**Disposition:** superseded by `probability_engine.py`'s purged three-way gated calibration and the current short-term execution safety pipeline. No source code merge or replacement is warranted. Do not interpret historical holdout improvement as proof of future live trading profitability; continue monitoring out-of-sample calibration and realised outcomes.

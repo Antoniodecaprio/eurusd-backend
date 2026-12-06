@@ -1,0 +1,45 @@
+name: Real EURUSD macro historical evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Earliest observation date (YYYY-MM-DD)"
+        required: true
+        default: "1990-01-01"
+      end_date:
+        description: "Latest observation date (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-06"
+
+permissions:
+  contents: read
+
+jobs:
+  historical-evaluation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install application dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Fetch real ALFRED vintages and evaluate production macro engine
+        env:
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          MACRO_EVAL_START: ${{ inputs.start_date }}
+          MACRO_EVAL_END: ${{ inputs.end_date }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          test -n "$FRED_API_KEY" || (echo "FRED_API_KEY repository secret is required" && exit 1)
+          python scripts/run_macro_historical_evaluation.py
+      - name: Upload immutable evaluation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-macro-historical-evaluation-${{ github.run_id }}
+          path: macro_historical_evaluation.json
+          if-no-files-found: error
+          retention-days: 90

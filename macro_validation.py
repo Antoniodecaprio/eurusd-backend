@@ -101,6 +101,21 @@ def _probability_scores(probabilities: np.ndarray, outcomes: np.ndarray) -> dict
     }
 
 
+def _first_release_for_month(frame: pd.DataFrame, month: pd.Timestamp):
+    """Earliest ALFRED availability date for an observation month."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return None
+    data = frame.copy()
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data["realtime_start"] = pd.to_datetime(data["realtime_start"], errors="coerce")
+    data = data.dropna(subset=["date", "realtime_start"])
+    period = pd.Timestamp(month).to_period("M")
+    selected = data[data["date"].dt.to_period("M") == period]
+    if selected.empty:
+        return None
+    return selected["realtime_start"].min()
+
+
 def evaluate_macro_forecasts(
     releases: dict[str, pd.DataFrame],
     horizons_years=(1, 3, 5),
@@ -160,6 +175,20 @@ def evaluate_macro_forecasts(
             if pd.isna(origin_available_date):
                 skipped_origins += 1
                 continue
+            # The real-rate row for a spot month uses the preceding month's
+            # CPI. Both CPI releases must actually have been published too.
+            cpi_reference_month = origin_date.to_period("M") - 1
+            cpi_release_dates = [
+                _first_release_for_month(releases[series_id], cpi_reference_month)
+                for series_id in (SERIES_IDS["us_cpi"], SERIES_IDS["ez_cpi"])
+            ]
+            if any(release_date is None or pd.isna(release_date)
+                   for release_date in cpi_release_dates):
+                skipped_origins += 1
+                continue
+            origin_available_date = max(
+                [pd.Timestamp(origin_available_date), *map(pd.Timestamp, cpi_release_dates)]
+            )
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date

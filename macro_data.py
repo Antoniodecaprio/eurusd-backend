@@ -4,7 +4,7 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 
-SERIES_IDS = {"spot": "DEXUSEU", "us_cpi": "CPIAUCSL", "ez_cpi": "CP0000EZ19M086NEST"}
+SERIES_IDS = {"spot": "EXUSEU", "us_cpi": "CPIAUCSL", "ez_cpi": "CP0000EZCCM086NEST"}
 
 def _release_frame(value: pd.DataFrame, series_id: str) -> pd.DataFrame:
     if not isinstance(value, pd.DataFrame):

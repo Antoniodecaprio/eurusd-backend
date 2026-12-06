@@ -4,7 +4,7 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 
-SERIES_IDS = {"spot": "EXUSEU", "us_cpi": "CPIAUCSL", "ez_cpi": "CP0000EZCCM086NEST"}
+SERIES_IDS = {"spot": "DEXUSEU", "us_cpi": "CPIAUCSL", "ez_cpi": "CP0000EZCCM086NEST"}
 
 def _release_frame(value: pd.DataFrame, series_id: str) -> pd.DataFrame:
     if not isinstance(value, pd.DataFrame):
@@ -32,10 +32,11 @@ def _latest_vintage(frame: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
         return available
     return available.drop_duplicates(subset=["date"], keep="last").sort_values("date")
 
-def _monthly_last(series: pd.Series) -> pd.Series:
+def _monthly_aggregate(series: pd.Series, method: str) -> pd.Series:
     if series.empty:
         return series
-    result = series.groupby(series.index.to_period("M")).last()
+    grouped = series.groupby(series.index.to_period("M"))
+    result = grouped.mean() if method == "mean" else grouped.last()
     result.index = result.index.to_timestamp("M")
     return result
 
@@ -57,9 +58,9 @@ def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=N
                 for key, sid in SERIES_IDS.items()}
     if any(vintages[key].empty for key in SERIES_IDS):
         raise ValueError("No usable macro releases at requested origin.")
-    spot = _monthly_last(vintages["spot"].set_index("date")["value"])
-    us = _monthly_last(vintages["us_cpi"].set_index("date")["value"])
-    ez = _monthly_last(vintages["ez_cpi"].set_index("date")["value"])
+    spot = _monthly_aggregate(vintages["spot"].set_index("date")["value"], "mean")
+    us = _monthly_aggregate(vintages["us_cpi"].set_index("date")["value"], "last")
+    ez = _monthly_aggregate(vintages["ez_cpi"].set_index("date")["value"], "last")
     us.index = us.index + pd.offsets.MonthEnd(1)
     ez.index = ez.index + pd.offsets.MonthEnd(1)
     frame = pd.concat([spot.rename("spot"), us.rename("us_cpi"), ez.rename("ez_cpi")], axis=1)

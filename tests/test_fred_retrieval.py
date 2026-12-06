@@ -175,3 +175,18 @@ def test_fetch_all_vintages_rejects_unexpected_nonnumeric_values(monkeypatch):
     monkeypatch.setattr(evaluation.requests, "get", fake_get)
     with pytest.raises(RuntimeError, match="malformed nonnumeric values"):
         evaluation.fetch_all_vintages("DEXUSEU", "test-key")
+
+
+def test_spot_coverage_is_diagnostic_for_delayed_latest_observation():
+    frame = pd.DataFrame({
+        "date": pd.to_datetime(["1999-01-04", "2026-11-02", "2026-11-23"]),
+        "value": [1.18, 1.15, 1.16],
+    })
+    result = evaluation.validate_spot_monthly_coverage(
+        frame, "1990-01-01", "2026-12-06"
+    )
+    assert result["first_observation"] == "1999-01-04"
+    assert result["last_observation"] == "2026-11-23"
+    assert result["days_between_requested_end_and_last_observation"] == 13
+    assert "monthly_observation_counts" in result
+    assert "no observations are discarded" in result["note"]

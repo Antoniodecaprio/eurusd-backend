@@ -75,7 +75,10 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     analysis = usable_source.sort_index()
     analysis = analysis.loc[~analysis.index.duplicated(keep="last")]
 
-    index = valid.index
+    # Timestamp diagnostics use all valid timestamp labels; price-return and
+    # candle-gap calculations use only quarantined-clean OHLC observations.
+    index = analysis.index
+    timestamp_index = valid.index
     # Measure timestamp convention on the received timestamps, before sorting
     # or de-duplication, so the diagnostic describes the source faithfully.
     source_times = raw_index[~raw_index.isna()]
@@ -83,7 +86,7 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         stamp.minute != 0 or stamp.second != 0 or stamp.microsecond != 0
         for stamp in source_times
     )
-    deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
+    deltas = timestamp_index.to_series().diff().dropna().dt.total_seconds() / 3600.0
     non_hour_aligned_gaps = int((np.abs(deltas - np.round(deltas)) > 1e-6).sum())
     # Twelve Data's observed H1 series does not have a stable Sunday
     # first-candle timestamp across the sample (it varies around the reopen),
@@ -123,8 +126,10 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     warnings = []
     if invalid_timestamps:
         errors.append("Invalid timestamps are present.")
-    if duplicate_count:
-        errors.append("Duplicate timestamps are present.")
+    if conflicting_duplicate_groups:
+        errors.append("Conflicting OHLC values share duplicate timestamps.")
+    elif identical_duplicate_groups:
+        warnings.append("Identical duplicate candles were collapsed for analysis.")
     if missing_ohlc_rows:
         errors.append("Rows contain missing or non-numeric OHLC values.")
     if nonfinite_ohlc_rows:
@@ -152,8 +157,8 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
         "excluded_ohlc_rows": int(len(raw_valid) - int(usable_mask.sum())),
         "identical_duplicate_groups": int(identical_duplicate_groups),
         "conflicting_duplicate_groups": int(conflicting_duplicate_groups),
-        "start_utc": index.min().isoformat() if len(index) else None,
-        "end_utc": index.max().isoformat() if len(index) else None,
+        "start_utc": timestamp_index.min().isoformat() if len(timestamp_index) else None,
+        "end_utc": timestamp_index.max().isoformat() if len(timestamp_index) else None,
         "invalid_timestamps": invalid_timestamps,
         "duplicate_timestamp_rows": duplicate_count,
         "input_was_sorted": not unsorted,

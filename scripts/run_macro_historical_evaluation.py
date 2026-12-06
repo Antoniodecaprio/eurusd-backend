@@ -103,32 +103,63 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
     if frame.empty or not required.issubset(frame.columns):
         raise RuntimeError(
             f"No usable observations for {series_id} (output_type={output_type}). "
-            f"FRED count={payload.get('count')}, "
-            f"offset={payload.get('offset')}, "
-            f"observation window={START}..{END}, "
-            f"realtime window=1776-07-04..9999-12-31, "
-            f"response keys={sorted(payload.keys())}"
+            f"FRED count={total}, retrieved={len(frame)}, "
+            f"observation window={START}..{END}"
         )
+
+    # FRED counts observation records even when the value is missing and is
+    # represented by ".". Validate the record count before filtering those
+    # legitimate missing-value rows; do not confuse them with failed paging.
+    if len(frame) != total:
+        raise RuntimeError(
+            f"FRED pagination mismatch for {series_id}: "
+            f"retrieved={len(frame)}, reported={total}"
+        )
+
     frame = frame[["date", "realtime_start", "realtime_end", "value"]].copy()
+    raw_values = frame["value"].astype(str).str.strip()
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
     frame["realtime_start"] = pd.to_datetime(frame["realtime_start"], errors="coerce")
     end_text = frame["realtime_end"].astype(str).str.strip()
     end_text = end_text.mask(end_text.eq("9999-12-31"), "2262-04-11")
     frame["realtime_end"] = pd.to_datetime(end_text, errors="coerce")
-    frame = frame.dropna(subset=["date", "realtime_start", "realtime_end", "value"])
+
+    # A dot/blank is FRED's documented missing-observation representation.
+    # Other nonnumeric values indicate malformed source data and must fail.
+    missing_tokens = {"", ".", "nan", "none", "null"}
+    missing_value_mask = raw_values.str.lower().isin(missing_tokens)
+    malformed_value_mask = frame["value"].isna() & ~missing_value_mask
+    if malformed_value_mask.any():
+        examples = raw_values[malformed_value_mask].head(5).tolist()
+        raise RuntimeError(
+            f"FRED returned malformed nonnumeric values for {series_id}: {examples}"
+        )
+
+    invalid_metadata = frame[["date", "realtime_start", "realtime_end"]].isna().any(axis=1)
+    if invalid_metadata.any():
+        raise RuntimeError(
+            f"FRED returned {int(invalid_metadata.sum())} rows with invalid date/vintage "
+            f"metadata for {series_id}; refusing to silently discard them."
+        )
     if (frame["realtime_end"] < frame["realtime_start"]).any():
         raise RuntimeError(f"FRED returned reversed vintage windows for {series_id}.")
-    if frame.duplicated(["date", "realtime_start"]).any():
+
+    duplicate_keys = frame.duplicated(["date", "realtime_start"])
+    if duplicate_keys.any():
         raise RuntimeError(
             f"FRED returned duplicate observation/vintage keys for {series_id}."
         )
+
+    missing_count = int(missing_value_mask.sum())
+    frame = frame.loc[~missing_value_mask].copy()
+    frame = frame[np.isfinite(frame["value"].to_numpy(dtype=float))]
     frame = frame.sort_values(["date", "realtime_start"], kind="stable")
-    if len(frame) != total:
-        raise RuntimeError(
-            f"FRED rows became invalid during parsing for {series_id}: "
-            f"parsed={len(frame)}, reported={total}"
-        )
+    frame.attrs["fred_reported_count"] = int(total)
+    frame.attrs["fred_missing_value_count"] = missing_count
+    frame.attrs["fred_usable_value_count"] = int(len(frame))
+    if frame.empty:
+        raise RuntimeError(f"FRED returned no numeric observations for {series_id}.")
     return frame
 
 

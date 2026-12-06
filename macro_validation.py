@@ -109,7 +109,9 @@ def _first_release_for_month(frame: pd.DataFrame, month: pd.Timestamp):
     data["date"] = pd.to_datetime(data["date"], errors="coerce")
     data["realtime_start"] = pd.to_datetime(data["realtime_start"], errors="coerce")
     data = data.dropna(subset=["date", "realtime_start"])
-    period = pd.Timestamp(month).to_period("M")
+    # Callers may pass either a Timestamp or an already-normalized Period.
+    # pd.Timestamp(Period) is ambiguous in pandas and raises ValueError.
+    period = month if isinstance(month, pd.Period) else pd.Timestamp(month).to_period("M")
     selected = data[data["date"].dt.to_period("M") == period]
     if selected.empty:
         return None
@@ -350,9 +352,11 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each monthly observation origin, aggregate daily FX observations and use "
-            "releases available by the first day of the following month; CPI "
-            "reference months are aligned backward to the spot month."
+            "For each monthly observation origin, use the earliest date on which "
+            "all daily FX observations for that month had been published, and the "
+            "actual first publication dates of the required preceding-month CPI "
+            "observations; reconstruct all series using the latest vintage valid "
+            "at that availability date."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

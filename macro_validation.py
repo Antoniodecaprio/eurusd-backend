@@ -137,7 +137,7 @@ def evaluate_macro_forecasts(
     origin_fit_cache = {}
     for years in normalized_horizons:
         horizon_months = years * 12
-        predictions = {"macro_model": [], "random_walk": [], "relative_ppp": []}
+        predictions = {"macro_model": [], "random_walk": [], "relative_ppp": [], "trailing_inflation_ppp": []}
         actuals = []
         origin_spots = []
         p_up_values = []
@@ -185,9 +185,23 @@ def evaluate_macro_forecasts(
             origin_log = math.log(origin_spot)
             inflation_drift = inflation_differential_log_drift(pi_us, pi_ez, years)
 
+            # Simple, origin-only relative-PPP benchmark: annualized five-year
+            # CPI growth differential observed at the forecast origin. This is
+            # distinct from the production model's fixed inflation assumptions.
+            trailing_inflation_drift = 0.0
+            if len(origin_frame) > 60:
+                prior = origin_frame.iloc[-61]
+                trailing_inflation_drift = (
+                    math.log(float(origin_row["us_cpi"]) / float(prior["us_cpi"]))
+                    - math.log(float(origin_row["ez_cpi"]) / float(prior["ez_cpi"]))
+                ) * (years / 5.0)
+
             predictions["macro_model"].append(math.log(forecast["median_rate"]))
             predictions["random_walk"].append(origin_log)
             predictions["relative_ppp"].append(origin_log + inflation_drift)
+            predictions["trailing_inflation_ppp"].append(
+                origin_log + trailing_inflation_drift
+            )
             actuals.append(actual_log)
             origin_spots.append(origin_log)
             p_up_values.append(float(forecast["p_up"]))
@@ -221,6 +235,7 @@ def evaluate_macro_forecasts(
         model_error = np.abs(score_arrays["macro_model"] - actual_array)
         rw_error = np.abs(score_arrays["random_walk"] - actual_array)
         ppp_error = np.abs(score_arrays["relative_ppp"] - actual_array)
+        trailing_ppp_error = np.abs(score_arrays["trailing_inflation_ppp"] - actual_array)
         model_mae = model_scores["macro_model"]["mae_log_bps"]
         rw_mae = model_scores["random_walk"]["mae_log_bps"]
         ppp_mae = model_scores["relative_ppp"]["mae_log_bps"]
@@ -249,6 +264,10 @@ def evaluate_macro_forecasts(
             "mae_skill_vs_random_walk": (
                 float(1.0 - model_mae / rw_mae) if rw_mae > 0 else None
             ),
+            "mae_skill_vs_trailing_inflation_ppp": (
+                float(1.0 - model_mae / model_scores["trailing_inflation_ppp"]["mae_log_bps"])
+                if model_scores["trailing_inflation_ppp"]["mae_log_bps"] > 0 else None
+            ),
             "mae_skill_vs_relative_ppp": (
                 float(1.0 - model_mae / ppp_mae) if ppp_mae > 0 else None
             ),
@@ -258,6 +277,9 @@ def evaluate_macro_forecasts(
                 ),
                 "vs_relative_ppp": _block_bootstrap_skill(
                     model_error, ppp_error, block_length_origins
+                ),
+                "vs_trailing_inflation_ppp": _block_bootstrap_skill(
+                    model_error, trailing_ppp_error, block_length_origins
                 ),
             },
             "probability_diagnostics": _probability_scores(probabilities, outcomes),

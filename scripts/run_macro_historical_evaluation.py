@@ -38,6 +38,7 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
     rows = []
     offset = 0
     total = None
+    page_counts = []
     while total is None or offset < total:
         response = requests.get(
             API_URL,
@@ -65,15 +66,39 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
             raise RuntimeError(
                 f"FRED returned no observations array for {series_id}: {payload}"
             )
+        if "count" not in payload:
+            raise RuntimeError(f"FRED omitted total count for {series_id}: {payload}")
+        reported_total = int(payload["count"])
         if total is None:
-            total = int(payload.get("count", len(batch)))
+            total = reported_total
+        elif reported_total != total:
+            raise RuntimeError(
+                f"FRED total count changed during pagination for {series_id}: "
+                f"{total} -> {reported_total}"
+            )
+        if not batch and offset < total:
+            raise RuntimeError(
+                f"FRED returned an empty page before completion for {series_id}: "
+                f"received={offset}, expected={total}"
+            )
+        if len(batch) > 100000:
+            raise RuntimeError(f"FRED exceeded requested page limit for {series_id}.")
+        page_counts.append(len(batch))
         rows.extend(batch)
         offset += len(batch)
-        if not batch:
-            break
+        if offset > total:
+            raise RuntimeError(
+                f"FRED returned more observations than reported for {series_id}: "
+                f"received={offset}, expected={total}"
+            )
+
+    if offset != total:
+        raise RuntimeError(
+            f"Incomplete FRED retrieval for {series_id}: received={offset}, expected={total}"
+        )
 
     frame = pd.DataFrame(rows)
-    required = {"date", "realtime_start", "value"}
+    required = {"date", "realtime_start", "realtime_end", "value"}
     if frame.empty or not required.issubset(frame.columns):
         raise RuntimeError(
             f"No usable observations for {series_id} (output_type={output_type}). "
@@ -83,10 +108,26 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
             f"realtime window=1776-07-04..9999-12-31, "
             f"response keys={sorted(payload.keys())}"
         )
-    frame = frame[["date", "realtime_start", "value"]].copy()
+    frame = frame[["date", "realtime_start", "realtime_end", "value"]].copy()
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
-    frame = frame.dropna(subset=["date", "realtime_start", "value"])
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+    frame["realtime_start"] = pd.to_datetime(frame["realtime_start"], errors="coerce")
+    end_text = frame["realtime_end"].astype(str).str.strip()
+    end_text = end_text.mask(end_text.eq("9999-12-31"), "2262-04-11")
+    frame["realtime_end"] = pd.to_datetime(end_text, errors="coerce")
+    frame = frame.dropna(subset=["date", "realtime_start", "realtime_end", "value"])
+    if (frame["realtime_end"] < frame["realtime_start"]).any():
+        raise RuntimeError(f"FRED returned reversed vintage windows for {series_id}.")
+    if frame.duplicated(["date", "realtime_start"]).any():
+        raise RuntimeError(
+            f"FRED returned duplicate observation/vintage keys for {series_id}."
+        )
     frame = frame.sort_values(["date", "realtime_start"], kind="stable")
+    if len(frame) != total:
+        raise RuntimeError(
+            f"FRED rows became invalid during parsing for {series_id}: "
+            f"parsed={len(frame)}, reported={total}"
+        )
     return frame
 
 

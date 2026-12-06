@@ -163,3 +163,39 @@ def test_audit_csv_blocks_fractional_hour_timestamp_gaps(tmp_path):
     assert report["short_gap_count"] == 1
     assert report["training_ready"] is False
     assert "unresolved_intraday_gaps" in report["training_blockers"]
+
+
+def test_audit_csv_blocks_unsorted_input_even_when_manifest_matches(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    frame = pd.read_csv(path).iloc[[0, 2, 1, 3]]
+    frame.to_csv(path, index=False)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path = path.with_suffix(".csv.manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    manifest["csv_sha256"] = digest
+    manifest_path.write_text(json.dumps(manifest))
+    report = audit_csv(str(path))
+    assert report["input_was_sorted"] is False
+    assert report["training_ready"] is False
+    assert "unsorted_input_timestamps" in report["training_blockers"]
+
+
+def test_audit_csv_blocks_non_hour_aligned_candles(tmp_path):
+    from audit_eurusd_h1 import audit_csv
+
+    path = _write_audited_csv(tmp_path)
+    frame = pd.read_csv(path)
+    frame.loc[2, "datetime"] = "2026-01-01T02:15:00+00:00"
+    frame.to_csv(path, index=False)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path = path.with_suffix(".csv.manifest.json")
+    manifest = json.loads(manifest_path.read_text())
+    manifest["csv_sha256"] = digest
+    manifest["end_utc"] = "2026-01-01T03:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest))
+    report = audit_csv(str(path))
+    assert report["non_hour_aligned_timestamps"] == 1
+    assert report["training_ready"] is False
+    assert "non_hour_aligned_candles" in report["training_blockers"]

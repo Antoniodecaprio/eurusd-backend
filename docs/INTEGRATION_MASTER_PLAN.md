@@ -941,3 +941,54 @@ Source: `long-horizon-ppp-audit`, previously reviewed at 18 commits ahead/12 beh
 The branch's simpler expanding-origin evaluator is therefore superseded. The existing `macro_data.py`, `macro_validation.py`, and associated tests remain research/evaluation infrastructure; their presence does not establish that real-world long-horizon forecast skill has been demonstrated or that the macro path is an executable trade signal.
 
 **Disposition:** superseded by the current `macro_math.py`, `macro_data.py`, and `macro_validation.py` implementations. No source module merge and no live model promotion.
+
+
+## 32. Remaining v4.4 branch dispositions (2026-12-06)
+
+### 32.1 Runtime/cache audit — `audit-short-term-runtime-and-cache`
+
+The branch's important protections are already present in the current integration code: exact-input probability-result caching, DXY success TTL/failure cooldown, finite materialization of live indicators before serialization, and endpoint/runtime regression coverage. The integration tests include cache-key identity, indicator/signal local assignment and a mocked short-term endpoint completion test. The older branch's DXY zero-fill is not accepted; unavailable DXY is excluded from the model input vector.
+
+**Disposition:** superseded by the current runtime/cache implementation and its regression tests. No wholesale merge or additional code port.
+
+### 32.2 Data-quality freshness — `data-quality-freshness-gate`
+
+The branch adds useful H1 completed-candle validation and stale/invalid OHLC rejection tests. These controls are already in current `main.py` through `validate_hourly_ohlc`, provider fallback validation and explicit latest-candle age metadata. Current tests cover valid completed bars, exclusion of the still-open hour, stale data despite a large row count, and invalid OHLC rows. The branch's DXY zero-imputation is rejected and has already been replaced by optional DXY features.
+
+**Disposition:** superseded by the current freshness gate and its regression suite. No wholesale merge.
+
+### 32.3 Brier/ensemble calibration — `brier-ensemble-calibration-upgrade`
+
+The branch contains a different probability-engine implementation. The current engine has evolved to purged chronological folds, nested model/stack calibration, an untouched chronological holdout, a calibration-improvement gate, drift attenuation and explicit Brier/log-loss diagnostics. Replacing the current engine with the branch version would discard newer leakage controls and the current diagnostics contract.
+
+**Disposition:** superseded by the current `probability_engine.py`. No wholesale merge; no promotion based solely on a lower historical Brier score.
+
+### 32.4 Undefined runtime locals — `fix-feed-consistency-undefined`
+
+This narrow branch materializes variables used by the short-term signal path and adds safer ATR/feed-consistency handling. The current integration `main.py` already materializes RSI, directional indicators, trend, z-score and ADX slope before later use; it also validates ATR and initializes feed-consistency state explicitly. The runtime regression tests assert these variables are assigned and that a mocked short-term request completes without undefined-local failures.
+
+**Disposition:** superseded by the current runtime hardening and tests. No additional port required.
+
+### 32.5 Short-term runtime follow-up — `fix-short-term-forecast-runtime`
+
+This branch has only small edits to the older main/probability modules. The current integration already includes the corresponding runtime safeguards and current probability-engine API. No unique capability was identified that is both missing and safe to port.
+
+**Disposition:** superseded by current runtime implementation; no code port.
+
+### 32.6 Independent ARIMA engine — `feature/arima-independent-engine`
+
+The source branch's `arima_engine.py` is byte-identical to the existing integration file, and the integration branch already has the focused independent-engine tests. The capability is not wired into the production macro endpoint; it remains a separately callable research/diagnostic engine, not an approved replacement for the production AR(1)/random-walk macro model.
+
+**Disposition:** already integrated identically; retain as isolated research capability. No further merge.
+
+### 32.7 Macro v2 forecast correction — `macro-v2-forecast-fix`
+
+The current integration branch contains the versioned `/forecast/v2` endpoint and the branch's monthly forecast path/reference metadata tests. The legacy `/forecast` API remains available. The versioned endpoint preserves the distinction between a macro reference-rate path and live executable pricing.
+
+**Disposition:** integrated by prior selective port; current tests cover the versioned route. No branch merge required.
+
+### 32.8 Accuracy-first challenger — `accuracy-first-v4.4`
+
+This branch is a large, separate 72-hour research challenger with offline artifact training, volatility/distribution models, regime diagnostics, calibration and sealed-holdout promotion gates. Its own documentation correctly states that it is advisory only until trained on sufficiently long real H1 history and passes its promotion gates. The current production short-term engine remains unchanged; adding a large new inference surface or optional artifact path before real data provenance, reproducible training, artifact storage and sealed-holdout evidence are operationally verified would be premature.
+
+**Disposition:** retain as a research candidate with promotion gate. Do not merge its model into the live API until real H1 data, artifact reproducibility, independent sealed holdout and production latency/failure behavior are demonstrated.

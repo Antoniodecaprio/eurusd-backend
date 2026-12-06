@@ -924,3 +924,20 @@ Specific unsafe/stale behavior in the source includes zero-imputing unavailable 
 The current integration code retains the useful entry geometry, spread/ATR gating, calendar blocking and API safety tests while adding the missing-data and provider-failure protections. The source tests are a smaller subset of the expanded integration tests.
 
 **Disposition:** superseded by the current `integration-platform/main.py`, `probability_engine.py`, and `tests/` suite. No wholesale merge and no independent code port required; its applicable protections are already retained in the newer implementation. The source's DXY zero-imputation is explicitly rejected.
+
+
+## 30. Audit incorporation branch disposition (2026-12-06)
+
+Source: `audit-incorporation-phase-1`, head `10b918fbab70a936107de19ac7ff2a775ead1a0f`. The branch contains the current-style probability engine, DXY cache/cooldown, exact-input probability cache, and extensive research diagnostics. Its useful runtime DXY cache/cooldown contribution was already selectively rebuilt and recorded in section 26. The current integration probability engine already contains the purged three-way gated calibration, drift attenuation, OOF diagnostics and paired moving-block comparison; the current `main.py` already exposes these outputs and includes exact-input cache behavior.
+
+The branch additionally contains `run_feature_ablation` and related tests. These are offline diagnostic utilities, not part of the request-time forecast path. They may be useful for a dedicated research/evaluation workflow, but adding a second, relatively large diagnostic surface to the production module without a current consumer would increase maintenance and test burden. They are therefore not promoted into the live API at this stage. The branch's BiQuote behavior remains subject to the current integration's unverified-source restrictions.
+
+**Disposition:** runtime cache work integrated by selective rebuild (section 26); core probability/calibration work superseded by the current `probability_engine.py`; feature-ablation utilities retained as a research candidate, not promoted into the live request path. No wholesale merge.
+
+## 31. Long-horizon PPP audit branch disposition (2026-12-06)
+
+Source: `long-horizon-ppp-audit`, previously reviewed at 18 commits ahead/12 behind its then integration base; current branch comparison confirms substantial divergence from the latest integration head. Its unit-safe USD-per-EUR PPP identities are already present in the current `macro_math.py`. The current `macro_validation.py` is a more developed ALFRED point-in-time expanding-origin evaluator, with vintage-aware historical inputs, multiple horizons, interval/probability diagnostics and block-bootstrap uncertainty summaries. It explicitly warns that overlapping monthly forecast origins are not independent and that the results are descriptive, not proof of a tradable edge.
+
+The branch's simpler expanding-origin evaluator is therefore superseded. The existing `macro_data.py`, `macro_validation.py`, and associated tests remain research/evaluation infrastructure; their presence does not establish that real-world long-horizon forecast skill has been demonstrated or that the macro path is an executable trade signal.
+
+**Disposition:** superseded by the current `macro_math.py`, `macro_data.py`, and `macro_validation.py` implementations. No source module merge and no live model promotion.

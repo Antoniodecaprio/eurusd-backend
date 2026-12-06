@@ -50,7 +50,13 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     geometry_invalid_rows = int((high_invalid | low_invalid).sum())
 
     index = valid.index
-    non_hour_aligned_timestamps = int(((index.minute != 0) | (index.second != 0) | (index.microsecond != 0)).sum())
+    # Measure timestamp convention on the received timestamps, before sorting
+    # or de-duplication, so the diagnostic describes the source faithfully.
+    source_times = raw_index[~raw_index.isna()]
+    non_hour_aligned_timestamps = int(
+        ((source_times.minute != 0) | (source_times.second != 0)
+         | (source_times.microsecond != 0)).sum()
+    )
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
     non_hour_aligned_gaps = int((np.abs(deltas - np.round(deltas)) > 1e-6).sum())
     # Twelve Data's observed H1 series does not have a stable Sunday
@@ -212,7 +218,12 @@ def audit_csv(path: str) -> dict:
     blockers = []
     if failed_checks:
         blockers.append("invalid_acquisition_manifest")
-    if result["errors"]:
+    fatal_errors = [
+        error for error in result["errors"]
+        if "Invalid timestamps" in error or "Duplicate timestamps" in error
+        or "Acquisition manifest" in error
+    ]
+    if fatal_errors:
         blockers.append("data_integrity_errors")
     # Sorting, alignment, gaps and extreme returns are reported as quality
     # evidence, not automatic reasons to discard otherwise usable history.

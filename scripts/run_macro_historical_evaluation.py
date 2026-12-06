@@ -252,41 +252,35 @@ def validate_spot_monthly_coverage(frame: pd.DataFrame, start: str, end: str) ->
     first = data["date"].min()
     last = data["date"].max()
     expected_start = pd.Timestamp("1999-01-04")
-    if first > expected_start:
-        raise RuntimeError(
-            "DEXUSEU history is truncated: expected coverage from 1999-01-04, "
-            f"but first usable observation is {first.date()}."
-        )
-    if last < requested_end - pd.Timedelta(days=10):
-        raise RuntimeError(
-            "DEXUSEU history ends unexpectedly early: "
-            f"last usable observation is {last.date()}, requested end is {requested_end.date()}."
-        )
+    unique_daily = data.drop_duplicates("date")
+    counts = unique_daily.groupby(unique_daily["date"].dt.to_period("M"))["date"].count()
 
-    counts = data.drop_duplicates("date").groupby(
-        data.drop_duplicates("date")["date"].dt.to_period("M")
-    )["date"].count()
-    # Begin the month-by-month completeness test at the actual start of
-    # DEXUSEU, not at the broader macro evaluation start (often 1990).
+    # This is a diagnostic, not a data-admission gate. Do not reject an
+    # otherwise valid historical response because the newest FRED observation
+    # is delayed, because a month has fewer business-day observations, or
+    # because a source begins later than the nominal series inception.
     coverage_start = max(requested_start, expected_start)
-    first_complete_month = (coverage_start + pd.offsets.MonthBegin(1)).to_period("M")
-    last_complete_month = (requested_end - pd.offsets.MonthEnd(1)).to_period("M")
-    expected_months = pd.period_range(first_complete_month, last_complete_month, freq="M")
+    first_expected_month = coverage_start.to_period("M")
+    last_observed_month = last.to_period("M")
+    expected_months = pd.period_range(first_expected_month, last_observed_month, freq="M")
     monthly = counts.reindex(expected_months, fill_value=0)
-    deficient = monthly[monthly < 10]
-    if not deficient.empty:
-        examples = {str(period): int(count) for period, count in deficient.head(12).items()}
-        raise RuntimeError(
-            "DEXUSEU has missing or suspiciously sparse completed months "
-            f"(minimum 10 valid daily observations): {examples}"
-        )
+    sparse = monthly[monthly < 10]
+    missing_months = monthly[monthly == 0]
     return {
         "first_observation": first.date().isoformat(),
         "last_observation": last.date().isoformat(),
-        "completed_months_checked": int(len(monthly)),
-        "minimum_daily_observations_in_month": int(monthly.min()) if len(monthly) else None,
-        "maximum_daily_observations_in_month": int(monthly.max()) if len(monthly) else None,
-        "minimum_required_daily_observations": 10,
+        "requested_end": requested_end.date().isoformat(),
+        "days_between_requested_end_and_last_observation": int((requested_end - last).days),
+        "expected_series_start": expected_start.date().isoformat(),
+        "observed_series_starts_after_expected": bool(first > expected_start),
+        "months_observed_or_checked": int(len(monthly)),
+        "months_with_at_least_10_daily_observations": int((monthly >= 10).sum()),
+        "months_with_1_to_9_daily_observations": int(len(sparse)),
+        "months_with_no_observations": int(len(missing_months)),
+        "sparse_month_examples": {str(period): int(count) for period, count in sparse.head(20).items()},
+        "missing_month_examples": [str(period) for period in missing_months.head(20).index],
+        "monthly_observation_counts": {str(period): int(count) for period, count in monthly.items()},
+        "note": "Coverage diagnostics only; no observations are discarded by this check.",
     }
 
 

@@ -30,7 +30,7 @@ END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
 
 def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd.DataFrame:
-    """Fetch every available observation vintage (not initial releases only)."""
+    """Fetch observation values with their historical real-time validity periods."""
     rows = []
     offset = 0
     total = None
@@ -45,8 +45,8 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd
                 "observation_end": END,
                 "realtime_start": "1776-07-04",
                 "realtime_end": "9999-12-31",
-                # FRED: 2 = observations by vintage date, all observations.
-                # 4 = initial release only and is unsuitable for this replay.
+                # FRED: 1 = observations by real-time period, including historical
+                # value validity windows; 4 = initial release only.
                 "output_type": output_type,
                 "limit": 100000,
                 "offset": offset,
@@ -102,7 +102,7 @@ def main() -> None:
         # Daily FX is effectively an unrevised market observation series.
         # Retrieve its first releases, then aggregate the daily observations
         # into monthly averages. CPI uses full ALFRED vintage history.
-        output_type = 4 if series_key == "spot" else 2
+        output_type = 4 if series_key == "spot" else 1
         frame = fetch_all_vintages(series_id, api_key, output_type=output_type)
         releases[series_id] = frame
         source_manifest[series_id] = {
@@ -133,8 +133,8 @@ def main() -> None:
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
             "data_vintage_policy": (
                 "DEXUSEU spot: output_type=4 initial daily releases aggregated to monthly "
-                "averages; CPI: output_type=2 all ALFRED vintages; "
-                "origin replay uses realtime_start <= origin"
+                "averages; CPI: output_type=1 historical real-time validity "
+                "periods; origin replay selects the value valid at each origin"
             ),
             "no_synthetic_data": True,
         },

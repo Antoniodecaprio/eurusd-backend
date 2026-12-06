@@ -992,3 +992,36 @@ The current integration branch contains the versioned `/forecast/v2` endpoint an
 This branch is a large, separate 72-hour research challenger with offline artifact training, volatility/distribution models, regime diagnostics, calibration and sealed-holdout promotion gates. Its own documentation correctly states that it is advisory only until trained on sufficiently long real H1 history and passes its promotion gates. The current production short-term engine remains unchanged; adding a large new inference surface or optional artifact path before real data provenance, reproducible training, artifact storage and sealed-holdout evidence are operationally verified would be premature.
 
 **Disposition:** retain as a research candidate with promotion gate. Do not merge its model into the live API until real H1 data, artifact reproducibility, independent sealed holdout and production latency/failure behavior are demonstrated.
+
+
+## 33. Historical data tooling and persistence branches (2026-12-06)
+
+### 33.1 Incremental market-data journal — `incremental-market-data-journal`
+
+The branch introduces a separate Supabase OHLC store and a migration with source-specific uniqueness and OHLC geometry constraints. Separation of market observations from forecast outcomes is sound. However, the proposed store has no accompanying test module in the branch diff, the read path merges provider rows by timestamp using a hard-coded priority, and the SQL migration has not been applied or verified against the target Supabase project's RLS/service-role configuration. Integrating it would also introduce a new runtime dependency and persistence path not needed for the current API release.
+
+**Disposition:** retain as a data-infrastructure candidate; do not merge or apply its migration in this release. Before promotion, add tests for multi-provider conflict resolution, malformed/non-finite OHLC, pagination/row caps, empty/partial batch failure, idempotent upsert, and authorization/RLS. Verify the migration in a disposable Supabase project first.
+
+### 33.2 Historical H1 acquisition dispatcher — `h1-acquisition-dispatch-bootstrap`
+
+The workflow is manual-only and pins the downloader/auditor implementation to a fixed reviewed commit. It checks for the Twelve Data secret, uploads acquisition evidence, and fails closed if download or audit fails. It does not deploy or mutate the API. The implementation uses Twelve Data rather than BiQuote for historical lineage and creates a manifest/hash for audit.
+
+**Disposition:** retain as a manual research/data-acquisition utility, outside the production API release. Run it with the repository secret and review the artifact before using any downloaded data for training; no acquisition artifact or training-readiness result is assumed to exist from code inspection alone.
+
+### 33.3 Historical H1 re-fetch diagnostic — `historical-h1-refetch-diagnostic` and `fix-refetch-workflow-validation`
+
+The diagnostic independently re-fetches a bounded historical period and classifies timestamp intervals without modifying production data. The follow-up branch replaces ambiguous pandas date parsing with explicit UTC formats and adds a clearer range validation. The diagnostic's own note correctly warns that timestamp gaps alone do not prove missing trading candles.
+
+**Disposition:** retain the explicit-UTC validation follow-up for the manual diagnostic workflow; do not add this workflow to the production API path. Its artifact must be compared with the original acquisition and market-session calendar before any history is accepted as training-ready.
+
+### 33.4 Gap-register integration — `integrate-gap-register-api`
+
+This branch is a broad snapshot of the accuracy-first research engine and H1 audit tools, not a focused gap-register-only patch. Its engine has not passed a real-data sealed holdout promotion gate and its branch includes substantial unrelated model and workflow changes.
+
+**Disposition:** superseded for production by the current H1 freshness gate; keep its historical gap audit as a research/data-quality utility. Do not merge the broad branch into the live API.
+
+### 33.5 V6 provider/consensus branches
+
+The provider-evidence, three-provider-consensus, BiQuote-live-feed and V6 probabilistic-engine branches are separate V6 research/application workstreams. They are not compatible drop-in updates to the v4.4 release branch. In particular, provider count must not be treated as independent consensus when upstream lineage is unverified; BiQuote remains indicative-only under the v4.4 policy.
+
+**Disposition:** out of scope for this v4.4 release; do not merge these V6 branches into `main`. Their research can be reviewed in a separate V6 integration cycle when explicitly requested.

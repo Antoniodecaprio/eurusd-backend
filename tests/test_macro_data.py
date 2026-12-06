@@ -79,3 +79,35 @@ def test_missing_required_series_and_invalid_values_fail_closed():
     data[SERIES_IDS["spot"]]["value"] = 0.0
     with pytest.raises(ValueError, match="No usable"):
         build_macro_vintage_frame(data, "2020-08-31")
+
+
+
+def test_realtime_end_excludes_expired_vintage_at_origin():
+    data = releases()
+    sid = SERIES_IDS["us_cpi"]
+    data[sid]["realtime_end"] = pd.Timestamp("2020-12-31")
+    data[sid] = pd.concat([
+        data[sid],
+        pd.DataFrame({
+            "date": [pd.Timestamp("2019-12-31")],
+            "realtime_start": [pd.Timestamp("2020-01-01")],
+            "realtime_end": [pd.Timestamp("2020-02-29")],
+            "value": [240.0],
+        }),
+        pd.DataFrame({
+            "date": [pd.Timestamp("2019-12-31")],
+            "realtime_start": [pd.Timestamp("2020-03-01")],
+            "realtime_end": [pd.Timestamp("2262-04-11")],
+            "value": [241.0],
+        }),
+    ], ignore_index=True)
+    result = build_macro_vintage_frame(data, "2020-04-01")
+    assert result.loc[pd.Timestamp("2020-01-31"), "us_cpi"] == pytest.approx(241.0)
+
+
+def test_invalid_realtime_window_fails_closed():
+    data = releases()
+    sid = SERIES_IDS["us_cpi"]
+    data[sid]["realtime_end"] = data[sid]["realtime_start"] - pd.Timedelta(days=1)
+    with pytest.raises(ValueError, match="reversed"):
+        build_macro_vintage_frame(data, "2020-08-31")

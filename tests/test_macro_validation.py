@@ -7,7 +7,9 @@ from macro_data import SERIES_IDS
 
 
 def _synthetic_releases(periods=180):
-    spot_months = pd.date_range("2010-01-31", periods=periods, freq="ME")
+    # FRED monthly FX observations are labelled by the first day of the month;
+    # their vintage becomes available after the reference month has completed.
+    spot_months = pd.date_range("2010-01-01", periods=periods, freq="MS")
     cpi_months = pd.date_range("2009-12-31", periods=periods, freq="ME")
     t = np.arange(periods, dtype=float)
     spot_values = 1.12 + 0.035 * np.sin(t / 8.0) + 0.00015 * t
@@ -16,7 +18,7 @@ def _synthetic_releases(periods=180):
 
     spot = pd.DataFrame({
         "date": spot_months,
-        "realtime_start": spot_months,
+        "realtime_start": spot_months + pd.offsets.MonthBegin(1),
         "value": spot_values,
     })
     us = pd.DataFrame({

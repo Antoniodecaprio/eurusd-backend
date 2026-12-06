@@ -890,3 +890,17 @@ The useful DXY caching/cooldown work from `audit-incorporation-phase-1` has now 
 - The test commit is `e9faf0cf3ce2efc6c492c0d549d0c90ac66cc3e1`; CI run 47559058486 was in progress when recorded.
 
 **Disposition:** integrated by selective port/rebuild from the useful DXY runtime/cache contribution; the old source `main.py` is not merged.
+
+
+## 27. Forecast entry-monitor branch disposition (2026-12-06)
+
+Source: `v4.4-forecast-entry-monitor` (source head reviewed: `43f21613098344c3ff4e15dbbe03a8c0bde67739`). The branch is substantially behind the current integration architecture. Its main additions are a persistent local-file Telegram monitor, entry-zone touch alerts, and crossing detection. The source implementation is not suitable for wholesale merge: its monitor treats a local JSON file as durable state, its alert is based on an indicative BiQuote quote rather than a verified Headway execution price, and its original version does not include the current integration's stricter source-candle freshness gate and newer provider provenance controls.
+
+The current integration implementation already contains the relevant safer capability: structure-derived H1 entry levels; atomic local setup persistence; setup expiry and source-candle age validation (including rejection of missing/future timestamps); preparation and entry-zone alerts; and crossing-without-touch alerts. BiQuote remains explicitly indicative only, not an independent confirmation source or execution venue. The entry monitor must never be represented as a trade fill or automatic execution.
+
+- Added regression coverage for valid recent setups and rejection of stale, future-dated, missing-timestamp and expired setups in `tests/test_main.py`.
+- Test commit: `80aac6f09f0eaa1c0c6841502dff7bfbb707f90f`.
+- The GitHub contents API returned the commit successfully. No workflow run was returned for this contents-API commit at the time of review; therefore the new tests are committed but not yet reported as CI-passing.
+- The monitor implementation and freshness helper were verified on `integration-platform` at `b66ced68ff005b55d7aa74ddf713b527152bb3fe`.
+
+**Disposition:** superseded by the current integration monitor implementation, with additional freshness regression tests integrated by selective test port. Do not merge the stale source `main.py`. Require a passing integration CI run before promoting this branch's disposition as fully validated.

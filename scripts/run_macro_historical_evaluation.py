@@ -26,6 +26,7 @@ from macro_validation import evaluate_macro_forecasts
 
 API_URL = "https://api.stlouisfed.org/fred/series/observations"
 OUTPUT = Path(os.getenv("MACRO_EVAL_OUTPUT", "macro_historical_evaluation.json"))
+SOURCE_DATA_DIR = Path(os.getenv("MACRO_SOURCE_DATA_DIR", "macro_source_data"))
 START = os.getenv("MACRO_EVAL_START", "1990-01-01")
 END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
@@ -305,7 +306,18 @@ def main() -> None:
         current_frame = fetch_current_snapshot(series_id, api_key)
         releases[series_id] = vintage_frame
         realized_releases[series_id] = current_frame
+
+        # Persist the exact source frames used by this evaluation so they can
+        # be independently inspected and replayed from the Actions artifact.
+        SOURCE_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        alfred_path = SOURCE_DATA_DIR / f"{series_id}_alfred_vintages.csv"
+        current_path = SOURCE_DATA_DIR / f"{series_id}_fred_current.csv"
+        vintage_frame.to_csv(alfred_path, index=False, date_format="%Y-%m-%d")
+        current_frame.to_csv(current_path, index=False, date_format="%Y-%m-%d")
+
         source_manifest[series_id] = {
+            "alfred_csv": str(alfred_path),
+            "fred_current_csv": str(current_path),
             "alfred_vintage_rows": int(len(vintage_frame)),
             "alfred_first_observation": str(vintage_frame["date"].min()),
             "alfred_last_observation": str(vintage_frame["date"].max()),

@@ -8,8 +8,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# When invoked as `python scripts/run_macro_historical_evaluation.py`, Python's
+# import path starts at scripts/. Add the repository root so sibling modules
+# (macro_data.py, macro_validation.py) resolve consistently in CI and locally.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import pandas as pd
 import requests

@@ -53,9 +53,9 @@ def audit_frame(frame: pd.DataFrame, original_index=None) -> dict:
     # Measure timestamp convention on the received timestamps, before sorting
     # or de-duplication, so the diagnostic describes the source faithfully.
     source_times = raw_index[~raw_index.isna()]
-    non_hour_aligned_timestamps = int(
-        ((source_times.minute != 0) | (source_times.second != 0)
-         | (source_times.microsecond != 0)).sum()
+    non_hour_aligned_timestamps = sum(
+        stamp.minute != 0 or stamp.second != 0 or stamp.microsecond != 0
+        for stamp in source_times
     )
     deltas = index.to_series().diff().dropna().dt.total_seconds() / 3600.0
     non_hour_aligned_gaps = int((np.abs(deltas - np.round(deltas)) > 1e-6).sum())

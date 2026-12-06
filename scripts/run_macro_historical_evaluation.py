@@ -103,19 +103,17 @@ def main() -> None:
     releases = {}
     source_manifest = {}
     for series_key, series_id in SERIES_IDS.items():
-        # Use real-time-period output for every series. This preserves the
-        # observation validity windows needed for point-in-time replay and
-        # avoids the initial-release-only coverage restriction of output_type=4.
-        output_type = 1
-        frame = fetch_all_vintages(series_id, api_key, output_type=output_type)
+        # output_type=1 returns observations by real-time period, including
+        # historical validity windows needed for point-in-time replay.
+        # output_type=4 is initial-release-only and is not used here.
+        frame = fetch_all_vintages(series_id, api_key, output_type=1)
         if series_key == "spot":
             first_spot = pd.to_datetime(frame["date"], errors="coerce").min()
-            expected_start = pd.Timestamp("2000-01-01")
-            if pd.isna(first_spot) or first_spot > expected_start:
+            if pd.isna(first_spot) or first_spot > pd.Timestamp("2000-01-01"):
                 raise RuntimeError(
-                    "DEXUSEU history is incomplete: expected observations to begin "
-                    "by 2000-01-01, but FRED returned "
-                    f"{first_spot}. Check output_type=1 retrieval and pagination."
+                    "DEXUSEU history is incomplete: expected the daily series to "
+                    "begin by 2000-01-01, but FRED returned "
+                    f"{first_spot}. Check the API response and pagination."
                 )
         releases[series_id] = frame
         source_manifest[series_id] = {
@@ -146,9 +144,10 @@ def main() -> None:
             "data_provider": "Federal Reserve Bank of St. Louis FRED/ALFRED",
             "data_vintage_policy": (
                 "All series retrieved with FRED output_type=1 (observations by "
-                "real-time period); each observation retains realtime_start and "
-                "realtime_end validity windows; origin replay selects the latest "
-                "value valid by the first day after each completed spot month"
+                "real-time period); realtime_start identifies the start of each "
+                "value validity interval; origin replay selects the latest value "
+                "valid by the first day after each completed spot month. "
+                "DEXUSEU spot history is checked for coverage back to 2000."
             ),
             "no_synthetic_data": True,
         },

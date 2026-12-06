@@ -56,6 +56,29 @@ def _latest_vintage(frame: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
         return available
     return available.drop_duplicates(subset=["date"], keep="last").sort_values("date")
 
+def spot_month_availability_dates(spot_releases: pd.DataFrame) -> pd.Series:
+    """Return when each DEXUSEU reference month became fully observable.
+
+    For every daily observation, use its first recorded realtime_start, then
+    take the latest such date within the calendar month. This avoids treating
+    a partial monthly FX average as complete when FRED publishes the final
+    daily observations after month-end.
+    """
+    frame = _release_frame(spot_releases, SERIES_IDS["spot"])
+    if frame.empty:
+        raise ValueError("DEXUSEU has no usable observations for availability checks.")
+    first_publication = (
+        frame.sort_values(["date", "realtime_start"], kind="stable")
+        .drop_duplicates(subset=["date"], keep="first")
+        .copy()
+    )
+    first_publication["month"] = first_publication["date"].dt.to_period("M")
+    availability = first_publication.groupby("month")["realtime_start"].max()
+    availability.index = availability.index.to_timestamp("M")
+    availability.name = "available_at"
+    return availability.sort_index()
+
+
 def _monthly_aggregate(series: pd.Series, method: str) -> pd.Series:
     if series.empty:
         return series

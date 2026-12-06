@@ -44,7 +44,7 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd
                 "observation_start": START,
                 "observation_end": END,
                 "realtime_start": "1776-07-04",
-                "realtime_end": END,
+                "realtime_end": "9999-12-31",
                 # FRED: 2 = observations by vintage date, all observations.
                 # 4 = initial release only and is unsuitable for this replay.
                 "output_type": output_type,
@@ -73,7 +73,11 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 2) -> pd
     if frame.empty or not required.issubset(frame.columns):
         raise RuntimeError(
             f"No usable observations for {series_id} (output_type={output_type}). "
-            f"FRED response keys: {sorted(payload.keys())}"
+            f"FRED count={payload.get('count')}, "
+            f"offset={payload.get('offset')}, "
+            f"observation window={START}..{END}, "
+            f"realtime window=1776-07-04..9999-12-31, "
+            f"response keys={sorted(payload.keys())}"
         )
     frame = frame[["date", "realtime_start", "value"]].copy()
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")

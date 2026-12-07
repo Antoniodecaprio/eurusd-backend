@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +32,40 @@ START = os.getenv("MACRO_EVAL_START", "1990-01-01")
 END = os.getenv("MACRO_EVAL_END", datetime.now(timezone.utc).date().isoformat())
 
 
+def _fred_get(params: dict, timeout: int = 90):
+    """GET a FRED endpoint with bounded retries and actionable error details."""
+    last_error = None
+    for attempt in range(4):
+        try:
+            response = requests.get(API_URL, params=params, timeout=timeout)
+            status = getattr(response, "status_code", None)
+            if status in {429, 500, 502, 503, 504} and attempt < 3:
+                retry_after = getattr(response, "headers", {}).get("Retry-After")
+                try:
+                    delay = min(30.0, max(1.0, float(retry_after))) if retry_after else 2.0 ** attempt
+                except (TypeError, ValueError):
+                    delay = 2.0 ** attempt
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt < 3 and (
+                not isinstance(exc, requests.HTTPError)
+                or getattr(getattr(exc, "response", None), "status_code", None) in {429, 500, 502, 503, 504}
+            ):
+                time.sleep(2.0 ** attempt)
+                continue
+            body = getattr(getattr(exc, "response", None), "text", "") or ""
+            detail = body.strip().replace("\\n", " ")[:500]
+            raise RuntimeError(
+                f"FRED request failed for {params.get('series_id', 'unknown series')}: "
+                f"{exc}. Response: {detail or 'no response body'}"
+            ) from exc
+    raise RuntimeError(f"FRED request exhausted retries: {last_error}")
+
+
 def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd.DataFrame:
     """Fetch observations with their historical real-time validity periods.
 
@@ -42,9 +77,7 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
     total = None
     page_counts = []
     while total is None or offset < total:
-        response = requests.get(
-            API_URL,
-            params={
+        response = _fred_get({
                 "series_id": series_id,
                 "api_key": api_key,
                 "file_type": "json",
@@ -58,10 +91,7 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
                 "limit": 100000,
                 "offset": offset,
                 "sort_order": "asc",
-            },
-            timeout=90,
-        )
-        response.raise_for_status()
+        })
         payload = response.json()
         batch = payload.get("observations")
         if not isinstance(batch, list):
@@ -175,24 +205,17 @@ def fetch_current_snapshot(series_id: str, api_key: str) -> pd.DataFrame:
     offset = 0
     total = None
     while total is None or offset < total:
-        response = requests.get(
-            API_URL,
-            params={
+        response = _fred_get({
                 "series_id": series_id,
                 "api_key": api_key,
                 "file_type": "json",
                 "observation_start": START,
                 "observation_end": END,
-                "realtime_start": END,
-                "realtime_end": END,
                 "output_type": 1,
                 "limit": 100000,
                 "offset": offset,
                 "sort_order": "asc",
-            },
-            timeout=90,
-        )
-        response.raise_for_status()
+        })
         payload = response.json()
         batch = payload.get("observations")
         if not isinstance(batch, list) or "count" not in payload:
@@ -299,36 +322,49 @@ def main() -> None:
     realized_releases = {}
     source_manifest = {}
     for series_key, series_id in SERIES_IDS.items():
-        # ALFRED archive: historical real-time validity intervals for replay.
-        vintage_frame = fetch_all_vintages(series_id, api_key, output_type=1)
-        # Current FRED history: complete observation history for realized FX
-        # outcomes. Never feed this snapshot into historical model features.
-        current_frame = fetch_current_snapshot(series_id, api_key)
-        releases[series_id] = vintage_frame
-        realized_releases[series_id] = current_frame
-
-        # Persist the exact source frames used by this evaluation so they can
-        # be independently inspected and replayed from the Actions artifact.
         SOURCE_DATA_DIR.mkdir(parents=True, exist_ok=True)
         alfred_path = SOURCE_DATA_DIR / f"{series_id}_alfred_vintages.csv"
         current_path = SOURCE_DATA_DIR / f"{series_id}_fred_current.csv"
-        vintage_frame.to_csv(alfred_path, index=False, date_format="%Y-%m-%d")
-        current_frame.to_csv(current_path, index=False, date_format="%Y-%m-%d")
 
+        # Save each successful retrieval immediately. If the second request
+        # fails, the already-fetched ALFRED source remains available as an
+        # artifact instead of being lost with the ephemeral Actions runner.
+        vintage_frame = fetch_all_vintages(series_id, api_key, output_type=1)
+        vintage_frame.to_csv(alfred_path, index=False, date_format="%Y-%m-%d")
         source_manifest[series_id] = {
-            "alfred_csv": str(alfred_path),
-            "fred_current_csv": str(current_path),
+            "alfred_csv": alfred_path.name,
             "alfred_vintage_rows": int(len(vintage_frame)),
             "alfred_first_observation": str(vintage_frame["date"].min()),
             "alfred_last_observation": str(vintage_frame["date"].max()),
             "alfred_first_vintage": str(vintage_frame["realtime_start"].min()),
             "alfred_last_vintage": str(vintage_frame["realtime_start"].max()),
             "alfred_sha256": frame_sha256(vintage_frame),
+        }
+        (SOURCE_DATA_DIR / "manifest.json").write_text(
+            json.dumps({"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "status": "partial", "sources": source_manifest}, indent=2),
+            encoding="utf-8",
+        )
+
+        # Current FRED mode omits realtime_start/realtime_end so FRED uses its
+        # own current date. This avoids sending a UTC date that may still be
+        # tomorrow from FRED's US time zone near midnight.
+        current_frame = fetch_current_snapshot(series_id, api_key)
+        current_frame.to_csv(current_path, index=False, date_format="%Y-%m-%d")
+        releases[series_id] = vintage_frame
+        realized_releases[series_id] = current_frame
+        source_manifest[series_id].update({
+            "fred_current_csv": current_path.name,
             "fred_current_rows": int(len(current_frame)),
             "fred_current_first_observation": str(current_frame["date"].min()),
             "fred_current_last_observation": str(current_frame["date"].max()),
             "fred_current_sha256": frame_sha256(current_frame),
-        }
+        })
+        (SOURCE_DATA_DIR / "manifest.json").write_text(
+            json.dumps({"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "status": "partial", "sources": source_manifest}, indent=2),
+            encoding="utf-8",
+        )
 
     spot_coverage = validate_spot_monthly_coverage(
         realized_releases[SERIES_IDS["spot"]], START, END
@@ -344,6 +380,11 @@ def main() -> None:
         pi_ez=0.02,
         as_of_date=END,
         realized_releases=realized_releases,
+    )
+    (SOURCE_DATA_DIR / "manifest.json").write_text(
+        json.dumps({"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "status": "complete", "sources": source_manifest}, indent=2),
+        encoding="utf-8",
     )
     report = {
         "run_metadata": {

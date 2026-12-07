@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from macro_data import SERIES_IDS, build_macro_vintage_frame
+from macro_data import SERIES_IDS, build_macro_vintage_frame, spot_month_availability_dates
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -19,10 +19,12 @@ def _log_score(actual: np.ndarray, predicted: np.ndarray, origin: np.ndarray) ->
     error = np.asarray(predicted, dtype=float) - np.asarray(actual, dtype=float)
     actual_change = np.asarray(actual, dtype=float) - np.asarray(origin, dtype=float)
     predicted_change = np.asarray(predicted, dtype=float) - np.asarray(origin, dtype=float)
-    valid = np.abs(actual_change) > 1e-12
+    # A zero-change forecast is neutral, not a directional miss. Measure
+    # directional accuracy only when the model actually takes a side.
+    called = np.abs(predicted_change) > 1e-12
     hit_rate = (
-        float(np.mean(np.sign(predicted_change[valid]) == np.sign(actual_change[valid])))
-        if valid.any() else None
+        float(np.mean(np.sign(predicted_change[called]) == np.sign(actual_change[called])))
+        if called.any() else None
     )
     return {
         "sample_count": int(len(error)),
@@ -30,6 +32,9 @@ def _log_score(actual: np.ndarray, predicted: np.ndarray, origin: np.ndarray) ->
         "rmse_log_bps": float(np.sqrt(np.mean(error ** 2)) * 10000.0),
         "mean_error_log_bps": float(np.mean(error) * 10000.0),
         "directional_hit_rate": hit_rate,
+        "directional_call_count": int(called.sum()),
+        "directional_coverage": float(np.mean(called)),
+        "neutral_forecast_rate": float(1.0 - np.mean(called)),
     }
 
 
@@ -101,6 +106,38 @@ def _probability_scores(probabilities: np.ndarray, outcomes: np.ndarray) -> dict
     }
 
 
+def _first_release_for_month(frame: pd.DataFrame, month: pd.Timestamp):
+    """Earliest ALFRED availability date for an observation month."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return None
+    data = frame.copy()
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data["realtime_start"] = pd.to_datetime(data["realtime_start"], errors="coerce")
+    data = data.dropna(subset=["date", "realtime_start"])
+    # Callers may pass either a Timestamp or an already-normalized Period.
+    # pd.Timestamp(Period) is ambiguous in pandas and raises ValueError.
+    period = month if isinstance(month, pd.Period) else pd.Timestamp(month).to_period("M")
+    selected = data[data["date"].dt.to_period("M") == period]
+    if selected.empty:
+        return None
+    return selected["realtime_start"].min()
+
+
+def _completed_spot_months(spot_frame: pd.DataFrame) -> set[pd.Period]:
+    """Identify months followed by an observation in the next calendar month.
+
+    DEXUSEU is a daily business-day series. A monthly mean is not treated as
+    realized until observations from the next month appear, which avoids
+    scoring on a partial current month without imposing an arbitrary freshness
+    cutoff on the latest FRED observation.
+    """
+    if not isinstance(spot_frame, pd.DataFrame) or "date" not in spot_frame.columns:
+        raise ValueError("Spot outcome data must contain a date column.")
+    dates = pd.to_datetime(spot_frame["date"], errors="coerce").dropna()
+    periods = set(dates.dt.to_period("M"))
+    return {period for period in periods if period + 1 in periods}
+
+
 def evaluate_macro_forecasts(
     releases: dict[str, pd.DataFrame],
     horizons_years=(1, 3, 5),
@@ -109,6 +146,7 @@ def evaluate_macro_forecasts(
     pi_us: float = 0.02,
     pi_ez: float = 0.02,
     as_of_date=None,
+    realized_releases: dict[str, pd.DataFrame] | None = None,
 ) -> dict:
     """Replay the production macro rule using only ALFRED releases known at origin.
 
@@ -121,7 +159,27 @@ def evaluate_macro_forecasts(
         raise ValueError("min_train_months must be >=120 and step_months positive.")
     if as_of_date is None:
         as_of_date = pd.Timestamp.now(tz="UTC")
-    evaluation_frame = build_macro_vintage_frame(releases, as_of_date)
+    # Historical ALFRED vintages may begin later than the current FRED series
+    # history. Use current FRED snapshots only for realized target outcomes;
+    # all forecast inputs continue to come from point-in-time ALFRED vintages.
+    outcome_releases = realized_releases if realized_releases is not None else releases
+    evaluation_frame = build_macro_vintage_frame(outcome_releases, as_of_date)
+    # Score only completed spot months. A new month appearing in the daily
+    # series is evidence that the preceding month's observations are no longer
+    # the latest partial period. The final available month remains in the raw
+    # source manifest but is not scored as a completed monthly outcome.
+    completed_months = _completed_spot_months(
+        outcome_releases[SERIES_IDS["spot"]]
+    )
+    evaluation_frame = evaluation_frame[
+        evaluation_frame.index.to_period("M").isin(completed_months)
+    ]
+    if evaluation_frame.empty:
+        raise ValueError("No completed monthly spot outcomes are available for evaluation.")
+    # A monthly DEXUSEU mean is not usable until the final daily observation
+    # in that month has first appeared in ALFRED. FRED's daily series can be
+    # published after calendar month-end, so MonthBegin(1) is not a safe proxy.
+    spot_availability = spot_month_availability_dates(releases[SERIES_IDS["spot"]])
     if len(evaluation_frame) <= min_train_months:
         raise ValueError("Insufficient completed monthly macro observations.")
 
@@ -137,29 +195,64 @@ def evaluate_macro_forecasts(
     origin_fit_cache = {}
     for years in normalized_horizons:
         horizon_months = years * 12
-        predictions = {"macro_model": [], "random_walk": [], "relative_ppp": [], "trailing_inflation_ppp": []}
+        predictions = {
+            "macro_model": [],
+            "macro_trailing_5y_inflation": [],
+            "random_walk": [],
+            "relative_ppp": [],
+            "trailing_inflation_ppp": [],
+        }
         actuals = []
         origin_spots = []
         p_up_values = []
+        trailing_macro_p_up_values = []
         lower90_values = []
         upper90_values = []
         lower50_values = []
         upper50_values = []
         origin_dates = []
         skipped_origins = 0
+        skipped_cpi_vintage = {"us_cpi": 0, "ez_cpi": 0}
 
         for i in range(min_train_months - 1, len(evaluation_frame) - horizon_months, step_months):
             origin_date = evaluation_frame.index[i]
-            # DEXUSEU daily observations are first-published on/near
-            # their observation date. A completed monthly average is usable
-            # only after the reference month ends, so replay at the first
-            # calendar day of the following month.
-            origin_available_date = origin_date + pd.offsets.MonthBegin(1)
+            # Use the first date on which every daily FX observation in this
+            # reference month had appeared, not a calendar-month heuristic.
+            origin_available_date = spot_availability.get(origin_date)
+            if pd.isna(origin_available_date):
+                skipped_origins += 1
+                continue
+            # The real-rate row for a spot month uses the preceding month's
+            # CPI. Both CPI releases must actually have been published too.
+            cpi_reference_month = origin_date.to_period("M") - 1
+            cpi_release_dates = [
+                _first_release_for_month(releases[series_id], cpi_reference_month)
+                for series_id in (SERIES_IDS["us_cpi"], SERIES_IDS["ez_cpi"])
+            ]
+            # The CPI values must already have been published when the
+            # completed FX month became observable. Moving the forecast date
+            # forward to a much later first ALFRED vintage while retaining this
+            # old origin month would create look-ahead bias.
+            unavailable_cpi = False
+            for series_key, release_date in zip(("us_cpi", "ez_cpi"), cpi_release_dates):
+                if release_date is None or pd.isna(release_date):
+                    skipped_cpi_vintage[series_key] += 1
+                    unavailable_cpi = True
+                elif pd.Timestamp(release_date) > pd.Timestamp(origin_available_date):
+                    skipped_cpi_vintage[series_key] += 1
+                    unavailable_cpi = True
+            if unavailable_cpi:
+                skipped_origins += 1
+                continue
             if origin_date not in origin_frame_cache:
                 origin_frame_cache[origin_date] = build_macro_vintage_frame(
                     releases, origin_available_date
                 )
             origin_frame = origin_frame_cache[origin_date]
+            # At the availability date, some observations from the following
+            # month may already exist. They are partial-month data and must not
+            # enter a model whose origin is the last completed month.
+            origin_frame = origin_frame.loc[origin_frame.index <= origin_date]
             if len(origin_frame) < min_train_months or origin_frame.index[-1] != origin_date:
                 skipped_origins += 1
                 continue
@@ -201,7 +294,33 @@ def evaluate_macro_forecasts(
                     - math.log(float(origin_row["ez_cpi"]) / float(prior["ez_cpi"]))
                 ) * (years / 5.0)
 
+            # Candidate macro model: estimate annualized inflation from the
+            # latest five years of CPI vintages available at this origin.
+            # This candidate is scored independently; it does not silently
+            # replace the production request's explicit inflation assumptions.
+            us_inflation_5y = math.expm1(
+                (math.log(float(origin_row["us_cpi"])) -
+                 math.log(float(origin_frame.iloc[-61]["us_cpi"]))) / 5.0
+            )
+            ez_inflation_5y = math.expm1(
+                (math.log(float(origin_row["ez_cpi"])) -
+                 math.log(float(origin_frame.iloc[-61]["ez_cpi"]))) / 5.0
+            )
+            trailing_macro = forecast_macro_from_history(
+                spot=origin_spot,
+                us_cpi=float(origin_row["us_cpi"]),
+                euro_cpi=float(origin_row["ez_cpi"]),
+                q_history=origin_frame["q"].to_numpy(dtype=float),
+                horizon_years=years,
+                pi_us=us_inflation_5y,
+                pi_euro=ez_inflation_5y,
+                fitted_dynamics=origin_fit_cache[origin_date],
+            )
             predictions["macro_model"].append(math.log(forecast["median_rate"]))
+            predictions["macro_trailing_5y_inflation"].append(
+                math.log(trailing_macro["median_rate"])
+            )
+            trailing_macro_p_up_values.append(float(trailing_macro["p_up"]))
             predictions["random_walk"].append(origin_log)
             predictions["relative_ppp"].append(origin_log + inflation_drift)
             predictions["trailing_inflation_ppp"].append(
@@ -241,6 +360,7 @@ def evaluate_macro_forecasts(
         rw_error = np.abs(score_arrays["random_walk"] - actual_array)
         ppp_error = np.abs(score_arrays["relative_ppp"] - actual_array)
         trailing_ppp_error = np.abs(score_arrays["trailing_inflation_ppp"] - actual_array)
+        trailing_macro_error = np.abs(score_arrays["macro_trailing_5y_inflation"] - actual_array)
         model_mae = model_scores["macro_model"]["mae_log_bps"]
         rw_mae = model_scores["random_walk"]["mae_log_bps"]
         ppp_mae = model_scores["relative_ppp"]["mae_log_bps"]
@@ -264,6 +384,9 @@ def evaluate_macro_forecasts(
             "first_origin": origin_dates[0],
             "last_origin": origin_dates[-1],
             "skipped_origins": int(skipped_origins),
+            "skipped_due_to_unavailable_cpi_vintage": {
+                key: int(value) for key, value in skipped_cpi_vintage.items()
+            },
             "model_selection": "fixed rule; no model selection on evaluation outcomes",
             "models": model_scores,
             "mae_skill_vs_random_walk": (
@@ -272,6 +395,10 @@ def evaluate_macro_forecasts(
             "mae_skill_vs_trailing_inflation_ppp": (
                 float(1.0 - model_mae / model_scores["trailing_inflation_ppp"]["mae_log_bps"])
                 if model_scores["trailing_inflation_ppp"]["mae_log_bps"] > 0 else None
+            ),
+            "mae_skill_vs_macro_trailing_5y_inflation": (
+                float(1.0 - model_mae / model_scores["macro_trailing_5y_inflation"]["mae_log_bps"])
+                if model_scores["macro_trailing_5y_inflation"]["mae_log_bps"] > 0 else None
             ),
             "mae_skill_vs_relative_ppp": (
                 float(1.0 - model_mae / ppp_mae) if ppp_mae > 0 else None
@@ -286,8 +413,14 @@ def evaluate_macro_forecasts(
                 "vs_trailing_inflation_ppp": _block_bootstrap_skill(
                     model_error, trailing_ppp_error, block_length_origins
                 ),
+                "vs_macro_trailing_5y_inflation": _block_bootstrap_skill(
+                    model_error, trailing_macro_error, block_length_origins
+                ),
             },
             "probability_diagnostics": _probability_scores(probabilities, outcomes),
+            "trailing_5y_macro_probability_diagnostics": _probability_scores(
+                np.asarray(trailing_macro_p_up_values, dtype=float), outcomes
+            ),
             "interval_diagnostics": {
                 "coverage_90": float(np.mean((actual_array >= low90) & (actual_array <= high90))),
                 "coverage_50": float(np.mean((actual_array >= low50) & (actual_array <= high50))),
@@ -316,9 +449,12 @@ def evaluate_macro_forecasts(
         ),
         "evaluation": "ALFRED point-in-time expanding-origin replay",
         "data_vintage_method": (
-            "For each monthly observation origin, aggregate daily FX observations and use "
-            "releases available by the first day of the following month; CPI "
-            "reference months are aligned backward to the spot month."
+            "Forecast inputs are reconstructed from ALFRED vintages valid at "
+            "the availability date: after all daily FX observations for the "
+            "completed spot month and the preceding-month CPI releases are "
+            "published. Partial observations from later months are excluded. "
+            "Current FRED snapshots are used only to score realized future FX "
+            "outcomes, never as forecast inputs."
         ),
         "inflation_assumptions": {
             "us_annual": float(pi_us),

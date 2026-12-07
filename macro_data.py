@@ -13,24 +13,71 @@ def _release_frame(value: pd.DataFrame, series_id: str) -> pd.DataFrame:
     aliases = {str(c).strip().lower(): c for c in frame.columns}
     date_col = aliases.get("date") or aliases.get("observation_date")
     release_col = aliases.get("realtime_start") or aliases.get("release_date")
+    end_col = aliases.get("realtime_end")
     value_col = aliases.get("value")
     if date_col is None or release_col is None or value_col is None:
         raise ValueError(f"{series_id} requires date, realtime_start and value.")
-    frame = frame.rename(columns={date_col:"date", release_col:"realtime_start", value_col:"value"})
-    frame = frame[["date", "realtime_start", "value"]]
+    rename = {date_col: "date", release_col: "realtime_start", value_col: "value"}
+    if end_col is not None:
+        rename[end_col] = "realtime_end"
+    frame = frame.rename(columns=rename)
+    keep = ["date", "realtime_start", "value"]
+    if "realtime_end" in frame.columns:
+        keep.append("realtime_end")
+    frame = frame[keep]
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.tz_localize(None)
     frame["realtime_start"] = pd.to_datetime(frame["realtime_start"], errors="coerce").dt.tz_localize(None)
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    if "realtime_end" in frame.columns:
+        # FRED uses 9999-12-31 for an open-ended current vintage. That date is
+        # outside pandas' nanosecond timestamp range, so normalize it to max.
+        end_text = frame["realtime_end"].astype(str).str.strip()
+        end_text = end_text.mask(end_text.eq("9999-12-31"), "2262-04-11")
+        frame["realtime_end"] = pd.to_datetime(end_text, errors="coerce").dt.tz_localize(None)
+        if frame["realtime_end"].isna().any():
+            raise ValueError(f"{series_id} contains invalid realtime_end values.")
+        if (frame["realtime_end"] < frame["realtime_start"]).any():
+            raise ValueError(f"{series_id} contains reversed real-time validity windows.")
     frame = frame.dropna(subset=["date", "realtime_start", "value"])
     frame = frame[np.isfinite(frame["value"].to_numpy(dtype=float))]
     frame = frame[frame["value"] > 0]
     return frame.sort_values(["date", "realtime_start"], kind="stable")
 
 def _latest_vintage(frame: pd.DataFrame, as_of: pd.Timestamp) -> pd.DataFrame:
-    available = frame[frame["realtime_start"] <= as_of]
+    if "realtime_end" in frame.columns:
+        available = frame[
+            (frame["realtime_start"] <= as_of) &
+            (frame["realtime_end"] >= as_of)
+        ]
+    else:
+        # Backward-compatible path for local fixtures predating realtime_end.
+        available = frame[frame["realtime_start"] <= as_of]
     if available.empty:
         return available
     return available.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+
+def spot_month_availability_dates(spot_releases: pd.DataFrame) -> pd.Series:
+    """Return when each DEXUSEU reference month became fully observable.
+
+    For every daily observation, use its first recorded realtime_start, then
+    take the latest such date within the calendar month. This avoids treating
+    a partial monthly FX average as complete when FRED publishes the final
+    daily observations after month-end.
+    """
+    frame = _release_frame(spot_releases, SERIES_IDS["spot"])
+    if frame.empty:
+        raise ValueError("DEXUSEU has no usable observations for availability checks.")
+    first_publication = (
+        frame.sort_values(["date", "realtime_start"], kind="stable")
+        .drop_duplicates(subset=["date"], keep="first")
+        .copy()
+    )
+    first_publication["month"] = first_publication["date"].dt.to_period("M")
+    availability = first_publication.groupby("month")["realtime_start"].max()
+    availability.index = availability.index.to_timestamp("M")
+    availability.name = "available_at"
+    return availability.sort_index()
+
 
 def _monthly_aggregate(series: pd.Series, method: str) -> pd.Series:
     if series.empty:

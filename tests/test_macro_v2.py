@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -60,3 +61,41 @@ def test_legacy_and_versioned_macro_routes_are_same_implementation(monkeypatch):
     assert legacy.status_code == versioned.status_code == 200
     assert legacy.json()["data"]["forecast"] == versioned.json()["data"]["forecast"]
     assert legacy.json()["data"]["forecast_path"] == versioned.json()["data"]["forecast_path"]
+
+
+def test_macro_loader_uses_same_hicp_series_and_monthly_average_spot(monkeypatch):
+    requested = []
+
+    class FakeFred:
+        def __init__(self, api_key):
+            assert api_key == "test-key"
+
+        def get_series(self, series_id):
+            requested.append(series_id)
+            if series_id == "DEXUSEU":
+                return pd.Series([1.10, 1.14, 1.20, 1.24], index=pd.to_datetime([
+                    "2020-01-02", "2020-01-31", "2020-02-03", "2020-02-28"
+                ]))
+            if series_id == "CPIAUCSL":
+                return pd.Series([250.0, 251.0, 252.0], index=pd.to_datetime([
+                    "2019-12-31", "2020-01-31", "2020-02-29"
+                ]))
+            if series_id == "CP0000EZCCM086NEST":
+                return pd.Series([105.0, 105.5, 106.0], index=pd.to_datetime([
+                    "2019-12-31", "2020-01-31", "2020-02-29"
+                ]))
+            raise AssertionError(f"Unexpected series requested: {series_id}")
+
+    monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
+    monkeypatch.setattr(main, "Fred", FakeFred)
+    main.fetch_macro_data_cached.cache_clear()
+    try:
+        frame = main.fetch_macro_data_cached("loader-parity-test")
+    finally:
+        main.fetch_macro_data_cached.cache_clear()
+
+    assert requested == ["DEXUSEU", "CPIAUCSL", "CP0000EZCCM086NEST"]
+    assert frame.loc[pd.Timestamp("2020-01-31"), "spot"] == pytest.approx(1.12)
+    assert frame.loc[pd.Timestamp("2020-02-29"), "spot"] == pytest.approx(1.22)
+    assert frame.loc[pd.Timestamp("2020-01-31"), "us_cpi"] == pytest.approx(250.0)
+    assert frame.loc[pd.Timestamp("2020-01-31"), "ez_cpi"] == pytest.approx(105.0)

@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from macro_data import SERIES_IDS
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -599,14 +600,17 @@ def fetch_macro_data_cached(cache_buster: str):
     if not FRED_API_KEY:
         raise ValueError("FRED_API_KEY not set")
     fred = Fred(api_key=FRED_API_KEY)
-    def to_month_end(series):
+    def to_month_end(series, aggregation="last"):
         series = pd.Series(series).dropna()
         series.index = pd.to_datetime(series.index).tz_localize(None)
-        return series.resample('ME').last()
+        monthly = series.resample("ME")
+        return monthly.mean() if aggregation == "mean" else monthly.last()
 
-    spot = to_month_end(fred.get_series('DEXUSEU'))
-    us_cpi = to_month_end(fred.get_series('CPIAUCSL')).shift(1)
-    ez_cpi = to_month_end(fred.get_series('CP0000EZ19M086NEST')).shift(1)
+    # Match the ALFRED evaluator: monthly-average DEXUSEU and the
+    # composition-consistent euro-area HICP series across the full history.
+    spot = to_month_end(fred.get_series("DEXUSEU"), aggregation="mean")
+    us_cpi = to_month_end(fred.get_series("CPIAUCSL")).shift(1)
+    ez_cpi = to_month_end(fred.get_series("CP0000EZCCM086NEST")).shift(1)
 
     df = pd.DataFrame({'spot': spot, 'us_cpi': us_cpi, 'ez_cpi': ez_cpi}).dropna()
     df = df[df.index >= '1999-01-01']
@@ -1060,6 +1064,199 @@ def build_journal_csv_response(rows):
 @app.get("/")
 def read_root():
     return {"status": "API is running - Quant v4.4.0"}
+
+@app.get("/macro/catalog")
+def get_macro_catalog():
+    """Machine-readable catalogue of supported macro source series and exports."""
+    definitions = {
+        "spot": {
+            "series_id": SERIES_IDS["spot"],
+            "name": "EUR/USD reference exchange rate",
+            "provider": "FRED",
+            "frequency": "daily source; monthly average in aligned dataset",
+            "unit": "USD per EUR",
+            "role": "macro reference price; not a broker execution quote",
+        },
+        "us_cpi": {
+            "series_id": SERIES_IDS["us_cpi"],
+            "name": "US Consumer Price Index",
+            "provider": "FRED/ALFRED",
+            "frequency": "monthly",
+            "unit": "index",
+            "role": "one-month-lagged macro input",
+        },
+        "ez_cpi": {
+            "series_id": SERIES_IDS["ez_cpi"],
+            "name": "Euro-area HICP",
+            "provider": "FRED/ALFRED",
+            "frequency": "monthly",
+            "unit": "index",
+            "role": "one-month-lagged macro input",
+        },
+    }
+    return {
+        "status": "success",
+        "schema_version": "1.0",
+        "provider_policy": "FRED current snapshots and ALFRED vintages are distinct; no silent provider substitution.",
+        "series": definitions,
+        "exports": {
+            "aligned_json": "/macro/data?limit=120",
+            "aligned_csv": "/macro/data.csv?limit=600",
+            "source_current_csv": "/macro/source/{series_id}.csv",
+            "source_vintages_csv": "/macro/source/{series_id}.csv?vintages=true",
+        },
+    }
+
+
+@app.get("/macro/data.csv")
+def download_aligned_macro_csv(limit: int = 600):
+    """Download normalized monthly inputs used by the production macro model."""
+    if limit < 1 or limit > 600:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 600")
+    try:
+        cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        frame = fetch_macro_data_cached(cache_key).tail(limit).copy()
+        output = io.StringIO()
+        frame.index.name = "observation_month"
+        frame.reset_index().to_csv(output, index=False, date_format="%Y-%m-%d")
+        return Response(
+            content=output.getvalue(),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": 'attachment; filename="eurusd_macro_aligned.csv"',
+                "X-Data-Provider": "FRED",
+                "X-Data-Schema-Version": "1.0",
+                "X-Data-Transformation": "monthly-average DEXUSEU; one-month-lagged CPI; q=ln(spot)+ln(euro_hicp)-ln(us_cpi)",
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Aligned macro CSV export failed")
+        raise HTTPException(status_code=503, detail="Macro data is temporarily unavailable")
+
+
+@app.get("/macro/source/{series_id}.csv")
+def download_macro_source_csv(
+    series_id: str,
+    vintages: bool = False,
+    start_date: str | None = None,
+    end_date: str | None = None,
+):
+    """Download a whitelisted raw FRED series or its ALFRED vintage history."""
+    allowed = set(SERIES_IDS.values())
+    if series_id not in allowed:
+        raise HTTPException(status_code=404, detail="Unsupported macro series ID")
+    try:
+        start = pd.Timestamp(start_date).date().isoformat() if start_date else None
+        end = pd.Timestamp(end_date).date().isoformat() if end_date else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Dates must use valid YYYY-MM-DD values")
+    if start and end and start > end:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if not FRED_API_KEY:
+        raise HTTPException(status_code=503, detail="FRED data access is not configured")
+
+    try:
+        fred = Fred(api_key=FRED_API_KEY)
+        if vintages:
+            source = fred.get_series_all_releases(series_id)
+            if not isinstance(source, pd.DataFrame):
+                raise ValueError("FRED/ALFRED did not return a vintage table")
+            frame = source.copy()
+            aliases = {str(col).strip().lower(): col for col in frame.columns}
+            date_col = aliases.get("date") or aliases.get("observation_date")
+            if date_col is None:
+                raise ValueError("Vintage response did not contain an observation date")
+            frame = frame.rename(columns={date_col: "date"})
+            frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+            if start:
+                frame = frame[frame["date"] >= pd.Timestamp(start)]
+            if end:
+                frame = frame[frame["date"] <= pd.Timestamp(end)]
+            if len(frame) > 100000:
+                raise HTTPException(status_code=413, detail="Vintage export exceeds the 100,000-row safety limit; narrow the date range")
+            filename = f"{series_id}_alfred_vintages.csv"
+            provider = "ALFRED"
+        else:
+            kwargs = {}
+            if start:
+                kwargs["observation_start"] = start
+            if end:
+                kwargs["observation_end"] = end
+            series = fred.get_series(series_id, **kwargs)
+            frame = pd.Series(series, name="value").rename_axis("date").reset_index()
+            frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+            filename = f"{series_id}_fred_current.csv"
+            provider = "FRED"
+        if frame.empty:
+            raise HTTPException(status_code=404, detail="No observations found for the requested date range")
+        output = io.StringIO()
+        frame.to_csv(output, index=False, date_format="%Y-%m-%d")
+        return Response(
+            content=output.getvalue(),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Data-Provider": provider,
+                "X-Data-Series": series_id,
+                "X-Data-Retrieved-At-UTC": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "X-Data-Vintage-Mode": "historical-releases" if vintages else "current-snapshot",
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Raw macro source export failed for %s", series_id)
+        raise HTTPException(status_code=503, detail="The requested source data is temporarily unavailable")
+
+
+@app.get("/macro/data")
+def get_macro_data(limit: int = 120):
+    """Return cached, aligned monthly macro inputs for diagnostics and clients."""
+    if limit < 1 or limit > 600:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 600")
+    try:
+        cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        frame = fetch_macro_data_cached(cache_key)
+        selected = frame.tail(limit)
+        records = []
+        for date, row in selected.iterrows():
+            records.append({
+                "date": pd.Timestamp(date).strftime("%Y-%m-%d"),
+                "spot": float(row["spot"]),
+                "us_cpi": float(row["us_cpi"]),
+                "euro_hicp": float(row["ez_cpi"]),
+                "real_exchange_rate_log": float(row["q"]),
+            })
+        return {
+            "status": "success",
+            "schema_version": "1.0",
+            "source": {
+                "spot": "FRED DEXUSEU (monthly average, USD per EUR)",
+                "us_cpi": "FRED CPIAUCSL (one-month publication lag)",
+                "euro_hicp": "FRED CP0000EZCCM086NEST (one-month publication lag)",
+            },
+            "observation_count": int(len(frame)),
+            "returned_count": int(len(records)),
+            "first_observation": (
+                pd.Timestamp(frame.index.min()).strftime("%Y-%m-%d") if not frame.empty else None
+            ),
+            "last_observation": (
+                pd.Timestamp(frame.index.max()).strftime("%Y-%m-%d") if not frame.empty else None
+            ),
+            "cache": {
+                "policy": "hourly process-local cache",
+                "hits": fetch_macro_data_cached.cache_info().hits,
+                "misses": fetch_macro_data_cached.cache_info().misses,
+            },
+            "data": records,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Macro data retrieval endpoint failed")
+        raise HTTPException(status_code=503, detail="Macro data is temporarily unavailable")
 
 def macro_flutter_response(payload: dict) -> dict:
     """Adapt nested macro numeric fields without changing short-term response handling."""

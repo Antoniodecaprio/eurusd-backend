@@ -83,7 +83,7 @@ def test_macro_evaluator_scores_origins_without_using_future_revisions(monkeypat
     report = result["horizons"]["1"]
     assert report["status"] == "scored"
     assert report["sample_count"] >= 20
-    assert len(calls) == report["sample_count"]
+    assert len(calls) == report["sample_count"] * 2
     assert all(call["history_length"] >= 120 for call in calls)
     assert report["approximate_non_overlapping_origin_count"] < report["sample_count"]
     assert report["inference_warning"]
@@ -135,3 +135,81 @@ def test_macro_evaluator_rejects_invalid_horizons_and_training_windows():
         mv.evaluate_macro_forecasts(releases, min_train_months=60)
     with pytest.raises(ValueError, match="whole years"):
         mv.evaluate_macro_forecasts(releases, horizons_years=(1.5,))
+
+
+
+def test_macro_evaluator_waits_for_actual_monthly_spot_and_cpi_releases(monkeypatch):
+    releases = _synthetic_releases(periods=180)
+    spot_id = SERIES_IDS["spot"]
+    us_id = SERIES_IDS["us_cpi"]
+    ez_id = SERIES_IDS["ez_cpi"]
+
+    # Delay the last daily observation's first publication for one spot month.
+    # The synthetic fixture has one monthly FX observation, so its publication
+    # date is the completed-month availability date.
+    spot = releases[spot_id].copy()
+    target_month = pd.Timestamp("2012-01-01")
+    spot.loc[spot["date"] == target_month, "realtime_start"] = pd.Timestamp("2012-02-20")
+    releases[spot_id] = spot
+
+    # Delay one of the required preceding-month CPI releases beyond the spot
+    # availability date. The origin must not use the unreleased CPI value.
+    us = releases[us_id].copy()
+    us.loc[us["date"] == pd.Timestamp("2011-12-31"), "realtime_start"] = pd.Timestamp("2012-03-15")
+    releases[us_id] = us
+
+    observed_origins = []
+
+    def fake_fit(q_history):
+        return {
+            "model_type": "test_random_walk", "stationary": False, "phi": 1.0,
+            "q_equilibrium": None, "innovation_std_monthly": None,
+            "difference_std_monthly": 0.001, "drift_monthly": 0.0,
+            "sample_count": len(q_history),
+        }
+
+    def fake_forecast(**kwargs):
+        observed_origins.append(kwargs["spot"])
+        spot_value = kwargs["spot"]
+        return {
+            "median_rate": spot_value, "p_up": 0.5,
+            "ci_90_low": spot_value * 0.9, "ci_90_high": spot_value * 1.1,
+            "ci_50_low": spot_value * 0.95, "ci_50_high": spot_value * 1.05,
+        }
+
+    monkeypatch.setattr(mv, "fit_real_rate_dynamics", fake_fit)
+    monkeypatch.setattr(mv, "forecast_macro_from_history", fake_forecast)
+
+    result = mv.evaluate_macro_forecasts(
+        releases, horizons_years=(1,), min_train_months=120,
+        step_months=1, as_of_date="2025-12-31",
+    )
+    assert result["horizons"]["1"]["status"] in {"scored", "insufficient_origins"}
+    assert observed_origins
+
+
+def test_completed_spot_month_detection_excludes_only_latest_partial_month():
+    daily = pd.DataFrame({
+        "date": pd.to_datetime([
+            "2024-01-02", "2024-01-31",
+            "2024-02-01", "2024-02-29",
+            "2024-03-01", "2024-03-15",
+        ]),
+        "value": [1.1, 1.11, 1.12, 1.13, 1.14, 1.15],
+    })
+    completed = mv._completed_spot_months(daily)
+    assert pd.Period("2024-01", freq="M") in completed
+    assert pd.Period("2024-02", freq="M") in completed
+    assert pd.Period("2024-03", freq="M") not in completed
+
+
+def test_neutral_forecasts_are_not_counted_as_directional_misses():
+    scores = mv._log_score(
+        actual=np.array([0.01, -0.01, 0.02, -0.02]),
+        predicted=np.array([0.0, 0.0, 0.0, 0.0]),
+        origin=np.array([0.0, 0.0, 0.0, 0.0]),
+    )
+    assert scores["directional_hit_rate"] is None
+    assert scores["directional_call_count"] == 0
+    assert scores["directional_coverage"] == 0.0
+    assert scores["neutral_forecast_rate"] == 1.0

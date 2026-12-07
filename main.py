@@ -599,14 +599,17 @@ def fetch_macro_data_cached(cache_buster: str):
     if not FRED_API_KEY:
         raise ValueError("FRED_API_KEY not set")
     fred = Fred(api_key=FRED_API_KEY)
-    def to_month_end(series):
+    def to_month_end(series, aggregation="last"):
         series = pd.Series(series).dropna()
         series.index = pd.to_datetime(series.index).tz_localize(None)
-        return series.resample('ME').last()
+        monthly = series.resample("ME")
+        return monthly.mean() if aggregation == "mean" else monthly.last()
 
-    spot = to_month_end(fred.get_series('DEXUSEU'))
-    us_cpi = to_month_end(fred.get_series('CPIAUCSL')).shift(1)
-    ez_cpi = to_month_end(fred.get_series('CP0000EZ19M086NEST')).shift(1)
+    # Match the historical evaluator: monthly-average DEXUSEU and the
+    # composition-consistent all-period Euro-area HICP series.
+    spot = to_month_end(fred.get_series("DEXUSEU"), aggregation="mean")
+    us_cpi = to_month_end(fred.get_series("CPIAUCSL")).shift(1)
+    ez_cpi = to_month_end(fred.get_series("CP0000EZCCM086NEST")).shift(1)
 
     df = pd.DataFrame({'spot': spot, 'us_cpi': us_cpi, 'ez_cpi': ez_cpi}).dropna()
     df = df[df.index >= '1999-01-01']

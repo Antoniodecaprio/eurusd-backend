@@ -972,6 +972,8 @@ def test_predict_artifact_converts_quantile_returns_to_ordered_eurusd_prices():
     assert result["price_forecast"]["interval_50_level"] == 0.50
     assert result["price_forecast"]["interval_90_level"] == 0.90
     assert result["price_forecast"]["price_basis"] == "last_completed_H1_close"
+    assert result["forecast_origin_timestamp_utc"] == "2026-12-03T10:00:00+00:00"
+    assert result["forecast_path"][0]["timestamp_utc"] == "2026-12-03T16:00:00+00:00"
 
 
 def test_extreme_50_percent_calibration_cannot_escape_90_percent_band():

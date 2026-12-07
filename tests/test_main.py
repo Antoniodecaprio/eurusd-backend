@@ -601,3 +601,20 @@ def test_raw_macro_source_export_alfred_vintage_csv(monkeypatch):
     assert "realtime_start,value" in response.text
     assert "2020-02-01,2020-03-15,100.2" in response.text
     assert "2020-01-01" not in response.text
+
+
+def test_accuracy_first_api_fields_have_explicit_availability_flags():
+    payload = {
+        "forecast_median_price": None,
+        "forecast_lower_price_90": 1.0700,
+        "forecast_upper_price_90": 1.0900,
+        "forecast_lower_price_50": None,
+        "forecast_upper_price_50": 1.0850,
+    }
+    normalized = main.adapt_for_flutter(payload)
+    assert normalized["forecast_median_price"] == 0.0
+    assert normalized["forecast_median_price_available"] is False
+    assert normalized["forecast_lower_price_90"] == 1.0700
+    assert normalized["forecast_lower_price_90_available"] is True
+    assert normalized["forecast_lower_price_50_available"] is False
+    assert normalized["forecast_upper_price_50_available"] is True

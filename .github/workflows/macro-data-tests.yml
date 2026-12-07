@@ -62,6 +62,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macro-historical-evaluation
-          path: macro_historical_evaluation.json
-          if-no-files-found: warn
+          path: |
+            macro_historical_evaluation.json
+            macro_source_data/*.csv
+          if-no-files-found: error
           retention-days: 30

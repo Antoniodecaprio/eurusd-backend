@@ -100,7 +100,7 @@ def test_fetch_all_vintages_rejects_duplicate_observation_vintage_keys(monkeypat
         evaluation.fetch_all_vintages("DEXUSEU", "test-key")
 
 
-def test_fetch_current_snapshot_uses_current_realtime_window_and_preserves_history(monkeypatch):
+def test_fetch_current_snapshot_uses_provider_current_vintage_and_preserves_history(monkeypatch):
     calls = []
 
     def fake_get(url, params, timeout):
@@ -116,8 +116,10 @@ def test_fetch_current_snapshot_uses_current_realtime_window_and_preserves_histo
     monkeypatch.setattr(evaluation.requests, "get", fake_get)
     frame = evaluation.fetch_current_snapshot("DEXUSEU", "test-key")
     assert len(calls) == 1
-    assert calls[0]["realtime_start"] == evaluation.END
-    assert calls[0]["realtime_end"] == evaluation.END
+    # FRED defaults the real-time window to its own current date. Avoid the
+    # runner UTC date, which can be one calendar day ahead in US time.
+    assert "realtime_start" not in calls[0]
+    assert "realtime_end" not in calls[0]
     assert calls[0]["observation_start"] == evaluation.START
     assert frame["date"].min() == pd.Timestamp("1999-01-04")
     assert frame["date"].max() == pd.Timestamp("2026-11-23")

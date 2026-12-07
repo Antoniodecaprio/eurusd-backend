@@ -149,3 +149,31 @@ selected candidate.
 This is a single final historical test, not proof of future profitability. Repeatedly
 changing the model after inspecting this score turns the holdout into development
 data; if that happens, a new later holdout period is needed.
+
+## Timestamped 72-hour path (provisional)
+
+When a validated 72-hour artifact is loaded, `predict_artifact` also returns
+`forecast_path`: 6-hourly points plus the terminal 72-hour point, each with
+a UTC timestamp, median, central 50% and 90% bands, and five price quantiles.
+The terminal point exactly matches the calibrated terminal quantiles.
+
+Important limitation: the intermediate points are **not separately trained
+6h/12h/... horizon forecasts**. They are derived from the trained terminal
+distribution using a diffusion-style assumption: median log-return drift scales
+linearly with elapsed time, while deviations around the median scale with the
+square root of elapsed time. The method is labelled
+`diffusion_scaled_terminal_quantiles` and timestamp basis
+`elapsed_UTC_clock_hours_not_exchange_session_adjusted`. These are provisional
+marginal projections for charting and scenario inspection, not a learned
+intraday trajectory, not a path probability, and not a trade-entry signal.
+Weekends and market closures are represented as elapsed UTC clock time; no
+synthetic candles or session-aware bar timestamps are created. The frontend
+must show the method and timestamp basis and must not describe intermediate
+points as independently validated forecasts.
+
+The next research stage should train and evaluate direct multi-horizon models
+at predeclared elapsed/session horizons (for example 6, 12, 24, 48 and 72
+completed H1 bars), with horizon-specific purging, calibration, interval
+coverage and a sealed holdout. Replace the provisional diffusion path only
+after those horizon-specific forecasts pass the same chronological baseline
+and calibration gates.

@@ -1064,6 +1064,53 @@ def build_journal_csv_response(rows):
 def read_root():
     return {"status": "API is running - Quant v4.4.0"}
 
+@app.get("/macro/data")
+def get_macro_data(limit: int = 120):
+    """Return cached, aligned monthly macro inputs for diagnostics and clients."""
+    if limit < 1 or limit > 600:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 600")
+    try:
+        cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        frame = fetch_macro_data_cached(cache_key)
+        selected = frame.tail(limit)
+        records = []
+        for date, row in selected.iterrows():
+            records.append({
+                "date": pd.Timestamp(date).strftime("%Y-%m-%d"),
+                "spot": float(row["spot"]),
+                "us_cpi": float(row["us_cpi"]),
+                "euro_hicp": float(row["ez_cpi"]),
+                "real_exchange_rate_log": float(row["q"]),
+            })
+        return {
+            "status": "success",
+            "schema_version": "1.0",
+            "source": {
+                "spot": "FRED DEXUSEU (monthly average, USD per EUR)",
+                "us_cpi": "FRED CPIAUCSL (one-month publication lag)",
+                "euro_hicp": "FRED CP0000EZCCM086NEST (one-month publication lag)",
+            },
+            "observation_count": int(len(frame)),
+            "returned_count": int(len(records)),
+            "first_observation": (
+                pd.Timestamp(frame.index.min()).strftime("%Y-%m-%d") if not frame.empty else None
+            ),
+            "last_observation": (
+                pd.Timestamp(frame.index.max()).strftime("%Y-%m-%d") if not frame.empty else None
+            ),
+            "cache": {
+                "policy": "hourly process-local cache",
+                "hits": fetch_macro_data_cached.cache_info().hits,
+                "misses": fetch_macro_data_cached.cache_info().misses,
+            },
+            "data": records,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        logger.exception("Macro data retrieval endpoint failed")
+        raise HTTPException(status_code=503, detail="Macro data is temporarily unavailable")
+
 def macro_flutter_response(payload: dict) -> dict:
     """Adapt nested macro numeric fields without changing short-term response handling."""
     def adapt(value):

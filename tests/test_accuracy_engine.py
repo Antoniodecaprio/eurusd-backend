@@ -1028,3 +1028,39 @@ def test_predict_artifact_rejects_invalid_spot_price():
         assert False, "non-positive spot prices must be rejected"
     except ValueError:
         pass
+
+
+def test_timestamped_path_is_ordered_and_terminal_matches_calibrated_quantiles():
+    terminal = np.array([-0.004, -0.002, 0.001, 0.003, 0.006])
+    path = ae.build_timestamped_forecast_path(
+        terminal, 1.085, "2026-12-07T09:00:00Z",
+        horizon_hours=72, step_hours=6,
+    )
+    assert len(path) == 12
+    assert path[0]["elapsed_hours"] == 6
+    assert path[-1]["elapsed_hours"] == 72
+    assert path[-1]["timestamp_utc"] == "2026-12-10T09:00:00+00:00"
+    final_prices = np.array(list(path[-1]["quantile_prices"].values()))
+    np.testing.assert_allclose(final_prices, 1.085 * np.exp(terminal))
+    for point in path:
+        values = [
+            point["lower_price_90"], point["lower_price_50"],
+            point["median_price"], point["upper_price_50"],
+            point["upper_price_90"],
+        ]
+        assert np.all(np.diff(values) >= 0)
+        assert all(np.isfinite(values))
+        assert all(value > 0 for value in values)
+
+
+def test_timestamped_path_rejects_unordered_quantiles_and_invalid_horizon():
+    with np.testing.assert_raises(ValueError):
+        ae.build_timestamped_forecast_path(
+            [0.0, 0.2, 0.1, 0.3, 0.4], 1.08,
+            "2026-12-07T09:00:00Z",
+        )
+    with np.testing.assert_raises(ValueError):
+        ae.build_timestamped_forecast_path(
+            [-0.1, -0.05, 0.0, 0.05, 0.1], 1.08,
+            "2026-12-07T09:00:00Z", horizon_hours=72, step_hours=0,
+        )

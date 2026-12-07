@@ -195,60 +195,120 @@ def fetch_all_vintages(series_id: str, api_key: str, output_type: int = 1) -> pd
 
 
 def fetch_current_snapshot(series_id: str, api_key: str) -> pd.DataFrame:
-    """Fetch the complete current FRED history for realized outcome scoring.
+    """Fetch and strictly validate the complete current FRED history.
 
-    This snapshot is not used to construct historical forecast features. It is
-    deliberately separate from fetch_all_vintages(), which supplies ALFRED
-    point-in-time inputs.
+    This snapshot is used only for realized outcome scoring, never as a
+    historical forecast feature. Documented missing-value markers are counted
+    and excluded; malformed metadata, values, and duplicate dates fail closed.
     """
     rows = []
     offset = 0
     total = None
     while total is None or offset < total:
         response = _fred_get({
-                "series_id": series_id,
-                "api_key": api_key,
-                "file_type": "json",
-                "observation_start": START,
-                "observation_end": END,
-                "output_type": 1,
-                "limit": 100000,
-                "offset": offset,
-                "sort_order": "asc",
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "observation_start": START,
+            "observation_end": END,
+            "output_type": 1,
+            "limit": 100000,
+            "offset": offset,
+            "sort_order": "asc",
         })
         payload = response.json()
         batch = payload.get("observations")
         if not isinstance(batch, list) or "count" not in payload:
             raise RuntimeError(f"Malformed current FRED snapshot for {series_id}: {payload}")
-        reported = int(payload["count"])
+        try:
+            reported = int(payload["count"])
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid current FRED row count for {series_id}.") from exc
+        if reported < 0:
+            raise RuntimeError(f"Negative current FRED row count for {series_id}.")
         if total is None:
             total = reported
         elif reported != total:
-            raise RuntimeError(f"FRED snapshot count changed for {series_id}: {total} -> {reported}")
+            raise RuntimeError(
+                f"FRED snapshot count changed for {series_id}: {total} -> {reported}"
+            )
         if not batch and offset < total:
-            raise RuntimeError(f"FRED snapshot ended early for {series_id}: {offset}/{total}")
+            raise RuntimeError(
+                f"FRED snapshot ended early for {series_id}: {offset}/{total}"
+            )
+        if len(batch) > 100000:
+            raise RuntimeError(f"FRED exceeded requested page limit for {series_id}.")
         rows.extend(batch)
         offset += len(batch)
         if offset > total:
-            raise RuntimeError(f"FRED snapshot exceeded reported count for {series_id}.")
+            raise RuntimeError(
+                f"FRED snapshot exceeded reported count for {series_id}."
+            )
     if offset != total:
-        raise RuntimeError(f"Incomplete current FRED snapshot for {series_id}: {offset}/{total}")
+        raise RuntimeError(
+            f"Incomplete current FRED snapshot for {series_id}: {offset}/{total}"
+        )
 
     frame = pd.DataFrame(rows)
     required = {"date", "value"}
     if frame.empty or not required.issubset(frame.columns):
         raise RuntimeError(f"Current FRED snapshot has no usable rows for {series_id}.")
+    if len(frame) != total:
+        raise RuntimeError(
+            f"FRED current snapshot row mismatch for {series_id}: "
+            f"retrieved={len(frame)}, reported={total}"
+        )
+
+    raw_values = frame["value"].astype(str).str.strip()
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
     frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
-    frame = frame.dropna(subset=["date", "value"])
-    frame = frame[np.isfinite(frame["value"].to_numpy(dtype=float))]
-    frame = frame[frame["value"] > 0]
-    # Give the snapshot an explicit single current validity interval so it can
-    # pass through the same data-frame reconstruction code. It is only used
-    # for realized outcomes, not historical origin features.
+    if frame["date"].isna().any():
+        raise RuntimeError(
+            f"FRED current snapshot contains invalid observation dates for {series_id}."
+        )
+
+    missing_tokens = {"", ".", "nan", "none", "null"}
+    missing_value_mask = raw_values.str.lower().isin(missing_tokens)
+    malformed_value_mask = frame["value"].isna() & ~missing_value_mask
+    if malformed_value_mask.any():
+        examples = raw_values[malformed_value_mask].head(5).tolist()
+        raise RuntimeError(
+            f"FRED current snapshot contains malformed nonnumeric values for "
+            f"{series_id}: {examples}"
+        )
+
+    duplicate_dates = frame.duplicated(["date"], keep=False)
+    if duplicate_dates.any():
+        examples = frame.loc[duplicate_dates, "date"].head(5).astype(str).tolist()
+        raise RuntimeError(
+            f"FRED current snapshot contains duplicate observation dates for "
+            f"{series_id}: {examples}"
+        )
+
+    invalid_numeric = (~missing_value_mask) & (
+        ~np.isfinite(frame["value"].to_numpy(dtype=float)) | (frame["value"] <= 0)
+    )
+    if invalid_numeric.any():
+        examples = raw_values[invalid_numeric].head(5).tolist()
+        raise RuntimeError(
+            f"FRED current snapshot contains non-finite or non-positive values "
+            f"for {series_id}: {examples}"
+        )
+
+    missing_count = int(missing_value_mask.sum())
+    frame = frame.loc[~missing_value_mask].copy()
+    frame = frame.sort_values("date", kind="stable")
+    # Give the snapshot one explicit current validity interval so it can pass
+    # through the same reconstruction code. It is not historical feature data.
     frame["realtime_start"] = pd.Timestamp(END)
     frame["realtime_end"] = pd.Timestamp("2262-04-11")
-    return frame[["date", "realtime_start", "realtime_end", "value"]].sort_values("date")
+    frame = frame[["date", "realtime_start", "realtime_end", "value"]]
+    frame.attrs["fred_reported_count"] = int(total)
+    frame.attrs["fred_missing_value_count"] = missing_count
+    frame.attrs["fred_usable_value_count"] = int(len(frame))
+    if frame.empty:
+        raise RuntimeError(f"FRED returned no numeric observations for {series_id}.")
+    return frame
 
 
 def validate_spot_monthly_coverage(frame: pd.DataFrame, start: str, end: str) -> dict:
@@ -356,6 +416,15 @@ def main() -> None:
         source_manifest[series_id].update({
             "fred_current_csv": current_path.name,
             "fred_current_rows": int(len(current_frame)),
+            "fred_current_reported_rows": int(
+                current_frame.attrs.get("fred_reported_count", len(current_frame))
+            ),
+            "fred_current_missing_value_count": int(
+                current_frame.attrs.get("fred_missing_value_count", 0)
+            ),
+            "fred_current_usable_rows": int(
+                current_frame.attrs.get("fred_usable_value_count", len(current_frame))
+            ),
             "fred_current_first_observation": str(current_frame["date"].min()),
             "fred_current_last_observation": str(current_frame["date"].max()),
             "fred_current_sha256": frame_sha256(current_frame),

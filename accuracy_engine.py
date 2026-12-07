@@ -2163,7 +2163,9 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
             price_values = spot * np.exp(qret)
         if not np.isfinite(price_values).all() or np.any(price_values <= 0):
             raise ValueError("Quantile model produced invalid EUR/USD price levels.")
-        forecast_origin = feature_row.index[-1]
+        # The feed timestamps label H1 candle OPEN times, while spot_price is
+        # that completed candle's CLOSE. Anchor the forecast after the close.
+        forecast_origin = pd.Timestamp(feature_row.index[-1]) + pd.Timedelta(hours=1)
         forecast_path = build_timestamped_forecast_path(
             qret, spot, forecast_origin,
             horizon_hours=int(artifact["horizon_hours"]),

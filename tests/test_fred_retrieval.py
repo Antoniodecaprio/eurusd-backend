@@ -192,3 +192,52 @@ def test_spot_coverage_is_diagnostic_for_delayed_latest_observation():
     assert result["days_between_requested_end_and_last_observation"] == 13
     assert "monthly_observation_counts" in result
     assert "no observations are discarded" in result["note"]
+
+
+
+def test_fetch_current_snapshot_rejects_malformed_values(monkeypatch):
+    def fake_get(url, params, timeout):
+        return FakeResponse({
+            "count": 2,
+            "observations": [
+                {"date": "1999-01-04", "value": "1.18"},
+                {"date": "1999-01-05", "value": "bad-value"},
+            ],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    with pytest.raises(RuntimeError, match="malformed nonnumeric values"):
+        evaluation.fetch_current_snapshot("DEXUSEU", "test-key")
+
+
+def test_fetch_current_snapshot_rejects_duplicate_observation_dates(monkeypatch):
+    def fake_get(url, params, timeout):
+        return FakeResponse({
+            "count": 2,
+            "observations": [
+                {"date": "1999-01-04", "value": "1.18"},
+                {"date": "1999-01-04", "value": "1.19"},
+            ],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    with pytest.raises(RuntimeError, match="duplicate observation dates"):
+        evaluation.fetch_current_snapshot("DEXUSEU", "test-key")
+
+
+def test_fetch_current_snapshot_counts_documented_missing_values(monkeypatch):
+    def fake_get(url, params, timeout):
+        return FakeResponse({
+            "count": 2,
+            "observations": [
+                {"date": "1999-01-04", "value": "1.18"},
+                {"date": "1999-01-05", "value": "."},
+            ],
+        })
+
+    monkeypatch.setattr(evaluation.requests, "get", fake_get)
+    frame = evaluation.fetch_current_snapshot("DEXUSEU", "test-key")
+    assert len(frame) == 1
+    assert frame.attrs["fred_reported_count"] == 2
+    assert frame.attrs["fred_missing_value_count"] == 1
+    assert frame.attrs["fred_usable_value_count"] == 1

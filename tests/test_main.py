@@ -446,7 +446,7 @@ def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
             return {
                 "DEXUSEU": spot,
                 "CPIAUCSL": us_cpi,
-                "CP0000EZ19M086NEST": euro_cpi,
+                "CP0000EZCCM086NEST": euro_cpi,
             }[series_id]
 
     monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
@@ -511,3 +511,66 @@ def test_openapi_contract_keeps_forecast_and_execution_routes_versioned():
     assert "forecast_days" in short_term_fields
     assert paths["/forecast"]["post"]["requestBody"]
     assert paths["/short_term_forecast"]["post"]["requestBody"]
+
+
+def test_macro_catalog_exposes_series_provenance_and_download_routes():
+    response = client.get("/macro/catalog")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["schema_version"] == "1.0"
+    assert payload["series"]["ez_cpi"]["series_id"] == "CP0000EZCCM086NEST"
+    assert payload["exports"]["aligned_csv"] == "/macro/data.csv?limit=600"
+    assert "FRED current snapshots and ALFRED vintages are distinct" in payload["provider_policy"]
+
+
+def test_aligned_macro_csv_download_uses_normalized_production_frame(monkeypatch):
+    idx = pd.date_range("2024-01-31", periods=3, freq="ME")
+    frame = pd.DataFrame({
+        "spot": [1.08, 1.09, 1.10],
+        "us_cpi": [300.0, 301.0, 302.0],
+        "ez_cpi": [120.0, 120.5, 121.0],
+        "q": [0.0, 0.01, 0.02],
+    }, index=idx)
+    monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame.copy())
+
+    response = client.get("/macro/data.csv?limit=2")
+    assert response.status_code == 200
+    assert "text/csv" in response.headers["content-type"]
+    assert 'filename="eurusd_macro_aligned.csv"' in response.headers["content-disposition"]
+    assert "observation_month,spot,us_cpi,ez_cpi,q" in response.text
+    assert "2024-02-29,1.09,301.0,120.5,0.01" in response.text
+    assert "2024-01-31" not in response.text
+
+
+def test_aligned_macro_csv_rejects_unsafe_limits():
+    assert client.get("/macro/data.csv?limit=0").status_code == 422
+    assert client.get("/macro/data.csv?limit=601").status_code == 422
+
+
+def test_raw_macro_source_export_whitelists_series_and_requires_key(monkeypatch):
+    monkeypatch.setattr(main, "FRED_API_KEY", None)
+    assert client.get("/macro/source/UNKNOWN.csv").status_code == 404
+    assert client.get("/macro/source/DEXUSEU.csv").status_code == 503
+
+
+def test_raw_macro_source_export_current_snapshot_csv(monkeypatch):
+    class FakeFred:
+        def __init__(self, api_key):
+            assert api_key == "test-key"
+
+        def get_series(self, series_id, **kwargs):
+            assert series_id == "DEXUSEU"
+            assert kwargs == {"observation_start": "2020-01-01", "observation_end": "2020-02-01"}
+            return pd.Series([1.11, 1.12], index=pd.to_datetime(["2020-01-02", "2020-02-01"]))
+
+    monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
+    monkeypatch.setattr(main, "Fred", FakeFred)
+    response = client.get("/macro/source/DEXUSEU.csv?start_date=2020-01-01&end_date=2020-02-01")
+    assert response.status_code == 200
+    assert "date,value" in response.text
+    assert "2020-01-02,1.11" in response.text
+    assert response.headers["x-data-provider"] == "FRED"
+
+
+def test_raw_macro_source_export_rejects_invalid_date_range():
+    assert client.get("/macro/source/DEXUSEU.csv?start_date=2021-02-01&end_date=2021-01-01").status_code == 422

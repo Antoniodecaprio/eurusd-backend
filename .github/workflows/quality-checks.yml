@@ -2,7 +2,7 @@ name: EURUSD backend quality checks
 
 on:
   push:
-    branches: [main, integration-platform, audit-hardening-dec-2026]
+    branches: [main, integration-platform, audit-hardening-dec-2026, fix/fred-vintage-integrity]
   pull_request:
     branches: [main]
   workflow_dispatch:

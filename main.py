@@ -288,7 +288,10 @@ def adapt_for_flutter(data: dict) -> dict:
         'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
         'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
         'processing_time_ms', 'recommended_position_size_pct', 'live_bid', 'live_ask',
-        'entry_buffer_pips', 'support_reference', 'resistance_reference'
+        'entry_buffer_pips', 'support_reference', 'resistance_reference',
+        'forecast_median_price', 'forecast_lower_price_90',
+        'forecast_upper_price_90', 'forecast_lower_price_50',
+        'forecast_upper_price_50'
     ]
     for key in numeric_keys:
         if key not in safe_data:
@@ -2123,6 +2126,14 @@ def get_short_term_forecast(req: ShortTermRequest):
         logger.exception("Short-term forecast failed")
         fallback_response = {
             "current_price": None, "forecast_days": req.forecast_days,
+            "accuracy_engine_status": "unavailable",
+            "accuracy_first": None,
+            "forecast_median_price": None,
+            "forecast_lower_price_90": None,
+            "forecast_upper_price_90": None,
+            "forecast_lower_price_50": None,
+            "forecast_upper_price_50": None,
+            "forecast_price_quantiles": None,
             "probability_up": None, "xgb_probability": None, "rf_probability": None,
             "model_disagreement": None, "target_up_rate": None,
             "validation_brier_score": None, "validation_accuracy": None,

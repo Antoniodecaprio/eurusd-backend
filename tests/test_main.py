@@ -574,3 +574,30 @@ def test_raw_macro_source_export_current_snapshot_csv(monkeypatch):
 
 def test_raw_macro_source_export_rejects_invalid_date_range():
     assert client.get("/macro/source/DEXUSEU.csv?start_date=2021-02-01&end_date=2021-01-01").status_code == 422
+
+
+def test_raw_macro_source_export_alfred_vintage_csv(monkeypatch):
+    class FakeFred:
+        def __init__(self, api_key):
+            assert api_key == "test-key"
+
+        def get_series_all_releases(self, series_id):
+            assert series_id == "CP0000EZCCM086NEST"
+            return pd.DataFrame({
+                "date": pd.to_datetime(["2020-01-01", "2020-02-01", "2020-03-01"]),
+                "realtime_start": pd.to_datetime(["2020-02-15", "2020-03-15", "2020-04-15"]),
+                "value": [100.0, 100.2, 100.4],
+            })
+
+    monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
+    monkeypatch.setattr(main, "Fred", FakeFred)
+    response = client.get(
+        "/macro/source/CP0000EZCCM086NEST.csv?vintages=true"
+        "&start_date=2020-02-01&end_date=2020-03-01"
+    )
+    assert response.status_code == 200
+    assert response.headers["x-data-provider"] == "ALFRED"
+    assert response.headers["x-data-vintage-mode"] == "historical-releases"
+    assert "realtime_start,value" in response.text
+    assert "2020-02-01,2020-03-15,100.2" in response.text
+    assert "2020-01-01" not in response.text

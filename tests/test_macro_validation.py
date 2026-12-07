@@ -83,7 +83,7 @@ def test_macro_evaluator_scores_origins_without_using_future_revisions(monkeypat
     report = result["horizons"]["1"]
     assert report["status"] == "scored"
     assert report["sample_count"] >= 20
-    assert len(calls) == report["sample_count"]
+    assert len(calls) == report["sample_count"] * 2
     assert all(call["history_length"] >= 120 for call in calls)
     assert report["approximate_non_overlapping_origin_count"] < report["sample_count"]
     assert report["inference_warning"]
@@ -201,3 +201,15 @@ def test_completed_spot_month_detection_excludes_only_latest_partial_month():
     assert pd.Period("2024-01", freq="M") in completed
     assert pd.Period("2024-02", freq="M") in completed
     assert pd.Period("2024-03", freq="M") not in completed
+
+
+def test_neutral_forecasts_are_not_counted_as_directional_misses():
+    scores = mv._log_score(
+        actual=np.array([0.01, -0.01, 0.02, -0.02]),
+        predicted=np.array([0.0, 0.0, 0.0, 0.0]),
+        origin=np.array([0.0, 0.0, 0.0, 0.0]),
+    )
+    assert scores["directional_hit_rate"] is None
+    assert scores["directional_call_count"] == 0
+    assert scores["directional_coverage"] == 0.0
+    assert scores["neutral_forecast_rate"] == 1.0

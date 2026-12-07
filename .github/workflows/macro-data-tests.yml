@@ -64,6 +64,6 @@ jobs:
           name: macro-historical-evaluation
           path: |
             macro_historical_evaluation.json
-            macro_source_data/*.csv
-          if-no-files-found: error
+            macro_source_data/*
+          if-no-files-found: warn
           retention-days: 30

@@ -2060,6 +2060,63 @@ def _align_live_feature_context(artifact: dict, feature_row: pd.DataFrame) -> pd
     return aligned
 
 
+def build_timestamped_forecast_path(
+    quantiles_log_return,
+    spot_price: float,
+    origin_timestamp,
+    horizon_hours: int = 72,
+    step_hours: int = 6,
+) -> list[dict]:
+    """Project calibrated terminal quantiles to intermediate elapsed-time horizons.
+
+    This is a diffusion-scaled marginal path derived from the trained terminal
+    distribution, not a separately trained model at each intermediate horizon
+    and not a linear interpolation of endpoint prices. Median drift scales with
+    elapsed time; deviations around the median scale with square-root time.
+    Timestamps are elapsed UTC clock time, not exchange-session-adjusted bars.
+    """
+    qret = np.asarray(quantiles_log_return, dtype=float).reshape(-1)
+    spot = float(spot_price)
+    horizon = int(horizon_hours)
+    step = int(step_hours)
+    if qret.size != len(QUANTILES) or not np.isfinite(qret).all():
+        raise ValueError("A finite five-quantile terminal log-return distribution is required.")
+    if np.any(np.diff(qret) < -1e-12):
+        raise ValueError("Terminal log-return quantiles must be monotonically ordered.")
+    if not np.isfinite(spot) or spot <= 0:
+        raise ValueError("spot_price must be finite and positive.")
+    if horizon < 1 or step < 1 or step > horizon:
+        raise ValueError("Forecast horizon and step must be positive, with step <= horizon.")
+    origin = pd.Timestamp(origin_timestamp)
+    if pd.isna(origin):
+        raise ValueError("Forecast origin timestamp is invalid.")
+    origin = origin.tz_localize("UTC") if origin.tzinfo is None else origin.tz_convert("UTC")
+
+    median_terminal = float(qret[2])
+    path = []
+    steps = list(range(step, horizon, step)) + [horizon]
+    for elapsed in steps:
+        fraction = float(elapsed) / float(horizon)
+        scaled = median_terminal * fraction + (qret - median_terminal) * np.sqrt(fraction)
+        prices = spot * np.exp(scaled)
+        if not np.isfinite(prices).all() or np.any(prices <= 0):
+            raise ValueError("Timestamped path produced invalid price quantiles.")
+        path.append({
+            "elapsed_hours": int(elapsed),
+            "timestamp_utc": (origin + pd.Timedelta(hours=elapsed)).isoformat(),
+            "median_price": float(prices[2]),
+            "lower_price_90": float(prices[0]),
+            "lower_price_50": float(prices[1]),
+            "upper_price_50": float(prices[3]),
+            "upper_price_90": float(prices[4]),
+            "quantile_prices": {
+                str(level): float(value)
+                for level, value in zip(QUANTILES, prices)
+            },
+        })
+    return path
+
+
 def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: float | None = None) -> dict:
     """Fast, no-fit inference with optional conversion from log returns to spot prices."""
     if artifact is None:
@@ -2106,8 +2163,20 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
             price_values = spot * np.exp(qret)
         if not np.isfinite(price_values).all() or np.any(price_values <= 0):
             raise ValueError("Quantile model produced invalid EUR/USD price levels.")
+        forecast_origin = feature_row.index[-1]
+        forecast_path = build_timestamped_forecast_path(
+            qret, spot, forecast_origin,
+            horizon_hours=int(artifact["horizon_hours"]),
+            step_hours=min(6, int(artifact["horizon_hours"])),
+        )
         price_forecast = {
             "spot_price": spot,
+            "forecast_origin_timestamp_utc": pd.Timestamp(forecast_origin).tz_localize("UTC").isoformat()
+                if pd.Timestamp(forecast_origin).tzinfo is None
+                else pd.Timestamp(forecast_origin).tz_convert("UTC").isoformat(),
+            "forecast_path": forecast_path,
+            "forecast_path_method": "diffusion_scaled_terminal_quantiles",
+            "forecast_path_timestamp_basis": "elapsed_UTC_clock_hours_not_exchange_session_adjusted",
             "median_price": float(price_values[2]),
             "lower_price_90": float(price_values[0]),
             "upper_price_90": float(price_values[-1]),
@@ -2139,6 +2208,10 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
         "lower_price_50": price_forecast["lower_price_50"] if price_forecast else None,
         "upper_price_50": price_forecast["upper_price_50"] if price_forecast else None,
         "forecast_price_quantiles": price_forecast["quantile_prices"] if price_forecast else None,
+        "forecast_path": price_forecast["forecast_path"] if price_forecast else None,
+        "forecast_path_method": price_forecast["forecast_path_method"] if price_forecast else None,
+        "forecast_origin_timestamp_utc": price_forecast["forecast_origin_timestamp_utc"] if price_forecast else None,
+        "forecast_path_timestamp_basis": price_forecast["forecast_path_timestamp_basis"] if price_forecast else None,
         "expected_volatility_72h": float(sigma),
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
         "artifact_created_at": artifact.get("created_at"),

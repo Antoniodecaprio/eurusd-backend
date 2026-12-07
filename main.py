@@ -304,6 +304,10 @@ def adapt_for_flutter(data: dict) -> dict:
         safe_data[key] = float(value) if valid else 0.0
         safe_data[f"{key}_available"] = bool(valid)
 
+    safe_data["forecast_path_available"] = bool(
+        isinstance(safe_data.get("forecast_path"), list)
+        and len(safe_data.get("forecast_path")) > 0
+    )
     # Explicit semantic flags take precedence over numeric sentinel values.
     if safe_data.get("signal") not in ("BUY", "SELL"):
         safe_data["tp_sl_available"] = False
@@ -2139,6 +2143,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_upper_price_50": None,
             "forecast_price_quantiles": None,
             "forecast_path": None,
+            "forecast_path_available": False,
             "forecast_path_method": None,
             "forecast_origin_timestamp_utc": None,
             "forecast_path_timestamp_basis": None,

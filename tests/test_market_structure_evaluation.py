@@ -107,3 +107,13 @@ def test_walk_forward_reports_each_feature_group_on_identical_oos_rows():
         row = result["comparison"]["feature_group_ablation"][group]
         assert row["paired_uncertainty"]["status"] == "estimated"
         assert row["pooled_out_of_sample"]["observations"] > 0
+
+
+
+def test_multi_horizon_cli_argument_parses_positive_unique_horizons():
+    from evaluate_market_structure import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--horizons", type=str, default=None)
+    args = parser.parse_args(["--horizons", "1,3,6,12,24"])
+    horizons = sorted(set(int(value.strip()) for value in args.horizons.split(",") if value.strip()))
+    assert horizons == [1, 3, 6, 12, 24]

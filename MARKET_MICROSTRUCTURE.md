@@ -26,3 +26,20 @@ Twelve Data and Yahoo EUR/USD candles are price data; their volume field, when p
 
 ## API
 The /short_term_forecast response adds a nested market_structure object. Existing fields and signal semantics remain unchanged. If market-structure calculation fails or candle history is insufficient, the object reports an unavailable status rather than fabricating values.
+
+
+## Walk-forward ablation evaluator
+The branch includes `evaluate_market_structure.py`. Run it on a timestamped historical H1 OHLC CSV:
+
+```bash
+python evaluate_market_structure.py eurusd_h1.csv --horizon 6 --folds 5 --min-train 300 --output microstructure_ablation.json
+```
+
+The baseline is a regularized logistic model using lagged returns and realized volatility. The challenger uses the same baseline plus causal OHLC-derived structure proxies. The evaluator:
+- computes each feature from data available at or before its timestamp;
+- labels the direction using the future close at the requested horizon;
+- uses expanding chronological folds and purges training rows whose forward labels overlap validation;
+- fits imputation/scaling/model parameters on each training fold only;
+- reports pooled out-of-sample accuracy, balanced accuracy, Brier score and log loss.
+
+This is a screening experiment, not proof of a durable edge. Before promotion, require a separate sealed holdout, confidence intervals for paired score differences, multiple market regimes, realistic spread/slippage sensitivity, and a pre-registered decision threshold. Do not tune on the sealed holdout.

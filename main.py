@@ -30,8 +30,8 @@ from probability_engine import run_probability_engine
 from macro_data import SERIES_IDS
 from accuracy_engine import (
     build_features as build_accuracy_features,
-    load_artifact as load_accuracy_artifact,
-    predict_artifact as predict_accuracy_artifact,
+    load_accuracy_bundle,
+    predict_accuracy_bundle,
 )
 from macro_math import (
     fit_real_rate_dynamics,
@@ -1840,22 +1840,20 @@ def get_short_term_forecast(req: ShortTermRequest):
                 with _ACCURACY_ARTIFACT_LOCK:
                     if (_ACCURACY_ARTIFACT is None
                             or _ACCURACY_ARTIFACT_MTIME != artifact_mtime):
-                        _ACCURACY_ARTIFACT = load_accuracy_artifact(ACCURACY_MODEL_PATH)
+                        _ACCURACY_ARTIFACT = load_accuracy_bundle(ACCURACY_MODEL_PATH)
                         _ACCURACY_ARTIFACT_MTIME = artifact_mtime
                 if _ACCURACY_ARTIFACT is not None and req.forecast_days == 3:
                     accuracy_features = build_accuracy_features(df)
-                    accuracy_first_result = predict_accuracy_artifact(
+                    accuracy_first_result = predict_accuracy_bundle(
                         _ACCURACY_ARTIFACT, accuracy_features, spot_price=current_price
                     )
-                    accuracy_engine_status = (
-                        "promotion_passed_advisory"
-                        if accuracy_first_result.get("promotion_passed")
-                        else "research_only_promotion_gate_failed"
+                    accuracy_engine_status = accuracy_first_result.get(
+                        "status", "research_curve_available"
                     )
                 elif req.forecast_days != 3:
-                    accuracy_engine_status = "artifact_horizon_is_72h_only"
+                    accuracy_engine_status = "direct_horizon_curve_available_for_72h_request_only"
                 else:
-                    accuracy_engine_status = "artifact_load_failed"
+                    accuracy_engine_status = "no_promoted_multi_horizon_curve"
         except Exception as accuracy_exc:
             logger.warning(
                 "Accuracy-first challenger unavailable; legacy forecast retained: %s",
@@ -2005,6 +2003,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_upper_price_50": (accuracy_first_result or {}).get("upper_price_50"),
             "forecast_price_quantiles": (accuracy_first_result or {}).get("forecast_price_quantiles"),
             "forecast_path": (accuracy_first_result or {}).get("forecast_path"),
+            "forecast_curve": (accuracy_first_result or {}).get("forecast_path"),
+            "forecast_horizons_h1_bars": (accuracy_first_result or {}).get("horizons_h1_bars"),
+            "forecast_curve_method": (accuracy_first_result or {}).get("forecast_path_method"),
+            "forecast_curve_validation": (accuracy_first_result or {}).get("validation_summary"),
+            "forecast_curve_status": (accuracy_first_result or {}).get("status"),
             "forecast_path_method": (accuracy_first_result or {}).get("forecast_path_method"),
             "forecast_origin_timestamp_utc": (accuracy_first_result or {}).get("forecast_origin_timestamp_utc"),
             "forecast_path_timestamp_basis": (accuracy_first_result or {}).get("forecast_path_timestamp_basis"),
@@ -2143,6 +2146,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_upper_price_50": None,
             "forecast_price_quantiles": None,
             "forecast_path": None,
+            "forecast_curve": None,
+            "forecast_horizons_h1_bars": None,
+            "forecast_curve_method": None,
+            "forecast_curve_validation": None,
+            "forecast_curve_status": "unavailable",
             "forecast_path_available": False,
             "forecast_path_method": None,
             "forecast_origin_timestamp_utc": None,

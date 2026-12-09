@@ -349,7 +349,8 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, fut
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path)
-    parser.add_argument("--horizon", type=int, default=6)
+    parser.add_argument("--horizon", type=int, default=6, help="Single horizon in bars (ignored when --horizons is supplied)")
+    parser.add_argument("--horizons", type=str, default=None, help="Comma-separated horizons, e.g. 1,3,6,12,24")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--min-train", type=int, default=300)
     parser.add_argument("--output", type=Path, default=None)
@@ -364,21 +365,33 @@ def main():
         raw = raw.dropna(subset=["datetime"]).set_index("datetime")
     else:
         raise SystemExit("CSV needs a timestamp or datetime column")
-    _, features, labels, future_returns = build_dataset(raw, horizon=args.horizon)
+    horizons = (
+        sorted(set(int(value.strip()) for value in args.horizons.split(",") if value.strip()))
+        if args.horizons else [args.horizon]
+    )
+    if not horizons or any(value < 1 for value in horizons):
+        raise SystemExit("Horizons must be positive integers.")
+    horizon_results = {}
+    for horizon in horizons:
+        _, features, labels, future_returns = build_dataset(raw, horizon=horizon)
+        horizon_results[str(horizon)] = {
+            "dataset_observations": int(len(features)),
+            "results": purged_walk_forward(
+                features, labels, horizon=horizon, folds=args.folds,
+                min_train=args.min_train, future_returns=future_returns
+            ),
+        }
     result = {
         "method": "purged_expanding_walk_forward",
-        "horizon_bars": args.horizon,
+        "horizons_bars": horizons,
         "fold_count_requested": args.folds,
-        "dataset_observations": int(len(features)),
         "feature_sets": {
             "baseline": BASELINE_COLUMNS,
             "groups": FEATURE_GROUPS,
             "challenger": CHALLENGER_COLUMNS,
         },
-        "results": purged_walk_forward(
-            features, labels, horizon=args.horizon, folds=args.folds,
-            min_train=args.min_train, future_returns=future_returns
-        ),
+        "horizon_results": horizon_results,
+        "benchmark_scope": "regularized_lagged_return_volatility_research_benchmark_not_live_v4_4_model_replay",
         "promotion_status": "not_promoted_requires_independent_sealed_holdout_and_repeated_regime_validation",
     }
     rendered = json.dumps(result, indent=2, allow_nan=False)

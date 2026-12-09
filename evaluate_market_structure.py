@@ -203,6 +203,25 @@ def _paired_block_bootstrap(y_true, baseline_probabilities, challenger_probabili
 def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, future_returns=None, current_prices=None):
     if folds < 2:
         raise ValueError("folds must be at least 2")
+    if horizon < 1:
+        raise ValueError("horizon must be at least 1")
+    if len(features) != len(labels) or not features.index.equals(labels.index):
+        raise ValueError("features and labels must have identical lengths and indexes")
+    if future_returns is not None:
+        if current_prices is None:
+            raise ValueError("current_prices are required when future_returns are supplied")
+        if (
+            len(future_returns) != len(features)
+            or len(current_prices) != len(features)
+            or not future_returns.index.equals(features.index)
+            or not current_prices.index.equals(features.index)
+        ):
+            raise ValueError("future_returns and current_prices must align exactly with features")
+        if not np.isfinite(future_returns.to_numpy(dtype=float)).all():
+            raise ValueError("future_returns must contain only finite values")
+        price_values = current_prices.to_numpy(dtype=float)
+        if not np.isfinite(price_values).all() or (price_values <= 0).any():
+            raise ValueError("current_prices must contain finite positive values")
     n = len(features)
     first_validation = max(min_train + horizon, n // (folds + 1))
     if n - first_validation < folds * 20:
@@ -384,7 +403,8 @@ def main():
             "dataset_observations": int(len(features)),
             "results": purged_walk_forward(
                 features, labels, horizon=horizon, folds=args.folds,
-                min_train=args.min_train, future_returns=future_returns,\n                current_prices=valid_data["Close"]
+                min_train=args.min_train, future_returns=future_returns,
+                current_prices=valid_data["Close"]
             ),
         }
     result = {

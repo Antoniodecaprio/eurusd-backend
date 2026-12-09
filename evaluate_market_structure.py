@@ -1,0 +1,259 @@
+"""Purged walk-forward ablation for OHLC-derived market-structure features.
+
+Usage:
+    python evaluate_market_structure.py candles.csv --horizon 6 --folds 5
+
+CSV columns: timestamp, open, high, low, close; optional volume or tick_volume.
+All features at row t use candles available through t only. The label uses close
+at t+horizon. Training observations whose labels overlap the validation window
+are purged. This is research tooling; it never changes production forecasts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, brier_score_loss, log_loss
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from market_microstructure import analyze_market_structure
+
+
+BASELINE_COLUMNS = [
+    "return_1", "return_3", "return_6", "return_12", "realized_vol_24"
+]
+CHALLENGER_COLUMNS = BASELINE_COLUMNS + [
+    "pressure_proxy", "pressure_available",
+    "above_liquidity_atr", "below_liquidity_atr",
+    "bullish_sweep", "bearish_sweep",
+    "absorption_proxy", "absorption_available",
+]
+
+
+def build_dataset(frame: pd.DataFrame, horizon: int = 6, lookback: int = 240):
+    if horizon < 1:
+        raise ValueError("horizon must be at least 1")
+    required = {"open", "high", "low", "close"}
+    normalized = {str(c).strip().lower(): c for c in frame.columns}
+    if not required.issubset(normalized):
+        raise ValueError("CSV must contain timestamp/index and OHLC columns")
+    data = frame.rename(columns={
+        normalized["open"]: "Open",
+        normalized["high"]: "High",
+        normalized["low"]: "Low",
+        normalized["close"]: "Close",
+    }).copy()
+    if "volume" in normalized:
+        data = data.rename(columns={normalized["volume"]: "Volume"})
+    elif "tick_volume" in normalized:
+        data = data.rename(columns={normalized["tick_volume"]: "tick_volume"})
+    data = data.sort_index()
+    for col in ["Open", "High", "Low", "Close"]:
+        data[col] = pd.to_numeric(data[col], errors="coerce")
+    data = data.dropna(subset=["Open", "High", "Low", "Close"])
+    data = data[(data[["Open", "High", "Low", "Close"]] > 0).all(axis=1)]
+    data = data[
+        (data["High"] >= data[["Open", "Low", "Close"]].max(axis=1))
+        & (data["Low"] <= data[["Open", "High", "Close"]].min(axis=1))
+    ]
+    data = data[~data.index.duplicated(keep="last")]
+
+    close = data["Close"]
+    log_close = np.log(close)
+    features = pd.DataFrame(index=data.index)
+    for lag in [1, 3, 6, 12]:
+        features[f"return_{lag}"] = log_close.diff(lag)
+    features["realized_vol_24"] = log_close.diff().rolling(24, min_periods=24).std()
+
+    structure_rows = []
+    for i in range(len(data)):
+        start = max(0, i - lookback + 1)
+        window = data.iloc[start:i + 1]
+        result = analyze_market_structure(window)
+        if result.get("status") != "available":
+            structure_rows.append({
+                "pressure_proxy": np.nan,
+                "pressure_available": 0.0,
+                "above_liquidity_atr": np.nan,
+                "below_liquidity_atr": np.nan,
+                "bullish_sweep": 0.0,
+                "bearish_sweep": 0.0,
+                "absorption_proxy": np.nan,
+                "absorption_available": 0.0,
+            })
+            continue
+        pressure = result.get("pressure") or {}
+        zones = result.get("liquidity_zones") or {}
+        above = (zones.get("above") or [])
+        below = (zones.get("below") or [])
+        atr = float(result["atr_14"])
+        sweeps = result.get("recent_sweeps") or []
+        structure_rows.append({
+            "pressure_proxy": pressure.get("signed_pressure_proxy"),
+            "pressure_available": 1.0 if pressure else 0.0,
+            "above_liquidity_atr": (
+                float(above[0]["distance_pips"]) / (atr * 10000.0) if above else np.nan
+            ),
+            "below_liquidity_atr": (
+                float(below[0]["distance_pips"]) / (atr * 10000.0) if below else np.nan
+            ),
+            "bullish_sweep": float(any(
+                item.get("type") == "bullish_rejection_after_low_sweep" for item in sweeps
+            )),
+            "bearish_sweep": float(any(
+                item.get("type") == "bearish_rejection_after_high_sweep" for item in sweeps
+            )),
+            "absorption_proxy": float(bool((result.get("absorption_proxy") or {}).get("detected"))),
+            "absorption_available": 1.0,
+        })
+    structure = pd.DataFrame(structure_rows, index=data.index)
+    features = pd.concat([features, structure], axis=1)
+
+    future_close = close.shift(-horizon)
+    future_return = np.log(future_close / close)
+    labels = (future_return > 0).astype(float)
+    valid = future_close.notna() & features[BASELINE_COLUMNS].notna().all(axis=1)
+    return data.loc[valid], features.loc[valid], labels.loc[valid], future_return.loc[valid]
+
+
+def _model():
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+        ("scale", StandardScaler()),
+        ("logit", LogisticRegression(C=0.1, max_iter=2000, class_weight=None)),
+    ])
+
+
+def _metrics(y_true, probabilities):
+    probabilities = np.clip(np.asarray(probabilities, dtype=float), 1e-6, 1 - 1e-6)
+    predictions = (probabilities >= 0.5).astype(int)
+    return {
+        "observations": int(len(y_true)),
+        "accuracy": float(accuracy_score(y_true, predictions)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, predictions)),
+        "brier_score": float(brier_score_loss(y_true, probabilities)),
+        "log_loss": float(log_loss(y_true, probabilities, labels=[0, 1])),
+        "mean_predicted_up_probability": float(np.mean(probabilities)),
+        "observed_up_rate": float(np.mean(y_true)),
+    }
+
+
+def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
+    if folds < 2:
+        raise ValueError("folds must be at least 2")
+    n = len(features)
+    first_validation = max(min_train + horizon, n // (folds + 1))
+    if n - first_validation < folds * 20:
+        raise ValueError("not enough observations for requested purged walk-forward folds")
+    validation_blocks = np.array_split(np.arange(first_validation, n), folds)
+    outputs = {"baseline": [], "challenger": []}
+    predictions = {"baseline": [], "challenger": []}
+
+    for fold_number, block in enumerate(validation_blocks, start=1):
+        if len(block) == 0:
+            continue
+        validation_start = int(block[0])
+        # Each label at row i matures at i+horizon. Purge all training labels
+        # that would overlap the first validation observation.
+        train_end = validation_start - horizon
+        train_idx = np.arange(0, train_end)
+        if len(train_idx) < min_train:
+            continue
+        test_idx = block
+        y_train = labels.iloc[train_idx].astype(int)
+        y_test = labels.iloc[test_idx].astype(int)
+        if y_train.nunique() < 2 or y_test.nunique() < 2:
+            continue
+
+        for name, columns in [
+            ("baseline", BASELINE_COLUMNS),
+            ("challenger", CHALLENGER_COLUMNS),
+        ]:
+            model = _model()
+            model.fit(features.iloc[train_idx][columns], y_train)
+            probabilities = model.predict_proba(features.iloc[test_idx][columns])[:, 1]
+            fold_metrics = _metrics(y_test, probabilities)
+            fold_metrics["fold"] = fold_number
+            fold_metrics["train_observations"] = int(len(train_idx))
+            fold_metrics["purge_bars"] = int(horizon)
+            outputs[name].append(fold_metrics)
+            predictions[name].extend(zip(test_idx.tolist(), y_test.tolist(), probabilities.tolist()))
+
+    if not outputs["baseline"] or not outputs["challenger"]:
+        raise ValueError("No valid folds: increase history or reduce folds/min_train")
+
+    combined = {}
+    for name in ["baseline", "challenger"]:
+        rows = sorted(predictions[name], key=lambda item: item[0])
+        y_true = np.array([row[1] for row in rows], dtype=int)
+        probs = np.array([row[2] for row in rows], dtype=float)
+        combined[name] = {
+            "pooled_out_of_sample": _metrics(y_true, probs),
+            "folds": outputs[name],
+        }
+    combined["comparison"] = {
+        "challenger_minus_baseline_accuracy": (
+            combined["challenger"]["pooled_out_of_sample"]["accuracy"]
+            - combined["baseline"]["pooled_out_of_sample"]["accuracy"]
+        ),
+        "challenger_minus_baseline_balanced_accuracy": (
+            combined["challenger"]["pooled_out_of_sample"]["balanced_accuracy"]
+            - combined["baseline"]["pooled_out_of_sample"]["balanced_accuracy"]
+        ),
+        "challenger_minus_baseline_brier": (
+            combined["challenger"]["pooled_out_of_sample"]["brier_score"]
+            - combined["baseline"]["pooled_out_of_sample"]["brier_score"]
+        ),
+        "challenger_minus_baseline_log_loss": (
+            combined["challenger"]["pooled_out_of_sample"]["log_loss"]
+            - combined["baseline"]["pooled_out_of_sample"]["log_loss"]
+        ),
+        "interpretation": "Research comparison only; lower Brier/log loss and higher balanced accuracy are preferable. No live model promotion is performed.",
+    }
+    return combined
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("csv", type=Path)
+    parser.add_argument("--horizon", type=int, default=6)
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--min-train", type=int, default=300)
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args()
+
+    raw = pd.read_csv(args.csv)
+    if "timestamp" in raw.columns:
+        raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True, errors="coerce")
+        raw = raw.dropna(subset=["timestamp"]).set_index("timestamp")
+    elif "datetime" in raw.columns:
+        raw["datetime"] = pd.to_datetime(raw["datetime"], utc=True, errors="coerce")
+        raw = raw.dropna(subset=["datetime"]).set_index("datetime")
+    else:
+        raise SystemExit("CSV needs a timestamp or datetime column")
+    _, features, labels, _ = build_dataset(raw, horizon=args.horizon)
+    result = {
+        "method": "purged_expanding_walk_forward",
+        "horizon_bars": args.horizon,
+        "fold_count_requested": args.folds,
+        "dataset_observations": int(len(features)),
+        "feature_sets": {"baseline": BASELINE_COLUMNS, "challenger": CHALLENGER_COLUMNS},
+        "results": purged_walk_forward(
+            features, labels, horizon=args.horizon, folds=args.folds, min_train=args.min_train
+        ),
+        "promotion_status": "not_promoted_requires_independent_sealed_holdout_and_repeated_regime_validation",
+    }
+    rendered = json.dumps(result, indent=2, allow_nan=False)
+    if args.output:
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+
+
+if __name__ == "__main__":
+    main()

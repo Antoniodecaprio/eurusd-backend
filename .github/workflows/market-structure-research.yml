@@ -12,10 +12,10 @@ on:
       - "tests/**"
   workflow_dispatch:
     inputs:
-      outputsize:
-        description: Number of H1 candles to request (100-5000)
+      years:
+        description: Years of H1 history to retrieve in bounded chunks
         required: false
-        default: "5000"
+        default: "2"
       horizons:
         description: Comma-separated forecast horizons in H1 bars
         required: false
@@ -31,7 +31,7 @@ permissions:
 jobs:
   research:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,27 +47,27 @@ jobs:
       - name: Validate inputs and provider credential
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
-          OUTPUTSIZE: ${{ github.event.inputs.outputsize || '5000' }}
+          YEARS: ${{ github.event.inputs.years || '2' }}
           FOLDS: ${{ github.event.inputs.folds || '5' }}
           HORIZONS: ${{ github.event.inputs.horizons || '1,3,6,12,24' }}
         run: |
           python - <<'PY'
           import os
           if not os.environ.get('TWELVE_DATA_KEY'):
-              raise SystemExit('Missing TWELVE_DATA_KEY repository secret. Add it under Settings > Secrets and variables > Actions.')
-          outputsize = int(os.environ['OUTPUTSIZE'])
+              raise SystemExit('Missing TWELVE_DATA_KEY repository secret.')
+          years = float(os.environ['YEARS'])
           folds = int(os.environ['FOLDS'])
           horizons = [int(x.strip()) for x in os.environ['HORIZONS'].split(',') if x.strip()]
-          if not 100 <= outputsize <= 5000:
-              raise SystemExit('outputsize must be between 100 and 5000')
+          if not 0.25 <= years <= 5:
+              raise SystemExit('years must be between 0.25 and 5')
           if folds < 2 or not horizons or any(x < 1 for x in horizons):
               raise SystemExit('folds must be >=2 and horizons must be positive integers')
           PY
-      - name: Export EURUSD H1 candles
+      - name: Export multi-year EURUSD H1 candles
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
-          OUTPUTSIZE: ${{ github.event.inputs.outputsize || '5000' }}
-        run: python fetch_eurusd_research_data.py --output data/eurusd_h1.csv --outputsize "$OUTPUTSIZE"
+          YEARS: ${{ github.event.inputs.years || '2' }}
+        run: python fetch_eurusd_research_data.py --output data/eurusd_h1.csv --years "$YEARS"
       - name: Run multi-horizon walk-forward ablation
         env:
           HORIZONS: ${{ github.event.inputs.horizons || '1,3,6,12,24' }}

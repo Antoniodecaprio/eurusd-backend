@@ -91,7 +91,8 @@ def test_walk_forward_reports_each_feature_group_on_identical_oos_rows():
     )
     result = purged_walk_forward(
         features, labels, horizon=6, folds=4, min_train=200,
-        future_returns=synthetic_returns
+        future_returns=synthetic_returns,
+        current_prices=pd.Series(np.full(n, 1.10))
     )
     assert set(FEATURE_GROUPS).issubset(
         result["comparison"]["feature_group_ablation"]
@@ -102,7 +103,7 @@ def test_walk_forward_reports_each_feature_group_on_identical_oos_rows():
     assert len(CHALLENGER_COLUMNS) > len(BASELINE_COLUMNS)
     assert "price_path_metrics" in result
     assert result["price_path_metrics"]["baseline"]["observations"] > 0
-    assert result["price_path_metrics"]["challenger"]["return_mae_pips_approx"] >= 0
+    assert result["price_path_metrics"]["challenger"]["future_price_mae_pips"] >= 0
     for group in FEATURE_GROUPS:
         row = result["comparison"]["feature_group_ablation"][group]
         assert row["paired_uncertainty"]["status"] == "estimated"

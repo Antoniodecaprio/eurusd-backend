@@ -1065,9 +1065,9 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
     origin_log_returns = np.log(pd.to_numeric(ohlc.sort_index()["Close"], errors="coerce")).diff()
     origin_abs_returns = origin_log_returns.abs()
     shock_thresholds = _causal_shock_threshold(origin_abs_returns)
-    # Keep the volatility-target origins non-overlapping across fold boundaries.
-    # Resetting a 72-bar counter inside each fold can create overlapping future
-    # realized-variance windows when a fold length is not divisible by horizon.
+    # Keep volatility-target origins non-overlapping and limit expensive GARCH
+    # fits for short horizons. A minimum 24-observation spacing is used for the
+    # volatility tournament; the direction model still scores every test origin.
     data_positions = pd.Series(np.arange(len(data)), index=data.index)
     last_volatility_origin_position = None
     for train, test in folds:
@@ -1079,7 +1079,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
         for ts in test.index:
             origin_position = int(data_positions.loc[ts])
             if _is_non_overlapping_origin(
-                origin_position, last_volatility_origin_position, horizon
+                origin_position, last_volatility_origin_position, max(horizon, 24)
             ):
                 history = ohlc.loc[:ts, "Close"].astype(float)
                 r = np.log(history).diff().dropna()
@@ -1390,7 +1390,7 @@ def evaluate_accuracy_engine(ohlc: pd.DataFrame, horizon: int = 72,
                 and direction_uncertainty.get("probability_positive_skill", 0) >= 0.95
             ),
         },
-        "validation_method": "expanding_purged_walk_forward_with_72h_embargo_and_inner_calibration",
+        "validation_method": f"expanding_purged_walk_forward_with_{int(horizon)}h_embargo_and_inner_calibration",
     }
 
 
@@ -1988,7 +1988,7 @@ def train_artifact(ohlc: pd.DataFrame, output_path: str, horizon: int = 72, sour
         )
     artifact = {
         "schema_version": 3, "created_at": datetime.now(timezone.utc).isoformat(),
-        "horizon_hours": int(horizon), "horizon_definition": "72 completed H1 bars (approximately three trading days)",
+        "horizon_hours": int(horizon), "horizon_definition": f"{int(horizon)} completed observed H1 bars",
         "features": list(FEATURES),
         "training_data_manifest": data_manifest,
         # Require substantial observed DXY history before allowing this
@@ -2214,7 +2214,8 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
         "forecast_path_method": price_forecast["forecast_path_method"] if price_forecast else None,
         "forecast_origin_timestamp_utc": price_forecast["forecast_origin_timestamp_utc"] if price_forecast else None,
         "forecast_path_timestamp_basis": price_forecast["forecast_path_timestamp_basis"] if price_forecast else None,
-        "expected_volatility_72h": float(sigma),
+        "expected_volatility_horizon": float(sigma),
+        "expected_volatility_72h": float(sigma) if int(artifact["horizon_hours"]) == 72 else None,
         "promotion_passed": bool(artifact.get("promotion_passed", False)),
         "artifact_created_at": artifact.get("created_at"),
         "training_data_manifest": artifact.get("training_data_manifest", {}),
@@ -2242,4 +2243,214 @@ def predict_artifact(artifact: dict, feature_row: pd.DataFrame, spot_price: floa
             if artifact.get("significant_direction_models") is not None
             else "Insufficient two-class significant-move history; not estimated."
         ),
+    }
+
+
+def next_fx_h1_close_timestamps(origin_timestamp, max_bars: int) -> list[str]:
+    """Approximate FX H1 close timestamps using the New York weekly session.
+
+    Session model: Sunday 17:00 through Friday 17:00 America/New_York.
+    It does not model broker-specific maintenance breaks or market holidays.
+    """
+    from zoneinfo import ZoneInfo
+
+    if max_bars < 1:
+        raise ValueError("max_bars must be positive.")
+    origin = pd.Timestamp(origin_timestamp)
+    if pd.isna(origin):
+        raise ValueError("Forecast origin timestamp is invalid.")
+    origin = origin.tz_localize("UTC") if origin.tzinfo is None else origin.tz_convert("UTC")
+    zone = ZoneInfo("America/New_York")
+    candidate = origin
+    closes = []
+    for _ in range(max_bars * 3 + 72):
+        local = candidate.to_pydatetime().astimezone(zone)
+        weekday, hour = local.weekday(), local.hour
+        is_open = (
+            weekday in (0, 1, 2, 3)
+            or (weekday == 4 and hour < 17)
+            or (weekday == 6 and hour >= 17)
+        )
+        if is_open:
+            closes.append((candidate + pd.Timedelta(hours=1)).isoformat())
+            if len(closes) == max_bars:
+                return closes
+        candidate += pd.Timedelta(hours=1)
+    raise RuntimeError("Unable to construct future FX session timestamps.")
+
+
+def train_multi_horizon_artifacts(
+    ohlc: pd.DataFrame,
+    output_path: str,
+    horizons: tuple[int, ...] = (6, 12, 24, 48, 72),
+    source_metadata: dict | None = None,
+) -> dict:
+    """Train separate purged models per horizon and write only validated bundles.
+
+    Each horizon is trained and evaluated independently. A deployable curve
+    requires at least two horizons to pass every development and sealed-holdout
+    promotion gate. Failed candidates remain in separate research artifacts.
+    """
+    values = tuple(int(value) for value in horizons)
+    if (not values or len(set(values)) != len(values)
+            or any(value < 1 or value > 24 * 30 for value in values)):
+        raise ValueError("horizons must be unique positive H1-bar counts no greater than 720.")
+    root, extension = os.path.splitext(output_path)
+    extension = extension or ".joblib"
+    results = {}
+    accepted_artifacts = {}
+    for horizon in values:
+        candidate_path = f"{root}_h{horizon}{extension}"
+        result = train_artifact(
+            ohlc, candidate_path, horizon=horizon, source_metadata=source_metadata
+        )
+        results[str(horizon)] = result
+        candidate_file = result.get("artifact_saved_to")
+        if not candidate_file or not os.path.isfile(candidate_file):
+            raise RuntimeError(f"Missing trained artifact for {horizon} H1 bars.")
+        candidate = joblib.load(candidate_file)
+        if bool(result.get("promotion_passed")) and bool(candidate.get("promotion_passed")):
+            accepted_artifacts[str(horizon)] = candidate
+
+    min_curve_horizons = 2
+    curve_promoted = len(accepted_artifacts) >= min_curve_horizons
+    all_horizons_promoted = len(accepted_artifacts) == len(values)
+    bundle = {
+        "bundle_schema_version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "requested_horizons_h1_bars": list(values),
+        "promoted_horizons_h1_bars": [int(key) for key in accepted_artifacts],
+        "horizon_definition": "Each horizon is a separate target over completed observed H1 bars; forecast timestamps use an approximate New York weekly FX session.",
+        "promotion_passed": bool(curve_promoted),
+        "all_horizons_promoted": bool(all_horizons_promoted),
+        "artifacts": accepted_artifacts,
+        "validation_summary": {
+            horizon: {
+                "promotion_passed": bool(item.get("promotion_passed")),
+                "artifact_saved_to": item.get("artifact_saved_to"),
+                "sealed_final_holdout": item.get("sealed_final_holdout"),
+                "promotion_gates": item.get("promotion_gates"),
+                "evaluation_summary": item.get("validation", item),
+            }
+            for horizon, item in results.items()
+        },
+    }
+    destination = output_path if curve_promoted else _artifact_destination(output_path, False)
+    os.makedirs(os.path.dirname(destination) or ".", exist_ok=True)
+    temporary = destination + ".tmp"
+    joblib.dump(bundle, temporary, compress=3)
+    os.replace(temporary, destination)
+    report = {key: value for key, value in bundle.items() if key != "artifacts"}
+    report["artifact_saved_to"] = destination
+    report["deployable_artifact_written"] = bool(curve_promoted)
+    report["minimum_promoted_horizons_for_curve"] = min_curve_horizons
+    with open(destination + ".json", "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, default=str)
+    return report
+
+
+def load_accuracy_bundle(path: str):
+    """Load a promoted horizon bundle; also wraps older single-horizon artifacts."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        payload = joblib.load(path)
+        if payload.get("bundle_schema_version") == 1:
+            if not isinstance(payload.get("artifacts"), dict):
+                return None
+            if not payload.get("promotion_passed") or len(payload["artifacts"]) < 2:
+                return None
+            return payload
+        if payload.get("schema_version") == 3 and payload.get("promotion_passed"):
+            horizon = str(int(payload.get("horizon_hours", 72)))
+            return {
+                "bundle_schema_version": 1,
+                "created_at": payload.get("created_at"),
+                "requested_horizons_h1_bars": [int(horizon)],
+                "promoted_horizons_h1_bars": [int(horizon)],
+                "horizon_definition": "legacy single-horizon artifact; not a multi-point predictive curve",
+                "promotion_passed": False,
+                "all_horizons_promoted": False,
+                "artifacts": {horizon: payload},
+                "validation_summary": {horizon: {"promotion_passed": True}},
+            }
+        return None
+    except Exception:
+        LOG.exception("Accuracy-first bundle could not be loaded")
+        return None
+
+
+def predict_accuracy_bundle(
+    bundle: dict,
+    feature_row: pd.DataFrame,
+    spot_price: float,
+) -> dict:
+    """Return directly trained marginal forecasts for each promoted horizon."""
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("artifacts"), dict):
+        raise ValueError("A valid accuracy model bundle is required.")
+    spot = float(spot_price)
+    if not np.isfinite(spot) or spot <= 0:
+        raise ValueError("spot_price must be finite and positive.")
+    if len(bundle["artifacts"]) < 2:
+        raise ValueError("At least two promoted horizon models are required for a forecast curve.")
+    origin = pd.Timestamp(feature_row.index[-1]) + pd.Timedelta(hours=1)
+    origin = origin.tz_localize("UTC") if origin.tzinfo is None else origin.tz_convert("UTC")
+    horizons = sorted(
+        ((int(key), artifact) for key, artifact in bundle["artifacts"].items()),
+        key=lambda item: item[0],
+    )
+    target_timestamps = next_fx_h1_close_timestamps(origin, max(key for key, _ in horizons))
+    path = []
+    summaries = {}
+    detailed_results = {}
+    for horizon, artifact in horizons:
+        result = predict_artifact(artifact, feature_row, spot_price=spot)
+        point = {
+            "horizon_h1_bars": int(horizon),
+            "target_close_timestamp_utc": target_timestamps[horizon - 1],
+            "median_price": float(result["median_price"]),
+            "lower_price_90": float(result["lower_price_90"]),
+            "lower_price_50": float(result["lower_price_50"]),
+            "upper_price_50": float(result["upper_price_50"]),
+            "upper_price_90": float(result["upper_price_90"]),
+            "quantile_prices": result["forecast_price_quantiles"],
+            "probability_up": float(result["probability_up_unconditional"]),
+            "promotion_passed": bool(result.get("promotion_passed", False)),
+            "model_horizon_hours": int(artifact["horizon_hours"]),
+        }
+        path.append(point)
+        summaries[str(horizon)] = {
+            "median_price": point["median_price"],
+            "lower_price_90": point["lower_price_90"],
+            "upper_price_90": point["upper_price_90"],
+            "probability_up": point["probability_up"],
+            "promotion_passed": point["promotion_passed"],
+            "expected_volatility": result.get("expected_volatility_horizon"),
+            "sealed_holdout": result.get("validation", {}).get("sealed_final_holdout", {}),
+        }
+        detailed_results[str(horizon)] = result
+    preferred = next((item for item in path if item["horizon_h1_bars"] == 72), path[-1])
+    preferred_result = detailed_results[str(preferred["horizon_h1_bars"])]
+    return {
+        "status": "promoted_curve" if bundle.get("all_horizons_promoted") else "partially_promoted_curve",
+        "promotion_passed": bool(bundle.get("promotion_passed")),
+        "all_horizons_promoted": bool(bundle.get("all_horizons_promoted")),
+        "forecast_origin_timestamp_utc": origin.isoformat(),
+        "forecast_path": path,
+        "forecast_path_method": "independent_direct_horizon_models",
+        "forecast_path_timestamp_basis": "estimated_future_FX_H1_closes_New_York_weekly_hours_without_holiday_calendar",
+        "horizons_h1_bars": [int(item["horizon_h1_bars"]) for item in path],
+        "horizon_forecasts": summaries,
+        "median_price": preferred["median_price"],
+        "lower_price_90": preferred["lower_price_90"],
+        "upper_price_90": preferred["upper_price_90"],
+        "lower_price_50": preferred["lower_price_50"],
+        "upper_price_50": preferred["upper_price_50"],
+        "forecast_price_quantiles": preferred["quantile_prices"],
+        "probability_up_unconditional": preferred["probability_up"],
+        "expected_volatility_horizon": preferred_result.get("expected_volatility_horizon"),
+        "expected_volatility_72h": preferred_result.get("expected_volatility_72h"),
+        "artifact_created_at": bundle.get("created_at"),
+        "validation_summary": bundle.get("validation_summary", {}),
+        "horizon_definition": bundle.get("horizon_definition"),
     }

@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_math import (
     fit_real_rate_dynamics,
@@ -1542,6 +1543,11 @@ def get_short_term_forecast(req: ShortTermRequest):
         df_dxy, dxy_fetch_status = fetch_dxy_hourly_cached()
 
         current_price = float(df_eur["Close"].iloc[-1])
+        try:
+            market_structure = analyze_market_structure(df_eur)
+        except Exception as microstructure_exc:
+            logger.warning("Market-structure context unavailable: %s", microstructure_exc)
+            market_structure = {"status": "unavailable", "method": "OHLC_price_action_proxies", "forecast_role": "advisory_context_only_not_used_to_change_probability_or_signal"}
         biquote_quote = fetch_biquote_quote()
         live_bid = biquote_quote.get("bid") if biquote_quote.get("available") else None
         live_ask = biquote_quote.get("ask") if biquote_quote.get("available") else None
@@ -2047,6 +2053,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_horizon_requested_days": req.forecast_days,
             "atr_value": current_atr,
             "history": history,
+            "market_structure": market_structure,
             "validation_pass": validation_pass,
             # Model validity is independent of whether the optional live quote
             # provider is available. Quote mismatch still blocks BUY/SELL.
@@ -2116,6 +2123,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "forecast_horizon_type": "trading_candles", "forecast_horizon_candles": req.forecast_days * 24,
             "forecast_horizon_requested_days": req.forecast_days, "atr_value": None,
             "history": [],
+            "market_structure": {"status": "unavailable", "method": "OHLC_price_action_proxies", "forecast_role": "advisory_context_only_not_used_to_change_probability_or_signal"},
             "validation_pass": False,
             "forecast_valid": False,
             "response_state": "degraded",

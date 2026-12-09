@@ -200,7 +200,7 @@ def _paired_block_bootstrap(y_true, baseline_probabilities, challenger_probabili
     }
 
 
-def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, future_returns=None):
+def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, future_returns=None, current_prices=None):
     if folds < 2:
         raise ValueError("folds must be at least 2")
     n = len(features)
@@ -257,7 +257,8 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, fut
                 predicted_returns = regression.predict(features.iloc[test_idx][columns])
                 actual_returns = future_returns.iloc[test_idx].to_numpy(dtype=float)
                 path_predictions[name].extend(zip(
-                    test_idx.tolist(), actual_returns.tolist(), predicted_returns.tolist()
+                    test_idx.tolist(), actual_returns.tolist(), predicted_returns.tolist(),
+                    current_prices.iloc[test_idx].to_numpy(dtype=float).tolist()
                 ))
 
     if not outputs["baseline"] or not outputs["challenger"]:
@@ -309,15 +310,20 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, fut
         path_metrics = {}
         for name, rows in path_predictions.items():
             rows = sorted(rows, key=lambda item: item[0])
-            actual = np.array([row[1] for row in rows], dtype=float)
-            predicted = np.array([row[2] for row in rows], dtype=float)
-            errors_pips = (predicted - actual) * 10000.0
+            actual_returns = np.array([row[1] for row in rows], dtype=float)
+            predicted_returns = np.array([row[2] for row in rows], dtype=float)
+            current_spot = np.array([row[3] for row in rows], dtype=float)
+            actual_future_price = current_spot * np.exp(actual_returns)
+            predicted_future_price = current_spot * np.exp(predicted_returns)
+            errors_pips = (predicted_future_price - actual_future_price) * 10000.0
+            zero_return_price = current_spot
+            zero_baseline_errors_pips = (zero_return_price - actual_future_price) * 10000.0
             path_metrics[name] = {
                 "observations": int(len(rows)),
-                "return_mae_pips_approx": float(np.mean(np.abs(errors_pips))),
-                "return_rmse_pips_approx": float(np.sqrt(np.mean(errors_pips ** 2))),
-                "directional_hit_rate": float(np.mean((predicted > 0) == (actual > 0))),
-                "zero_return_baseline_mae_pips_approx": float(np.mean(np.abs(actual * 10000.0))),
+                "future_price_mae_pips": float(np.mean(np.abs(errors_pips))),
+                "future_price_rmse_pips": float(np.sqrt(np.mean(errors_pips ** 2))),
+                "directional_hit_rate": float(np.mean((predicted_returns > 0) == (actual_returns > 0))),
+                "zero_return_baseline_mae_pips": float(np.mean(np.abs(zero_baseline_errors_pips))),
                 "model": "ridge_regression_alpha_10",
             }
         combined["price_path_metrics"] = path_metrics
@@ -373,12 +379,12 @@ def main():
         raise SystemExit("Horizons must be positive integers.")
     horizon_results = {}
     for horizon in horizons:
-        _, features, labels, future_returns = build_dataset(raw, horizon=horizon)
+        valid_data, features, labels, future_returns = build_dataset(raw, horizon=horizon)
         horizon_results[str(horizon)] = {
             "dataset_observations": int(len(features)),
             "results": purged_walk_forward(
                 features, labels, horizon=horizon, folds=args.folds,
-                min_train=args.min_train, future_returns=future_returns
+                min_train=args.min_train, future_returns=future_returns,\n                current_prices=valid_data["Close"]
             ),
         }
     result = {

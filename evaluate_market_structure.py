@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, brier_score_loss, log_loss
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -200,7 +200,7 @@ def _paired_block_bootstrap(y_true, baseline_probabilities, challenger_probabili
     }
 
 
-def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
+def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300, future_returns=None):
     if folds < 2:
         raise ValueError("folds must be at least 2")
     n = len(features)
@@ -216,6 +216,7 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
     feature_sets["challenger"] = CHALLENGER_COLUMNS
     outputs = {name: [] for name in feature_sets}
     predictions = {name: [] for name in feature_sets}
+    path_predictions = {name: [] for name in feature_sets}
 
     for fold_number, block in enumerate(validation_blocks, start=1):
         if len(block) == 0:
@@ -243,6 +244,21 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
             fold_metrics["purge_bars"] = int(horizon)
             outputs[name].append(fold_metrics)
             predictions[name].extend(zip(test_idx.tolist(), y_test.tolist(), probabilities.tolist()))
+            if future_returns is not None:
+                regression = Pipeline([
+                    ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+                    ("scale", StandardScaler()),
+                    ("ridge", Ridge(alpha=10.0)),
+                ])
+                regression.fit(
+                    features.iloc[train_idx][columns],
+                    future_returns.iloc[train_idx].astype(float)
+                )
+                predicted_returns = regression.predict(features.iloc[test_idx][columns])
+                actual_returns = future_returns.iloc[test_idx].to_numpy(dtype=float)
+                path_predictions[name].extend(zip(
+                    test_idx.tolist(), actual_returns.tolist(), predicted_returns.tolist()
+                ))
 
     if not outputs["baseline"] or not outputs["challenger"]:
         raise ValueError("No valid folds: increase history or reduce folds/min_train")
@@ -289,7 +305,24 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
     paired_uncertainty = _paired_block_bootstrap(
         paired_y, paired_baseline, paired_challenger, horizon=horizon
     )
+    if future_returns is not None:
+        path_metrics = {}
+        for name, rows in path_predictions.items():
+            rows = sorted(rows, key=lambda item: item[0])
+            actual = np.array([row[1] for row in rows], dtype=float)
+            predicted = np.array([row[2] for row in rows], dtype=float)
+            errors_pips = (predicted - actual) * 10000.0
+            path_metrics[name] = {
+                "observations": int(len(rows)),
+                "return_mae_pips_approx": float(np.mean(np.abs(errors_pips))),
+                "return_rmse_pips_approx": float(np.sqrt(np.mean(errors_pips ** 2))),
+                "directional_hit_rate": float(np.mean((predicted > 0) == (actual > 0))),
+                "zero_return_baseline_mae_pips_approx": float(np.mean(np.abs(actual * 10000.0))),
+                "model": "ridge_regression_alpha_10",
+            }
+        combined["price_path_metrics"] = path_metrics
     combined["comparison"] = {
+        "research_baseline_note": "Regularized lagged-return/volatility benchmark, not a replay of the live v4.4 production model.",
         "feature_group_ablation": group_ablation,
         "paired_uncertainty": paired_uncertainty,
         "challenger_minus_baseline_accuracy": (
@@ -331,7 +364,7 @@ def main():
         raw = raw.dropna(subset=["datetime"]).set_index("datetime")
     else:
         raise SystemExit("CSV needs a timestamp or datetime column")
-    _, features, labels, _ = build_dataset(raw, horizon=args.horizon)
+    _, features, labels, future_returns = build_dataset(raw, horizon=args.horizon)
     result = {
         "method": "purged_expanding_walk_forward",
         "horizon_bars": args.horizon,
@@ -343,7 +376,8 @@ def main():
             "challenger": CHALLENGER_COLUMNS,
         },
         "results": purged_walk_forward(
-            features, labels, horizon=args.horizon, folds=args.folds, min_train=args.min_train
+            features, labels, horizon=args.horizon, folds=args.folds,
+            min_train=args.min_train, future_returns=future_returns
         ),
         "promotion_status": "not_promoted_requires_independent_sealed_holdout_and_repeated_regime_validation",
     }

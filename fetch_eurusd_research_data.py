@@ -20,11 +20,16 @@ def fetch_eurusd_h1(output: Path, outputsize: int = 5000) -> dict:
         raise RuntimeError("Set TWELVE_DATA_KEY or TWELVE_DATA_API_KEY in your environment.")
     if not 100 <= outputsize <= 5000:
         raise ValueError("outputsize must be between 100 and 5000 candles.")
-    response = requests.get(API_URL, params={
-        "symbol": "EUR/USD", "interval": "1h", "outputsize": outputsize,
-        "timezone": "UTC", "format": "JSON", "apikey": key,
-    }, timeout=45)
-    response.raise_for_status()
+    try:
+        response = requests.get(API_URL, params={
+            "symbol": "EUR/USD", "interval": "1h", "outputsize": outputsize,
+            "timezone": "UTC", "format": "JSON", "apikey": key,
+        }, timeout=45)
+    except requests.RequestException as exc:
+        # Do not expose the prepared URL: it contains the API key.
+        raise RuntimeError(f"Twelve Data request failed ({type(exc).__name__}).") from None
+    if response.status_code >= 400:
+        raise RuntimeError(f"Twelve Data returned HTTP {response.status_code}.")
     payload = response.json()
     if payload.get("status") == "error" or "values" not in payload:
         # Do not include the request URL: it contains the API credential.

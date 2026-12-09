@@ -2,7 +2,7 @@ name: EURUSD backend quality checks
 
 on:
   push:
-    branches: [main, integration-platform, audit-hardening-dec-2026]
+    branches: [main, integration-platform, audit-hardening-dec-2026, fix/fred-vintage-integrity]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -23,8 +23,8 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx ruff
       - name: Compile application
-        run: python -m py_compile main.py macro_math.py macro_validation.py probability_engine.py arima_engine.py
+        run: python -m py_compile main.py macro_math.py macro_validation.py probability_engine.py arima_engine.py accuracy_engine.py audit_eurusd_h1.py download_eurusd_h1.py train_accuracy_engine.py
       - name: Detect undefined names and local use-before-assignment
-        run: ruff check --select F821,F823 main.py macro_math.py macro_validation.py probability_engine.py tests
+        run: ruff check --select F821,F823 main.py macro_math.py macro_validation.py probability_engine.py accuracy_engine.py audit_eurusd_h1.py download_eurusd_h1.py train_accuracy_engine.py tests
       - name: Run unit tests
         run: pytest -q

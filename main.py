@@ -28,6 +28,11 @@ import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from macro_data import SERIES_IDS
+from accuracy_engine import (
+    build_features as build_accuracy_features,
+    load_accuracy_bundle,
+    predict_accuracy_bundle,
+)
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -56,6 +61,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 ENABLE_TELEGRAM_ALERTS = os.getenv("ENABLE_TELEGRAM_ALERTS", "false").strip().lower() == "true"
+ACCURACY_MODEL_PATH = os.getenv("ACCURACY_MODEL_PATH", "artifacts/eurusd_72h_accuracy.joblib")
+_ACCURACY_ARTIFACT = None
+_ACCURACY_ARTIFACT_MTIME = None
+_ACCURACY_ARTIFACT_LOCK = threading.Lock()
 
 JOURNAL_LEGACY_FIELDS = [
     "timestamp", "spot", "prob_up", "signal", "target", "stop",
@@ -279,7 +288,10 @@ def adapt_for_flutter(data: dict) -> dict:
         'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
         'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
         'processing_time_ms', 'recommended_position_size_pct', 'live_bid', 'live_ask',
-        'entry_buffer_pips', 'support_reference', 'resistance_reference'
+        'entry_buffer_pips', 'support_reference', 'resistance_reference',
+        'forecast_median_price', 'forecast_lower_price_90',
+        'forecast_upper_price_90', 'forecast_lower_price_50',
+        'forecast_upper_price_50'
     ]
     for key in numeric_keys:
         if key not in safe_data:
@@ -292,6 +304,10 @@ def adapt_for_flutter(data: dict) -> dict:
         safe_data[key] = float(value) if valid else 0.0
         safe_data[f"{key}_available"] = bool(valid)
 
+    safe_data["forecast_path_available"] = bool(
+        isinstance(safe_data.get("forecast_path"), list)
+        and len(safe_data.get("forecast_path")) > 0
+    )
     # Explicit semantic flags take precedence over numeric sentinel values.
     if safe_data.get("signal") not in ("BUY", "SELL"):
         safe_data["tp_sl_available"] = False
@@ -1812,6 +1828,39 @@ def get_short_term_forecast(req: ShortTermRequest):
             and fold_bss_mean > 0.0
         )
 
+        # Optional accuracy-first 72-hour challenger. Training is offline;
+        # request-time code only loads a validated artifact and performs inference.
+        # It remains separate from the legacy probability and signal until promoted.
+        accuracy_first_result = None
+        accuracy_engine_status = "artifact_not_configured"
+        global _ACCURACY_ARTIFACT, _ACCURACY_ARTIFACT_MTIME
+        try:
+            if os.path.isfile(ACCURACY_MODEL_PATH):
+                artifact_mtime = os.path.getmtime(ACCURACY_MODEL_PATH)
+                with _ACCURACY_ARTIFACT_LOCK:
+                    if (_ACCURACY_ARTIFACT is None
+                            or _ACCURACY_ARTIFACT_MTIME != artifact_mtime):
+                        _ACCURACY_ARTIFACT = load_accuracy_bundle(ACCURACY_MODEL_PATH)
+                        _ACCURACY_ARTIFACT_MTIME = artifact_mtime
+                if _ACCURACY_ARTIFACT is not None and req.forecast_days == 3:
+                    accuracy_features = build_accuracy_features(df)
+                    accuracy_first_result = predict_accuracy_bundle(
+                        _ACCURACY_ARTIFACT, accuracy_features, spot_price=current_price
+                    )
+                    accuracy_engine_status = accuracy_first_result.get(
+                        "status", "research_curve_available"
+                    )
+                elif req.forecast_days != 3:
+                    accuracy_engine_status = "direct_horizon_curve_available_for_72h_request_only"
+                else:
+                    accuracy_engine_status = "no_promoted_multi_horizon_curve"
+        except Exception as accuracy_exc:
+            logger.warning(
+                "Accuracy-first challenger unavailable; legacy forecast retained: %s",
+                accuracy_exc,
+            )
+            accuracy_engine_status = "challenger_unavailable"
+
         raw_signal = "HOLD"
         # Events elsewhere in the forecast horizon raise awareness; only the
         # +/-2h event window blocks an entry now.
@@ -1945,6 +1994,23 @@ def get_short_term_forecast(req: ShortTermRequest):
         raw_response = {
             "current_price": current_price,
             "forecast_days": req.forecast_days,
+            "accuracy_engine_status": accuracy_engine_status,
+            "accuracy_first": accuracy_first_result,
+            "forecast_median_price": (accuracy_first_result or {}).get("median_price"),
+            "forecast_lower_price_90": (accuracy_first_result or {}).get("lower_price_90"),
+            "forecast_upper_price_90": (accuracy_first_result or {}).get("upper_price_90"),
+            "forecast_lower_price_50": (accuracy_first_result or {}).get("lower_price_50"),
+            "forecast_upper_price_50": (accuracy_first_result or {}).get("upper_price_50"),
+            "forecast_price_quantiles": (accuracy_first_result or {}).get("forecast_price_quantiles"),
+            "forecast_path": (accuracy_first_result or {}).get("forecast_path"),
+            "forecast_curve": (accuracy_first_result or {}).get("forecast_path"),
+            "forecast_horizons_h1_bars": (accuracy_first_result or {}).get("horizons_h1_bars"),
+            "forecast_curve_method": (accuracy_first_result or {}).get("forecast_path_method"),
+            "forecast_curve_validation": (accuracy_first_result or {}).get("validation_summary"),
+            "forecast_curve_status": (accuracy_first_result or {}).get("status"),
+            "forecast_path_method": (accuracy_first_result or {}).get("forecast_path_method"),
+            "forecast_origin_timestamp_utc": (accuracy_first_result or {}).get("forecast_origin_timestamp_utc"),
+            "forecast_path_timestamp_basis": (accuracy_first_result or {}).get("forecast_path_timestamp_basis"),
             "probability_up": float(p_up_pure),
             "raw_probability_up": float(p_up_raw),
             "probability_calibration": calibration_status,
@@ -2071,6 +2137,24 @@ def get_short_term_forecast(req: ShortTermRequest):
         logger.exception("Short-term forecast failed")
         fallback_response = {
             "current_price": None, "forecast_days": req.forecast_days,
+            "accuracy_engine_status": "unavailable",
+            "accuracy_first": None,
+            "forecast_median_price": None,
+            "forecast_lower_price_90": None,
+            "forecast_upper_price_90": None,
+            "forecast_lower_price_50": None,
+            "forecast_upper_price_50": None,
+            "forecast_price_quantiles": None,
+            "forecast_path": None,
+            "forecast_curve": None,
+            "forecast_horizons_h1_bars": None,
+            "forecast_curve_method": None,
+            "forecast_curve_validation": None,
+            "forecast_curve_status": "unavailable",
+            "forecast_path_available": False,
+            "forecast_path_method": None,
+            "forecast_origin_timestamp_utc": None,
+            "forecast_path_timestamp_basis": None,
             "probability_up": None, "xgb_probability": None, "rf_probability": None,
             "model_disagreement": None, "target_up_rate": None,
             "validation_brier_score": None, "validation_accuracy": None,

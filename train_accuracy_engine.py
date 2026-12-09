@@ -7,7 +7,7 @@ import argparse
 import json
 import logging
 import pandas as pd
-from accuracy_engine import train_artifact
+from accuracy_engine import train_artifact, train_multi_horizon_artifacts
 from audit_eurusd_h1 import audit_csv
 
 logging.basicConfig(level=logging.INFO)
@@ -16,7 +16,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True, help="CSV with datetime,Open,High,Low,Close")
     parser.add_argument("--output", default="artifacts/eurusd_72h_accuracy.joblib")
-    parser.add_argument("--horizon-hours", type=int, default=72)
+    parser.add_argument("--horizon-hours", type=int, default=72,
+                        help="Used in single-horizon mode when --horizons is empty")
+    parser.add_argument("--horizons", default="6,12,24,48,72",
+                        help="Comma-separated direct forecast horizons in completed H1 bars")
     parser.add_argument("--provenance-note", default="",
                         help="Explain provider lineage, backfills, transformations and known limitations")
     args = parser.parse_args()

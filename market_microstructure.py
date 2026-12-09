@@ -180,7 +180,6 @@ def analyze_market_structure(ohlc, max_bars=240):
     return {
         "status": "available",
         "method": "OHLC_price_action_proxies",
-        "forecast_role": "advisory_context_only_not_used_to_change_probability_or_signal",
         "as_of": str(frame.index[-1]),
         "spot_reference": round(spot, 5),
         "atr_14": round(atr, 6),

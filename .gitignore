@@ -3,3 +3,8 @@ __pycache__/
 .env
 venv/
 .DS_Store
+
+# Local research exports (never commit downloaded market data)
+data/eurusd_h1.csv
+data/eurusd_h1.metadata.json
+microstructure_ablation.json

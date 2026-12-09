@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from evaluate_market_structure import build_dataset, purged_walk_forward
+from evaluate_market_structure import build_dataset, purged_walk_forward, _paired_block_bootstrap
 
 
 def make_candles(n=900):
@@ -55,3 +55,17 @@ def test_walk_forward_rejects_too_small_dataset():
     labels = pd.Series(np.tile([0, 1], 50))
     with pytest.raises(ValueError):
         purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300)
+
+
+
+def test_paired_block_bootstrap_is_reproducible_and_reports_intervals():
+    rng = np.random.default_rng(123)
+    y = rng.integers(0, 2, size=120)
+    baseline = np.full(120, 0.5)
+    challenger = np.where(y == 1, 0.65, 0.35)
+    first = _paired_block_bootstrap(y, baseline, challenger, horizon=6, repetitions=200, seed=9)
+    second = _paired_block_bootstrap(y, baseline, challenger, horizon=6, repetitions=200, seed=9)
+    assert first == second
+    assert first["status"] == "estimated"
+    assert first["brier_difference_95pct_interval"][1] < 0
+    assert first["log_loss_difference_95pct_interval"][1] < 0

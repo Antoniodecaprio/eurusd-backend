@@ -28,11 +28,14 @@ from market_microstructure import analyze_market_structure
 BASELINE_COLUMNS = [
     "return_1", "return_3", "return_6", "return_12", "realized_vol_24"
 ]
+FEATURE_GROUPS = {
+    "pressure": ["pressure_proxy", "pressure_available"],
+    "liquidity_proximity": ["above_liquidity_atr", "below_liquidity_atr"],
+    "sweep_rejection": ["bullish_sweep", "bearish_sweep"],
+    "absorption_proxy": ["absorption_proxy", "absorption_available"],
+}
 CHALLENGER_COLUMNS = BASELINE_COLUMNS + [
-    "pressure_proxy", "pressure_available",
-    "above_liquidity_atr", "below_liquidity_atr",
-    "bullish_sweep", "bearish_sweep",
-    "absorption_proxy", "absorption_available",
+    column for group in FEATURE_GROUPS.values() for column in group
 ]
 
 
@@ -205,8 +208,14 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
     if n - first_validation < folds * 20:
         raise ValueError("not enough observations for requested purged walk-forward folds")
     validation_blocks = np.array_split(np.arange(first_validation, n), folds)
-    outputs = {"baseline": [], "challenger": []}
-    predictions = {"baseline": [], "challenger": []}
+    feature_sets = {"baseline": BASELINE_COLUMNS}
+    feature_sets.update({
+        f"baseline_plus_{name}": BASELINE_COLUMNS + columns
+        for name, columns in FEATURE_GROUPS.items()
+    })
+    feature_sets["challenger"] = CHALLENGER_COLUMNS
+    outputs = {name: [] for name in feature_sets}
+    predictions = {name: [] for name in feature_sets}
 
     for fold_number, block in enumerate(validation_blocks, start=1):
         if len(block) == 0:
@@ -224,10 +233,7 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
         if y_train.nunique() < 2 or y_test.nunique() < 2:
             continue
 
-        for name, columns in [
-            ("baseline", BASELINE_COLUMNS),
-            ("challenger", CHALLENGER_COLUMNS),
-        ]:
+        for name, columns in feature_sets.items():
             model = _model()
             model.fit(features.iloc[train_idx][columns], y_train)
             probabilities = model.predict_proba(features.iloc[test_idx][columns])[:, 1]
@@ -242,7 +248,7 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
         raise ValueError("No valid folds: increase history or reduce folds/min_train")
 
     combined = {}
-    for name in ["baseline", "challenger"]:
+    for name in feature_sets:
         rows = sorted(predictions[name], key=lambda item: item[0])
         y_true = np.array([row[1] for row in rows], dtype=int)
         probs = np.array([row[2] for row in rows], dtype=float)
@@ -252,6 +258,29 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
         }
     baseline_rows = sorted(predictions["baseline"], key=lambda item: item[0])
     challenger_rows = sorted(predictions["challenger"], key=lambda item: item[0])
+    group_ablation = {}
+    for group_name in FEATURE_GROUPS:
+        candidate_name = f"baseline_plus_{group_name}"
+        candidate_rows = sorted(predictions[candidate_name], key=lambda item: item[0])
+        if [row[0] for row in candidate_rows] != [row[0] for row in baseline_rows]:
+            raise RuntimeError(f"Feature-group predictions are not paired: {group_name}")
+        candidate_y = np.array([row[1] for row in candidate_rows], dtype=int)
+        candidate_p = np.array([row[2] for row in candidate_rows], dtype=float)
+        base_p = np.array([row[2] for row in baseline_rows], dtype=float)
+        group_ablation[group_name] = {
+            "candidate_model": candidate_name,
+            "pooled_out_of_sample": combined[candidate_name]["pooled_out_of_sample"],
+            "challenger_minus_baseline_brier": float(
+                brier_score_loss(candidate_y, candidate_p) - brier_score_loss(candidate_y, base_p)
+            ),
+            "challenger_minus_baseline_log_loss": float(
+                log_loss(candidate_y, candidate_p, labels=[0, 1])
+                - log_loss(candidate_y, base_p, labels=[0, 1])
+            ),
+            "paired_uncertainty": _paired_block_bootstrap(
+                candidate_y, base_p, candidate_p, horizon=horizon
+            ),
+        }
     if [row[0] for row in baseline_rows] != [row[0] for row in challenger_rows]:
         raise RuntimeError("Baseline/challenger OOS timestamps are not paired")
     paired_y = np.array([row[1] for row in baseline_rows], dtype=int)
@@ -261,6 +290,7 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
         paired_y, paired_baseline, paired_challenger, horizon=horizon
     )
     combined["comparison"] = {
+        "feature_group_ablation": group_ablation,
         "paired_uncertainty": paired_uncertainty,
         "challenger_minus_baseline_accuracy": (
             combined["challenger"]["pooled_out_of_sample"]["accuracy"]
@@ -307,7 +337,11 @@ def main():
         "horizon_bars": args.horizon,
         "fold_count_requested": args.folds,
         "dataset_observations": int(len(features)),
-        "feature_sets": {"baseline": BASELINE_COLUMNS, "challenger": CHALLENGER_COLUMNS},
+        "feature_sets": {
+            "baseline": BASELINE_COLUMNS,
+            "groups": FEATURE_GROUPS,
+            "challenger": CHALLENGER_COLUMNS,
+        },
         "results": purged_walk_forward(
             features, labels, horizon=args.horizon, folds=args.folds, min_train=args.min_train
         ),

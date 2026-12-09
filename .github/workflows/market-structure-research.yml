@@ -1,0 +1,83 @@
+name: Market structure historical research
+
+on:
+  workflow_dispatch:
+    inputs:
+      outputsize:
+        description: Number of H1 candles to request (100-5000)
+        required: false
+        default: "5000"
+      horizons:
+        description: Comma-separated forecast horizons in H1 bars
+        required: false
+        default: "1,3,6,12,24"
+      folds:
+        description: Expanding walk-forward folds
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: liquidity-aware-v4.4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install research dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx ruff
+      - name: Validate inputs
+        run: |
+          python - <<'PY'
+          import os
+          outputsize = int(os.environ["OUTPUTSIZE"])
+          folds = int(os.environ["FOLDS"])
+          horizons = [int(x) for x in os.environ["HORIZONS"].split(",") if x.strip()]
+          assert 100 <= outputsize <= 5000
+          assert folds >= 2
+          assert horizons and all(x >= 1 for x in horizons)
+          PY
+        env:
+          OUTPUTSIZE: ${{ inputs.outputsize }}
+          FOLDS: ${{ inputs.folds }}
+          HORIZONS: ${{ inputs.horizons }}
+      - name: Check for provider credential
+        if: ${{ secrets.TWELVE_DATA_KEY == '' }}
+        run: echo 'TWELVE_DATA_KEY repository secret is not configured; research run cannot fetch candles.'
+      - name: Export EURUSD H1 candles
+        if: ${{ secrets.TWELVE_DATA_KEY != '' }}
+        env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+          OUTPUTSIZE: ${{ inputs.outputsize }}
+        run: python fetch_eurusd_research_data.py --output data/eurusd_h1.csv --outputsize "$OUTPUTSIZE"
+      - name: Run multi-horizon walk-forward ablation
+        if: ${{ secrets.TWELVE_DATA_KEY != '' }}
+        env:
+          HORIZONS: ${{ inputs.horizons }}
+          FOLDS: ${{ inputs.folds }}
+        run: python evaluate_market_structure.py data/eurusd_h1.csv --horizons "$HORIZONS" --folds "$FOLDS" --min-train 300 --output microstructure_ablation.json
+      - name: Upload research outputs
+        if: ${{ secrets.TWELVE_DATA_KEY != '' && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-market-structure-research
+          path: |
+            microstructure_ablation.json
+            data/eurusd_h1.metadata.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Report missing credential
+        if: ${{ secrets.TWELVE_DATA_KEY == '' }}
+        run: |
+          echo 'No market-data report was generated.'
+          echo 'Add TWELVE_DATA_KEY under repository Settings > Secrets and variables > Actions, then rerun this workflow.'

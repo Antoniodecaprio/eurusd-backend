@@ -23,7 +23,7 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx ruff
       - name: Compile application
-        run: python -m py_compile main.py macro_math.py macro_validation.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py
+        run: python -m py_compile main.py macro_math.py macro_validation.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py
       - name: Detect undefined names and local use-before-assignment
         run: ruff check --select F821,F823 main.py macro_math.py macro_validation.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py tests
       - name: Run unit tests

@@ -69,3 +69,33 @@ def test_paired_block_bootstrap_is_reproducible_and_reports_intervals():
     assert first["status"] == "estimated"
     assert first["brier_difference_95pct_interval"][1] < 0
     assert first["log_loss_difference_95pct_interval"][1] < 0
+
+
+
+def test_walk_forward_reports_each_feature_group_on_identical_oos_rows():
+    from evaluate_market_structure import (
+        BASELINE_COLUMNS, FEATURE_GROUPS, CHALLENGER_COLUMNS
+    )
+    rng = np.random.default_rng(81)
+    n = 620
+    features = pd.DataFrame(index=np.arange(n))
+    for column in BASELINE_COLUMNS:
+        features[column] = rng.normal(size=n)
+    for group_columns in FEATURE_GROUPS.values():
+        for column in group_columns:
+            features[column] = rng.normal(size=n)
+    labels = pd.Series(np.tile([0, 1], n // 2))
+    result = purged_walk_forward(
+        features, labels, horizon=6, folds=4, min_train=200
+    )
+    assert set(FEATURE_GROUPS).issubset(
+        result["comparison"]["feature_group_ablation"]
+    )
+    assert result["baseline"]["pooled_out_of_sample"]["observations"] == result[
+        "challenger"
+    ]["pooled_out_of_sample"]["observations"]
+    assert len(CHALLENGER_COLUMNS) > len(BASELINE_COLUMNS)
+    for group in FEATURE_GROUPS:
+        row = result["comparison"]["feature_group_ablation"][group]
+        assert row["paired_uncertainty"]["status"] == "estimated"
+        assert row["pooled_out_of_sample"]["observations"] > 0

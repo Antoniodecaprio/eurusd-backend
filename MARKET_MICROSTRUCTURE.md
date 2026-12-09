@@ -54,3 +54,19 @@ python evaluate_market_structure.py data/eurusd_h1.csv --horizon 6 --folds 5 --m
 ```
 
 The exporter writes a metadata JSON with the UTC date range, valid row count and time-gap diagnostics. Credentials are read from the environment and are not written to files or printed. Do not commit downloaded market data or metadata if they contain licensed or account-specific data. Check provider plan limits before running. Exported candles are provider OHLC data, not a consolidated OTC FX order book.
+
+## Multi-horizon price-path evaluation
+The evaluator accepts a comma-separated horizon set. Example:
+
+```bash
+python evaluate_market_structure.py data/eurusd_h1.csv --horizons 1,3,6,12,24 --folds 5 --min-train 300 --output microstructure_ablation.json
+```
+
+For each horizon it reports directional classification metrics and a separate ridge-regression return forecast. The regression output is converted back to an implied future EUR/USD price using the current close, and scored with future-price MAE/RMSE in pips against a zero-return persistence baseline. These are horizon-endpoint errors, not a full timestamp-by-timestamp simulated trading path.
+
+The grouped ablations test pressure, liquidity proximity, same-candle sweep/rejection, and absorption-like OHLC proxies independently. Paired moving-block-bootstrap intervals are screening estimates; use a separate sealed holdout and regime-specific replication before promotion.
+
+Important: this is a transparent research benchmark built from lagged returns and volatility, not a replay of the live v4.4 production forecaster. A separate production-model replay adapter is required before claiming that a feature improves v4.4 itself.
+
+## GitHub Actions research run
+The manual workflow `.github/workflows/market-structure-research.yml` can be started from Actions after adding `TWELVE_DATA_KEY` as a repository Actions secret. It fetches H1 candles, runs the requested horizons and uploads a 14-day artifact. It does not deploy or alter production forecasts.

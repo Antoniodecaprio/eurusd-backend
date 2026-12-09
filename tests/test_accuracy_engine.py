@@ -1066,3 +1066,93 @@ def test_timestamped_path_rejects_unordered_quantiles_and_invalid_horizon():
             [-0.1, -0.05, 0.0, 0.05, 0.1], 1.08,
             "2026-12-07T09:00:00Z", horizon_hours=72, step_hours=0,
         )
+
+
+def test_next_fx_h1_close_timestamps_skip_weekend_and_keep_utc():
+    closes = ae.next_fx_h1_close_timestamps(
+        "2026-12-04T21:00:00Z", max_bars=2
+    )
+    assert closes == [
+        "2026-12-04T22:00:00+00:00",
+        "2026-12-06T23:00:00+00:00",
+    ]
+
+
+def test_predict_accuracy_bundle_returns_direct_horizon_curve(monkeypatch):
+    features = pd.DataFrame(
+        [{name: 0.0 for name in ae.FEATURES}],
+        index=pd.DatetimeIndex(["2026-12-04T20:00:00Z"]),
+    )
+    bundle = {
+        "bundle_schema_version": 1,
+        "created_at": "2026-12-04T20:00:00+00:00",
+        "promotion_passed": True,
+        "all_horizons_promoted": True,
+        "artifacts": {
+            "6": {"horizon_hours": 6},
+            "12": {"horizon_hours": 12},
+        },
+        "validation_summary": {"6": {"promotion_passed": True}, "12": {"promotion_passed": True}},
+    }
+
+    def fake_predict(artifact, feature_row, spot_price):
+        h = artifact["horizon_hours"]
+        median = 1.08 + h / 100000.0
+        quantiles = {"0.05": median - 0.002, "0.25": median - 0.001,
+                     "0.5": median, "0.75": median + 0.001,
+                     "0.95": median + 0.002}
+        return {
+            "median_price": median,
+            "lower_price_90": median - 0.002,
+            "lower_price_50": median - 0.001,
+            "upper_price_50": median + 0.001,
+            "upper_price_90": median + 0.002,
+            "forecast_price_quantiles": quantiles,
+            "probability_up_unconditional": 0.51,
+            "promotion_passed": True,
+            "expected_volatility_horizon": 0.001,
+            "validation": {"sealed_final_holdout": {"sample_count": 100}},
+        }
+
+    monkeypatch.setattr(ae, "predict_artifact", fake_predict)
+    result = ae.predict_accuracy_bundle(bundle, features, spot_price=1.08)
+    assert result["forecast_path_method"] == "independent_direct_horizon_models"
+    assert result["horizons_h1_bars"] == [6, 12]
+    assert [p["horizon_h1_bars"] for p in result["forecast_path"]] == [6, 12]
+    assert result["forecast_path"][0]["target_close_timestamp_utc"] == "2026-12-04T22:00:00+00:00"
+    assert result["forecast_path"][1]["target_close_timestamp_utc"] == "2026-12-06T23:00:00+00:00"
+    assert result["forecast_path"][0]["median_price"] != result["forecast_path"][1]["median_price"]
+    assert result["median_price"] == result["forecast_path"][-1]["median_price"]
+
+
+def test_predict_accuracy_bundle_rejects_single_horizon_curve():
+    with np.testing.assert_raises(ValueError):
+        ae.predict_accuracy_bundle(
+            {"artifacts": {"72": {"horizon_hours": 72}}},
+            pd.DataFrame([{name: 0.0 for name in ae.FEATURES}],
+                         index=pd.DatetimeIndex(["2026-12-04T20:00:00Z"])),
+            spot_price=1.08,
+        )
+
+
+def test_multi_horizon_training_never_promotes_single_passing_horizon(monkeypatch, tmp_path):
+    import joblib
+
+    def fake_train(ohlc, output_path, horizon, source_metadata=None):
+        passed = horizon == 6
+        artifact_path = output_path if passed else ae._artifact_destination(output_path, False)
+        artifact = {"schema_version": 3, "horizon_hours": horizon, "promotion_passed": passed}
+        joblib.dump(artifact, artifact_path)
+        return {"promotion_passed": passed, "artifact_saved_to": artifact_path,
+                "promotion_gates": {}, "sealed_final_holdout": {}}
+
+    monkeypatch.setattr(ae, "train_artifact", fake_train)
+    destination = str(tmp_path / "eurusd_bundle.joblib")
+    report = ae.train_multi_horizon_artifacts(
+        pd.DataFrame(), destination, horizons=(6, 12)
+    )
+    assert report["promotion_passed"] is False
+    assert report["deployable_artifact_written"] is False
+    assert report["artifact_saved_to"] == destination + ".rejected"
+    assert not (tmp_path / "eurusd_bundle.joblib").exists()
+    assert (tmp_path / "eurusd_bundle.joblib.rejected").exists()

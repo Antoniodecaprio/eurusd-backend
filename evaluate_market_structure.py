@@ -144,6 +144,53 @@ def _metrics(y_true, probabilities):
     }
 
 
+def _paired_block_bootstrap(y_true, baseline_probabilities, challenger_probabilities,
+                            horizon=6, repetitions=1000, seed=42):
+    """Paired moving-block bootstrap for OOS Brier/log-loss differences."""
+    y = np.asarray(y_true, dtype=int)
+    base = np.clip(np.asarray(baseline_probabilities, dtype=float), 1e-6, 1 - 1e-6)
+    challenger = np.clip(np.asarray(challenger_probabilities, dtype=float), 1e-6, 1 - 1e-6)
+    if not (len(y) == len(base) == len(challenger)) or len(y) < 20:
+        return {"status": "insufficient_paired_oos_predictions"}
+    block_length = min(max(int(horizon), 2), max(2, len(y) // 4))
+    blocks_needed = int(np.ceil(len(y) / block_length))
+    rng = np.random.default_rng(seed)
+    brier_differences = np.empty(repetitions)
+    logloss_differences = np.empty(repetitions)
+    for repetition in range(repetitions):
+        starts = rng.integers(0, len(y), size=blocks_needed)
+        indices = np.concatenate([
+            (start + np.arange(block_length)) % len(y) for start in starts
+        ])[:len(y)]
+        sample_y = y[indices]
+        base_p = base[indices]
+        challenger_p = challenger[indices]
+        brier_differences[repetition] = (
+            np.mean((challenger_p - sample_y) ** 2)
+            - np.mean((base_p - sample_y) ** 2)
+        )
+        base_log = -(sample_y * np.log(base_p) + (1 - sample_y) * np.log(1 - base_p))
+        challenger_log = -(
+            sample_y * np.log(challenger_p) + (1 - sample_y) * np.log(1 - challenger_p)
+        )
+        logloss_differences[repetition] = np.mean(challenger_log - base_log)
+    return {
+        "status": "estimated",
+        "method": "paired_circular_moving_block_bootstrap",
+        "block_length_bars": int(block_length),
+        "repetitions": int(repetitions),
+        "brier_difference_95pct_interval": [
+            float(np.quantile(brier_differences, 0.025)),
+            float(np.quantile(brier_differences, 0.975)),
+        ],
+        "log_loss_difference_95pct_interval": [
+            float(np.quantile(logloss_differences, 0.025)),
+            float(np.quantile(logloss_differences, 0.975)),
+        ],
+        "interpretation": "Negative challenger-minus-baseline intervals favour the challenger. These are screening intervals, not a substitute for a sealed holdout or regime replication.",
+    }
+
+
 def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
     if folds < 2:
         raise ValueError("folds must be at least 2")
@@ -197,7 +244,18 @@ def purged_walk_forward(features, labels, horizon=6, folds=5, min_train=300):
             "pooled_out_of_sample": _metrics(y_true, probs),
             "folds": outputs[name],
         }
+    baseline_rows = sorted(predictions["baseline"], key=lambda item: item[0])
+    challenger_rows = sorted(predictions["challenger"], key=lambda item: item[0])
+    if [row[0] for row in baseline_rows] != [row[0] for row in challenger_rows]:
+        raise RuntimeError("Baseline/challenger OOS timestamps are not paired")
+    paired_y = np.array([row[1] for row in baseline_rows], dtype=int)
+    paired_baseline = np.array([row[2] for row in baseline_rows], dtype=float)
+    paired_challenger = np.array([row[2] for row in challenger_rows], dtype=float)
+    paired_uncertainty = _paired_block_bootstrap(
+        paired_y, paired_baseline, paired_challenger, horizon=horizon
+    )
     combined["comparison"] = {
+        "paired_uncertainty": paired_uncertainty,
         "challenger_minus_baseline_accuracy": (
             combined["challenger"]["pooled_out_of_sample"]["accuracy"]
             - combined["baseline"]["pooled_out_of_sample"]["accuracy"]

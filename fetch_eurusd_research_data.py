@@ -33,7 +33,7 @@ def fetch_eurusd_h1(output: Path, outputsize: int = 5000) -> dict:
     payload = response.json()
     if payload.get("status") == "error" or "values" not in payload:
         # Do not include the request URL: it contains the API credential.
-        raise RuntimeError("Twelve Data did not return candle data: " + str(payload.get("message", "unknown provider response")))
+        raise RuntimeError("Twelve Data did not return candle data; check the API credential, plan limits, and symbol availability.")
     frame = pd.DataFrame(payload["values"])
     required = ["datetime", "open", "high", "low", "close"]
     if any(column not in frame.columns for column in required):

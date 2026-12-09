@@ -1109,6 +1109,30 @@ def get_macro_catalog():
             "unit": "index",
             "role": "one-month-lagged macro input",
         },
+        "us_policy_rate": {
+            "series_id": "FEDFUNDS",
+            "name": "Federal Funds Effective Target Rate (monthly)",
+            "provider": "FRED",
+            "frequency": "monthly",
+            "unit": "percent",
+            "role": "US monetary-policy stance; contextual macro indicator",
+        },
+        "us_effective_rate": {
+            "series_id": "DFF",
+            "name": "Effective Federal Funds Rate",
+            "provider": "FRED",
+            "frequency": "daily",
+            "unit": "percent",
+            "role": "high-frequency US short-term policy-rate context",
+        },
+        "us_10y_yield": {
+            "series_id": "DGS10",
+            "name": "10-Year Treasury Constant Maturity Rate",
+            "provider": "FRED",
+            "frequency": "daily",
+            "unit": "percent",
+            "role": "long-term US yield and rate-differential context",
+        },
     }
     return {
         "status": "success",
@@ -1160,7 +1184,11 @@ def download_macro_source_csv(
     end_date: str | None = None,
 ):
     """Download a whitelisted raw FRED series or its ALFRED vintage history."""
-    allowed = set(SERIES_IDS.values())
+    # Source-download whitelist is intentionally broader than SERIES_IDS:
+    # SERIES_IDS contains only the three inputs required to build the production
+    # real-exchange-rate dataset. These additional indicators are downloadable
+    # for macro research without becoming mandatory model inputs.
+    allowed = set(SERIES_IDS.values()) | {"FEDFUNDS", "DFF", "DGS10"}
     if series_id not in allowed:
         raise HTTPException(status_code=404, detail="Unsupported macro series ID")
     try:

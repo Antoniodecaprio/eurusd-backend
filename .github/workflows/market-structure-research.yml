@@ -35,39 +35,37 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest httpx ruff
-      - name: Validate inputs
-        run: |
-          python - <<'PY'
-          import os
-          outputsize = int(os.environ["OUTPUTSIZE"])
-          folds = int(os.environ["FOLDS"])
-          horizons = [int(x) for x in os.environ["HORIZONS"].split(",") if x.strip()]
-          assert 100 <= outputsize <= 5000
-          assert folds >= 2
-          assert horizons and all(x >= 1 for x in horizons)
-          PY
+      - name: Validate inputs and provider credential
         env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
           OUTPUTSIZE: ${{ inputs.outputsize }}
           FOLDS: ${{ inputs.folds }}
           HORIZONS: ${{ inputs.horizons }}
-      - name: Check for provider credential
-        if: ${{ secrets.TWELVE_DATA_KEY == '' }}
-        run: echo 'TWELVE_DATA_KEY repository secret is not configured; research run cannot fetch candles.'
+        run: |
+          python - <<'PY'
+          import os
+          if not os.environ.get('TWELVE_DATA_KEY'):
+              raise SystemExit('Missing TWELVE_DATA_KEY repository secret. Add it under Settings > Secrets and variables > Actions.')
+          outputsize = int(os.environ['OUTPUTSIZE'])
+          folds = int(os.environ['FOLDS'])
+          horizons = [int(x.strip()) for x in os.environ['HORIZONS'].split(',') if x.strip()]
+          if not 100 <= outputsize <= 5000:
+              raise SystemExit('outputsize must be between 100 and 5000')
+          if folds < 2 or not horizons or any(x < 1 for x in horizons):
+              raise SystemExit('folds must be >=2 and horizons must be positive integers')
+          PY
       - name: Export EURUSD H1 candles
-        if: ${{ secrets.TWELVE_DATA_KEY != '' }}
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
           OUTPUTSIZE: ${{ inputs.outputsize }}
         run: python fetch_eurusd_research_data.py --output data/eurusd_h1.csv --outputsize "$OUTPUTSIZE"
       - name: Run multi-horizon walk-forward ablation
-        if: ${{ secrets.TWELVE_DATA_KEY != '' }}
         env:
           HORIZONS: ${{ inputs.horizons }}
           FOLDS: ${{ inputs.folds }}
         run: python evaluate_market_structure.py data/eurusd_h1.csv --horizons "$HORIZONS" --folds "$FOLDS" --min-train 300 --output microstructure_ablation.json
       - name: Upload research outputs
-        if: ${{ secrets.TWELVE_DATA_KEY != '' && always() }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: eurusd-market-structure-research
@@ -76,8 +74,3 @@ jobs:
             data/eurusd_h1.metadata.json
           if-no-files-found: warn
           retention-days: 14
-      - name: Report missing credential
-        if: ${{ secrets.TWELVE_DATA_KEY == '' }}
-        run: |
-          echo 'No market-data report was generated.'
-          echo 'Add TWELVE_DATA_KEY under repository Settings > Secrets and variables > Actions, then rerun this workflow.'

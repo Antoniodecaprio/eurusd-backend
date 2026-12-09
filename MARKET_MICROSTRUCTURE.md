@@ -43,3 +43,14 @@ The baseline is a regularized logistic model using lagged returns and realized v
 - reports pooled out-of-sample accuracy, balanced accuracy, Brier score and log loss.
 
 This is a screening experiment, not proof of a durable edge. Before promotion, require a separate sealed holdout, confidence intervals for paired score differences, multiple market regimes, realistic spread/slippage sensitivity, and a pre-registered decision threshold. Do not tune on the sealed holdout.
+
+## Reproducible historical data export
+Use `fetch_eurusd_research_data.py` to request up to 5,000 EUR/USD H1 candles from Twelve Data, matching the application's existing market-data provider:
+
+```bash
+export TWELVE_DATA_KEY="your-key"
+python fetch_eurusd_research_data.py --output data/eurusd_h1.csv --outputsize 5000
+python evaluate_market_structure.py data/eurusd_h1.csv --horizon 6 --folds 5 --min-train 300 --output microstructure_ablation.json
+```
+
+The exporter writes a metadata JSON with the UTC date range, valid row count and time-gap diagnostics. Credentials are read from the environment and are not written to files or printed. Do not commit downloaded market data or metadata if they contain licensed or account-specific data. Check provider plan limits before running. Exported candles are provider OHLC data, not a consolidated OTC FX order book.

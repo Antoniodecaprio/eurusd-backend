@@ -93,7 +93,13 @@ def build_dataset(frame: pd.DataFrame, horizon: int = 6, lookback: int = 240):
         above = (zones.get("above") or [])
         below = (zones.get("below") or [])
         atr = float(result["atr_14"])
-        sweeps = result.get("recent_sweeps") or []
+        # For a predictive feature, only count a sweep confirmed on this
+        # exact completed candle. Older events remain available in API context
+        # but must not masquerade as a fresh event for multiple subsequent bars.
+        sweeps = [
+            item for item in (result.get("recent_sweeps") or [])
+            if str(item.get("timestamp")) == str(result.get("as_of"))
+        ]
         structure_rows.append({
             "pressure_proxy": pressure.get("signed_pressure_proxy"),
             "pressure_available": 1.0 if pressure else 0.0,

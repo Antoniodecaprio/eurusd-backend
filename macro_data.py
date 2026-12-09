@@ -87,6 +87,50 @@ def _monthly_aggregate(series: pd.Series, method: str) -> pd.Series:
     result.index = result.index.to_timestamp("M")
     return result
 
+def rebase_cpi_indices(us_cpi: pd.Series, euro_cpi: pd.Series, base_month: str = "2015-01") -> tuple[pd.Series, pd.Series]:
+    """Rebase both CPI indices to 100 in the same reference month."""
+    period = pd.Period(base_month, freq="M")
+    def base_value(series: pd.Series, name: str) -> float:
+        values = pd.Series(series).copy()
+        values.index = pd.to_datetime(values.index).to_period("M")
+        match = values[values.index == period].dropna()
+        if match.empty or not np.isfinite(float(match.iloc[-1])) or float(match.iloc[-1]) <= 0:
+            raise ValueError(f"{name} has no positive observation for common CPI base month {base_month}.")
+        return float(match.iloc[-1])
+    us_base = base_value(us_cpi, "US CPI")
+    euro_base = base_value(euro_cpi, "Euro-area HICP")
+    return pd.Series(us_cpi, dtype=float) / us_base * 100.0, pd.Series(euro_cpi, dtype=float) / euro_base * 100.0
+
+
+def monthly_gap_diagnostics(series: Mapping[str, pd.Series], start: str = "1999-01-31") -> dict:
+    """Describe source-level monthly gaps without filling or rejecting observations."""
+    normalized = {}
+    for name, values in series.items():
+        item = pd.Series(values).copy()
+        item.index = pd.to_datetime(item.index).to_period("M").to_timestamp("M")
+        normalized[name] = item.dropna()
+    if not normalized or all(item.empty for item in normalized.values()):
+        return {"status": "unavailable", "missing_months_by_source": {}, "note": "No monthly observations available."}
+    last = max(item.index.max() for item in normalized.values() if not item.empty)
+    expected = pd.period_range(pd.Timestamp(start).to_period("M"), last.to_period("M"), freq="M")
+    missing = {}
+    counts = {}
+    for name, item in normalized.items():
+        observed = set(item.index.to_period("M"))
+        absent = [str(period) for period in expected if period not in observed]
+        missing[name] = absent
+        counts[name] = int(len(item))
+    any_missing = any(missing.values())
+    return {
+        "status": "gaps_detected" if any_missing else "continuous",
+        "expected_month_count": int(len(expected)),
+        "source_observation_counts": counts,
+        "missing_month_count_by_source": {name: len(values) for name, values in missing.items()},
+        "missing_months_by_source": missing,
+        "policy": "Missing months are reported and omitted from aligned calculations; no interpolation or forward-fill is applied.",
+    }
+
+
 def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=None) -> pd.DataFrame:
     """Select only revisions released by as_of_date and align lagged CPI to spot months."""
     if not isinstance(releases, Mapping):
@@ -118,6 +162,6 @@ def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=N
     values = frame[["spot", "us_cpi", "ez_cpi"]].to_numpy(dtype=float)
     if not np.isfinite(values).all() or (values <= 0).any():
         raise ValueError("Aligned spot and CPI values must be finite and positive.")
-    frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
+    frame["us_cpi"], frame["ez_cpi"] = rebase_cpi_indices(frame["us_cpi"], frame["ez_cpi"], "2015-01")\n    frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
     frame.index.name = "observation_month"
     return frame

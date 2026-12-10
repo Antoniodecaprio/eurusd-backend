@@ -42,7 +42,7 @@ jobs:
       - name: Compile application
         run: python -m py_compile main.py accuracy_engine.py train_accuracy_engine.py evaluate_regime_challengers.py download_eurusd_h1.py audit_eurusd_h1.py gap_register.py
       - name: Detect undefined names and local use-before-assignment
-        run: ruff check --select F821,F823 main.py probability_engine.py accuracy_engine.py train_accuracy_engine.py evaluate_regime_challengers.py download_eurusd_h1.py audit_eurusd_h1.py gap_register.py tests
+        run: ruff check --select F821,F823 main.py probability_engine.py accuracy_engine.py train_accuracy_engine.py evaluate_regime_challengers.py download_eurusd_h1.py audit_eurusd_h1.py gap_register.py forecast_scoring.py tests
       - name: Run unit tests
         run: pytest -q
 

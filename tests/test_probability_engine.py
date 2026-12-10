@@ -50,3 +50,37 @@ def test_gated_calibration_is_identity_without_evidence():
     np.testing.assert_allclose(out, p)
     assert drift_gate == 0.0
     assert drift_score == 0.0
+
+
+def test_single_class_oof_targets_use_prevalence_fallback():
+    frame = pd.DataFrame({
+        "model_a": np.linspace(0.2, 0.8, 60),
+        "model_b": np.linspace(0.3, 0.7, 60),
+        "target": np.zeros(60, dtype=int),
+    })
+    stack = pe._fit_stack_and_calibrator(frame, ["model_a", "model_b"])
+    assert stack["mode"] == "constant_prior"
+    assert 0.0 < stack["prior_probability"] < 0.5
+    fitted = pe._fit_full_stack(frame, ["model_a", "model_b"], stack)
+    predictions = pe._predict_stack(
+        {"model_a": np.array([0.4, 0.6]), "model_b": np.array([0.5, 0.5])},
+        fitted,
+    )
+    np.testing.assert_allclose(predictions, stack["prior_probability"])
+
+
+def test_two_class_oof_with_single_class_meta_crossfit_uses_linear_fallback(monkeypatch):
+    frame = pd.DataFrame({
+        "model_a": np.linspace(0.2, 0.8, 80),
+        "model_b": np.linspace(0.3, 0.7, 80),
+        "target": np.tile([0, 1], 40),
+    })
+    monkeypatch.setattr(
+        pe, "_crossfit_meta",
+        lambda base_frame, names: (
+            np.ones((40, 2)), np.zeros(40, dtype=int), None, None
+        ),
+    )
+    stack = pe._fit_stack_and_calibrator(frame, ["model_a", "model_b"])
+    assert stack["mode"] == "single_layer_fallback"
+    assert stack["calibration_status"] == "insufficient_crossfit_history"

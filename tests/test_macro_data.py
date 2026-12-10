@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from macro_data import SERIES_IDS, build_macro_vintage_frame, spot_month_availability_dates
+from macro_data import (SERIES_IDS, build_macro_vintage_frame, spot_month_availability_dates, rebase_cpi_indices, monthly_gap_diagnostics)
 
 
 def releases():
@@ -64,7 +64,7 @@ def test_vintage_frame_uses_revision_once_it_is_published():
 def test_cpi_observation_is_lagged_one_month_and_real_rate_sign_is_correct():
     result = build_macro_vintage_frame(releases(), "2020-08-31")
     row = result.loc[pd.Timestamp("2020-03-31")]
-    assert row["us_cpi"] == pytest.approx(252.0)
+    assert row["us_cpi"] == pytest.approx(252.0 / 252.0 * 100.0)
     expected_q = np.log(row["spot"]) + np.log(row["ez_cpi"]) - np.log(row["us_cpi"])
     assert row["q"] == pytest.approx(expected_q)
 
@@ -124,3 +124,61 @@ def test_monthly_spot_availability_uses_last_daily_observation_release():
     availability = spot_month_availability_dates(daily)
     assert availability.loc[pd.Timestamp("2020-01-31")] == pd.Timestamp("2020-02-03")
     assert availability.loc[pd.Timestamp("2020-02-29")] == pd.Timestamp("2020-02-03")
+
+
+
+def test_cpi_rebasing_uses_one_common_month_and_preserves_relative_q_changes():
+    dates = pd.date_range("2014-12-31", periods=4, freq="ME")
+    us = pd.Series([240.0, 250.0, 252.0, 255.0], index=dates)
+    euro = pd.Series([100.0, 101.0, 102.0, 103.0], index=dates)
+    us_rebased, euro_rebased = rebase_cpi_indices(us, euro, "2015-01")
+    assert us_rebased.loc[pd.Timestamp("2015-01-31")] == pytest.approx(100.0)
+    assert euro_rebased.loc[pd.Timestamp("2015-01-31")] == pytest.approx(100.0)
+    q_original = np.log(euro) - np.log(us)
+    q_rebased = np.log(euro_rebased) - np.log(us_rebased)
+    assert np.diff(q_rebased.to_numpy()) == pytest.approx(np.diff(q_original.to_numpy()))
+
+
+def test_gap_diagnostics_identify_source_and_do_not_fill_missing_month():
+    months = pd.date_range("2025-09-30", periods=4, freq="ME")
+    spot = pd.Series([1.16, 1.15, 1.14], index=[months[0], months[1], months[3]])
+    us = pd.Series([300.0, 301.0, 302.0, 303.0], index=months)
+    euro = pd.Series([125.0, 126.0, 127.0, 128.0], index=months)
+    result = monthly_gap_diagnostics({"spot": spot, "us_cpi": us, "ez_cpi": euro}, start="2025-09-30")
+    assert result["status"] == "gaps_detected"
+    assert result["missing_months_by_source"]["spot"] == ["2025-11"]
+    assert result["missing_months_by_source"]["us_cpi"] == []
+    assert result["missing_months_by_source"]["ez_cpi"] == []
+    assert len(spot.dropna()) == 3
+
+
+def test_pre_2015_alfred_origin_remains_available_without_future_base_value():
+    data = releases()
+    # An evaluation origin before Jan-2015 must not require CPI observations
+    # that were not yet available at that historical origin.
+    result = build_macro_vintage_frame(data, "2020-05-31")
+    assert not result.empty
+    assert result.attrs["cpi_base_month"] is None
+
+
+def test_realtime_end_excludes_expired_vintage_at_origin():
+    data = releases()
+    sid = SERIES_IDS["us_cpi"]
+    data[sid]["realtime_end"] = pd.Timestamp("2020-12-31")
+    data[sid] = pd.concat([
+        data[sid],
+        pd.DataFrame({
+            "date": [pd.Timestamp("2019-12-31")],
+            "realtime_start": [pd.Timestamp("2020-01-01")],
+            "realtime_end": [pd.Timestamp("2020-02-29")],
+            "value": [240.0],
+        }),
+        pd.DataFrame({
+            "date": [pd.Timestamp("2019-12-31")],
+            "realtime_start": [pd.Timestamp("2020-03-01")],
+            "realtime_end": [pd.Timestamp("2262-04-11")],
+            "value": [241.0],
+        }),
+    ], ignore_index=True)
+    result = build_macro_vintage_frame(data, "2020-04-01")
+    assert result.loc[pd.Timestamp("2020-01-31"), "us_cpi"] == pytest.approx(241.0)

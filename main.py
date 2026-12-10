@@ -30,6 +30,7 @@ from probability_engine import run_probability_engine
 from accuracy_engine import build_features as build_accuracy_features, load_artifact as load_accuracy_artifact, predict_artifact as predict_accuracy_artifact
 from functools import lru_cache
 from gap_register import get_gap_register_payload
+from forecast_scoring import score_matured_forecasts
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 ENABLE_TELEGRAM_ALERTS = os.getenv("ENABLE_TELEGRAM_ALERTS", "false").strip().lower() == "true"
+ENABLE_FORECAST_OUTCOME_LEDGER = os.getenv("ENABLE_FORECAST_OUTCOME_LEDGER", "false").strip().lower() == "true"
 ACCURACY_MODEL_PATH = os.getenv("ACCURACY_MODEL_PATH", "artifacts/eurusd_72h_accuracy.joblib")
 _ACCURACY_ARTIFACT = None
 _ACCURACY_ARTIFACT_MTIME = None
@@ -957,6 +959,8 @@ def save_journal_record(record):
 
 def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_price, probability_up, horizon_hours, origin_source):
     """Persist a provenance-labelled immutable forecast snapshot for later resolution."""
+    if not ENABLE_FORECAST_OUTCOME_LEDGER:
+        return {"status": "disabled"}
     if not _supabase_is_configured():
         logger.warning("Outcome ledger not configured: Supabase credentials unavailable")
         return {"status": "not_configured"}
@@ -990,6 +994,96 @@ def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_
     except Exception as exc:
         logger.warning("Forecast outcome snapshot was not saved: %s", str(exc)[:200])
         return {"status": "unavailable", "reason": str(exc)[:200]}
+
+
+def resolve_matured_forecast_outcomes(hourly_frame, candle_source, limit=100):
+    """Resolve due ledger rows from completed H1 candles from the same source."""
+    if not ENABLE_FORECAST_OUTCOME_LEDGER or not _supabase_is_configured():
+        return {"status": "disabled", "resolved_count": 0}
+    if hourly_frame is None or hourly_frame.empty or "Close" not in hourly_frame:
+        return {"status": "no_candles", "resolved_count": 0}
+    try:
+        candles = hourly_frame[["Close"]].copy().sort_index()
+        candles.index = pd.to_datetime(candles.index, utc=True)
+        candles = candles.loc[np.isfinite(pd.to_numeric(candles["Close"], errors="coerce"))]
+        latest_time = candles.index[-1]
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
+            headers=_supabase_headers(),
+            params={
+                "select": "forecast_id,target_time_utc,origin_source",
+                "outcome_status": "eq.pending",
+                "origin_source": f"eq.{str(candle_source)}",
+                "target_time_utc": f"lte.{latest_time.isoformat()}",
+                "order": "target_time_utc.asc",
+                "limit": str(max(1, min(int(limit), 500))),
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        resolved = 0
+        for row in rows:
+            target_time = pd.Timestamp(row["target_time_utc"])
+            target_time = target_time.tz_localize("UTC") if target_time.tzinfo is None else target_time.tz_convert("UTC")
+            eligible = candles.loc[candles.index >= target_time]
+            if eligible.empty:
+                continue
+            realized_time = eligible.index[0]
+            realized_price = float(eligible["Close"].iloc[0])
+            if not np.isfinite(realized_price) or realized_price <= 0:
+                continue
+            update = requests.patch(
+                f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
+                headers=_supabase_headers("return=minimal"),
+                params={"forecast_id": f"eq.{row['forecast_id']}", "outcome_status": "eq.pending"},
+                json={
+                    "target_price": realized_price,
+                    "realized_time_utc": realized_time.isoformat(),
+                    "outcome_source": str(candle_source),
+                    "outcome_status": "resolved",
+                    "resolved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "resolution_note": "First completed H1 candle at or after nominal elapsed-hour target; same provider as forecast origin.",
+                },
+                timeout=10,
+            )
+            update.raise_for_status()
+            resolved += 1
+        return {"status": "success", "resolved_count": resolved}
+    except Exception as exc:
+        logger.warning("Forecast outcome resolution unavailable: %s", str(exc)[:200])
+        return {"status": "unavailable", "resolved_count": 0, "reason": str(exc)[:200]}
+
+
+def get_resolved_forecast_outcomes(limit=5000):
+    if not ENABLE_FORECAST_OUTCOME_LEDGER or not _supabase_is_configured():
+        raise HTTPException(status_code=503, detail="Forecast outcome ledger is disabled or not configured.")
+    response = requests.get(
+        f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
+        headers=_supabase_headers(),
+        params={
+            "select": "forecast_id,forecast_origin_utc,target_time_utc,origin_price,target_price,probability_up,horizon_hours,origin_source,outcome_source,realized_time_utc",
+            "outcome_status": "eq.resolved",
+            "order": "forecast_origin_utc.asc",
+            "limit": str(max(1, min(int(limit), 10000))),
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    valid = []
+    for row in rows:
+        if row.get("origin_source") != row.get("outcome_source"):
+            continue
+        valid.append({
+            "forecast_id": row["forecast_id"],
+            "forecast_origin_utc": row["forecast_origin_utc"],
+            "target_time_utc": row["target_time_utc"],
+            "origin_price": row["origin_price"],
+            "target_price": row["target_price"],
+            "probability_up": row["probability_up"],
+        })
+    return valid
 
 def get_journal_rows(limit=None):
     if _supabase_is_configured():
@@ -1626,6 +1720,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "mtf_trend": mtf_alignment, "regime": market_regime, "adx": round(current_adx, 2), "forecast_days": req.forecast_days
         }
         save_journal_record(journal_record)
+        if ENABLE_FORECAST_OUTCOME_LEDGER:
+            resolve_matured_forecast_outcomes(df, candle_meta.get("source", "unknown"))
 
         # Immutable research snapshot from the last completed H1 candle.
         try:
@@ -1851,6 +1947,19 @@ def get_short_term_forecast(req: ShortTermRequest):
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1)
         }
         return short_term_api_response("degraded", fallback_response)
+
+
+@app.get("/forecast-performance")
+def get_forecast_performance(limit: int = 5000):
+    """Read-only, matured-outcome scoring for the V4.4 probability forecasts."""
+    try:
+        records = get_resolved_forecast_outcomes(limit=limit)
+        return score_matured_forecasts(records, min_prior_outcomes=30)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Forecast performance report unavailable")
+        raise HTTPException(status_code=503, detail="Forecast performance report is temporarily unavailable.") from exc
 
 @app.get("/journal")
 def get_journal():

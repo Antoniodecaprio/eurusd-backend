@@ -262,7 +262,8 @@ def evaluate_macro_forecasts(
             try:
                 if origin_date not in origin_fit_cache:
                     origin_fit_cache[origin_date] = fit_real_rate_dynamics(
-                        origin_frame["q"].to_numpy(dtype=float)
+                        origin_frame["q"].to_numpy(dtype=float),
+                        observation_dates=origin_frame.index,
                     )
                 forecast = forecast_macro_from_history(
                     spot=origin_spot,

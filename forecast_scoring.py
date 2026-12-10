@@ -1,0 +1,149 @@
+"""Prequential scoring for persisted EUR/USD forecast outcomes.
+
+This module is deliberately separate from model fitting and trade execution.
+Only forecasts whose target timestamp has passed are scored. Baseline
+probabilities are estimated from earlier matured outcomes only.
+"""
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+
+
+REQUIRED_COLUMNS = {
+    "forecast_id",
+    "forecast_origin_utc",
+    "target_time_utc",
+    "origin_price",
+    "target_price",
+    "probability_up",
+}
+
+
+def _as_utc(values: pd.Series, field: str) -> pd.Series:
+    parsed = pd.to_datetime(values, utc=True, errors="coerce")
+    if parsed.isna().any():
+        raise ValueError(f"{field} contains missing or invalid timestamps.")
+    return parsed
+
+
+def score_matured_forecasts(
+    records: Iterable[dict] | pd.DataFrame,
+    as_of_utc=None,
+    min_prior_outcomes: int = 30,
+    reliability_bins: int = 10,
+) -> dict:
+    """Score matured directional forecasts without using future outcomes in baselines.
+
+    Expected columns: forecast_id, forecast_origin_utc, target_time_utc,
+    origin_price, target_price, probability_up. A target is considered matured
+    only when target_time_utc <= as_of_utc. For each scored forecast, the
+    comparison baseline is the empirical up-rate among earlier matured
+    forecasts with the same horizon bucket (in hours). Until enough prior
+    outcomes exist, a neutral 0.5 baseline is used and explicitly reported.
+    """
+    if min_prior_outcomes < 1 or reliability_bins < 2:
+        raise ValueError("min_prior_outcomes must be >= 1 and reliability_bins >= 2.")
+    frame = records.copy() if isinstance(records, pd.DataFrame) else pd.DataFrame(list(records))
+    missing = REQUIRED_COLUMNS.difference(frame.columns)
+    if missing:
+        raise ValueError("Missing forecast scoring columns: " + ", ".join(sorted(missing)))
+    if frame.empty:
+        return {"status": "insufficient_data", "reason": "no_forecasts", "sample_count": 0}
+
+    frame = frame[list(REQUIRED_COLUMNS)].copy()
+    frame["forecast_origin_utc"] = _as_utc(frame["forecast_origin_utc"], "forecast_origin_utc")
+    frame["target_time_utc"] = _as_utc(frame["target_time_utc"], "target_time_utc")
+    for col in ("origin_price", "target_price", "probability_up"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if frame[["origin_price", "target_price", "probability_up"]].isna().any().any():
+        raise ValueError("Price and probability fields must be finite numbers.")
+    numeric = frame[["origin_price", "target_price", "probability_up"]].to_numpy(float)
+    if not np.isfinite(numeric).all() or (frame[["origin_price", "target_price"]] <= 0).any().any():
+        raise ValueError("Prices must be positive and all numeric values finite.")
+    if not frame["probability_up"].between(0.0, 1.0).all():
+        raise ValueError("probability_up must be between 0 and 1.")
+    if (frame["target_time_utc"] <= frame["forecast_origin_utc"]).any():
+        raise ValueError("Every target_time_utc must follow its forecast origin.")
+    if frame["forecast_id"].isna().any() or frame["forecast_id"].duplicated().any():
+        raise ValueError("forecast_id values must be present and unique.")
+
+    as_of = pd.Timestamp.now(tz="UTC") if as_of_utc is None else pd.Timestamp(as_of_utc)
+    as_of = as_of.tz_localize("UTC") if as_of.tzinfo is None else as_of.tz_convert("UTC")
+    frame = frame.loc[frame["target_time_utc"] <= as_of].copy()
+    if frame.empty:
+        return {"status": "insufficient_data", "reason": "no_matured_forecasts", "sample_count": 0}
+
+    frame["horizon_hours"] = (
+        (frame["target_time_utc"] - frame["forecast_origin_utc"]).dt.total_seconds() / 3600.0
+    ).round(3)
+    frame["actual_up"] = (frame["target_price"] > frame["origin_price"]).astype(int)
+    frame = frame.sort_values(["target_time_utc", "forecast_origin_utc", "forecast_id"])
+    baseline = []
+    prior_counts = []
+    history: dict[float, list[int]] = {}
+    for row in frame.itertuples(index=False):
+        outcomes = history.setdefault(row.horizon_hours, [])
+        prior_counts.append(len(outcomes))
+        baseline.append(float(np.mean(outcomes)) if len(outcomes) >= min_prior_outcomes else 0.5)
+        outcomes.append(int(row.actual_up))
+    frame["baseline_probability"] = baseline
+    frame["baseline_prior_count"] = prior_counts
+
+    y = frame["actual_up"].to_numpy(dtype=int)
+    p = np.clip(frame["probability_up"].to_numpy(dtype=float), 1e-7, 1 - 1e-7)
+    b = np.clip(frame["baseline_probability"].to_numpy(dtype=float), 1e-7, 1 - 1e-7)
+    candidate_brier = float(np.mean((p - y) ** 2))
+    baseline_brier = float(np.mean((b - y) ** 2))
+    candidate_logloss = float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+    baseline_logloss = float(-np.mean(y * np.log(b) + (1 - y) * np.log(1 - b)))
+    bins = []
+    edges = np.linspace(0.0, 1.0, reliability_bins + 1)
+    for index in range(reliability_bins):
+        mask = ((p >= edges[index]) & (p < edges[index + 1])
+                if index < reliability_bins - 1
+                else (p >= edges[index]) & (p <= edges[index + 1]))
+        if mask.any():
+            bins.append({
+                "lower_probability": float(edges[index]),
+                "upper_probability": float(edges[index + 1]),
+                "count": int(mask.sum()),
+                "mean_forecast_probability": float(np.mean(p[mask])),
+                "observed_up_frequency": float(np.mean(y[mask])),
+            })
+    count = int(len(frame))
+    return {
+        "status": "scored",
+        "sample_count": count,
+        "as_of_utc": as_of.isoformat(),
+        "matured_only": True,
+        "baseline_method": "prequential_empirical_up_rate_by_exact_horizon_hours; neutral_0.5_until_minimum_history",
+        "minimum_prior_outcomes": int(min_prior_outcomes),
+        "baseline_warmup_forecasts": int((frame["baseline_prior_count"] < min_prior_outcomes).sum()),
+        "actual_up_rate": float(np.mean(y)),
+        "candidate": {
+            "brier_score": candidate_brier,
+            "log_loss": candidate_logloss,
+            "directional_accuracy_at_0_5": float(np.mean((p >= 0.5) == (y == 1))),
+        },
+        "baseline": {
+            "brier_score": baseline_brier,
+            "log_loss": baseline_logloss,
+        },
+        "brier_skill_score_vs_prequential_baseline": (
+            float(1.0 - candidate_brier / baseline_brier) if baseline_brier > 0 else None
+        ),
+        "log_loss_skill_vs_prequential_baseline": (
+            float(1.0 - candidate_logloss / baseline_logloss) if baseline_logloss > 0 else None
+        ),
+        "reliability_bins": bins,
+        "horizon_hours": sorted(float(v) for v in frame["horizon_hours"].unique()),
+        "limitations": [
+            "Forecasts with overlapping target windows are not independent observations.",
+            "Skill estimates are descriptive; confidence intervals require block-aware resampling.",
+            "Exact-horizon baselines may remain in neutral warmup for sparse horizon groups.",
+        ],
+    }

@@ -433,10 +433,14 @@ def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch
 
 
 def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
-    idx = pd.date_range("2010-01-01", periods=150, freq="MS")
-    spot = pd.Series(np.linspace(1.05, 1.20, len(idx)), index=idx)
-    us_cpi = pd.Series(np.linspace(200.0, 250.0, len(idx)), index=idx)
-    euro_cpi = pd.Series(np.linspace(100.0, 125.0, len(idx)), index=idx)
+    fixture = pd.read_csv(Path(__file__).parent / "fixtures" / "fred_macro_sample.csv")
+    fixture["date"] = pd.to_datetime(fixture["date"])
+    idx_spot = fixture.loc[fixture["series_id"] == "DEXUSEU"]
+    idx_us = fixture.loc[fixture["series_id"] == "CPIAUCSL"]
+    idx_euro = fixture.loc[fixture["series_id"] == "CP0000EZCCM086NEST"]
+    spot = pd.Series(idx_spot["value"].to_numpy(), index=idx_spot["date"])
+    us_cpi = pd.Series(idx_us["value"].to_numpy(), index=idx_us["date"])
+    euro_cpi = pd.Series(idx_euro["value"].to_numpy(), index=idx_euro["date"])
 
     class FakeFred:
         def __init__(self, api_key):

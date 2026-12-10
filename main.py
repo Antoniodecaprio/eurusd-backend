@@ -27,7 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
-from macro_data import SERIES_IDS
+from macro_data import SERIES_IDS, rebase_cpi_indices, monthly_gap_diagnostics
 from accuracy_engine import (
     build_features as build_accuracy_features,
     load_accuracy_bundle,
@@ -622,25 +622,32 @@ def fetch_macro_data_cached(cache_buster: str):
         monthly = series.resample("ME")
         return monthly.mean() if aggregation == "mean" else monthly.last()
 
-    # Match the ALFRED evaluator: monthly-average DEXUSEU and the
-    # composition-consistent euro-area HICP series across the full history.
+    # Live FRED snapshot: monthly-average DEXUSEU and calendar-shifted CPI.
+    # The one-month shift is an approximation, not exact release-date timing.
     spot = to_month_end(fred.get_series("DEXUSEU"), aggregation="mean")
     us_cpi = to_month_end(fred.get_series("CPIAUCSL")).shift(1)
     ez_cpi = to_month_end(fred.get_series("CP0000EZCCM086NEST")).shift(1)
 
-    df = pd.DataFrame({'spot': spot, 'us_cpi': us_cpi, 'ez_cpi': ez_cpi}).dropna()
-    df = df[df.index >= '1999-01-01']
-    df['s'] = np.log(df['spot'])
-    df['p_us'] = np.log(df['us_cpi'])
-    df['p_ez'] = np.log(df['ez_cpi'])
-    # FRED DEXUSEU is USD per EUR: q = log(S * EUR_CPI / US_CPI).
-    df['q'] = df['s'] + df['p_ez'] - df['p_us']
+    source_series = {"spot": spot, "us_cpi": us_cpi, "ez_cpi": ez_cpi}
+    data_quality = monthly_gap_diagnostics(source_series, start="1999-01-31")
+    # CPI January 2015 is shifted to February 2015 under the live lag policy.
+    us_cpi, ez_cpi = rebase_cpi_indices(us_cpi, ez_cpi, base_month="2015-02")
+    df = pd.DataFrame({"spot": spot, "us_cpi": us_cpi, "ez_cpi": ez_cpi})
+    df = df[df.index >= "1999-01-01"].dropna()
+    df["s"] = np.log(df["spot"])
+    df["p_us"] = np.log(df["us_cpi"])
+    df["p_ez"] = np.log(df["ez_cpi"])
+    # DEXUSEU is USD per EUR: q = ln(S * EUR_HICP / US_CPI).
+    df["q"] = df["s"] + df["p_ez"] - df["p_us"]
+    df.attrs["data_quality"] = data_quality
+    df.attrs["cpi_base_month"] = "2015-01"
+    df.attrs["publication_lag_method"] = "one_month_calendar_shift_approximation"
     return df
 
 def get_macro_state(df):
     """Return macro context using the same USD-per-EUR real-rate model as /forecast."""
     q_history = pd.to_numeric(df["q"], errors="coerce").dropna().to_numpy(dtype=float)
-    fit = fit_real_rate_dynamics(q_history)
+    fit = fit_real_rate_dynamics(q_history, observation_dates=df.index)
     current_q = float(q_history[-1])
     deviation = (
         current_q - float(fit["q_equilibrium"])
@@ -1275,11 +1282,18 @@ def get_macro_data(limit: int = 120):
             })
         return {
             "status": "success",
-            "schema_version": "1.0",
+            "schema_version": "1.1",
+            "data_quality": frame.attrs.get("data_quality", {"status": "not_reported"}),
+            "cpi_normalization": {
+                "base_month": "2015-01",
+                "base_value": 100,
+                "series": ["CPIAUCSL", "CP0000EZCCM086NEST"],
+            },
+            "publication_lag_method": "one_month_calendar_shift_approximation",
             "source": {
                 "spot": "FRED DEXUSEU (monthly average, USD per EUR)",
-                "us_cpi": "FRED CPIAUCSL (one-month publication lag)",
-                "euro_hicp": "FRED CP0000EZCCM086NEST (one-month publication lag)",
+                "us_cpi": "FRED CPIAUCSL (one-month calendar-shift approximation)",
+                "euro_hicp": "FRED CP0000EZCCM086NEST (one-month calendar-shift approximation)",
             },
             "observation_count": int(len(frame)),
             "returned_count": int(len(records)),
@@ -1354,7 +1368,7 @@ def get_forecast(req: ForecastRequest):
         us_cpi = float(df["us_cpi"].iloc[-1])
         euro_cpi = float(df["ez_cpi"].iloc[-1])
         q_history = df["q"].to_numpy(dtype=float)
-        fitted = fit_real_rate_dynamics(q_history)
+        fitted = fit_real_rate_dynamics(q_history, observation_dates=df.index)
 
         terminal = forecast_macro_from_history(
             spot=spot,

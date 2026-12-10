@@ -12,7 +12,6 @@ from typing import Any, Iterable
 
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import expit
 from scipy.stats import t as student_t
 
 
@@ -81,7 +80,6 @@ def fit_garch_t(log_returns: Iterable[float], min_observations: int = 250) -> di
         variance = max(sample_var, EPS)
         ll = 0.0
         # Standardized t has unit variance.
-        scale_factor = math.sqrt((df - 2.0) / df)
         for value in r:
             z = value / math.sqrt(max(variance, EPS))
             ll += (
@@ -239,7 +237,7 @@ def simulate_price_paths(
         variance = omega + alpha * innovation * innovation + beta * variance
 
     quantiles = np.quantile(paths, [0.05, 0.25, 0.50, 0.75, 0.95], axis=0)
-    return {
+    result = {
         "status": "success", "simulations": simulations, "horizon_bars": horizon,
         "median": quantiles[2].tolist(), "lower_50": quantiles[1].tolist(),
         "upper_50": quantiles[3].tolist(), "lower_90": quantiles[0].tolist(),
@@ -248,6 +246,9 @@ def simulate_price_paths(
         "simulation_method": "GARCH(1,1)-Student-t conditional paths",
         "random_seed": seed,
     }
+    if include_samples:
+        result["samples"] = paths.tolist()
+    return result
 
 
 def crps_ensemble(actual: float, samples: Iterable[float]) -> float:
@@ -266,7 +267,8 @@ def forecast_metrics(actual: Iterable[float], predicted: Iterable[float],
                      lower_50: Iterable[float] | None = None,
                      upper_50: Iterable[float] | None = None,
                      lower_90: Iterable[float] | None = None,
-                     upper_90: Iterable[float] | None = None) -> dict[str, Any]:
+                     upper_90: Iterable[float] | None = None,
+                     origin_prices: Iterable[float] | None = None) -> dict[str, Any]:
     """Point and interval metrics for aligned chronological forecast outcomes."""
     y = _finite_1d(actual, "actual", minimum=2)
     p = _finite_1d(predicted, "predicted", minimum=2)
@@ -277,9 +279,14 @@ def forecast_metrics(actual: Iterable[float], predicted: Iterable[float],
         "sample_count": len(y), "mae": float(np.mean(np.abs(error))),
         "rmse": float(np.sqrt(np.mean(error * error))),
         "bias": float(np.mean(error)),
-        "directional_accuracy": float(np.mean(np.sign(np.diff(p)) == np.sign(np.diff(y))))
-        if len(y) > 2 else None,
     }
+    if origin_prices is not None:
+        origin = _finite_1d(origin_prices, "origin_prices", minimum=2)
+        if len(origin) != len(y):
+            raise ValueError("origin_prices must align with actual and predicted")
+        result["directional_accuracy"] = float(
+            np.mean(np.sign(p - origin) == np.sign(y - origin))
+        )
     for label, low, high, target in (
         ("50", lower_50, upper_50, 0.50), ("90", lower_90, upper_90, 0.90)
     ):
@@ -323,7 +330,7 @@ def purged_walk_forward_splits(index: Iterable[Any], target_end_times: Iterable[
     """Yield expanding chronological folds, purging training targets crossing test start."""
     import pandas as pd
 
-    idx = pd.DatetimeIndex(index)
+    idx = pd.DatetimeIndex(pd.to_datetime(index, utc=True, errors="coerce"))
     ends = pd.to_datetime(list(target_end_times), utc=True, errors="coerce")
     if len(idx) != len(ends) or min_train < 2 or test_size < 1:
         raise ValueError("index/target_end_times must align; train/test sizes must be positive")

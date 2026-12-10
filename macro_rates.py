@@ -132,9 +132,17 @@ def build_rate_yield_context(
                 - math.log1p(ecb_value / 100.0)
             )
 
+    # Compare FEDFUNDS with the average DFF over the same calendar
+    # month; do not compare a monthly average with an unrelated latest day.
     crosscheck = None
-    if fed_monthly and fed_monthly["fresh"] and fed is not None and fed["fresh"]:
-        crosscheck = float(fed_monthly["value"] - fed["value"])
+    if fed_monthly and fed_monthly["fresh"]:
+        monthly_date = pd.Timestamp(fed_monthly["observation_date"])
+        daily_fed = _clean_series(series.get("fed_effective", pd.Series(dtype=float)))
+        same_month = daily_fed[
+            daily_fed.index.to_period("M") == monthly_date.to_period("M")
+        ]
+        if not same_month.empty:
+            crosscheck = float(fed_monthly["value"] - same_month.mean())
 
     return {
         "status": "available" if policy_spread is not None else "partial_or_unavailable",

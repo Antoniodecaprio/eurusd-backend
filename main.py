@@ -1458,6 +1458,15 @@ def get_forecast(req: ForecastRequest):
             "forecast": forecast,
             "forecast_path": forecast_path,
             "historical_data": historical_data,
+            "data_quality": df.attrs.get("data_quality", {"status": "not_reported"}),
+            "cpi_normalization": {
+                "base_month": df.attrs.get("cpi_base_month", "2015-01"),
+                "base_value": 100,
+                "series": ["CPIAUCSL", "CP0000EZCCM086NEST"],
+            },
+            "publication_lag_method": df.attrs.get(
+                "publication_lag_method", "one_month_calendar_shift_approximation"
+            ),
             "tp_sl_available": False,
             "tp_sl_status": "not_applicable_macro_horizon",
             "trend_direction": (

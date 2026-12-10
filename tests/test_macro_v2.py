@@ -92,8 +92,10 @@ def test_macro_loader_uses_same_hicp_series_and_monthly_average_spot(monkeypatch
     # Daily DEXUSEU source observations are averaged within each month.
     jan_spot = fixture.loc[(fixture["series_id"] == "DEXUSEU") & fixture["date"].dt.month.eq(1), "value"].mean()
     feb_spot = fixture.loc[(fixture["series_id"] == "DEXUSEU") & fixture["date"].dt.month.eq(2), "value"].mean()
-    assert frame.loc[pd.Timestamp("2015-02-28"), "spot"] == pytest.approx(jan_spot)
-    assert frame.loc[pd.Timestamp("2015-03-31"), "spot"] == pytest.approx(feb_spot)
+    # FX is not shifted: January and February spot observations stay in
+    # their own calendar months. Only CPI/HICP receive the one-month lag.
+    assert frame.loc[pd.Timestamp("2015-01-31"), "spot"] == pytest.approx(jan_spot)
+    assert frame.loc[pd.Timestamp("2015-02-28"), "spot"] == pytest.approx(feb_spot)
     # January 2015 CPI/HICP is shifted to February and rebased to 100.
     assert frame.loc[pd.Timestamp("2015-02-28"), "us_cpi"] == pytest.approx(100.0)
     assert frame.loc[pd.Timestamp("2015-02-28"), "ez_cpi"] == pytest.approx(100.0)

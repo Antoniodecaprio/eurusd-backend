@@ -152,10 +152,8 @@ def test_gap_diagnostics_identify_source_and_do_not_fill_missing_month():
     assert len(spot.dropna()) == 3
 
 
-def test_pre_2015_alfred_origin_remains_available_without_future_base_value():
+def test_alfred_origin_without_common_base_keeps_native_scale():
     data = releases()
-    # An evaluation origin before Jan-2015 must not require CPI observations
-    # that were not yet available at that historical origin.
     result = build_macro_vintage_frame(data, "2020-05-31")
     assert not result.empty
     assert result.attrs["cpi_base_month"] is None
@@ -172,3 +170,40 @@ def test_gap_aware_fit_uses_only_adjacent_month_transitions():
     assert fit["stationarity_sample_count"] == 80
     assert fit["stationary"] is False
     assert fit["model_type"] == "random_walk_fallback"
+
+
+def test_alfred_frame_uses_january_2015_as_common_cpi_base():
+    spot_dates = pd.date_range("2015-02-02", periods=2, freq="ME")
+    cpi_dates = pd.to_datetime(["2015-01-31"])
+    releases_data = {
+        SERIES_IDS["spot"]: pd.DataFrame({
+            "date": spot_dates,
+            "realtime_start": spot_dates + pd.Timedelta(days=1),
+            "value": [1.13, 1.14],
+        }),
+        SERIES_IDS["us_cpi"]: pd.DataFrame({
+            "date": cpi_dates,
+            "realtime_start": [pd.Timestamp("2015-02-15")],
+            "value": [233.707],
+        }),
+        SERIES_IDS["ez_cpi"]: pd.DataFrame({
+            "date": cpi_dates,
+            "realtime_start": [pd.Timestamp("2015-02-15")],
+            "value": [100.0],
+        }),
+    }
+    # Add a second CPI observation so both lagged series align to March too.
+    for sid, value in ((SERIES_IDS["us_cpi"], 234.0), (SERIES_IDS["ez_cpi"], 100.2)):
+        releases_data[sid] = pd.concat([
+            releases_data[sid],
+            pd.DataFrame({
+                "date": [pd.Timestamp("2015-02-28")],
+                "realtime_start": [pd.Timestamp("2015-03-15")],
+                "value": [value],
+            }),
+        ], ignore_index=True)
+    result = build_macro_vintage_frame(releases_data, "2015-04-30")
+    feb = result.loc[pd.Timestamp("2015-02-28")]
+    assert feb["us_cpi"] == pytest.approx(100.0)
+    assert feb["ez_cpi"] == pytest.approx(100.0)
+    assert result.attrs["cpi_base_month"] == "2015-01"

@@ -58,3 +58,30 @@ def test_reports_insufficient_when_no_forecast_has_matured():
     )
     assert result["status"] == "insufficient_data"
     assert result["reason"] == "no_matured_forecasts"
+
+
+def test_same_maturity_cohort_does_not_leak_outcomes_into_peer_baselines():
+    origin = pd.Timestamp("2026-01-01T00:00:00Z")
+    records = [
+        {
+            "forecast_id": "same-a",
+            "forecast_origin_utc": origin.isoformat(),
+            "target_time_utc": (origin + pd.Timedelta(hours=72)).isoformat(),
+            "origin_price": 1.10,
+            "target_price": 1.11,
+            "probability_up": 0.8,
+        },
+        {
+            "forecast_id": "same-b",
+            "forecast_origin_utc": origin.isoformat(),
+            "target_time_utc": (origin + pd.Timedelta(hours=72)).isoformat(),
+            "origin_price": 1.10,
+            "target_price": 1.09,
+            "probability_up": 0.2,
+        },
+    ]
+    result = score_matured_forecasts(
+        records, as_of_utc="2026-01-10T00:00:00Z", min_prior_outcomes=1
+    )
+    # Neither forecast may use the other's outcome as a prior observation.
+    assert result["baseline_warmup_forecasts"] == 2

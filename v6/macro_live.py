@@ -1,0 +1,465 @@
+"""Live, point-in-time macro context for the V6 research API.
+
+Sources:
+- ShowMyTrades public economic calendar for EUR/USD event consensus and schedule.
+- BLS Public Data API v1 for headline/core CPI index observations.
+
+This module reports context only. It does not translate a data surprise into
+an EUR/USD direction or alter the production forecast path.
+"""
+from __future__ import annotations
+
+import math
+import re
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import requests
+from fastapi import APIRouter, Query
+
+router = APIRouter()
+
+CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
+BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+CALENDAR_TTL = timedelta(minutes=15)
+BLS_TTL = timedelta(hours=12)
+HTTP_TIMEOUT_SECONDS = 15
+
+BLS_SERIES = {
+    "headline": "CUSR0000SA0",
+    "core": "CUSR0000SA0L1E",
+}
+_CACHE: dict[str, tuple[datetime, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+class MacroLiveError(RuntimeError):
+    """A live macro source returned unusable data."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _cache_get(key: str, ttl: timedelta) -> Any | None:
+    now = _utc_now()
+    with _CACHE_LOCK:
+        item = _CACHE.get(key)
+        if item and item[0] > now:
+            return item[1]
+    return None
+
+
+def _cache_set(key: str, ttl: timedelta, value: Any) -> None:
+    with _CACHE_LOCK:
+        _CACHE[key] = (_utc_now() + ttl, value)
+
+
+def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
+    response = requests.get(
+        CALENDAR_URL,
+        params={
+            "currency": "EUR,USD",
+            "impact": "high,medium",
+            "days": days,
+            "format": "json",
+        },
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "EURUSD-V6-Research/1.0 (economic calendar)",
+        },
+        timeout=HTTP_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+        raise MacroLiveError("calendar_response_missing_events")
+
+    server_time = _parse_utc(payload.get("server_time_iso"))
+    coverage_start = _parse_utc(payload.get("from"))
+    coverage_end = _parse_utc(payload.get("to"))
+    now = _utc_now()
+    coverage_verified = bool(
+        server_time and coverage_start and coverage_end
+        and coverage_start <= server_time <= coverage_end
+        and coverage_end >= server_time + timedelta(days=days)
+    )
+
+    events: list[dict[str, Any]] = []
+    invalid_event_times = 0
+    for raw in payload["events"]:
+        if not isinstance(raw, dict):
+            continue
+        currency = str(raw.get("currency") or "").upper()
+        if currency not in {"EUR", "USD"}:
+            continue
+        raw_time = raw.get("ts")
+        event_time = None
+        if raw_time not in (None, ""):
+            try:
+                event_time = datetime.fromtimestamp(float(raw_time), tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError):
+                event_time = None
+        if event_time is None:
+            event_time = _parse_utc(raw.get("time") or raw.get("datetime") or raw.get("date"))
+        if event_time is None:
+            invalid_event_times += 1
+        events.append({
+            "id": str(raw.get("id") or ""),
+            "title": str(raw.get("title") or "Economic event"),
+            "currency": currency,
+            "impact": str(raw.get("impact") or "unknown").lower(),
+            "datetime_utc": event_time.isoformat() if event_time else None,
+            "period": str(raw.get("period") or "") or None,
+            "forecast": str(raw.get("forecast") or ""),
+            "previous": str(raw.get("previous") or ""),
+            "actual": str(raw.get("actual") or ""),
+            "status": str(raw.get("status") or "unknown"),
+            "confidence": str(raw.get("confidence") or "unknown"),
+            "forecast_updated_at": str(raw.get("forecast_updated_at") or "") or None,
+            "moved_from_utc": str(raw.get("moved_from") or "") or None,
+        })
+    events.sort(key=lambda item: item["datetime_utc"] or "9999-12-31T23:59:59+00:00")
+    return {
+        "status": "available",
+        "provider": "ShowMyTrades",
+        "retrieved_at_utc": now.isoformat(),
+        "server_time_utc": server_time.isoformat() if server_time else None,
+        "coverage_start_utc": coverage_start.isoformat() if coverage_start else None,
+        "coverage_end_utc": coverage_end.isoformat() if coverage_end else None,
+        "coverage_verified": coverage_verified and invalid_event_times == 0,
+        "requested_days": days,
+        "provider_event_count": payload.get("count", len(events)),
+        "event_count": len(events),
+        "invalid_event_time_count": invalid_event_times,
+        "events": events,
+        "attribution": {
+            "text": "Economic calendar by ShowMyTrades",
+            "url": "https://showmytrades.com/tools/economic-calendar",
+        },
+        "documentation": "https://showmytrades.com/docs/api/economic-calendar",
+    }
+
+
+def _fetch_calendar(days: int) -> dict[str, Any]:
+    cached = _cache_get(f"calendar:{days}", CALENDAR_TTL)
+    if cached is not None:
+        return cached
+    result = _fetch_calendar_uncached(days)
+    _cache_set(f"calendar:{days}", CALENDAR_TTL, result)
+    return result
+
+
+def _parse_bls_results(payload: Any) -> dict[str, list[dict[str, Any]]]:
+    if not isinstance(payload, dict) or payload.get("status") != "REQUEST_SUCCEEDED":
+        raise MacroLiveError("bls_request_not_succeeded")
+    results = payload.get("Results")
+    if isinstance(results, dict):
+        series_rows = results.get("series", [])
+    elif isinstance(results, list) and results:
+        series_rows = results[0].get("series", []) if isinstance(results[0], dict) else []
+    else:
+        series_rows = []
+    parsed: dict[str, list[dict[str, Any]]] = {}
+    for item in series_rows:
+        if not isinstance(item, dict):
+            continue
+        series_id = str(item.get("seriesID") or "")
+        if series_id not in BLS_SERIES.values():
+            continue
+        rows = []
+        for row in item.get("data", []):
+            if not isinstance(row, dict):
+                continue
+            period = str(row.get("period") or "")
+            if not re.fullmatch(r"M(?:0[1-9]|1[0-2])", period):
+                continue
+            try:
+                value = float(row.get("value"))
+                year = int(row.get("year"))
+                month = int(period[1:])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value) or value <= 0:
+                continue
+            rows.append({
+                "year": year,
+                "month": month,
+                "period": f"{year:04d}-{month:02d}",
+                "index": value,
+                "latest": str(row.get("latest") or "").lower() == "true",
+            })
+        parsed[series_id] = sorted(rows, key=lambda x: (x["year"], x["month"]))
+    for series_id in BLS_SERIES.values():
+        if not parsed.get(series_id):
+            raise MacroLiveError(f"bls_series_missing:{series_id}")
+    return parsed
+
+
+def _metric_from_index_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    latest = rows[-1]
+    previous = next(
+        (row for row in reversed(rows[:-1])
+         if (row["year"], row["month"]) ==
+         ((latest["year"] - 1, 12) if latest["month"] == 1 else (latest["year"], latest["month"] - 1))),
+        None,
+    )
+    year_ago = next(
+        (row for row in reversed(rows[:-1])
+         if (row["year"], row["month"]) == (latest["year"] - 1, latest["month"])),
+        None,
+    )
+    mom = ((latest["index"] / previous["index"]) - 1.0) * 100.0 if previous else None
+    yoy = ((latest["index"] / year_ago["index"]) - 1.0) * 100.0 if year_ago else None
+    return {
+        "latest_period": latest["period"],
+        "index_value": latest["index"],
+        "previous_month_index": previous["index"] if previous else None,
+        "mom_percent": mom,
+        "mom_percent_rounded_1dp": round(mom, 1) if mom is not None else None,
+        "year_ago_index": year_ago["index"] if year_ago else None,
+        "yoy_percent": yoy,
+        "yoy_percent_rounded_1dp": round(yoy, 1) if yoy is not None else None,
+        "method": "100 * (latest_index / comparator_index - 1)",
+    }
+
+
+def _fetch_bls_uncached() -> dict[str, Any]:
+    now = _utc_now()
+    payload = {
+        "seriesid": list(BLS_SERIES.values()),
+        "startyear": str(now.year - 1),
+        "endyear": str(now.year),
+    }
+    response = requests.post(
+        BLS_URL,
+        json=payload,
+        headers={"Accept": "application/json"},
+        timeout=HTTP_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    series = _parse_bls_results(response.json())
+    headline = _metric_from_index_rows(series[BLS_SERIES["headline"]])
+    core = _metric_from_index_rows(series[BLS_SERIES["core"]])
+    period_match = headline["latest_period"] == core["latest_period"]
+    return {
+        "status": "available" if period_match else "partial",
+        "provider": "US Bureau of Labor Statistics",
+        "api": "BLS Public Data API v1",
+        "retrieved_at_utc": now.isoformat(),
+        "series": {
+            "headline": BLS_SERIES["headline"],
+            "core": BLS_SERIES["core"],
+        },
+        "headline": headline,
+        "core": core,
+        "periods_aligned": period_match,
+        "revision_history": "not supplied by BLS Public Data API v1 response",
+        "limitations": [
+            "Monthly and annual rates are calculated from published index levels.",
+            "The API response does not provide a precise release timestamp or full revision-vintage history.",
+        ],
+    }
+
+
+def _fetch_bls() -> dict[str, Any]:
+    cached = _cache_get("bls:cpi", BLS_TTL)
+    if cached is not None:
+        return cached
+    result = _fetch_bls_uncached()
+    _cache_set("bls:cpi", BLS_TTL, result)
+    return result
+
+
+def _number(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    match = re.search(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)", str(value).replace(",", ""))
+    if not match:
+        return None
+    try:
+        number = float(match.group(0))
+        return number if math.isfinite(number) else None
+    except ValueError:
+        return None
+
+
+def _period_key(value: Any) -> str | None:
+    match = re.search(r"(\d{4})[-/]?(\d{2})", str(value or ""))
+    return f"{match.group(1)}-{match.group(2)}" if match else None
+
+
+def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, Any]:
+    title = event["title"].lower()
+    is_core = "core" in title or "ex food" in title or "less food" in title
+    metric = bls["core"] if is_core else bls["headline"]
+    is_yoy = "yoy" in title or "year-over-year" in title or "year over year" in title
+    measure = "yoy_percent" if is_yoy else "mom_percent"
+    actual = metric.get(measure)
+    event_period = _period_key(event.get("period"))
+    data_period = metric.get("latest_period")
+    forecast = _number(event.get("forecast"))
+    matches = event_period is not None and event_period == data_period and actual is not None
+    surprise = actual - forecast if matches and forecast is not None else None
+    forecast_decimals = None
+    if event.get("forecast"):
+        token = re.search(r"[-+]?(?:\d+(?:\.(\d*))?|\.(\d+))", event["forecast"])
+        if token:
+            forecast_decimals = len(token.group(1) if token.group(1) is not None else token.group(2) or "")
+    return {
+        "status": "matched_period" if matches else "awaiting_matching_official_period",
+        "measure": measure,
+        "series_type": "core" if is_core else "headline",
+        "period": event_period,
+        "official_period": data_period,
+        "actual_percent": actual if matches else None,
+        "actual_percent_rounded_1dp": round(actual, 1) if matches else None,
+        "calendar_consensus_percent": forecast,
+        "surprise_percentage_points": surprise,
+        "consensus_precision_decimals": forecast_decimals,
+        "consensus_vintage_timestamp": event.get("forecast_updated_at"),
+        "consensus_vintage_status": "timestamp_available" if event.get("forecast_updated_at") else "timestamp_not_supplied",
+        "interpretation": (
+            "Low-resolution comparison: calendar consensus is rounded and its exact vintage timestamp is unavailable."
+            if matches and forecast is not None and (forecast_decimals or 0) <= 1
+            else "Descriptive source comparison only; no EUR/USD reaction is inferred."
+        ),
+        "directional_fx_signal": "NOT_COMPUTED",
+    }
+
+
+def build_macro_context(
+    *,
+    calendar: dict[str, Any] | None,
+    bls: dict[str, Any] | None,
+    retrieved_at_utc: datetime | None = None,
+    days: int = 7,
+) -> dict[str, Any]:
+    """Assemble source-labelled macro context; missing sources remain explicit."""
+    retrieved = retrieved_at_utc or _utc_now()
+    calendar_ok = bool(calendar and calendar.get("status") == "available")
+    bls_ok = bool(bls and bls.get("status") in {"available", "partial"})
+    events = calendar.get("events", []) if calendar_ok else []
+    now = _parse_utc(calendar.get("server_time_utc")) if calendar_ok else None
+    coverage_verified = bool(calendar_ok and calendar.get("coverage_verified"))
+    invalid_times = int(calendar.get("invalid_event_time_count") or 0) if calendar_ok else 0
+
+    upcoming = []
+    if now:
+        end = now + timedelta(days=days)
+        for event in events:
+            stamp = _parse_utc(event.get("datetime_utc"))
+            if stamp and now <= stamp <= end:
+                upcoming.append(event)
+
+    upcoming_high = [e for e in upcoming if e.get("impact") == "high"]
+    upcoming_medium = [e for e in upcoming if e.get("impact") == "medium"]
+    if not coverage_verified or invalid_times:
+        event_risk = "UNKNOWN"
+    elif upcoming_high:
+        event_risk = "HIGH"
+    elif upcoming_medium:
+        event_risk = "MEDIUM"
+    else:
+        event_risk = "LOW"
+
+    cpi_events = []
+    if bls_ok and bls.get("periods_aligned"):
+        for event in events:
+            title = event.get("title", "").lower()
+            if "consumer price index" in title or "cpi" in title:
+                cpi_events.append({**event, "official_reconciliation": _cpi_event_actual(event, bls)})
+    else:
+        for event in events:
+            title = event.get("title", "").lower()
+            if "consumer price index" in title or "cpi" in title:
+                cpi_events.append({
+                    **event,
+                    "official_reconciliation": {
+                        "status": "official_cpi_data_unavailable_or_periods_unaligned",
+                        "directional_fx_signal": "NOT_COMPUTED",
+                    },
+                })
+
+    headline = bls.get("headline") if bls_ok else None
+    core = bls.get("core") if bls_ok else None
+    return {
+        "service": "eurusd-v6-live-macro",
+        "status": "available" if calendar_ok or bls_ok else "unavailable",
+        "retrieved_at_utc": retrieved.isoformat(),
+        "horizon_days": days,
+        "calendar": {
+            "status": calendar.get("status") if calendar else "unavailable",
+            "provider": calendar.get("provider") if calendar else "ShowMyTrades",
+            "server_time_utc": calendar.get("server_time_utc") if calendar else None,
+            "retrieved_at_utc": calendar.get("retrieved_at_utc") if calendar else None,
+            "coverage_start_utc": calendar.get("coverage_start_utc") if calendar else None,
+            "coverage_end_utc": calendar.get("coverage_end_utc") if calendar else None,
+            "coverage_verified": coverage_verified,
+            "event_risk": event_risk,
+            "upcoming_high_impact_count": len(upcoming_high),
+            "upcoming_medium_impact_count": len(upcoming_medium),
+            "events": upcoming,
+            "attribution": calendar.get("attribution") if calendar else None,
+            "error": calendar.get("error") if calendar else "calendar_not_available",
+        },
+        "cpi": {
+            "status": bls.get("status") if bls else "unavailable",
+            "provider": bls.get("provider") if bls else "US Bureau of Labor Statistics",
+            "api": bls.get("api") if bls else "BLS Public Data API v1",
+            "retrieved_at_utc": bls.get("retrieved_at_utc") if bls else None,
+            "periods_aligned": bls.get("periods_aligned") if bls else False,
+            "headline": headline,
+            "core": core,
+            "calendar_reconciliation": cpi_events,
+            "limitations": bls.get("limitations", []) if bls else ["Official CPI source unavailable."],
+        },
+        "other_macro_inputs": {
+            "policy_rate_differential": "not_connected",
+            "two_year_yield_differential": "not_connected",
+            "euro_area_us_inflation_differential": "not_connected",
+            "growth_differential": "not_connected",
+            "broad_usd_context": "not_connected",
+        },
+        "forecast_integration": {
+            "status": "context_only_not_used_in_forecast_path",
+            "reason": "No validated point-in-time CPI event-reaction model is yet available for EUR/USD.",
+        },
+        "directional_fx_signal": "NOT_COMPUTED",
+        "trading_enabled": False,
+    }
+
+
+@router.get("/v6/macro-context")
+def live_macro_context(days: int = Query(7, ge=1, le=14)):
+    """Return source-stamped EUR/USD calendar and official CPI context."""
+    retrieved = _utc_now()
+    calendar: dict[str, Any] | None
+    bls: dict[str, Any] | None
+    try:
+        calendar = _fetch_calendar(days)
+    except Exception as exc:
+        calendar = {"status": "unavailable", "provider": "ShowMyTrades", "error": f"{type(exc).__name__}"}
+    try:
+        bls = _fetch_bls()
+    except Exception as exc:
+        bls = {"status": "unavailable", "provider": "US Bureau of Labor Statistics", "error": f"{type(exc).__name__}"}
+    result = build_macro_context(calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days)
+    result["source_health"] = {
+        "calendar": "available" if calendar and calendar.get("status") == "available" else "unavailable",
+        "official_cpi": "available" if bls and bls.get("status") == "available" else "partial_or_unavailable",
+    }
+    return result

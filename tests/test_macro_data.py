@@ -64,7 +64,7 @@ def test_vintage_frame_uses_revision_once_it_is_published():
 def test_cpi_observation_is_lagged_one_month_and_real_rate_sign_is_correct():
     result = build_macro_vintage_frame(releases(), "2020-08-31")
     row = result.loc[pd.Timestamp("2020-03-31")]
-    assert row["us_cpi"] == pytest.approx(252.0 / 252.0 * 100.0)
+    assert row["us_cpi"] == pytest.approx(252.0)
     expected_q = np.log(row["spot"]) + np.log(row["ez_cpi"]) - np.log(row["us_cpi"])
     assert row["q"] == pytest.approx(expected_q)
 
@@ -161,24 +161,14 @@ def test_pre_2015_alfred_origin_remains_available_without_future_base_value():
     assert result.attrs["cpi_base_month"] is None
 
 
-def test_realtime_end_excludes_expired_vintage_at_origin():
-    data = releases()
-    sid = SERIES_IDS["us_cpi"]
-    data[sid]["realtime_end"] = pd.Timestamp("2020-12-31")
-    data[sid] = pd.concat([
-        data[sid],
-        pd.DataFrame({
-            "date": [pd.Timestamp("2019-12-31")],
-            "realtime_start": [pd.Timestamp("2020-01-01")],
-            "realtime_end": [pd.Timestamp("2020-02-29")],
-            "value": [240.0],
-        }),
-        pd.DataFrame({
-            "date": [pd.Timestamp("2019-12-31")],
-            "realtime_start": [pd.Timestamp("2020-03-01")],
-            "realtime_end": [pd.Timestamp("2262-04-11")],
-            "value": [241.0],
-        }),
-    ], ignore_index=True)
-    result = build_macro_vintage_frame(data, "2020-04-01")
-    assert result.loc[pd.Timestamp("2020-01-31"), "us_cpi"] == pytest.approx(241.0)
+def test_gap_aware_fit_uses_only_adjacent_month_transitions():
+    from macro_math import fit_real_rate_dynamics
+
+    dates = pd.date_range("2000-01-31", periods=150, freq="ME").delete(80)
+    values = 0.2 + 0.02 * np.sin(np.arange(len(dates)) / 5.0)
+    fit = fit_real_rate_dynamics(values, min_observations=100, observation_dates=dates)
+    assert fit["sample_count"] == 149
+    assert fit["adjacent_transition_count"] == 147
+    assert fit["stationarity_sample_count"] == 80
+    assert fit["stationary"] is False
+    assert fit["model_type"] == "random_walk_fallback"

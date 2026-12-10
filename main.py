@@ -954,6 +954,43 @@ def save_journal_record(record):
 
     log_forecast_to_csv(record)
 
+
+def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_price, probability_up, horizon_hours, origin_source):
+    """Persist a provenance-labelled immutable forecast snapshot for later resolution."""
+    if not _supabase_is_configured():
+        logger.warning("Outcome ledger not configured: Supabase credentials unavailable")
+        return {"status": "not_configured"}
+    try:
+        origin = pd.Timestamp(forecast_origin_utc)
+        target = pd.Timestamp(target_time_utc)
+        price, probability, horizon = float(origin_price), float(probability_up), float(horizon_hours)
+        if origin.tzinfo is None or target.tzinfo is None or target <= origin:
+            raise ValueError("Outcome snapshot timestamps must be timezone-aware and ordered")
+        if not np.isfinite([price, probability, horizon]).all() or price <= 0 or not 0 <= probability <= 1 or horizon <= 0:
+            raise ValueError("Outcome snapshot numeric fields are out of range")
+        payload = {
+            "forecast_origin_utc": origin.tz_convert("UTC").isoformat(),
+            "target_time_utc": target.tz_convert("UTC").isoformat(),
+            "origin_price": price,
+            "probability_up": probability,
+            "horizon_hours": horizon,
+            "origin_source": str(origin_source or "unknown"),
+            "outcome_status": "pending",
+            "resolution_method": "first_completed_H1_candle_at_or_after_nominal_target",
+        }
+        response = requests.post(
+            f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
+            headers=_supabase_headers("resolution=ignore-duplicates,return=minimal"),
+            params={"on_conflict": "forecast_origin_utc,horizon_hours,origin_source"},
+            json=payload,
+            timeout=10,
+        )
+        response.raise_for_status()
+        return {"status": "saved"}
+    except Exception as exc:
+        logger.warning("Forecast outcome snapshot was not saved: %s", str(exc)[:200])
+        return {"status": "unavailable", "reason": str(exc)[:200]}
+
 def get_journal_rows(limit=None):
     if _supabase_is_configured():
         try:
@@ -1589,6 +1626,21 @@ def get_short_term_forecast(req: ShortTermRequest):
             "mtf_trend": mtf_alignment, "regime": market_regime, "adx": round(current_adx, 2), "forecast_days": req.forecast_days
         }
         save_journal_record(journal_record)
+
+        # Immutable research snapshot from the last completed H1 candle.
+        try:
+            origin_candle_time = candle_meta.get("last_candle_timestamp_utc")
+            if origin_candle_time:
+                origin_ts = pd.Timestamp(origin_candle_time)
+                horizon_hours = float(periods_ahead)
+                save_forecast_outcome_snapshot(
+                    origin_ts.isoformat(),
+                    (origin_ts + pd.Timedelta(hours=horizon_hours)).isoformat(),
+                    float(current_price), float(p_up_pure), horizon_hours,
+                    candle_meta.get("source", "unknown"),
+                )
+        except Exception:
+            logger.exception("Forecast outcome snapshot preparation failed")
 
         last_signal = get_last_signal()
 

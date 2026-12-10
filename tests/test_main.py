@@ -356,3 +356,57 @@ def test_h1_gap_register_endpoint_exposes_classifications_without_price_mutation
     assert sum(data["classification_counts"].values()) == 11
     assert any(row["gap_id"] == "H1GAP-2023-20230222T1500Z" for row in data["records"])
     assert all(float(row["elapsed_hours"]) > 1.05 for row in data["records"])
+
+def test_outcome_snapshot_persists_provenance_and_ignores_duplicate_conflict(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "service-key")
+    monkeypatch.setattr(main.requests, "post", fake_post)
+    result = main.save_forecast_outcome_snapshot(
+        "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
+        1.105, 0.63, 72, "Twelve Data",
+    )
+    assert result["status"] == "saved"
+    assert captured["url"].endswith("/forecast_outcome_ledger")
+    assert captured["params"]["on_conflict"] == "forecast_origin_utc,horizon_hours,origin_source"
+    assert captured["json"]["origin_source"] == "Twelve Data"
+    assert captured["json"]["outcome_status"] == "pending"
+    assert captured["json"]["probability_up"] == 0.63
+
+
+def test_outcome_snapshot_rejects_invalid_probability_without_database_write(monkeypatch):
+    calls = {"count": 0}
+
+    def fake_post(*args, **kwargs):
+        calls["count"] += 1
+        raise AssertionError("database must not be called for invalid input")
+
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "service-key")
+    monkeypatch.setattr(main.requests, "post", fake_post)
+    result = main.save_forecast_outcome_snapshot(
+        "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
+        1.105, 1.2, 72, "Twelve Data",
+    )
+    assert result["status"] == "unavailable"
+    assert calls["count"] == 0
+
+
+def test_outcome_snapshot_is_nonfatal_when_supabase_is_not_configured(monkeypatch):
+    monkeypatch.setattr(main, "SUPABASE_URL", "")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "")
+    result = main.save_forecast_outcome_snapshot(
+        "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
+        1.105, 0.63, 72, "Twelve Data",
+    )
+    assert result["status"] == "not_configured"

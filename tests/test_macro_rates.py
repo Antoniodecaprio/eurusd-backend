@@ -25,7 +25,7 @@ def test_fresh_policy_and_yield_differentials_are_calculated():
     assert result["policy_rate_differential_us_minus_euro_pp"] == pytest.approx(2.0)
     assert result["10y_yield_differential_us_minus_euro_pp"] == pytest.approx(1.2)
     assert result["us_10y_minus_effective_fed_rate_pp"] == pytest.approx(0.2)
-    assert result["uip_log_carry_annualized"] is not None
+    assert result["short_rate_parity_carry_proxy_log_annualized"] is not None
 
 
 def test_stale_euro_yield_is_not_used_as_a_yield_differential():

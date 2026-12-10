@@ -82,14 +82,21 @@ def score_matured_forecasts(
     ).round(3)
     frame["actual_up"] = (frame["target_price"] > frame["origin_price"]).astype(int)
     frame = frame.sort_values(["target_time_utc", "forecast_origin_utc", "forecast_id"])
-    baseline = []
-    prior_counts = []
+    # All forecasts sharing a target timestamp mature together. Score their
+    # baselines against strictly earlier maturity cohorts, then add the whole
+    # cohort to history. Row-by-row updates would let one forecast's outcome
+    # leak into another forecast's baseline when target timestamps tie.
+    baseline = np.full(len(frame), 0.5, dtype=float)
+    prior_counts = np.zeros(len(frame), dtype=int)
     history: dict[float, list[int]] = {}
-    for row in frame.itertuples(index=False):
-        outcomes = history.setdefault(row.horizon_hours, [])
-        prior_counts.append(len(outcomes))
-        baseline.append(float(np.mean(outcomes)) if len(outcomes) >= min_prior_outcomes else 0.5)
-        outcomes.append(int(row.actual_up))
+    for _, cohort in frame.groupby(["target_time_utc", "horizon_hours"], sort=True):
+        horizon = float(cohort["horizon_hours"].iloc[0])
+        outcomes = history.setdefault(horizon, [])
+        indices = cohort.index.to_numpy(dtype=int)
+        prior_counts[indices] = len(outcomes)
+        if len(outcomes) >= min_prior_outcomes:
+            baseline[indices] = float(np.mean(outcomes))
+        history[horizon] = outcomes + cohort["actual_up"].astype(int).tolist()
     frame["baseline_probability"] = baseline
     frame["baseline_prior_count"] = prior_counts
 

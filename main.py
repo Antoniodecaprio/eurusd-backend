@@ -1139,6 +1139,22 @@ def get_macro_catalog():
             "unit": "percent",
             "role": "long-term US yield and rate-differential context",
         },
+        "ecb_deposit_rate": {
+            "series_id": "ECBDFR",
+            "name": "ECB Deposit Facility Rate",
+            "provider": "FRED / European Central Bank",
+            "frequency": "daily, 7-day",
+            "unit": "percent",
+            "role": "euro-area policy rate for short-rate differential",
+        },
+        "euro_10y_yield": {
+            "series_id": "IRLTLT01EZM156N",
+            "name": "Euro-area 10-Year Government Bond Yield",
+            "provider": "FRED / OECD",
+            "frequency": "monthly",
+            "unit": "percent",
+            "role": "long-term euro-area yield comparison; monthly and freshness-gated",
+        },
     }
     return {
         "status": "success",
@@ -1192,7 +1208,9 @@ def download_macro_source_csv(
     """Download a whitelisted raw FRED series or its ALFRED vintage history."""
     # Download-only indicators supplement the three required production
     # inputs in SERIES_IDS; they do not become mandatory model dependencies.
-    allowed = set(SERIES_IDS.values()) | {"FEDFUNDS", "DFF", "DGS10"}
+    allowed = set(SERIES_IDS.values()) | {
+        "FEDFUNDS", "DFF", "DGS10", "ECBDFR", "IRLTLT01EZM156N"
+    }
     if series_id not in allowed:
         raise HTTPException(status_code=404, detail="Unsupported macro series ID")
     try:

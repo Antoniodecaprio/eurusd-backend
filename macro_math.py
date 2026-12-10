@@ -10,6 +10,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pandas as pd
 from scipy.stats import norm
 from statsmodels.tsa.stattools import adfuller, kpss
 
@@ -154,3 +155,96 @@ def fit_real_rate_dynamics(
         "stationarity_sample_count": int(len(stationarity_sample)),
     }
 
+
+
+def forecast_macro_from_history(
+    *,
+    spot: float,
+    us_cpi: float,
+    euro_cpi: float,
+    q_history: np.ndarray | list[float],
+    horizon_years: float,
+    pi_us: float = 0.02,
+    pi_euro: float = 0.02,
+    fitted_dynamics: dict | None = None,
+) -> dict:
+    """Produce a conditional lognormal macro forecast and explicit diagnostics."""
+    spot_value = _finite_number(spot, "Spot")
+    us_value = _finite_number(us_cpi, "US CPI")
+    euro_value = _finite_number(euro_cpi, "Euro-area CPI")
+    years = _finite_number(horizon_years, "Forecast horizon")
+    if spot_value <= 0 or us_value <= 0 or euro_value <= 0 or years <= 0:
+        raise ValueError("Spot, CPI levels and forecast horizon must be positive.")
+
+    current_q = real_exchange_rate_log(spot_value, us_value, euro_value)
+    fit = fitted_dynamics if fitted_dynamics is not None else fit_real_rate_dynamics(q_history)
+    months = years * 12.0
+
+    if fit["stationary"]:
+        phi = float(fit["phi"])
+        q_bar = float(fit["q_equilibrium"])
+        q_hat = q_bar + (phi ** months) * (current_q - q_bar)
+        monthly_variance = float(fit["innovation_std_monthly"]) ** 2
+        variance_q = monthly_variance * (1.0 - phi ** (2.0 * months)) / (1.0 - phi ** 2)
+        half_life_years = math.log(0.5) / math.log(phi) / 12.0
+        ppp_anchor = ppp_implied_usd_per_eur(q_bar, us_value, euro_value)
+    else:
+        q_hat = current_q + float(fit["drift_monthly"]) * months
+        variance_q = float(fit["difference_std_monthly"]) ** 2 * months
+        half_life_years = None
+        ppp_anchor = None
+
+    inflation_drift = inflation_differential_log_drift(pi_us, pi_euro, years)
+    mean_log_change = (q_hat - current_q) + inflation_drift
+    variance = max(float(variance_q), 0.0)
+    std = math.sqrt(variance)
+    log_spot = math.log(spot_value)
+
+    if std > 1e-12:
+        probability_up = float(norm.cdf(mean_log_change / std))
+    elif mean_log_change > 0:
+        probability_up = 1.0
+    elif mean_log_change < 0:
+        probability_up = 0.0
+    else:
+        probability_up = 0.5
+
+    z90 = 1.6448536269514722
+    z50 = 0.6744897501960817
+    median_rate = math.exp(log_spot + mean_log_change)
+    expected_rate = math.exp(log_spot + mean_log_change + 0.5 * variance)
+
+    return {
+        "current_q": current_q,
+        "q_forecast": float(q_hat),
+        "mean_log_change": float(mean_log_change),
+        "variance_log_change": variance,
+        "std_log_change": std,
+        "p_up": probability_up,
+        "median_rate": float(median_rate),
+        "expected_rate": float(expected_rate),
+        "ci_90_low": float(math.exp(log_spot + mean_log_change - z90 * std)),
+        "ci_90_high": float(math.exp(log_spot + mean_log_change + z90 * std)),
+        "ci_50_low": float(math.exp(log_spot + mean_log_change - z50 * std)),
+        "ci_50_high": float(math.exp(log_spot + mean_log_change + z50 * std)),
+        "ppp_equilibrium_estimate": ppp_anchor,
+        "deviation_q": (
+            float(current_q - fit["q_equilibrium"])
+            if fit["stationary"] else 0.0
+        ),
+        "half_life_years": half_life_years,
+        "macro_model": fit["model_type"],
+        "macro_diagnostics": {
+            "adf_p_value": float(fit["adf_p_value"]),
+            "kpss_p_value": float(fit["kpss_p_value"]),
+            "phi_monthly": float(fit["phi"]),
+            "q_observations": int(fit["sample_count"]),
+            "stationarity_confirmed": bool(fit["stationary"]),
+            "estimated_q_drift_monthly": float(fit["drift_monthly"]),
+            "inflation_differential_log_drift": float(inflation_drift),
+            "interval_scope": (
+                "Conditional q-process uncertainty only; excludes parameter, "
+                "future-inflation and structural-break uncertainty."
+            ),
+        },
+    }

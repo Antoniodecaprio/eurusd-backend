@@ -413,7 +413,7 @@ def test_macro_forecast_uses_existing_route_and_returns_monthly_path(monkeypatch
         "sample_count": len(frame),
     }
     monkeypatch.setattr(main, "fetch_macro_data_cached", lambda key: frame.copy())
-    monkeypatch.setattr(main, "fit_real_rate_dynamics", lambda q: fallback.copy())
+    monkeypatch.setattr(main, "fit_real_rate_dynamics", lambda q, **kwargs: fallback.copy())
 
     response = client.post("/forecast", json={"horizon_years": 1.0})
     assert response.status_code == 200

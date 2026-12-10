@@ -162,6 +162,17 @@ def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=N
     values = frame[["spot", "us_cpi", "ez_cpi"]].to_numpy(dtype=float)
     if not np.isfinite(values).all() or (values <= 0).any():
         raise ValueError("Aligned spot and CPI values must be finite and positive.")
-    frame["us_cpi"], frame["ez_cpi"] = rebase_cpi_indices(frame["us_cpi"], frame["ez_cpi"], "2015-01")\n    frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
+    # CPI observation month 2015-01 is aligned to February 2015 by the
+    # one-month publication-lag convention. Earlier historical origins cannot
+    # know that base observation yet, so retain their original index scale;
+    # this is a constant offset in q and does not change relative forecasts.
+    if pd.Period("2015-02", freq="M") in frame.index.to_period("M"):
+        frame["us_cpi"], frame["ez_cpi"] = rebase_cpi_indices(
+            frame["us_cpi"], frame["ez_cpi"], "2015-02"
+        )
+        frame.attrs["cpi_base_month"] = "2015-01"
+    else:
+        frame.attrs["cpi_base_month"] = None
+    frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
     frame.index.name = "observation_month"
     return frame

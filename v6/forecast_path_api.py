@@ -248,23 +248,14 @@ def timestamped_forecast_path(
             float(np.mean(first_leg[non_flat] * second_leg[non_flat] < 0))
             if non_flat.any() else None
         )
+        # Hard fail-closed gate: this endpoint's probabilities and first-touch
+        # estimates are explicitly uncalibrated. A candidate may be displayed for
+        # research, but it must not become a directional call until chronological
+        # walk-forward path and first-touch calibration has been certified.
+        calibration_gate_passed = False
         selected = None
-        # Require terminal displacement and late-horizon path persistence to
-        # agree. This filters single-endpoint excursions without using indicator
-        # votes; thresholds remain research heuristics pending walk-forward tests.
-        if (
-            terminal["probability_up"] >= 0.55
-            and recent_up_persistence >= 0.52
-            and plans["BUY"]["status"] == "candidate"
-        ):
-            selected = plans["BUY"]
-        elif (
-            terminal["probability_up"] <= 0.45
-            and recent_up_persistence <= 0.48
-            and plans["SELL"]["status"] == "candidate"
-        ):
-            selected = plans["SELL"]
-        signal = selected["direction"] if selected else "HOLD"
+        signal = "HOLD"
+        signal_gate_status = "blocked_until_out_of_sample_calibration"
         candidate_diagnostics = {}
         for candidate_direction, candidate in plans.items():
             rule = candidate["decision_rule"]
@@ -288,6 +279,9 @@ def timestamped_forecast_path(
             "persistence_sell_gate_passed": bool(recent_up_persistence <= 0.48),
             "candidate_diagnostics": candidate_diagnostics,
             "selected_direction": selected["direction"] if selected else None,
+            "calibration_gate_passed": calibration_gate_passed,
+            "signal_gate_status": signal_gate_status,
+            "signal_block_reason": "uncalibrated_simulation_probabilities_and_first_touch_estimates",
         }
         return {
             "status": "success",
@@ -318,6 +312,8 @@ def timestamped_forecast_path(
             "trade_plan": {
                 "signal": signal,
                 "status": "provisional_research_candidate" if selected else "no_trade",
+                "signal_gate_status": signal_gate_status,
+                "signal_block_reason": "uncalibrated_simulation_probabilities_and_first_touch_estimates",
                 "selected": selected,
                 "candidates": plans,
                 "entry_zone_reference": entry_zone,

@@ -358,6 +358,7 @@ def test_h1_gap_register_endpoint_exposes_classifications_without_price_mutation
     assert all(float(row["elapsed_hours"]) > 1.05 for row in data["records"])
 
 def test_outcome_snapshot_persists_provenance_and_ignores_duplicate_conflict(monkeypatch):
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
     captured = {}
 
     class FakeResponse:
@@ -385,6 +386,7 @@ def test_outcome_snapshot_persists_provenance_and_ignores_duplicate_conflict(mon
 
 
 def test_outcome_snapshot_rejects_invalid_probability_without_database_write(monkeypatch):
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
     calls = {"count": 0}
 
     def fake_post(*args, **kwargs):
@@ -403,6 +405,7 @@ def test_outcome_snapshot_rejects_invalid_probability_without_database_write(mon
 
 
 def test_outcome_snapshot_is_nonfatal_when_supabase_is_not_configured(monkeypatch):
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
     monkeypatch.setattr(main, "SUPABASE_URL", "")
     monkeypatch.setattr(main, "SUPABASE_KEY", "")
     result = main.save_forecast_outcome_snapshot(

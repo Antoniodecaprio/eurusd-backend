@@ -81,7 +81,9 @@ def score_matured_forecasts(
         (frame["target_time_utc"] - frame["forecast_origin_utc"]).dt.total_seconds() / 3600.0
     ).round(3)
     frame["actual_up"] = (frame["target_price"] > frame["origin_price"]).astype(int)
-    frame = frame.sort_values(["target_time_utc", "forecast_origin_utc", "forecast_id"])
+    frame = frame.sort_values(
+        ["target_time_utc", "forecast_origin_utc", "forecast_id"]
+    ).reset_index(drop=True)
     # All forecasts sharing a target timestamp mature together. Score their
     # baselines against strictly earlier maturity cohorts, then add the whole
     # cohort to history. Row-by-row updates would let one forecast's outcome

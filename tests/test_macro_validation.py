@@ -42,7 +42,7 @@ def test_macro_evaluator_scores_origins_without_using_future_revisions(monkeypat
     releases = _synthetic_releases()
     calls = []
 
-    def fake_fit(q_history):
+    def fake_fit(q_history, **kwargs):
         return {
             "model_type": "test_random_walk",
             "stationary": False,
@@ -160,7 +160,7 @@ def test_macro_evaluator_waits_for_actual_monthly_spot_and_cpi_releases(monkeypa
 
     observed_origins = []
 
-    def fake_fit(q_history):
+    def fake_fit(q_history, **kwargs):
         return {
             "model_type": "test_random_walk", "stationary": False, "phi": 1.0,
             "q_equilibrium": None, "innovation_std_monthly": None,

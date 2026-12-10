@@ -410,3 +410,61 @@ def test_outcome_snapshot_is_nonfatal_when_supabase_is_not_configured(monkeypatc
         1.105, 0.63, 72, "Twelve Data",
     )
     assert result["status"] == "not_configured"
+
+
+
+def test_resolver_uses_first_completed_candle_at_or_after_target_and_same_source(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, payload=None):
+            self.payload = payload or []
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        captured["get"] = kwargs
+        return FakeResponse([{
+            "forecast_id": "f-123",
+            "target_time_utc": "2026-12-01T12:30:00Z",
+            "origin_source": "Twelve Data",
+        }])
+
+    def fake_patch(url, **kwargs):
+        captured["patch"] = kwargs
+        return FakeResponse()
+
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "service-key")
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    monkeypatch.setattr(main.requests, "patch", fake_patch)
+    idx = pd.to_datetime([
+        "2026-12-01T12:00:00Z",
+        "2026-12-01T13:00:00Z",
+        "2026-12-01T14:00:00Z",
+    ])
+    frame = pd.DataFrame({"Close": [1.10, 1.101, 1.102]}, index=idx)
+    result = main.resolve_matured_forecast_outcomes(frame, "Twelve Data")
+    assert result["resolved_count"] == 1
+    assert captured["get"]["params"]["origin_source"] == "eq.Twelve Data"
+    assert captured["patch"]["json"]["realized_time_utc"] == "2026-12-01T13:00:00+00:00"
+    assert captured["patch"]["json"]["target_price"] == 1.101
+    assert captured["patch"]["json"]["outcome_source"] == "Twelve Data"
+
+
+def test_resolver_is_disabled_by_default_and_does_not_call_database(monkeypatch):
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", False)
+    monkeypatch.setattr(main.requests, "get", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+    result = main.resolve_matured_forecast_outcomes(synthetic_ohlc(), "Twelve Data")
+    assert result["status"] == "disabled"
+
+
+def test_forecast_performance_endpoint_fails_closed_when_ledger_disabled(monkeypatch):
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", False)
+    response = client.get("/forecast-performance")
+    assert response.status_code == 503

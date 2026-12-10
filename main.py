@@ -29,6 +29,7 @@ from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
+from macro_rates import RATE_SERIES, build_rate_yield_context
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -621,6 +622,26 @@ def fetch_macro_data_cached(cache_buster: str):
     # FRED DEXUSEU is USD per EUR: q = log(S * EUR_CPI / US_CPI).
     df['q'] = df['s'] + df['p_ez'] - df['p_us']
     return df
+
+@lru_cache(maxsize=1)
+def fetch_rate_yield_context_cached(cache_buster: str):
+    """Fetch optional rate/yield series; never fail the core forecast."""
+    empty = {}
+    if not FRED_API_KEY:
+        return build_rate_yield_context(empty)
+    fred = Fred(api_key=FRED_API_KEY)
+    fetched = {}
+    for key, series_id in RATE_SERIES.items():
+        try:
+            values = fred.get_series(series_id, observation_start="1999-01-01")
+            if values is not None and len(values):
+                fetched[key] = pd.Series(values)
+            else:
+                logger.warning("Optional FRED series %s returned no observations", series_id)
+        except Exception as exc:
+            logger.warning("Optional FRED series %s unavailable: %s", series_id, exc)
+    return build_rate_yield_context(fetched)
+
 
 def get_macro_state(df):
     """Return macro context using the same USD-per-EUR real-rate model as /forecast."""
@@ -1379,6 +1400,11 @@ def get_forecast(req: ForecastRequest):
                 "p_up": point["p_up"],
             })
 
+        # Optional policy/yield context. A failed or stale auxiliary source
+        # is reported as unavailable and never blocks the CPI/spot forecast.
+        rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        rate_yield_context = fetch_rate_yield_context_cached(rate_cache_key)
+
         observation_date = origin_date.strftime("%Y-%m-%d")
         observation_age_days = max(
             0, (pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() -
@@ -1405,6 +1431,7 @@ def get_forecast(req: ForecastRequest):
                 "FRED monthly reference data; not a live quote or executable price."
             ),
             "macro_diagnostics": terminal["macro_diagnostics"],
+            "rate_yield_context": rate_yield_context,
         }
         forecast = {
             "horizon_years": float(req.horizon_years),

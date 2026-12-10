@@ -111,7 +111,12 @@ def monthly_gap_diagnostics(series: Mapping[str, pd.Series], start: str = "1999-
         normalized[name] = item.dropna()
     if not normalized or all(item.empty for item in normalized.values()):
         return {"status": "unavailable", "missing_months_by_source": {}, "note": "No monthly observations available."}
-    # Anchor expected months to observed FX spot; CPI series may extend beyond\n    # the latest completed FX month and must not create false trailing gaps.\n    last = normalized["spot"].index.max() if "spot" in normalized and not normalized["spot"].empty else max(item.index.max() for item in normalized.values() if not item.empty)
+    # Anchor expected months to observed FX spot; CPI series may extend beyond
+    # the latest completed FX month and must not create false trailing gaps.
+    if "spot" in normalized and not normalized["spot"].empty:
+        last = normalized["spot"].index.max()
+    else:
+        last = max(item.index.max() for item in normalized.values() if not item.empty)
     expected = pd.period_range(pd.Timestamp(start).to_period("M"), last.to_period("M"), freq="M")
     missing = {}
     counts = {}
@@ -129,7 +134,6 @@ def monthly_gap_diagnostics(series: Mapping[str, pd.Series], start: str = "1999-
         "missing_months_by_source": missing,
         "policy": "Missing months are reported and omitted from aligned calculations; no interpolation or forward-fill is applied.",
     }
-
 
 def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=None) -> pd.DataFrame:
     """Select only revisions released by as_of_date and align lagged CPI to spot months."""

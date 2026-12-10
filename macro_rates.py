@@ -82,9 +82,15 @@ def build_rate_yield_context(
 
     fed = latest("fed_effective")
     ecb = latest("ecb_deposit")
-    fed_monthly = latest("fed_funds_monthly")
+    fed_monthly = _latest(
+        series.get("fed_funds_monthly", pd.Series(dtype=float)), as_of, 75
+    )
     us10 = latest("us_10y")
-    euro10 = latest("euro_10y")
+    # OECD/FRED monthly observations are stamped at the start of the
+    # reference month and published later; allow the normal release lag.
+    euro10 = _latest(
+        series.get("euro_10y", pd.Series(dtype=float)), as_of, 75
+    )
 
     def fresh_value(item):
         return item["value"] if item and item["fresh"] else None
@@ -137,7 +143,7 @@ def build_rate_yield_context(
             float(policy_spread) if policy_spread is not None else None
         ),
         "policy_rate_differential_change_3m_pp": policy_spread_3m_change,
-        "uip_log_carry_annualized": uip_log_carry,
+        "short_rate_parity_carry_proxy_log_annualized": uip_log_carry,
         "us_10y_yield_pct": us10_value,
         "euro_area_10y_yield_pct": euro10_value,
         "10y_yield_differential_us_minus_euro_pp": (
@@ -158,6 +164,6 @@ def build_rate_yield_context(
         "forecast_use": {
             "policy_spread": "diagnostic and parity benchmark; not blended into spot forecast until walk-forward skill is demonstrated",
             "10y_yield_spread": "context only; unavailable when either country series is stale",
-            "uip_reference": "static-rate covered-interest-parity reference, not a spot-price prediction",
+            "short_rate_parity_carry_proxy": "annualized overnight-rate differential reference; not a spot-price prediction or executable forward quote",
         },
     }

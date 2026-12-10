@@ -1119,7 +1119,10 @@ def test_predict_accuracy_bundle_returns_direct_horizon_curve(monkeypatch):
     assert result["forecast_path_method"] == "independent_direct_horizon_models"
     assert result["horizons_h1_bars"] == [6, 12]
     assert [p["horizon_h1_bars"] for p in result["forecast_path"]] == [6, 12]
-    expected_targets = ae.next_fx_h1_close_timestamps(features.index[-1], 12)
+    # The forecast origin is the next H1 close after the feature candle timestamp.
+    expected_origin = features.index[-1] + pd.Timedelta(hours=1)
+    expected_targets = ae.next_fx_h1_close_timestamps(expected_origin, 12)
+    assert result["forecast_origin_timestamp_utc"] == expected_origin.isoformat()
     assert [p["target_close_timestamp_utc"] for p in result["forecast_path"]] == [expected_targets[5], expected_targets[11]]
     assert result["forecast_path"][0]["median_price"] != result["forecast_path"][1]["median_price"]
     assert result["median_price"] == result["forecast_path"][-1]["median_price"]

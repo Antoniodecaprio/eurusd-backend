@@ -35,6 +35,8 @@ def _clean_series(value) -> pd.Series:
 
 def _latest(series: pd.Series, as_of: pd.Timestamp, max_age_days: int):
     clean = _clean_series(series)
+    if clean.empty:
+        return None
     clean = clean[clean.index <= as_of]
     if clean.empty:
         return None
@@ -152,6 +154,8 @@ def build_rate_yield_context(
         ),
         "policy_rate_differential_change_3m_pp": policy_spread_3m_change,
         "short_rate_parity_carry_proxy_log_annualized": uip_log_carry,
+        # Backward-compatible alias retained for any early test/client builds.
+        "uip_log_carry_annualized": uip_log_carry,
         "us_10y_yield_pct": us10_value,
         "euro_area_10y_yield_pct": euro10_value,
         "10y_yield_differential_us_minus_euro_pp": (

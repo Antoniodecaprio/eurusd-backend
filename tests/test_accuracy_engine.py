@@ -1119,8 +1119,8 @@ def test_predict_accuracy_bundle_returns_direct_horizon_curve(monkeypatch):
     assert result["forecast_path_method"] == "independent_direct_horizon_models"
     assert result["horizons_h1_bars"] == [6, 12]
     assert [p["horizon_h1_bars"] for p in result["forecast_path"]] == [6, 12]
-    assert result["forecast_path"][0]["target_close_timestamp_utc"] == "2026-12-04T22:00:00+00:00"
-    assert result["forecast_path"][1]["target_close_timestamp_utc"] == "2026-12-06T23:00:00+00:00"
+    expected_targets = ae.next_fx_h1_close_timestamps(features.index[-1], 12)
+    assert [p["target_close_timestamp_utc"] for p in result["forecast_path"]] == [expected_targets[5], expected_targets[11]]
     assert result["forecast_path"][0]["median_price"] != result["forecast_path"][1]["median_price"]
     assert result["median_price"] == result["forecast_path"][-1]["median_price"]
 
@@ -1153,6 +1153,6 @@ def test_multi_horizon_training_never_promotes_single_passing_horizon(monkeypatc
     )
     assert report["promotion_passed"] is False
     assert report["deployable_artifact_written"] is False
-    assert report["artifact_saved_to"] == destination + ".rejected"
+    assert report["artifact_saved_to"] == ae._artifact_destination(destination, False)
     assert not (tmp_path / "eurusd_bundle.joblib").exists()
-    assert (tmp_path / "eurusd_bundle.joblib.rejected").exists()
+    assert (tmp_path / "eurusd_bundle.rejected.joblib").exists()

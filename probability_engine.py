@@ -174,8 +174,20 @@ def _fit_stack_and_calibrator(base_oof, names):
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
 
+    # Chronological OOF windows can contain only one class. LogisticRegression
+    # cannot fit such a window, so preserve the observed prevalence rather than
+    # letting the entire short-term endpoint fail with a generic exception.
+    if len(y) == 0:
+        raise ValueError("Probability stack received no matured OOF targets.")
+    if len(np.unique(y)) < 2:
+        prior = float(np.clip(np.mean(y), EPS, 1.0 - EPS))
+        return {"mode": "constant_prior", "prior_probability": prior,
+                "l2": None, "l3": None, "calibrator": None,
+                "calibration_gate": 0.0,
+                "calibration_status": "single_class_oof_prevalence_fallback"}
+
     crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(base_oof, names)
-    if crossfit_l2 is None:
+    if crossfit_l2 is None or len(np.unique(crossfit_y)) < 2:
         # Low-sample fallback: regularized linear stack only.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
         l2.fit(X, y)
@@ -254,7 +266,7 @@ def _stack_predict(bank, stack):
 def _fit_full_stack(base_oof, names, stack):
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
-    if stack["mode"] == "single_layer_fallback":
+    if stack["mode"] in ("single_layer_fallback", "constant_prior"):
         return stack
     linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
     linear.fit(X, y)
@@ -271,6 +283,8 @@ def _fit_full_stack(base_oof, names, stack):
 def _predict_stack(bank, stack):
     names = list(bank)
     X = np.column_stack([bank[name] for name in names])
+    if stack["mode"] == "constant_prior":
+        return np.full(X.shape[0], stack["prior_probability"], dtype=float)
     if stack["mode"] == "single_layer_fallback":
         return _safe_probability(stack["l2"], X)
     p1 = _safe_probability(stack["l2_linear"], X)

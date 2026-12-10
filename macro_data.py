@@ -154,6 +154,19 @@ def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=N
     ez = _monthly_aggregate(vintages["ez_cpi"].set_index("date")["value"], "last")
     us.index = us.index + pd.offsets.MonthEnd(1)
     ez.index = ez.index + pd.offsets.MonthEnd(1)
+    # Normalize CPI independently of the FX spot join: a missing DEXUSEU
+    # observation in the reference month must not change the CPI scale.
+    # January-2015 CPI is aligned to February-2015 by the lag convention.
+    cpi_base_available = (
+        pd.Period("2015-02", freq="M") in us.index.to_period("M")
+        and pd.Period("2015-02", freq="M") in ez.index.to_period("M")
+    )
+    if cpi_base_available:
+        us, ez = rebase_cpi_indices(us, ez, "2015-02")
+        cpi_base_month = "2015-01"
+    else:
+        cpi_base_month = None
+
     frame = pd.concat([spot.rename("spot"), us.rename("us_cpi"), ez.rename("ez_cpi")], axis=1)
     frame = frame.sort_index().dropna()
     frame = frame[frame.index <= as_of]
@@ -162,17 +175,9 @@ def build_macro_vintage_frame(releases: Mapping[str, pd.DataFrame], as_of_date=N
     values = frame[["spot", "us_cpi", "ez_cpi"]].to_numpy(dtype=float)
     if not np.isfinite(values).all() or (values <= 0).any():
         raise ValueError("Aligned spot and CPI values must be finite and positive.")
-    # CPI observation month 2015-01 is aligned to February 2015 by the
-    # one-month publication-lag convention. Earlier historical origins cannot
-    # know that base observation yet, so retain their original index scale;
-    # this is a constant offset in q and does not change relative forecasts.
-    if pd.Period("2015-02", freq="M") in frame.index.to_period("M"):
-        frame["us_cpi"], frame["ez_cpi"] = rebase_cpi_indices(
-            frame["us_cpi"], frame["ez_cpi"], "2015-02"
-        )
-        frame.attrs["cpi_base_month"] = "2015-01"
-    else:
-        frame.attrs["cpi_base_month"] = None
+    # Pre-base historical origins retain the native index scale. Rebasing is
+    # a constant offset and does not change relative movements or forecasts.
+    frame.attrs["cpi_base_month"] = cpi_base_month
     frame["q"] = np.log(frame["spot"]) + np.log(frame["ez_cpi"]) - np.log(frame["us_cpi"])
     frame.index.name = "observation_month"
     return frame

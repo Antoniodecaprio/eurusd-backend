@@ -577,20 +577,28 @@ def test_raw_macro_source_export_rejects_invalid_date_range():
 
 
 def test_raw_macro_source_export_alfred_vintage_csv(monkeypatch):
-    class FakeFred:
-        def __init__(self, api_key):
-            assert api_key == "test-key"
+    captured = []
 
-        def get_series_all_releases(self, series_id):
-            assert series_id == "CP0000EZCCM086NEST"
-            return pd.DataFrame({
-                "date": pd.to_datetime(["2020-01-01", "2020-02-01", "2020-03-01"]),
-                "realtime_start": pd.to_datetime(["2020-02-15", "2020-03-15", "2020-04-15"]),
-                "value": [100.0, 100.2, 100.4],
-            })
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {
+                "count": 2,
+                "observations": [
+                    {"date": "2020-02-01", "realtime_start": "2020-03-15",
+                     "realtime_end": "9999-12-31", "value": "100.2"},
+                    {"date": "2020-03-01", "realtime_start": "2020-04-15",
+                     "realtime_end": "9999-12-31", "value": "100.4"},
+                ],
+            }
+
+    def fake_get(url, params, timeout):
+        captured.append(dict(params))
+        return FakeResponse()
 
     monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
-    monkeypatch.setattr(main, "Fred", FakeFred)
+    monkeypatch.setattr(main.requests, "get", fake_get)
     response = client.get(
         "/macro/source/CP0000EZCCM086NEST.csv?vintages=true"
         "&start_date=2020-02-01&end_date=2020-03-01"
@@ -601,3 +609,44 @@ def test_raw_macro_source_export_alfred_vintage_csv(monkeypatch):
     assert "realtime_start,value" in response.text
     assert "2020-02-01,2020-03-15,100.2" in response.text
     assert "2020-01-01" not in response.text
+    assert captured[0]["observation_start"] == "2020-02-01"
+    assert captured[0]["observation_end"] == "2020-03-01"
+    assert captured[0]["output_type"] == 1
+
+
+def test_fred_vintage_export_paginates_long_daily_series(monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.payload
+
+    def fake_get(url, params, timeout):
+        calls.append(dict(params))
+        if params["offset"] == 0:
+            rows = [
+                {"date": "2000-01-03", "realtime_start": "2000-01-04",
+                 "realtime_end": "9999-12-31", "value": "6.5"}
+                for _ in range(1000)
+            ]
+        else:
+            rows = [{
+                "date": "2000-01-04", "realtime_start": "2000-01-05",
+                "realtime_end": "9999-12-31", "value": "6.6"
+            }]
+        return FakeResponse({"count": 1001, "observations": rows})
+
+    monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    frame = main.fetch_fred_all_releases_paginated(
+        "DGS10", observation_start="1998-01-01", observation_end="2026-12-31"
+    )
+    assert len(frame) == 1001
+    assert [call["offset"] for call in calls] == [0, 1000]
+    assert all(call["series_id"] == "DGS10" for call in calls)
+    assert all(call["observation_start"] == "1998-01-01" for call in calls)
+    assert all(call["observation_end"] == "2026-12-31" for call in calls)

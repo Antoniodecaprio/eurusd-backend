@@ -1033,7 +1033,9 @@ def resolve_matured_forecast_outcomes(hourly_frame, candle_source, limit=100):
                 if origin_time.tzinfo is None else origin_time.tz_convert("UTC")
             )
             horizon_candles = int(row["horizon_candles"])
-            if horizon_candles <= 0:
+            if horizon_candles <= 0 or origin_time not in candles.index:
+                # Without the exact origin candle, the start of the bar count
+                # is ambiguous; leave the record pending rather than guess.
                 continue
             # Count actual completed observations strictly after the origin.
             # Missing hours, weekends and market closures do not consume bars.

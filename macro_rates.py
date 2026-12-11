@@ -183,7 +183,7 @@ def build_rate_yield_context(
     }
 
 
-def _vintage_cpi_yoy(vintages, idx):
+def _vintage_cpi_yoy(vintages, idx, output_index):
     """Build CPI YoY inflation using only ALFRED releases available by each candle."""
     if not isinstance(vintages, pd.DataFrame) or vintages.empty:
         return None
@@ -224,7 +224,7 @@ def _vintage_cpi_yoy(vintages, idx):
         prior=known.get(prior_date)
         if current is not None and prior is not None and prior>0:
             result[output_pos]=(current/prior-1.0)*100.0
-    return pd.Series(result,index=idx,dtype=float)
+    return pd.Series(result,index=output_index,dtype=float)
 
 
 def asof_values_from_series(series, idx, output_index, lag_days, stale_days):
@@ -321,14 +321,14 @@ def build_rate_yield_feature_frame(
     euro_cpi = _clean_series(source.get("euro_cpi", pd.Series(dtype=float)))
     us_yoy = us_cpi.pct_change(12) * 100.0
     euro_yoy = euro_cpi.pct_change(12) * 100.0
-    us_vintage_yoy = _vintage_cpi_yoy(source.get("us_cpi_vintages"), idx)
-    euro_vintage_yoy = _vintage_cpi_yoy(source.get("euro_cpi_vintages"), idx)
+    us_vintage_yoy = _vintage_cpi_yoy(source.get("us_cpi_vintages"), idx, index)
+    euro_vintage_yoy = _vintage_cpi_yoy(source.get("euro_cpi_vintages"), idx, index)
     if us_vintage_yoy is not None:
-        us_infl = us_vintage_yoy.reindex(index)
+        us_infl = us_vintage_yoy
     else:
         us_infl = asof_values_from_series(us_yoy, idx, index, 20, 45)
     if euro_vintage_yoy is not None:
-        euro_infl = euro_vintage_yoy.reindex(index)
+        euro_infl = euro_vintage_yoy
     else:
         euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)

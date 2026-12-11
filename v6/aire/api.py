@@ -1,7 +1,11 @@
 """Read-only API for AIRE operational health and reflection history."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Header, HTTPException, Query
 from .store import AIREStore
 
 router = APIRouter()
@@ -23,3 +27,36 @@ def aire_reflections(limit: int = Query(20, ge=1, le=100)):
         return {"status": "available", "reports": AIREStore().recent_reflections(limit)}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"aire_reflections_unavailable:{type(exc).__name__}") from exc
+
+@router.post("/v6/aire/reflect")
+def trigger_daily_reflection(
+    cron_secret: str | None = Header(default=None, alias="X-Arena-Cron-Secret"),
+):
+    """Run a guarded, append-only AIRE reflection over matured Arena outcomes.
+
+    This endpoint is intended for the staging GitHub Actions scheduler. It
+    cannot promote models, change forecasts, or enable execution.
+    """
+    expected_secret = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
+    if not expected_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="aire_reflection_secret_not_configured",
+        )
+    if not cron_secret or not secrets.compare_digest(cron_secret, expected_secret):
+        raise HTTPException(status_code=401, detail="invalid_aire_reflection_secret")
+
+    now = datetime.now(timezone.utc)
+    try:
+        from ..forecast_arena import ArenaStore
+        from .service import run_daily_reflection
+
+        records = ArenaStore().history(since=now - timedelta(days=28), limit=500)
+        return run_daily_reflection(records, now=now)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"aire_reflection_failed:{type(exc).__name__}",
+        ) from exc

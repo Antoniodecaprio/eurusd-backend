@@ -142,3 +142,39 @@ def test_monthly_fed_funds_fills_missing_daily_dff_without_zero_imputation():
     features = build_rate_yield_feature_frame(candles, series)
     assert pd.isna(features.iloc[0]["policy_rate_differential_us_euro_pp"])
     assert features.iloc[1]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.25)
+
+
+
+def test_taylor_features_use_alfred_revisions_as_known_at_each_origin():
+    from macro_rates import build_rate_yield_feature_frame
+
+    us_vintages = pd.DataFrame([
+        {"date": "2025-01-01", "realtime_start": "2025-01-15", "value": 100.0},
+        {"date": "2026-01-01", "realtime_start": "2026-01-15", "value": 110.0},
+        # A later revision must not alter the January forecast origin.
+        {"date": "2025-01-01", "realtime_start": "2026-02-15", "value": 101.0},
+    ])
+    euro_vintages = pd.DataFrame([
+        {"date": "2025-01-01", "realtime_start": "2025-01-15", "value": 100.0},
+        {"date": "2026-01-01", "realtime_start": "2026-01-15", "value": 105.0},
+    ])
+    daily = pd.date_range("2026-01-01", "2026-02-28", freq="D")
+    series = {
+        "fed_effective": pd.Series(4.0, index=daily),
+        "ecb_deposit": pd.Series(2.0, index=daily),
+        "us_cpi": pd.Series([100.0, 110.0], index=pd.to_datetime(["2025-01-01", "2026-01-01"])),
+        "euro_cpi": pd.Series([100.0, 105.0], index=pd.to_datetime(["2025-01-01", "2026-01-01"])),
+        "us_cpi_vintages": us_vintages,
+        "euro_cpi_vintages": euro_vintages,
+    }
+    candles = pd.to_datetime(["2026-01-20T12:00:00Z", "2026-02-20T12:00:00Z"])
+    features = build_rate_yield_feature_frame(candles, series)
+    assert features.attrs["taylor_cpi_vintage_mode"] == "alfred"
+    # January uses the 10% inflation vintage; February uses the revised 9% vintage.
+    us_inflation_jan = 10.0
+    us_inflation_feb = (110.0 / 101.0 - 1.0) * 100.0
+    euro_inflation = 5.0
+    rule_jan = (us_inflation_jan - euro_inflation) * 1.5
+    rule_feb = (us_inflation_feb - euro_inflation) * 1.5
+    assert features.iloc[0]["taylor_rule_implied_rate_differential_us_euro_pp"] == pytest.approx(rule_jan)
+    assert features.iloc[1]["taylor_rule_implied_rate_differential_us_euro_pp"] == pytest.approx(rule_feb)

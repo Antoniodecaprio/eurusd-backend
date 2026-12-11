@@ -176,7 +176,27 @@ def _fit_stack_and_calibrator(base_oof, names):
 
     crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(base_oof, names)
     if crossfit_l2 is None:
-        # Low-sample fallback: regularized linear stack only.
+        # When the matured inner OOF window contains one class, logistic
+        # regression is undefined. Preserve a usable, explicitly labelled
+        # prevalence forecast rather than crashing or inventing model evidence.
+        if len(np.unique(y)) < 2:
+            smoothed_prior = float((np.sum(y) + 1.0) / (len(y) + 2.0))
+            logger.warning(
+                "Using smoothed inner-OOF prevalence fallback: one class in %d matured rows",
+                len(y),
+            )
+            return {
+                "mode": "constant_prior_fallback",
+                "prior_probability": smoothed_prior,
+                "l2": None,
+                "l3": None,
+                "calibrator": None,
+                "calibration_gate": 0.0,
+                "calibration_status": "single_class_inner_oof_prevalence_fallback",
+                "fallback_sample_count": int(len(y)),
+            }
+
+        # Low-sample fallback with both classes: regularized linear stack only.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
         l2.fit(X, y)
         return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
@@ -254,7 +274,7 @@ def _stack_predict(bank, stack):
 def _fit_full_stack(base_oof, names, stack):
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
-    if stack["mode"] == "single_layer_fallback":
+    if stack["mode"] in ("constant_prior_fallback", "single_layer_fallback"):
         return stack
     linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
     linear.fit(X, y)
@@ -271,6 +291,8 @@ def _fit_full_stack(base_oof, names, stack):
 def _predict_stack(bank, stack):
     names = list(bank)
     X = np.column_stack([bank[name] for name in names])
+    if stack["mode"] == "constant_prior_fallback":
+        return np.full(X.shape[0], float(stack["prior_probability"]), dtype=float)
     if stack["mode"] == "single_layer_fallback":
         return _safe_probability(stack["l2"], X)
     p1 = _safe_probability(stack["l2_linear"], X)

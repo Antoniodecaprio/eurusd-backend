@@ -68,6 +68,26 @@ def _cache_set(key: str, ttl: timedelta, value: Any) -> None:
         _CACHE[key] = (_utc_now() + ttl, value)
 
 
+def _calendar_coverage_verified(
+    server_time: datetime | None,
+    coverage_start: datetime | None,
+    coverage_end: datetime | None,
+    days: int,
+) -> bool:
+    """Verify provider coverage with a one-minute boundary tolerance.
+
+    Some calendar responses truncate their requested end boundary by a few
+    seconds. A small tolerance accommodates timestamp serialization while
+    still rejecting materially short coverage windows.
+    """
+    tolerance = timedelta(minutes=1)
+    return bool(
+        server_time and coverage_start and coverage_end
+        and coverage_start <= server_time <= coverage_end
+        and coverage_end + tolerance >= server_time + timedelta(days=days)
+    )
+
+
 def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
     response = requests.get(
         CALENDAR_URL,
@@ -92,10 +112,8 @@ def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
     coverage_start = _parse_utc(payload.get("from"))
     coverage_end = _parse_utc(payload.get("to"))
     now = _utc_now()
-    coverage_verified = bool(
-        server_time and coverage_start and coverage_end
-        and coverage_start <= server_time <= coverage_end
-        and coverage_end >= server_time + timedelta(days=days)
+    coverage_verified = _calendar_coverage_verified(
+        server_time, coverage_start, coverage_end, days
     )
 
     events: list[dict[str, Any]] = []

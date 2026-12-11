@@ -607,7 +607,7 @@ def test_raw_macro_source_export_alfred_vintage_csv(monkeypatch):
     assert response.headers["x-data-provider"] == "ALFRED"
     assert response.headers["x-data-vintage-mode"] == "historical-releases"
     assert "realtime_start,realtime_end,value" in response.text
-    assert "2020-02-01,2020-03-15,100.2" in response.text
+    assert "2020-02-01,2020-03-15,9999-12-31,100.2" in response.text
     assert "2020-01-01" not in response.text
     assert captured[0]["observation_start"] == "2020-02-01"
     assert captured[0]["observation_end"] == "2020-03-01"

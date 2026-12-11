@@ -257,6 +257,8 @@ def _fit_stack_and_calibrator(base_oof, names):
 def _stack_predict(bank, stack):
     names = list(bank)
     matrix = np.column_stack([bank[name] for name in names])
+    if stack["mode"] == "constant_prior_fallback":
+        return np.full(matrix.shape[0], float(stack["prior_probability"]), dtype=float)
     if stack["mode"] == "single_layer_fallback":
         raw = _safe_probability(stack["l2"], matrix)
     else:
@@ -583,6 +585,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "validation_folds_bss_mean": float(np.mean(fold_scores)) if fold_scores else None,
         "validation_folds_bss_std": float(np.std(fold_scores)) if fold_scores else None,
         "probability_calibration": stack["calibration_status"],
+        "probability_estimator_mode": stack["mode"],
+        "probability_is_fallback": stack["mode"] != "multi_layer_stack",
         "calibration_oof_sample_count": int(len(final_inner)),
         "calibrated_validation_brier_score": stack.get("calibrated_validation_brier"),
         "calibrated_validation_log_loss": stack.get("calibrated_validation_log_loss"),

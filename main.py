@@ -1948,7 +1948,8 @@ def get_short_term_forecast(req: ShortTermRequest):
                     "policy_rate_differential_us_euro_pp",
                     "policy_rate_differential_change_3m_pp",
                     "yield_differential_10y_us_euro_pp",
-                    "taylor_rule_differential_us_euro_pp",
+                    "taylor_rule_implied_rate_differential_us_euro_pp",
+                    "taylor_rule_stance_gap_differential_us_euro_pp",
                 ]
                 for column in candidate_macro_features:
                     coverage = float(df[column].notna().mean())

@@ -199,7 +199,7 @@ def test_real_rate_and_inflation_differentials_are_point_in_time_features():
     features = build_rate_yield_feature_frame(candles, series)
 
     inflation_gap = features["inflation_differential_us_euro_pp"]
-    real_rate_gap = features["real_policy_rate_differential_us_euro_pp"]
+    real_rate_gap = features["ex_post_real_policy_rate_differential_us_euro_pp"]
     assert np.isfinite(inflation_gap).all()
     assert np.isfinite(real_rate_gap).all()
     np.testing.assert_allclose(real_rate_gap, 2.0 - inflation_gap)
@@ -222,7 +222,7 @@ def test_new_macro_feature_lineage_is_explicit():
         pd.to_datetime(["2026-06-20T12:00:00Z"]), series
     )
     lineage = features.attrs["feature_lineage"]
-    assert "CPIAUCSL" in lineage["real_policy_rate_differential_us_euro_pp"]
+    assert "CPIAUCSL" in lineage["ex_post_real_policy_rate_differential_us_euro_pp"]
     assert "ECBDFR" in lineage["euro_10y_minus_policy_rate_pp"]
 
 

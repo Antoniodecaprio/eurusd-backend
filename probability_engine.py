@@ -512,6 +512,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     magnitude_model_diagnostics = []
     fold_scores = []
     legacy_fold_scores = []
+    fold_estimator_modes = []
+    fold_learner_sets = []
     base_live_probs = {}
     calibration_holdout_scores = []
     engine_started = time.perf_counter()
@@ -545,6 +547,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             p_test, stack, train[features].to_numpy(dtype=float),
             test[features].to_numpy(dtype=float)
         )
+        fold_estimator_modes.append(stack["mode"])
+        fold_learner_sets.append(tuple(names))
         calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
         # Separate sign classification from absolute move-size regression.
@@ -670,6 +674,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     else:
         names = available_names
     p_raw = _predict_stack({n: final_bank[n] for n in names}, stack)
+    comparison["fold_estimator_modes"] = fold_estimator_modes
+    comparison["fold_learner_sets"] = [list(x) for x in fold_learner_sets]
+    comparison["live_estimator_mode"] = stack["mode"]
+    comparison["live_learner_set"] = list(names)
+    comparison["architecture_consistent"] = bool(
+        all(mode == stack["mode"] for mode in fold_estimator_modes)
+        and all(tuple(learners) == tuple(names) for learners in fold_learner_sets)
+    )
     calibrated_live, drift_gate, drift_score = _apply_gated_calibration(
         p_raw, stack, df_train[features].to_numpy(dtype=float),
         x_live.to_numpy(dtype=float)

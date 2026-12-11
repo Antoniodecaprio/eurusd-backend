@@ -1,6 +1,6 @@
 # AIRE — Autonomous Intelligence and Reflection Engine
 
-**Status:** integrated research foundation; scheduled operation remains gated.
+**Status:** integrated research foundation; a default-branch daily trigger is configured, but successful scheduled operation remains unverified.
 
 ## System boundary
 
@@ -49,4 +49,4 @@ V6 now includes a provenance-aware market snapshot builder, persistent snapshot/
 - Model/focus-policy review: every 28 days.
 - Experiments: isolated research runs only.
 
-Keep unattended schedules disabled until migrations, isolated runtime checks, persistence, credentials and monitoring are verified.
+The daily trigger lives on the repository default branch at `.github/workflows/v6-aire-reflection-trigger.yml`; the V6 branch workflow `.github/workflows/aire-reflection.yml` is manual-only. GitHub repository secrets, endpoint authentication, a successful workflow run and persisted reflection must be verified before claiming unattended operation is healthy. Keep model promotion and live execution disabled.

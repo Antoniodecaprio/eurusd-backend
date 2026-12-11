@@ -134,7 +134,7 @@ def test_three_month_change_uses_calendar_time_not_row_count():
 def test_monthly_fed_funds_fills_missing_daily_dff_without_zero_imputation():
     from macro_rates import build_rate_yield_feature_frame
 
-    candles = pd.to_datetime(["2026-12-01T12:00:00Z", "2026-12-25T12:00:00Z"])
+    candles = pd.to_datetime(["2026-11-10T12:00:00Z", "2026-12-25T12:00:00Z"])
     series = {
         "fed_funds_monthly": pd.Series([4.25], index=[pd.Timestamp("2026-11-01")]),
         "ecb_deposit": pd.Series([2.0], index=[pd.Timestamp("2026-11-30")]),

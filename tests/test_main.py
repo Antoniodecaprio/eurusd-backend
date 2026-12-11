@@ -315,6 +315,8 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
         "validation_folds_bss_mean": 0.025,
         "validation_folds_bss_std": 0.005,
         "probability_calibration": "test_identity",
+        "probability_estimator_mode": "multi_layer_stack",
+        "probability_is_fallback": False,
         "calibration_oof_sample_count": 150,
         "calibrated_validation_brier_score": None,
         "calibrated_validation_log_loss": None,
@@ -340,6 +342,8 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["last_rsi_available"] is True
     assert payload["data"]["atr_value_available"] is True
     assert payload["data"]["probability_engine_cache_hit"] is False
+    assert payload["data"]["probability_estimator_mode"] == "multi_layer_stack"
+    assert payload["data"]["probability_is_fallback"] is False
     assert payload["data"]["signal"] == "HOLD"
     assert payload["data"]["response_state"] == "quote_unavailable"
     assert payload["data"]["signal"] == "HOLD"

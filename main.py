@@ -1945,6 +1945,12 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         macro_features = []
         macro_cpi_vintage_mode = "unavailable"
+        macro_feature_audit = {
+            "status": "unavailable",
+            "selected_features": [],
+            "candidate_features": [],
+            "lineage": {},
+        }
         rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
         try:
             rate_history = fetch_rate_yield_history_cached(rate_cache_key)
@@ -1957,13 +1963,38 @@ def get_short_term_forecast(req: ShortTermRequest):
                     "policy_rate_differential_us_euro_pp",
                     "policy_rate_differential_change_3m_pp",
                     "yield_differential_10y_us_euro_pp",
+                    "inflation_differential_us_euro_pp",
+                    "real_policy_rate_differential_us_euro_pp",
+                    "us_10y_term_spread_pp",
+                    "euro_10y_term_spread_pp",
                     "taylor_rule_implied_rate_differential_us_euro_pp",
                     "taylor_rule_stance_gap_differential_us_euro_pp",
                 ]
+                macro_feature_audit = {
+                    "status": "available",
+                    "selected_features": [],
+                    "candidate_features": [],
+                    "lineage": macro_frame.attrs.get("feature_lineage", {}),
+                    "cpi_vintage_mode": macro_cpi_vintage_mode,
+                    "selection_rule": "latest_value_finite_and_historical_nonmissing_coverage_at_least_0.50",
+                }
                 for column in candidate_macro_features:
                     coverage = float(df[column].notna().mean())
-                    if pd.notna(df[column].iloc[-1]) and coverage >= 0.50:
+                    latest_value = df[column].iloc[-1]
+                    selected = bool(pd.notna(latest_value) and np.isfinite(float(latest_value)) and coverage >= 0.50)
+                    audit_row = {
+                        "feature": column,
+                        "coverage": coverage,
+                        "latest_value": float(latest_value) if pd.notna(latest_value) and np.isfinite(float(latest_value)) else None,
+                        "selected_for_model": selected,
+                        "reason": "selected" if selected else (
+                            "latest_value_unavailable" if pd.isna(latest_value) else "coverage_below_50_percent"
+                        ),
+                    }
+                    macro_feature_audit["candidate_features"].append(audit_row)
+                    if selected:
                         macro_features.append(column)
+                        macro_feature_audit["selected_features"].append(column)
         except Exception as macro_feature_exc:
             logger.warning("Point-in-time macro features unavailable; continuing with price features: %s", macro_feature_exc)
 
@@ -2207,6 +2238,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
             "macro_feature_names": macro_features,
+            "macro_feature_audit": macro_feature_audit,
             "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),

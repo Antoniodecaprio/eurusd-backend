@@ -654,9 +654,21 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     stack = _fit_full_stack(final_inner, names, stack)
     final_bank, _ = _fit_predict_bank(df_train[features], df_train["target"].astype(int),
                                       x_live, factories)
-    names = [n for n in names if n in final_bank]
-    if len(names) < 2:
-        raise ValueError("Fewer than two independent base learners survived for live prediction.")
+    available_names = [n for n in names if n in final_bank]
+    if not available_names:
+        raise ValueError("No base learner survived live fitting; no model probability can be produced.")
+    if available_names != names:
+        # Refit the meta layers on the exact learner set available to the live
+        # prediction. Never pass a narrower matrix to stackers fitted on a wider one.
+        logger.warning("Live learner set differs from OOF set; rebuilding stack with %s", available_names)
+        final_inner = final_inner[available_names + ["target", "target_end_time"]].dropna()
+        if len(final_inner) < 40:
+            raise ValueError("Insufficient aligned OOF rows after live learner fallback.")
+        names = available_names
+        stack = _fit_stack_and_calibrator(final_inner, names)
+        stack = _fit_full_stack(final_inner, names, stack)
+    else:
+        names = available_names
     p_raw = _predict_stack({n: final_bank[n] for n in names}, stack)
     calibrated_live, drift_gate, drift_score = _apply_gated_calibration(
         p_raw, stack, df_train[features].to_numpy(dtype=float),
@@ -685,14 +697,15 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         time.perf_counter() - engine_started, len(outer_folds), len(y_arr),
     )
 
-    p_xgb = float(final_bank.get("xgb", np.array([p_live]))[0])
-    p_rf = float(final_bank.get("rf", np.array([p_live]))[0])
+    p_xgb = float(final_bank["xgb"][0]) if "xgb" in final_bank else None
+    p_rf = float(final_bank["rf"][0]) if "rf" in final_bank else None
+    learner_disagreement = abs(p_xgb-p_rf) if p_xgb is not None and p_rf is not None else None
     return {
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
         "xgb_probability": p_xgb,
         "rf_probability": p_rf,
-        "model_disagreement": float(abs(p_xgb - p_rf)),
+        "model_disagreement": learner_disagreement,
         "model_comparison": comparison,
         "validation_brier_score": model_brier,
         "baseline_brier_score": baseline_brier,

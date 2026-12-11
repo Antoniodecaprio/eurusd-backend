@@ -61,6 +61,49 @@ def _vol_path(r, p, egarch=False):
             out[t]=h/10000.
     return out
 
+def _ewma_volatility_fallback(returns, asymmetric=False, decay=0.94):
+    """Causal volatility proxy used only when likelihood fitting fails."""
+    x=np.asarray(returns,float)*100.0
+    valid=np.flatnonzero(np.isfinite(x))
+    out=np.full(len(x),np.nan)
+    if not len(valid):
+        raise ValueError("No finite returns for volatility fallback.")
+    start=int(valid[0])
+    initial=x[start:min(len(x),start+50)]
+    variance=max(float(np.nanvar(initial)),1e-8)
+    for t in range(start,len(x)):
+        if not np.isfinite(x[t]):
+            continue
+        shock=x[t]**2
+        if asymmetric and x[t]<0:
+            shock*=1.25
+        variance=decay*variance+(1.0-decay)*shock
+        out[t]=variance/10000.0
+    return np.sqrt(np.maximum(out,1e-12))
+
+
+def _markov_parameter_fallback(x):
+    """Stable two-state Gaussian Markov parameters from low/high volatility quantiles."""
+    x=np.asarray(x,float); x=x[np.isfinite(x)]
+    if len(x)<100:
+        raise ValueError("Not enough observations for Markov parameter fallback.")
+    center=float(np.median(x))
+    abs_returns=np.abs(x-center)
+    threshold=float(np.quantile(abs_returns,0.65))
+    low=x[abs_returns<=threshold]
+    high=x[abs_returns>threshold]
+    overall=max(float(np.var(x)),1e-10)
+    variances=np.array([
+        max(float(np.var(low)) if len(low)>5 else overall*0.5,1e-10),
+        max(float(np.var(high)) if len(high)>5 else overall*1.5,1e-10),
+    ])
+    means=np.array([
+        float(np.mean(low)) if len(low)>5 else center,
+        float(np.mean(high)) if len(high)>5 else center,
+    ])
+    return means,variances,np.array([[0.97,0.03],[0.03,0.97]],dtype=float)
+
+
 def _fit_markov(x, iterations=80):
     x=np.asarray(x,float); x=x[np.isfinite(x)]
     if len(x)<250 or np.std(x)<1e-8: raise ValueError("Markov model needs 250 varying returns.")
@@ -113,8 +156,15 @@ def build_advanced_feature_frame(frame, calibration_size=500):
     if n<=warm+50: raise ValueError(f"Need more than {warm+50} candles for advanced model calibration.")
     cal=r[1:warm+1]; out=pd.DataFrame(index=frame.index); meta={"calibration_rows":int(warm),"models":{}}
     for key,eg in (("garch",False),("egarch",True)):
-        p=_fit_vol(cal,eg); out[key+"_conditional_vol"]=np.sqrt(_vol_path(r,p,eg))
-        meta["models"][key]={"status":"fitted","parameters":p}
+        try:
+            p=_fit_vol(cal,eg)
+            out[key+"_conditional_vol"]=np.sqrt(_vol_path(r,p,eg))
+            meta["models"][key]={"status":"fitted","parameters":p}
+        except Exception as exc:
+            log.exception("%s fit failed; using causal EWMA volatility proxy",key.upper())
+            out[key+"_conditional_vol"]=_ewma_volatility_fallback(r,asymmetric=eg)
+            meta["models"][key]={"status":"ewma_fallback","reason":str(exc),
+                                 "decay":0.94,"asymmetric_negative_shock_multiplier":1.25 if eg else 1.0}
     # Scalar local-level Kalman filter; Q/R estimated only from calibration returns.
     R=max(float(np.var(cal)),1e-10); Q=max(R*.015,1e-12); state=0.; P=R
     drift=np.full(n,np.nan); innov=np.full(n,np.nan)
@@ -125,9 +175,18 @@ def build_advanced_feature_frame(frame, calibration_size=500):
             drift[i]=state; innov[i]=err/np.sqrt(max(innovation_var,1e-12))
     out["kalman_drift"]=drift; out["kalman_innovation_z"]=innov
     meta["models"]["kalman"]={"status":"filtered","measurement_variance":R,"process_variance":Q}
-    regime=_fit_markov(cal); probs=_markov_filter(r,regime)
+    try:
+        regime=_fit_markov(cal)
+        regime_status="fitted"
+        regime_reason=None
+    except Exception as exc:
+        log.exception("Markov switching fit failed; using quantile-initialized two-state filter")
+        regime=_markov_parameter_fallback(cal)
+        regime_status="quantile_initialized_fallback"
+        regime_reason=str(exc)
+    probs=_markov_filter(r,regime)
     out["markov_low_vol_probability"]=probs[:,0]; out["markov_high_vol_probability"]=probs[:,1]
-    meta["models"]["markov_regime_switching"]={"status":"fitted","state_means":regime[0].tolist(),"state_variances":regime[1].tolist(),"transition_matrix":regime[2].tolist()}
+    meta["models"]["markov_regime_switching"]={"status":regime_status,"reason":regime_reason,"state_means":regime[0].tolist(),"state_variances":regime[1].tolist(),"transition_matrix":regime[2].tolist()}
     cand=pd.DataFrame({"r1":r,"r24":pd.Series(r,index=frame.index).rolling(24).sum(),
        "rv24":pd.Series(r,index=frame.index).rolling(24).std(),
        "garch":out["garch_conditional_vol"],"egarch":out["egarch_conditional_vol"],"kalman":drift},index=frame.index)

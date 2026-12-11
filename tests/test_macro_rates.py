@@ -178,3 +178,52 @@ def test_taylor_features_use_alfred_revisions_as_known_at_each_origin():
     rule_feb = (us_inflation_feb - euro_inflation) * 1.5
     assert features.iloc[0]["taylor_rule_implied_rate_differential_us_euro_pp"] == pytest.approx(rule_jan)
     assert features.iloc[1]["taylor_rule_implied_rate_differential_us_euro_pp"] == pytest.approx(rule_feb)
+
+
+def test_real_rate_and_inflation_differentials_are_point_in_time_features():
+    from macro_rates import build_rate_yield_feature_frame
+
+    months = pd.date_range("2025-01-31", periods=14, freq="ME")
+    us_cpi = pd.Series(100.0 * (1.003 ** np.arange(14)), index=months)
+    euro_cpi = pd.Series(100.0 * (1.001 ** np.arange(14)), index=months)
+    daily = pd.date_range("2026-01-01", "2026-03-31", freq="D")
+    series = {
+        "fed_effective": pd.Series(4.0, index=daily),
+        "ecb_deposit": pd.Series(2.0, index=daily),
+        "us_10y": pd.Series(4.5, index=daily),
+        "euro_10y": pd.Series(3.0, index=daily),
+        "us_cpi": us_cpi,
+        "euro_cpi": euro_cpi,
+    }
+    candles = pd.to_datetime([
+        "2026-03-01T12:00:00Z",
+        "2026-03-25T12:00:00Z",
+    ])
+    features = build_rate_yield_feature_frame(candles, series)
+
+    inflation_gap = features["inflation_differential_us_euro_pp"]
+    real_rate_gap = features["real_policy_rate_differential_us_euro_pp"]
+    assert np.isfinite(inflation_gap).all()
+    assert np.isfinite(real_rate_gap).all()
+    np.testing.assert_allclose(real_rate_gap, 2.0 - inflation_gap)
+    assert features["us_10y_term_spread_pp"].iloc[-1] == pytest.approx(0.5)
+    assert features["euro_10y_term_spread_pp"].iloc[-1] == pytest.approx(1.0)
+
+
+def test_new_macro_feature_lineage_is_explicit():
+    from macro_rates import build_rate_yield_feature_frame
+
+    months = pd.date_range("2024-01-31", periods=30, freq="ME")
+    daily = pd.date_range("2026-05-01", "2026-07-15", freq="D")
+    series = {
+        "fed_effective": pd.Series(4.0, index=daily),
+        "ecb_deposit": pd.Series(2.0, index=daily),
+        "us_cpi": pd.Series(100.0 * (1.002 ** np.arange(30)), index=months),
+        "euro_cpi": pd.Series(100.0 * (1.001 ** np.arange(30)), index=months),
+    }
+    features = build_rate_yield_feature_frame(
+        pd.to_datetime(["2026-06-20T12:00:00Z"]), series
+    )
+    lineage = features.attrs["feature_lineage"]
+    assert "CPIAUCSL" in lineage["real_policy_rate_differential_us_euro_pp"]
+    assert "ECBDFR" in lineage["euro_10y_term_spread_pp"]

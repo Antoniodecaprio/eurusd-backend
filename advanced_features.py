@@ -81,6 +81,37 @@ def _ewma_volatility_fallback(returns, asymmetric=False, decay=0.94):
     return np.sqrt(np.maximum(out,1e-12))
 
 
+def _fit_kalman_noise(calibration):
+    """Estimate local-level process/measurement noise by Gaussian innovation likelihood."""
+    x=np.asarray(calibration,float)
+    x=x[np.isfinite(x)]
+    if len(x)<100:
+        raise ValueError("Kalman noise estimation needs at least 100 returns.")
+    variance=max(float(np.var(x)),1e-10)
+    def objective(log_params):
+        q,r=np.exp(log_params)
+        state=float(np.mean(x))
+        covariance=r
+        total=0.0
+        for observation in x:
+            covariance+=q
+            innovation=observation-state
+            innovation_variance=max(covariance+r,1e-12)
+            total+=0.5*(np.log(2*np.pi*innovation_variance)+innovation**2/innovation_variance)
+            gain=covariance/innovation_variance
+            state+=gain*innovation
+            covariance*=1.0-gain
+        return float(total)
+    initial=np.log([variance*0.015,variance])
+    fit=minimize(objective,initial,method="L-BFGS-B",
+                 bounds=[(np.log(variance*1e-7),np.log(variance*2.0)),
+                         (np.log(variance*1e-4),np.log(variance*10.0))])
+    if not fit.success or not np.isfinite(fit.fun) or not np.isfinite(fit.x).all():
+        raise ValueError("Kalman noise likelihood optimisation failed.")
+    q,r=np.exp(fit.x)
+    return float(q),float(r)
+
+
 def _markov_parameter_fallback(x):
     """Stable two-state Gaussian Markov parameters from low/high volatility quantiles."""
     x=np.asarray(x,float); x=x[np.isfinite(x)]
@@ -171,8 +202,18 @@ def build_advanced_feature_frame(frame, calibration_size=500):
             out[key+"_conditional_vol"]=_ewma_volatility_fallback(r,asymmetric=eg)
             meta["models"][key]={"status":"ewma_fallback","reason":str(exc),
                                  "decay":0.94,"asymmetric_negative_shock_multiplier":1.25 if eg else 1.0}
-    # Scalar local-level Kalman filter; Q/R estimated only from calibration returns.
-    R=max(float(np.var(cal)),1e-10); Q=max(R*.015,1e-12); state=0.; P=R
+    # Estimate Kalman process/measurement noise on the calibration window.
+    try:
+        Q,R=_fit_kalman_noise(cal)
+        kalman_status="likelihood_fitted"
+        kalman_reason=None
+    except Exception as exc:
+        log.exception("Kalman noise fit failed; using calibration variance ratio")
+        R=max(float(np.var(cal)),1e-10)
+        Q=max(R*.015,1e-12)
+        kalman_status="variance_ratio_fallback"
+        kalman_reason=str(exc)
+    state=float(np.mean(cal)); P=R
     drift=np.full(n,np.nan); innov=np.full(n,np.nan)
     for i,z in enumerate(r):
         P+=Q
@@ -180,7 +221,8 @@ def build_advanced_feature_frame(frame, calibration_size=500):
             err=z-state; innovation_var=P+R; K=P/innovation_var; state+=K*err; P*=1-K
             drift[i]=state; innov[i]=err/np.sqrt(max(innovation_var,1e-12))
     out["kalman_drift"]=drift; out["kalman_innovation_z"]=innov
-    meta["models"]["kalman"]={"status":"filtered","measurement_variance":R,"process_variance":Q}
+    meta["models"]["kalman"]={"status":kalman_status,"reason":kalman_reason,
+                              "measurement_variance":R,"process_variance":Q}
     try:
         regime=_fit_markov(cal)
         regime_status="fitted"

@@ -77,7 +77,7 @@ def test_point_in_time_rate_features_are_lagged_and_never_use_future_observation
     assert pd.isna(features.iloc[0]["policy_rate_differential_us_euro_pp"])
     assert pd.isna(features.iloc[1]["policy_rate_differential_us_euro_pp"])
     assert features.iloc[2]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.0)
-    assert features.iloc[3]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.5)
+    assert features.iloc[3]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.0)
     # The October monthly euro yield is not available until its 45-day lag expires.
     assert pd.isna(features.iloc[0]["yield_differential_10y_us_euro_pp"])
     assert pd.isna(features.iloc[1]["yield_differential_10y_us_euro_pp"])

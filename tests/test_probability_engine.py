@@ -50,3 +50,29 @@ def test_gated_calibration_is_identity_without_evidence():
     np.testing.assert_allclose(out, p)
     assert drift_gate == 0.0
     assert drift_score == 0.0
+
+
+def test_single_class_inner_oof_uses_smoothed_prior_instead_of_logistic_crash():
+    idx = pd.date_range("2026-01-01", periods=60, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "xgb": np.linspace(0.45, 0.55, 60),
+        "rf": np.linspace(0.40, 0.60, 60),
+        "target": np.zeros(60, dtype=int),
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+
+    stack = pe._fit_stack_and_calibrator(frame, ["xgb", "rf"])
+    assert stack["mode"] == "constant_prior_fallback"
+    assert stack["calibration_status"] == "single_class_inner_oof_prevalence_fallback"
+    assert stack["fallback_sample_count"] == 60
+    assert 0.0 < stack["prior_probability"] < 0.5
+
+    fitted = pe._fit_full_stack(frame, ["xgb", "rf"], stack)
+    prediction = pe._predict_stack(
+        {"xgb": np.array([0.5, 0.6]), "rf": np.array([0.5, 0.6])},
+        fitted,
+    )
+    np.testing.assert_allclose(
+        prediction,
+        np.full(2, stack["prior_probability"]),
+    )

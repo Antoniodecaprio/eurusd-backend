@@ -203,8 +203,8 @@ def test_real_rate_and_inflation_differentials_are_point_in_time_features():
     assert np.isfinite(inflation_gap).all()
     assert np.isfinite(real_rate_gap).all()
     np.testing.assert_allclose(real_rate_gap, 2.0 - inflation_gap)
-    assert features["us_10y_term_spread_pp"].iloc[-1] == pytest.approx(0.5)
-    assert features["euro_10y_term_spread_pp"].iloc[-1] == pytest.approx(1.0)
+    assert features["us_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(0.5)
+    assert features["euro_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(1.0)
 
 
 def test_new_macro_feature_lineage_is_explicit():
@@ -223,4 +223,37 @@ def test_new_macro_feature_lineage_is_explicit():
     )
     lineage = features.attrs["feature_lineage"]
     assert "CPIAUCSL" in lineage["real_policy_rate_differential_us_euro_pp"]
-    assert "ECBDFR" in lineage["euro_10y_term_spread_pp"]
+    assert "ECBDFR" in lineage["euro_10y_minus_policy_rate_pp"]
+
+
+def test_daily_macro_inputs_expire_when_stale_but_monthly_yields_keep_separate_age_rule():
+    from macro_rates import build_rate_yield_feature_frame
+
+    candles = pd.to_datetime(["2026-12-20T12:00:00Z"])
+    series = {
+        "fed_effective": pd.Series([4.0], index=[pd.Timestamp("2026-12-01")]),
+        "ecb_deposit": pd.Series([2.0], index=[pd.Timestamp("2026-12-01")]),
+        "us_10y": pd.Series([4.5], index=[pd.Timestamp("2026-12-01")]),
+        "euro_10y": pd.Series([3.0], index=[pd.Timestamp("2026-10-01")]),
+    }
+    features = build_rate_yield_feature_frame(candles, series)
+    assert pd.isna(features.iloc[0]["policy_rate_differential_us_euro_pp"])
+    assert pd.isna(features.iloc[0]["yield_differential_10y_us_euro_pp"])
+
+
+def test_policy_rate_spread_names_do_not_claim_conventional_term_spread():
+    from macro_rates import build_rate_yield_feature_frame
+
+    dates = pd.date_range("2026-11-01", "2026-12-20", freq="D")
+    series = {
+        "fed_effective": pd.Series(4.0, index=dates),
+        "ecb_deposit": pd.Series(2.0, index=dates),
+        "us_10y": pd.Series(4.5, index=dates),
+        "euro_10y": pd.Series(3.0, index=[pd.Timestamp("2026-10-01")]),
+    }
+    features = build_rate_yield_feature_frame(
+        pd.to_datetime(["2026-12-20T12:00:00Z"]), series
+    )
+    assert features["us_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(0.5)
+    assert features["euro_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(1.0)
+    assert "us_10y_term_spread_pp" not in features.columns

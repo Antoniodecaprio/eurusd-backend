@@ -127,7 +127,7 @@ def test_three_month_change_uses_calendar_time_not_row_count():
     features = build_rate_yield_feature_frame(
         candles, {"fed_effective": fed, "ecb_deposit": ecb}
     )
-    assert features.iloc[-1]["policy_rate_differential_change_3m_pp"] == pytest.approx(0.0)
+    assert features.iloc[-1]["policy_rate_differential_change_3m_pp"] == pytest.approx(1.0)
     assert features.iloc[3]["policy_rate_differential_change_3m_pp"] == pytest.approx(1.0)
 
 

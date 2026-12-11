@@ -390,7 +390,7 @@ def evaluate_macro_forecasts(
         approximate_non_overlapping = int(
             math.floor(max(n - 1, 0) * step_months / horizon_months) + 1
         )
-        reports[str(years)] = {
+        reports[horizon_label] = {
             "status": "scored",
             "horizon_months": int(horizon_months),
             "sample_count": int(n),

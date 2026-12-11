@@ -1,13 +1,15 @@
-name: Forecast Arena six-hour cycle
+name: V6 Forecast Arena and AIRE schedule
 
 on:
   schedule:
-    # Four runs per day; UTC. Offset avoids the exact hour boundary.
+    # Four Arena cycles per day; UTC. Offset avoids the exact hour boundary.
     - cron: "17 */6 * * *"
+    # Daily AIRE reflection; runs after the 00:17 UTC Arena cycle.
+    - cron: "43 4 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: forecast-arena-cycle
+  group: v6-research-schedule
   cancel-in-progress: false
 
 permissions:
@@ -15,10 +17,11 @@ permissions:
 
 jobs:
   arena-cycle:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 */6 * * *') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Validate required secrets
+      - name: Validate required V6 secrets
         env:
           ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
           ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
@@ -41,3 +44,24 @@ jobs:
           curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
             -X POST "${ARENA_BASE_URL%/}/v6/arena/run" \
             -H "X-Arena-Cron-Secret: $ARENA_SECRET"
+
+  aire-daily-reflection:
+    if: ${{ github.event_name == 'schedule' && github.event.schedule == '43 4 * * *' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate V6-only credentials
+        env:
+          V6_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          V6_CRON_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$V6_BASE_URL" || (echo "Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$V6_CRON_SECRET" || (echo "Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+      - name: Trigger V6 AIRE reflection
+        env:
+          V6_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          V6_CRON_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${V6_BASE_URL%/}/v6/aire/reflect" \
+            -H "X-Arena-Cron-Secret: $V6_CRON_SECRET"

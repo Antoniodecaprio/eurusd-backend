@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 from sklearn.linear_model import LogisticRegression
 
 import probability_engine as pe
@@ -90,3 +91,32 @@ def test_stack_predict_handles_constant_prior_fallback():
         stack,
     )
     np.testing.assert_allclose(prediction, np.full(2, prior))
+
+
+def test_vectorized_moving_block_bootstrap_matches_reference_loop():
+    y = np.array([0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0], dtype=int)
+    old_p = np.linspace(0.15, 0.85, len(y))
+    new_p = np.linspace(0.75, 0.25, len(y))
+    block_length = 3
+    n_bootstrap = 25
+    seed = 1234
+
+    rng = np.random.default_rng(seed)
+    n_blocks = int(np.ceil(len(y) / block_length))
+    starts = np.arange(0, len(y) - block_length + 1)
+    expected = np.empty(n_bootstrap)
+    for b in range(n_bootstrap):
+        chosen = rng.choice(starts, size=n_blocks, replace=True)
+        idx = np.concatenate([np.arange(s, s + block_length) for s in chosen])[:len(y)]
+        old_brier = np.mean(np.square(y[idx] - old_p[idx]))
+        new_brier = np.mean(np.square(y[idx] - new_p[idx]))
+        expected[b] = old_brier - new_brier
+
+    actual = pe._moving_block_brier_difference(
+        y, old_p, new_p, block_length=block_length,
+        n_bootstrap=n_bootstrap, seed=seed,
+    )
+    assert actual["low"] == pytest.approx(np.quantile(expected, 0.025))
+    assert actual["high"] == pytest.approx(np.quantile(expected, 0.975))
+    assert actual["probability_new_better"] == pytest.approx(np.mean(expected > 0))
+    assert actual["mean_brier_improvement"] == pytest.approx(np.mean(expected))

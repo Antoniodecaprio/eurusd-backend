@@ -2043,6 +2043,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             and fold_bss_mean > 0.0
             and probability_metrics["model_comparison"]["log_loss_improvement"] > 0.0
             and probability_metrics["model_comparison"].get("architecture_consistent", False)
+            and probability_metrics.get("magnitude_skill_score") is not None
+            and probability_metrics["magnitude_skill_score"] > 0.0
+            and probability_metrics.get("signed_return_skill_score") is not None
+            and probability_metrics["signed_return_skill_score"] > 0.0
             and paired_brier.get("low") is not None
             and paired_brier["low"] > 0.0
         )
@@ -2054,9 +2058,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             float(biquote_quote.get("spread_pips", 0.0) or 0.0) / 10000.0
             if biquote_quote.get("available") else SPREAD_PIPS
         )
-        # A transparent conviction-weighted ATR proxy is used only as a
-        # transaction-cost gate, not presented as a calibrated price target.
-        expected_move = current_atr * np.sqrt(float(periods_ahead))
+        # Use the separately validated sign-magnitude model for expected
+        # absolute price movement. ATR is retained for structure/stop sizing,
+        # not misused as a sqrt-time forecast of expected movement.
+        expected_move = current_price * float(probability_metrics["expected_absolute_return"])
         if (validation_pass and feed_consistency and biquote_quote.get("available")
                 and market_regime != "Unknown" and calendar_available
                 and not blocking_window_active
@@ -2202,6 +2207,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),
+            "expected_absolute_move_pips": current_price * float(probability_metrics["expected_absolute_return"]) * 10000.0,
+            "expected_signed_move_pips": current_price * float(probability_metrics["expected_signed_return"]) * 10000.0,
             "magnitude_validation_mae": probability_metrics.get("magnitude_validation_mae"),
             "magnitude_baseline_mae": probability_metrics.get("magnitude_baseline_mae"),
             "magnitude_skill_score": probability_metrics.get("magnitude_skill_score"),

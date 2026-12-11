@@ -90,10 +90,13 @@ def _fit_kalman_noise(calibration):
     variance=max(float(np.var(x)),1e-10)
     def objective(log_params):
         q,r=np.exp(log_params)
-        state=float(np.mean(x))
+        # Initialise from the first observed return, then score only later
+        # innovations. Starting at the full-sample mean and replaying the same
+        # calibration observations double-counts the calibration window.
+        state=float(x[0])
         covariance=r
         total=0.0
-        for observation in x:
+        for observation in x[1:]:
             covariance+=q
             innovation=observation-state
             innovation_variance=max(covariance+r,1e-12)
@@ -213,13 +216,19 @@ def build_advanced_feature_frame(frame, calibration_size=500):
         Q=max(R*.015,1e-12)
         kalman_status="variance_ratio_fallback"
         kalman_reason=str(exc)
-    state=float(np.mean(cal)); P=R
+    # cal[0] is the initial observed level; do not initialise from the
+    # full calibration mean and then replay those same observations.
+    state=float(cal[0]); P=R
     drift=np.full(n,np.nan); innov=np.full(n,np.nan)
-    for i,z in enumerate(r):
+    drift[1]=state
+    for i in range(2,n):
+        z=r[i]
         P+=Q
         if np.isfinite(z):
             err=z-state; innovation_var=P+R; K=P/innovation_var; state+=K*err; P*=1-K
             drift[i]=state; innov[i]=err/np.sqrt(max(innovation_var,1e-12))
+        else:
+            drift[i]=state
     out["kalman_drift"]=drift; out["kalman_innovation_z"]=innov
     meta["models"]["kalman"]={"status":kalman_status,"reason":kalman_reason,
                               "measurement_variance":R,"process_variance":Q}

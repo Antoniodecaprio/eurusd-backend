@@ -87,19 +87,29 @@ def _fit_markov(x, iterations=80):
     return means[order],variances[order],trans[np.ix_(order,order)]
 
 def _markov_filter(r, params):
-    means,vars_,trans=params; state=np.array([.5,.5]); out=np.full((len(r),2),np.nan)
+    means,vars_,trans=params
+    state=np.array([.5,.5],dtype=float)
+    out=np.full((len(r),2),np.nan)
     for t,x in enumerate(r):
-        state=state@trans
+        predicted=state@trans
         if np.isfinite(x):
-            e=np.exp(np.clip(-.5*(x-means)**2/vars_,-700,100))/np.sqrt(2*np.pi*vars_)
-            state*=e; state/=max(state.sum(),1e-300); out[t]=state
+            log_e=-.5*(x-means)**2/vars_-.5*np.log(2*np.pi*vars_)
+            log_e-=np.max(log_e)
+            likelihood=np.exp(np.clip(log_e,-700,0))
+            updated=predicted*likelihood
+            total=float(updated.sum())
+            state=updated/total if np.isfinite(total) and total>1e-300 else predicted
+            state=state/max(float(state.sum()),1e-300)
+            out[t]=state
+        else:
+            state=predicted/max(float(predicted.sum()),1e-300)
     return out
 
 def build_advanced_feature_frame(frame, calibration_size=500):
     """Estimate on an initial past-only window, then update all filters recursively."""
     if "Close" not in frame: raise ValueError("Close is required.")
     r=np.log(pd.to_numeric(frame["Close"],errors="coerce")).diff().to_numpy(float)
-    n=len(r); warm=min(max(250,int(calibration_size)),max(250,n//3))
+    n=len(r); warm=max(250,int(calibration_size))
     if n<=warm+50: raise ValueError(f"Need more than {warm+50} candles for advanced model calibration.")
     cal=r[1:warm+1]; out=pd.DataFrame(index=frame.index); meta={"calibration_rows":int(warm),"models":{}}
     for key,eg in (("garch",False),("egarch",True)):
@@ -111,8 +121,8 @@ def build_advanced_feature_frame(frame, calibration_size=500):
     for i,z in enumerate(r):
         P+=Q
         if np.isfinite(z):
-            err=z-state; K=P/(P+R); state+=K*err; P*=1-K
-            drift[i]=state; innov[i]=err/np.sqrt(max(P+R,1e-12))
+            err=z-state; innovation_var=P+R; K=P/innovation_var; state+=K*err; P*=1-K
+            drift[i]=state; innov[i]=err/np.sqrt(max(innovation_var,1e-12))
     out["kalman_drift"]=drift; out["kalman_innovation_z"]=innov
     meta["models"]["kalman"]={"status":"filtered","measurement_variance":R,"process_variance":Q}
     regime=_fit_markov(cal); probs=_markov_filter(r,regime)

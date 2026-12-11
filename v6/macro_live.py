@@ -303,6 +303,32 @@ def _period_key(value: Any) -> str | None:
 
 
 def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile only US CPI calendar releases with US BLS observations.
+
+    Currency is the primary calendar-country discriminator. If a provider also
+    supplies a country field, it must identify the United States. A mismatch
+    returns an explicit non-match and never exposes a US value as the event's
+    actual or surprise.
+    """
+    currency = str(event.get("currency") or "").strip().upper()
+    country_value = event.get("country") or event.get("country_name") or event.get("country_code")
+    country = str(country_value or "").strip().casefold()
+    accepted_us_country = {
+        "", "us", "usa", "united states", "united states of america",
+    }
+    if currency != "USD" or country not in accepted_us_country:
+        return {
+            "status": "currency_or_country_mismatch",
+            "event_currency": currency or None,
+            "event_country": country_value,
+            "official_source_country": "United States",
+            "actual_percent": None,
+            "calendar_consensus_percent": _number(event.get("forecast")),
+            "surprise_percentage_points": None,
+            "directional_fx_signal": "NOT_COMPUTED",
+            "reason": "US BLS CPI observations may only reconcile with USD events explicitly attributable to the United States.",
+        }
+
     title = event["title"].lower()
     is_core = "core" in title or "ex food" in title or "less food" in title
     metric = bls["core"] if is_core else bls["headline"]

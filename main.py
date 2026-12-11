@@ -142,7 +142,9 @@ def fetch_dxy_hourly_cached():
 
 
 def _probability_cache_key(df_train, features, x_live, forecast_days):
-    columns = list(features) + ["target", "target_end_time", "target_log_return"]
+    columns = list(features) + ["target", "target_end_time"]
+    if "target_log_return" in df_train.columns:
+        columns.append("target_log_return")
     digest = hashlib.sha256()
     digest.update(str(int(forecast_days)).encode("utf-8"))
     digest.update("|".join(features).encode("utf-8"))
@@ -2182,12 +2184,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
             "macro_feature_names": macro_features,
-            "expected_absolute_return": probability_metrics["expected_absolute_return"],
-            "expected_signed_return": probability_metrics["expected_signed_return"],
-            "magnitude_validation_mae": probability_metrics["magnitude_validation_mae"],
-            "magnitude_baseline_mae": probability_metrics["magnitude_baseline_mae"],
-            "magnitude_skill_score": probability_metrics["magnitude_skill_score"],
-            "magnitude_validation_sample_count": probability_metrics["magnitude_validation_sample_count"],
+            "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
+            "expected_signed_return": probability_metrics.get("expected_signed_return"),
+            "magnitude_validation_mae": probability_metrics.get("magnitude_validation_mae"),
+            "magnitude_baseline_mae": probability_metrics.get("magnitude_baseline_mae"),
+            "magnitude_skill_score": probability_metrics.get("magnitude_skill_score"),
+            "magnitude_validation_sample_count": probability_metrics.get("magnitude_validation_sample_count"),
             "model_comparison": probability_metrics["model_comparison"],
             "buy_price": buy_price,
             "sell_price": sell_price,

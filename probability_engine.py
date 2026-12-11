@@ -97,6 +97,49 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
     return predictions, fitted
 
 
+def _fit_magnitude_decomposition(train, features):
+    """Fit separate conditional move-size models for up and down outcomes."""
+    target = train["target_log_return"].to_numpy(dtype=float)
+    if not np.isfinite(target).all():
+        raise ValueError("Magnitude training targets must be finite and matured.")
+    models = {}
+    diagnostics = {}
+    for label, mask in (("up", target > 0), ("down", target <= 0)):
+        y_pips = np.abs(target[mask]) * 10000.0
+        if len(y_pips) < 40:
+            raise ValueError(f"Insufficient {label}-direction magnitude observations: {len(y_pips)}")
+        # Log-pip target stabilizes the heavy right tail of FX move sizes.
+        transformed = np.log1p(y_pips)
+        model = HistGradientBoostingRegressor(
+            max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+            l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+        )
+        mode = "hist_gradient_boosting"
+        try:
+            model.fit(train.loc[mask, features], transformed)
+        except Exception as exc:
+            # Explicit, measured conditional-median fallback; never substitute
+            # an artificial zero or pretend the nonlinear model succeeded.
+            model = float(np.median(y_pips))
+            mode = "conditional_median_fallback"
+            logger.warning("%s magnitude learner failed; using conditional median: %s", label, exc)
+        models[label] = model
+        diagnostics[label] = {"status": mode, "training_samples": int(mask.sum())}
+    return models, diagnostics
+
+
+def _predict_magnitude_decomposition(models, X):
+    predictions = {}
+    for label in ("up", "down"):
+        model = models[label]
+        if isinstance(model, (float, int)):
+            pips = np.full(len(X), float(model))
+        else:
+            pips = np.expm1(model.predict(X))
+        predictions[label] = np.maximum(pips, 0.0) / 10000.0
+    return predictions["up"], predictions["down"]
+
+
 def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
     n = len(frame)
     if n < min_train + min_test:
@@ -458,6 +501,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     factories = _base_factories()
     y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
+    signed_return_actual, signed_return_predicted, signed_return_baseline = [], [], []
+    magnitude_model_diagnostics = []
     fold_scores = []
     legacy_fold_scores = []
     base_live_probs = {}
@@ -499,20 +544,22 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         # Both use the same purged outer-fold origins and training information.
         if "target_log_return" not in train or "target_log_return" not in test:
             raise ValueError("Sign-magnitude decomposition requires target_log_return.")
-        mag_train = train["target_log_return"].abs().to_numpy(dtype=float)
-        mag_test = test["target_log_return"].abs().to_numpy(dtype=float)
-        if not np.isfinite(mag_train).all() or not np.isfinite(mag_test).all():
-            raise ValueError("Magnitude targets contain missing/non-finite values.")
-        magnitude_model = HistGradientBoostingRegressor(
-            max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
-            l2_regularization=5.0, min_samples_leaf=20, random_state=46,
-        )
-        magnitude_model.fit(train[features], mag_train)
-        mag_pred = np.maximum(magnitude_model.predict(test[features]), 0.0)
-        mag_base = np.full(len(mag_test), float(np.median(mag_train)))
-        magnitude_actual.extend(mag_test.tolist())
-        magnitude_predicted.extend(mag_pred.tolist())
-        magnitude_baseline.extend(mag_base.tolist())
+        mag_test_signed = test["target_log_return"].to_numpy(dtype=float)
+        if not np.isfinite(mag_test_signed).all():
+            raise ValueError("Magnitude validation targets contain non-finite values.")
+        magnitude_models, magnitude_diagnostics = _fit_magnitude_decomposition(train, features)
+        up_mag, down_mag = _predict_magnitude_decomposition(magnitude_models, test[features])
+        p_for_magnitude = np.asarray(p_test, dtype=float)
+        expected_abs = p_for_magnitude * up_mag + (1.0-p_for_magnitude) * down_mag
+        expected_signed = p_for_magnitude * up_mag - (1.0-p_for_magnitude) * down_mag
+        abs_actual = np.abs(mag_test_signed)
+        magnitude_actual.extend(abs_actual.tolist())
+        magnitude_predicted.extend(expected_abs.tolist())
+        magnitude_baseline.extend([float(np.median(np.abs(train["target_log_return"]))) ] * len(abs_actual))
+        signed_return_actual.extend(mag_test_signed.tolist())
+        signed_return_predicted.extend(expected_signed.tolist())
+        signed_return_baseline.extend([float(train["target_log_return"].mean())] * len(mag_test_signed))
+        magnitude_model_diagnostics.append(magnitude_diagnostics)
         prior = float(train["target"].mean())
         baseline = np.full(len(y_test), prior, dtype=float)
 
@@ -610,22 +657,22 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     )
     p_live = float(calibrated_live[0])
     # Refit magnitude learner on all matured origins for the live horizon.
-    magnitude_train = df_train["target_log_return"].abs().to_numpy(dtype=float)
-    if not np.isfinite(magnitude_train).all():
-        raise ValueError("Live magnitude training targets are not fully matured.")
-    magnitude_live_model = HistGradientBoostingRegressor(
-        max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
-        l2_regularization=5.0, min_samples_leaf=20, random_state=46,
-    )
-    magnitude_live_model.fit(df_train[features], magnitude_train)
-    expected_abs_return = float(max(0.0, magnitude_live_model.predict(x_live[features])[0]))
-    expected_signed_return = float((2.0*p_live-1.0)*expected_abs_return)
+    magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
+    live_up_mag, live_down_mag = _predict_magnitude_decomposition(magnitude_live_models, x_live[features])
+    expected_abs_return = float(p_live*live_up_mag[0] + (1.0-p_live)*live_down_mag[0])
+    expected_signed_return = float(p_live*live_up_mag[0] - (1.0-p_live)*live_down_mag[0])
     mag_y = np.asarray(magnitude_actual, dtype=float)
     mag_p = np.asarray(magnitude_predicted, dtype=float)
     mag_b = np.asarray(magnitude_baseline, dtype=float)
     magnitude_mae = float(mean_absolute_error(mag_y, mag_p))
     magnitude_baseline_mae = float(mean_absolute_error(mag_y, mag_b))
     magnitude_skill = float(1.0-magnitude_mae/magnitude_baseline_mae) if magnitude_baseline_mae > 0 else None
+    signed_y = np.asarray(signed_return_actual, dtype=float)
+    signed_p = np.asarray(signed_return_predicted, dtype=float)
+    signed_b = np.asarray(signed_return_baseline, dtype=float)
+    signed_return_mae = float(mean_absolute_error(signed_y, signed_p))
+    signed_return_baseline_mae = float(mean_absolute_error(signed_y, signed_b))
+    signed_return_skill = float(1.0-signed_return_mae/signed_return_baseline_mae) if signed_return_baseline_mae > 0 else None
     logger.info(
         "Short-term probability engine total_seconds=%.3f outer_folds=%d validation_rows=%d",
         time.perf_counter() - engine_started, len(outer_folds), len(y_arr),
@@ -673,4 +720,9 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "magnitude_baseline_mae": magnitude_baseline_mae,
         "magnitude_skill_score": magnitude_skill,
         "magnitude_validation_sample_count": int(len(mag_y)),
+        "magnitude_model_diagnostics": magnitude_model_diagnostics,
+        "live_magnitude_model_diagnostics": live_magnitude_diagnostics,
+        "signed_return_validation_mae": signed_return_mae,
+        "signed_return_baseline_mae": signed_return_baseline_mae,
+        "signed_return_skill_score": signed_return_skill,
     }

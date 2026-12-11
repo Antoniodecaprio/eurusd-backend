@@ -1944,11 +1944,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         df["target_log_return"] = np.log(df["Close"].shift(-periods_ahead) / df["Close"])
 
         macro_features = []
+        macro_cpi_vintage_mode = "unavailable"
         rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
         try:
             rate_history = fetch_rate_yield_history_cached(rate_cache_key)
             if rate_history:
                 macro_frame = build_rate_yield_feature_frame(df.index, rate_history)
+                macro_cpi_vintage_mode = macro_frame.attrs.get("taylor_cpi_vintage_mode", "unknown")
                 for column in macro_frame.columns:
                     df[column] = macro_frame[column]
                 candidate_macro_features = [
@@ -2196,6 +2198,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
             "macro_feature_names": macro_features,
+            "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),
             "magnitude_validation_mae": probability_metrics.get("magnitude_validation_mae"),

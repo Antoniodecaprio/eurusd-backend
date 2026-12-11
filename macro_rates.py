@@ -282,13 +282,35 @@ def build_rate_yield_feature_frame(
             values[target_positions] = clean.to_numpy(dtype=float)[selected[fresh]]
         return pd.Series(values, index=index, dtype=float)
 
-    fed = asof_values("fed_effective", daily_publication_lag_days, max_age_days)
+    def asof_business_values(key, business_days, stale_days):
+        clean = _clean_series(source.get(key, pd.Series(dtype=float)))
+        if clean.empty:
+            return pd.Series(np.nan, index=index, dtype=float)
+        available_dates = clean.index + pd.offsets.BDay(business_days)
+        positions = np.searchsorted(
+            available_dates.to_numpy(dtype="datetime64[ns]"),
+            idx.to_numpy(dtype="datetime64[ns]"), side="right"
+        ) - 1
+        values = np.full(len(idx), np.nan, dtype=float)
+        valid = positions >= 0
+        if valid.any():
+            selected = positions[valid]
+            ages = (idx[valid] - available_dates.take(selected)).days
+            fresh = ages <= stale_days
+            values[np.flatnonzero(valid)[fresh]] = clean.to_numpy(dtype=float)[selected[fresh]]
+        return pd.Series(values, index=index, dtype=float)
+
+    # DFF is published on the next business day; a two-business-day delay
+    # protects date-only historical timestamps from intraday release leakage.
+    fed = asof_business_values("fed_effective", 2, max_age_days)
+    # ECB policy-rate and US Treasury-yield observations are available after
+    # their observation-day release; defer them by one business day.
+    ecb = asof_business_values("ecb_deposit", 1, max_age_days)
+    us10 = asof_business_values("us_10y", 1, max_age_days)
     # FEDFUNDS is a monthly effective-rate series. Use it only to fill gaps
     # in DFF, with a conservative monthly release delay; never replace valid DFF.
     fed_monthly_fallback = asof_values("fed_funds_monthly", 20, 45)
     fed = fed.combine_first(fed_monthly_fallback)
-    ecb = asof_values("ecb_deposit", daily_publication_lag_days, max_age_days)
-    us10 = asof_values("us_10y", daily_publication_lag_days, max_age_days)
     euro10 = asof_values("euro_10y", monthly_publication_lag_days, 75)
 
     out["policy_rate_differential_us_euro_pp"] = fed - ecb

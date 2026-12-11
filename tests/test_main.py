@@ -250,7 +250,7 @@ def test_runtime_indicator_and_signal_inputs_are_assigned_before_use():
         'current_trend = int(df["trend_direction"].iloc[-1])',
         'current_z = _finite_last("z_score")',
         'adx_is_rising = bool(df["adx_rising"].iloc[-1])',
-        'expected_move = current_price * float(probability_metrics["expected_absolute_return"]),'
+        'expected_move = current_price * float(probability_metrics["expected_absolute_return"])',
     ]
     for assignment in required_assignments:
         assert assignment in source

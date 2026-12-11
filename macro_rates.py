@@ -254,12 +254,19 @@ def build_rate_yield_feature_frame(
     three_month_cutoff = idx - pd.DateOffset(months=3)
     diff_values = out["policy_rate_differential_us_euro_pp"].to_numpy(dtype=float)
     diff_times = idx.to_numpy(dtype="datetime64[ns]")
-    prior_positions = np.searchsorted(
-        diff_times, three_month_cutoff.to_numpy(dtype="datetime64[ns]"), side="right"
-    ) - 1
+    valid_diff_positions = np.flatnonzero(np.isfinite(diff_values))
     prior_values = np.full(len(idx), np.nan, dtype=float)
-    prior_valid = prior_positions >= 0
-    prior_values[prior_valid] = diff_values[prior_positions[prior_valid]]
+    if len(valid_diff_positions):
+        valid_diff_times = diff_times[valid_diff_positions]
+        prior_offsets = np.searchsorted(
+            valid_diff_times,
+            three_month_cutoff.to_numpy(dtype="datetime64[ns]"),
+            side="right",
+        ) - 1
+        prior_valid = prior_offsets >= 0
+        prior_values[prior_valid] = diff_values[
+            valid_diff_positions[prior_offsets[prior_valid]]
+        ]
     out["policy_rate_differential_change_3m_pp"] = (
         out["policy_rate_differential_us_euro_pp"].to_numpy(dtype=float) - prior_values
     )

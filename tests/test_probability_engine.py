@@ -76,3 +76,17 @@ def test_single_class_inner_oof_uses_smoothed_prior_instead_of_logistic_crash():
         prediction,
         np.full(2, stack["prior_probability"]),
     )
+
+
+
+def test_stack_predict_handles_constant_prior_fallback():
+    prior = 0.37
+    stack = {
+        "mode": "constant_prior_fallback",
+        "prior_probability": prior,
+    }
+    prediction = pe._stack_predict(
+        {"xgb": np.array([0.45, 0.55]), "rf": np.array([0.40, 0.60])},
+        stack,
+    )
+    np.testing.assert_allclose(prediction, np.full(2, prior))

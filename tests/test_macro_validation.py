@@ -129,6 +129,55 @@ def test_macro_evaluator_returns_insufficient_origins_instead_of_fake_scores(mon
     assert report["models"] == {}
 
 
+def test_macro_evaluator_supports_one_three_six_and_twelve_month_horizons(monkeypatch):
+    releases = _synthetic_releases(periods=180)
+    observed_horizons = []
+
+    def fake_fit(q_history):
+        return {
+            "model_type": "test_random_walk", "stationary": False, "phi": 1.0,
+            "q_equilibrium": None, "innovation_std_monthly": None,
+            "difference_std_monthly": 0.001, "drift_monthly": 0.0,
+            "sample_count": len(q_history),
+        }
+
+    def fake_forecast(**kwargs):
+        observed_horizons.append(kwargs["horizon_years"])
+        spot = kwargs["spot"]
+        return {
+            "median_rate": spot * (1.0 + 0.001 * kwargs["horizon_years"]),
+            "p_up": 0.52,
+            "ci_90_low": spot * 0.9, "ci_90_high": spot * 1.1,
+            "ci_50_low": spot * 0.97, "ci_50_high": spot * 1.03,
+        }
+
+    monkeypatch.setattr(mv, "fit_real_rate_dynamics", fake_fit)
+    monkeypatch.setattr(mv, "forecast_macro_from_history", fake_forecast)
+
+    result = mv.evaluate_macro_forecasts(
+        releases, horizons_months=(1, 3, 6, 12),
+        min_train_months=120, step_months=1, as_of_date="2025-12-31",
+    )
+
+    assert set(result["horizons"]) == {"1m", "3m", "6m", "12m"}
+    for key, months in (("1m", 1), ("3m", 3), ("6m", 6), ("12m", 12)):
+        report = result["horizons"][key]
+        assert report["status"] == "scored"
+        assert report["horizon_months"] == months
+        assert report["sample_count"] >= 20
+    expected_years = {1 / 12, 3 / 12, 6 / 12, 1.0}
+    assert all(any(value == pytest.approx(expected) for value in observed_horizons)
+               for expected in expected_years)
+
+
+def test_macro_evaluator_rejects_invalid_monthly_horizons():
+    releases = _synthetic_releases()
+    with pytest.raises(ValueError, match="positive whole months"):
+        mv.evaluate_macro_forecasts(releases, horizons_months=(0,))
+    with pytest.raises(ValueError, match="at least one"):
+        mv.evaluate_macro_forecasts(releases, horizons_months=())
+
+
 def test_macro_evaluator_rejects_invalid_horizons_and_training_windows():
     releases = _synthetic_releases()
     with pytest.raises(ValueError, match="min_train_months"):

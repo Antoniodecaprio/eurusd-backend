@@ -31,8 +31,8 @@ def _fit_vol(x, egarch=False):
     def path(p):
         h = np.empty(len(x)); h[0] = np.log(v)
         for i in range(1,len(x)):
-            z=x[i-1]/np.sqrt(max(np.exp(h[i-1]),1e-8))
-            h[i]=p[0]+p[1]*(abs(z)-np.sqrt(2/np.pi))+p[2]*z+p[3]*h[i-1]
+            z=x[i-1]/np.sqrt(max(np.exp(np.clip(h[i-1],-18,18)),1e-8))
+            h[i]=np.clip(p[0]+p[1]*(abs(z)-np.sqrt(2/np.pi))+p[2]*z+p[3]*h[i-1],-18,18)
         return np.clip(np.exp(h),1e-8,1e8)
     def loss(p):
         h=path(p); return .5*np.sum(np.log(h)+x*x/h)
@@ -53,7 +53,7 @@ def _vol_path(r, p, egarch=False):
         if egarch:
             out[t]=np.exp(np.clip(logh,-18,18))/10000.
             z=x[t]/np.sqrt(max(np.exp(logh),1e-8))
-            logh=p["omega"]+p["alpha"]*(abs(z)-np.sqrt(2/np.pi))+p["gamma"]*z+p["beta"]*logh
+            logh=np.clip(p["omega"]+p["alpha"]*(abs(z)-np.sqrt(2/np.pi))+p["gamma"]*z+p["beta"]*logh,-18,18)
         else:
             out[t]=h/10000.
             h=max(p["omega"]+p["alpha"]*x[t]**2+p["beta"]*h,1e-8)

@@ -67,3 +67,28 @@ def test_build_macro_context_keeps_eur_cpi_visible_but_unmatched():
     assert reconciliations["EUR"]["status"] == "currency_or_country_mismatch"
     assert reconciliations["EUR"]["surprise_percentage_points"] is None
     assert reconciliations["USD"]["status"] == "matched_period"
+
+
+from v6.macro_live import _calendar_coverage_verified
+
+
+def test_calendar_coverage_accepts_small_provider_end_boundary_truncation():
+    server = datetime(2026, 12, 11, 13, 28, 6, tzinfo=timezone.utc)
+    start = server - timedelta(hours=6)
+    end = server + timedelta(days=7) - timedelta(seconds=11)
+    assert _calendar_coverage_verified(server, start, end, 7) is True
+
+
+def test_calendar_coverage_rejects_materially_short_provider_window():
+    server = datetime(2026, 12, 11, 13, 28, 6, tzinfo=timezone.utc)
+    start = server - timedelta(hours=6)
+    end = server + timedelta(days=7) - timedelta(minutes=2)
+    assert _calendar_coverage_verified(server, start, end, 7) is False
+
+
+def test_calendar_coverage_rejects_missing_or_invalid_boundaries():
+    server = datetime(2026, 12, 11, 13, 28, 6, tzinfo=timezone.utc)
+    start = server - timedelta(hours=6)
+    end = server + timedelta(days=7)
+    assert _calendar_coverage_verified(server, None, end, 7) is False
+    assert _calendar_coverage_verified(server, start, None, 7) is False

@@ -183,6 +183,50 @@ def build_rate_yield_context(
     }
 
 
+def _vintage_cpi_yoy(vintages, idx):
+    """Build CPI YoY inflation using only ALFRED releases available by each candle."""
+    if not isinstance(vintages, pd.DataFrame) or vintages.empty:
+        return None
+    frame=vintages.copy()
+    columns={str(col).strip().lower():col for col in frame.columns}
+    date_col=columns.get("date") or columns.get("observation_date")
+    release_col=columns.get("realtime_start") or columns.get("release_date")
+    value_col=columns.get("value")
+    if date_col is None or release_col is None or value_col is None:
+        return None
+    frame["__date"]=pd.to_datetime(frame[date_col],errors="coerce").dt.tz_localize(None).dt.normalize()
+    frame["__release"]=pd.to_datetime(frame[release_col],errors="coerce").dt.tz_localize(None).dt.normalize()
+    frame["__value"]=pd.to_numeric(frame[value_col],errors="coerce")
+    frame=frame.dropna(subset=["__date","__release","__value"])
+    frame=frame[np.isfinite(frame["__value"].to_numpy(dtype=float)) & (frame["__value"]>0)]
+    if frame.empty:
+        return None
+    # ALFRED realtime_start is the release date; defer availability to the
+    # following UTC calendar day to avoid using a release before its time of day.
+    frame["__available"]=frame["__release"]+pd.Timedelta(days=1)
+    frame=frame.sort_values(["__available","__date"],kind="stable")
+    events=list(frame[["__available","__date","__value"]].itertuples(index=False,name=None))
+    result=np.full(len(idx),np.nan,dtype=float)
+    order=np.argsort(idx.asi8)
+    known={}
+    event_pos=0
+    for output_pos in order:
+        timestamp=idx[output_pos]
+        while event_pos<len(events) and events[event_pos][0]<=timestamp:
+            _,observation_date,value=events[event_pos]
+            known[pd.Timestamp(observation_date)]=float(value)
+            event_pos+=1
+        if not known:
+            continue
+        latest_date=max(known)
+        prior_date=latest_date-pd.DateOffset(months=12)
+        current=known.get(latest_date)
+        prior=known.get(prior_date)
+        if current is not None and prior is not None and prior>0:
+            result[output_pos]=(current/prior-1.0)*100.0
+    return pd.Series(result,index=idx,dtype=float)
+
+
 def asof_values_from_series(series, idx, output_index, lag_days, stale_days):
     clean = _clean_series(series)
     if clean.empty:
@@ -277,8 +321,16 @@ def build_rate_yield_feature_frame(
     euro_cpi = _clean_series(source.get("euro_cpi", pd.Series(dtype=float)))
     us_yoy = us_cpi.pct_change(12) * 100.0
     euro_yoy = euro_cpi.pct_change(12) * 100.0
-    us_infl = asof_values_from_series(us_yoy, idx, index, 20, 45)
-    euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
+    us_vintage_yoy = _vintage_cpi_yoy(source.get("us_cpi_vintages"), idx)
+    euro_vintage_yoy = _vintage_cpi_yoy(source.get("euro_cpi_vintages"), idx)
+    if us_vintage_yoy is not None:
+        us_infl = us_vintage_yoy.reindex(index)
+    else:
+        us_infl = asof_values_from_series(us_yoy, idx, index, 20, 45)
+    if euro_vintage_yoy is not None:
+        euro_infl = euro_vintage_yoy.reindex(index)
+    else:
+        euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
     euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
     # Keep the Taylor-implied policy-rate differential distinct from the

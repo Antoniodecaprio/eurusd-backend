@@ -239,6 +239,10 @@ def build_rate_yield_feature_frame(
         return pd.Series(values, index=index, dtype=float)
 
     fed = asof_values("fed_effective", daily_publication_lag_days, max_age_days)
+    # FEDFUNDS is a monthly effective-rate series. Use it only to fill gaps
+    # in DFF, with a conservative monthly release delay; never replace valid DFF.
+    fed_monthly_fallback = asof_values("fed_funds_monthly", 20, 45)
+    fed = fed.combine_first(fed_monthly_fallback)
     ecb = asof_values("ecb_deposit", daily_publication_lag_days, max_age_days)
     us10 = asof_values("us_10y", daily_publication_lag_days, max_age_days)
     euro10 = asof_values("euro_10y", monthly_publication_lag_days, 75)

@@ -244,9 +244,20 @@ def build_rate_yield_feature_frame(
     euro10 = asof_values("euro_10y", monthly_publication_lag_days, 75)
 
     out["policy_rate_differential_us_euro_pp"] = fed - ecb
+    # Compare with the latest observation at or before the calendar date
+    # three months earlier. Row shifts are wrong for FX candles because weekends
+    # and market closures mean 2,160 rows is not reliably 90 calendar days.
+    three_month_cutoff = idx - pd.DateOffset(months=3)
+    diff_values = out["policy_rate_differential_us_euro_pp"].to_numpy(dtype=float)
+    diff_times = idx.to_numpy(dtype="datetime64[ns]")
+    prior_positions = np.searchsorted(
+        diff_times, three_month_cutoff.to_numpy(dtype="datetime64[ns]"), side="right"
+    ) - 1
+    prior_values = np.full(len(idx), np.nan, dtype=float)
+    prior_valid = prior_positions >= 0
+    prior_values[prior_valid] = diff_values[prior_positions[prior_valid]]
     out["policy_rate_differential_change_3m_pp"] = (
-        out["policy_rate_differential_us_euro_pp"]
-        - out["policy_rate_differential_us_euro_pp"].shift(24 * 90)
+        out["policy_rate_differential_us_euro_pp"].to_numpy(dtype=float) - prior_values
     )
     out["yield_differential_10y_us_euro_pp"] = us10 - euro10
     # CPI YoY inflation is point-in-time aligned using the same conservative
@@ -259,5 +270,10 @@ def build_rate_yield_feature_frame(
     euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
     euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
-    out["taylor_rule_differential_us_euro_pp"] = (fed - us_rule) - (ecb - euro_rule)
+    # Keep the Taylor-implied policy-rate differential distinct from the
+    # relative policy-stance gap; they answer different economic questions.
+    out["taylor_rule_implied_rate_differential_us_euro_pp"] = us_rule - euro_rule
+    out["taylor_rule_stance_gap_differential_us_euro_pp"] = (
+        (fed - us_rule) - (ecb - euro_rule)
+    )
     return out

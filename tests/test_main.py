@@ -457,6 +457,7 @@ def test_resolver_uses_nth_completed_candle_after_origin_and_same_source(monkeyp
     result = main.resolve_matured_forecast_outcomes(frame, "Twelve Data")
     assert result["resolved_count"] == 1
     assert captured["get"]["params"]["origin_source"] == "eq.Twelve Data"
+    assert captured["get"]["params"]["select"] == "forecast_id,forecast_origin_utc,horizon_candles,origin_source"
     assert captured["patch"]["json"]["realized_time_utc"] == "2026-12-01T14:00:00+00:00"
     assert captured["patch"]["json"]["target_price"] == 1.102
     assert captured["patch"]["json"]["outcome_source"] == "Twelve Data"

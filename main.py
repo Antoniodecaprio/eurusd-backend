@@ -957,7 +957,7 @@ def save_journal_record(record):
     log_forecast_to_csv(record)
 
 
-def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_price, probability_up, horizon_hours, origin_source):
+def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_price, probability_up, horizon_hours, horizon_candles, origin_source):
     """Persist a provenance-labelled immutable forecast snapshot for later resolution."""
     if not ENABLE_FORECAST_OUTCOME_LEDGER:
         return {"status": "disabled"}
@@ -968,9 +968,11 @@ def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_
         origin = pd.Timestamp(forecast_origin_utc)
         target = pd.Timestamp(target_time_utc)
         price, probability, horizon = float(origin_price), float(probability_up), float(horizon_hours)
+        candle_count = int(horizon_candles)
         if origin.tzinfo is None or target.tzinfo is None or target <= origin:
             raise ValueError("Outcome snapshot timestamps must be timezone-aware and ordered")
-        if not np.isfinite([price, probability, horizon]).all() or price <= 0 or not 0 <= probability <= 1 or horizon <= 0:
+        if (not np.isfinite([price, probability, horizon]).all() or price <= 0
+                or not 0 <= probability <= 1 or horizon <= 0 or candle_count <= 0):
             raise ValueError("Outcome snapshot numeric fields are out of range")
         payload = {
             "forecast_origin_utc": origin.tz_convert("UTC").isoformat(),
@@ -978,9 +980,10 @@ def save_forecast_outcome_snapshot(forecast_origin_utc, target_time_utc, origin_
             "origin_price": price,
             "probability_up": probability,
             "horizon_hours": horizon,
+            "horizon_candles": candle_count,
             "origin_source": str(origin_source or "unknown"),
             "outcome_status": "pending",
-            "resolution_method": "first_completed_H1_candle_at_or_after_nominal_target",
+            "resolution_method": "nth_completed_H1_candle_strictly_after_origin",
         }
         response = requests.post(
             f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
@@ -1011,11 +1014,11 @@ def resolve_matured_forecast_outcomes(hourly_frame, candle_source, limit=100):
             f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
             headers=_supabase_headers(),
             params={
-                "select": "forecast_id,target_time_utc,origin_source",
+                "select": "forecast_id,forecast_origin_utc,horizon_candles,origin_source",
                 "outcome_status": "eq.pending",
                 "origin_source": f"eq.{str(candle_source)}",
-                "target_time_utc": f"lte.{latest_time.isoformat()}",
-                "order": "target_time_utc.asc",
+                "forecast_origin_utc": f"lt.{latest_time.isoformat()}",
+                "order": "forecast_origin_utc.asc",
                 "limit": str(max(1, min(int(limit), 500))),
             },
             timeout=10,
@@ -1024,13 +1027,21 @@ def resolve_matured_forecast_outcomes(hourly_frame, candle_source, limit=100):
         rows = response.json()
         resolved = 0
         for row in rows:
-            target_time = pd.Timestamp(row["target_time_utc"])
-            target_time = target_time.tz_localize("UTC") if target_time.tzinfo is None else target_time.tz_convert("UTC")
-            eligible = candles.loc[candles.index >= target_time]
-            if eligible.empty:
+            origin_time = pd.Timestamp(row["forecast_origin_utc"])
+            origin_time = (
+                origin_time.tz_localize("UTC")
+                if origin_time.tzinfo is None else origin_time.tz_convert("UTC")
+            )
+            horizon_candles = int(row["horizon_candles"])
+            if horizon_candles <= 0:
                 continue
-            realized_time = eligible.index[0]
-            realized_price = float(eligible["Close"].iloc[0])
+            # Count actual completed observations strictly after the origin.
+            # Missing hours, weekends and market closures do not consume bars.
+            eligible = candles.loc[candles.index > origin_time]
+            if len(eligible) < horizon_candles:
+                continue
+            realized_time = eligible.index[horizon_candles - 1]
+            realized_price = float(eligible["Close"].iloc[horizon_candles - 1])
             if not np.isfinite(realized_price) or realized_price <= 0:
                 continue
             update = requests.patch(
@@ -1043,7 +1054,7 @@ def resolve_matured_forecast_outcomes(hourly_frame, candle_source, limit=100):
                     "outcome_source": str(candle_source),
                     "outcome_status": "resolved",
                     "resolved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    "resolution_note": "First completed H1 candle at or after nominal elapsed-hour target; same provider as forecast origin.",
+                    "resolution_note": f"Close of completed H1 candle number {horizon_candles} strictly after forecast origin; same provider as forecast origin.",
                 },
                 timeout=10,
             )
@@ -1062,7 +1073,7 @@ def get_resolved_forecast_outcomes(limit=5000):
         f"{SUPABASE_URL}/rest/v1/forecast_outcome_ledger",
         headers=_supabase_headers(),
         params={
-            "select": "forecast_id,forecast_origin_utc,target_time_utc,origin_price,target_price,probability_up,horizon_hours,origin_source,outcome_source,realized_time_utc",
+            "select": "forecast_id,forecast_origin_utc,target_time_utc,origin_price,target_price,probability_up,horizon_hours,horizon_candles,origin_source,outcome_source,realized_time_utc",
             "outcome_status": "eq.resolved",
             "order": "forecast_origin_utc.asc",
             "limit": str(max(1, min(int(limit), 10000))),
@@ -1732,7 +1743,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 save_forecast_outcome_snapshot(
                     origin_ts.isoformat(),
                     (origin_ts + pd.Timedelta(hours=horizon_hours)).isoformat(),
-                    float(current_price), float(p_up_pure), horizon_hours,
+                    float(current_price), float(p_up_pure), horizon_hours, periods_ahead,
                     candle_meta.get("source", "unknown"),
                 )
         except Exception:

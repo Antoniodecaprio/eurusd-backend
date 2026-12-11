@@ -106,23 +106,30 @@ def _fit_magnitude_decomposition(train, features):
     diagnostics = {}
     for label, mask in (("up", target > 0), ("down", target <= 0)):
         y_pips = np.abs(target[mask]) * 10000.0
-        if len(y_pips) < 40:
-            raise ValueError(f"Insufficient {label}-direction magnitude observations: {len(y_pips)}")
+        if len(y_pips) == 0:
+            # If a fold contains no observations for one sign, use the
+            # unconditional training median and expose that limitation.
+            y_pips = np.abs(target) * 10000.0
+            mode = "unconditional_median_fallback_no_direction_samples"
+        else:
+            mode = "hist_gradient_boosting" if len(y_pips) >= 40 else "conditional_median_fallback"
         # Log-pip target stabilizes the heavy right tail of FX move sizes.
         transformed = np.log1p(y_pips)
-        model = HistGradientBoostingRegressor(
-            max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
-            l2_regularization=5.0, min_samples_leaf=20, random_state=46,
-        )
-        mode = "hist_gradient_boosting"
-        try:
-            model.fit(train.loc[mask, features], transformed)
-        except Exception as exc:
-            # Explicit, measured conditional-median fallback; never substitute
-            # an artificial zero or pretend the nonlinear model succeeded.
+        if mode == "hist_gradient_boosting":
+            model = HistGradientBoostingRegressor(
+                max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+                l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+            )
+            try:
+                model.fit(train.loc[mask, features], transformed)
+            except Exception as exc:
+                # Explicit, measured conditional-median fallback; never substitute
+                # an artificial zero or pretend the nonlinear model succeeded.
+                model = float(np.median(y_pips))
+                mode = "conditional_median_fallback"
+                logger.warning("%s magnitude learner failed; using conditional median: %s", label, exc)
+        else:
             model = float(np.median(y_pips))
-            mode = "conditional_median_fallback"
-            logger.warning("%s magnitude learner failed; using conditional median: %s", label, exc)
         models[label] = model
         diagnostics[label] = {"status": mode, "training_samples": int(mask.sum())}
     return models, diagnostics

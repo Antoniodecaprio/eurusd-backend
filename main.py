@@ -2003,9 +2003,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
         p_up_pure = float(probability_metrics["probability_up"])
         p_up_raw = float(probability_metrics["raw_probability_up"])
-        p_up_xgb = float(probability_metrics["xgb_probability"])
-        p_up_rf = float(probability_metrics["rf_probability"])
-        model_disagreement = float(probability_metrics["model_disagreement"])
+        p_up_xgb = probability_metrics.get("xgb_probability")
+        p_up_rf = probability_metrics.get("rf_probability")
+        model_disagreement = probability_metrics.get("model_disagreement")
         brier = float(probability_metrics["validation_brier_score"])
         baseline_brier = float(probability_metrics["baseline_brier_score"])
         bss = probability_metrics["brier_skill_score"]

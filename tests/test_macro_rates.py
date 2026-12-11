@@ -101,7 +101,44 @@ def test_taylor_rule_differential_uses_released_cpi_and_policy_rates():
     }
     candles = pd.to_datetime(["2026-05-10T12:00:00Z", "2026-05-21T12:00:00Z"])
     result = build_rate_yield_feature_frame(candles, series)
-    assert np.isfinite(result["taylor_rule_differential_us_euro_pp"]).all()
-    assert result.iloc[0]["taylor_rule_differential_us_euro_pp"] != pytest.approx(
-        result.iloc[1]["taylor_rule_differential_us_euro_pp"]
+    implied = result["taylor_rule_implied_rate_differential_us_euro_pp"]
+    stance = result["taylor_rule_stance_gap_differential_us_euro_pp"]
+    assert np.isfinite(implied).all()
+    assert np.isfinite(stance).all()
+    assert implied.iloc[0] != pytest.approx(implied.iloc[1])
+
+
+
+def test_three_month_change_uses_calendar_time_not_row_count():
+    from macro_rates import build_rate_yield_feature_frame
+
+    daily = pd.date_range("2026-01-01", "2026-07-01", freq="D")
+    fed = pd.Series(3.0, index=daily)
+    fed.loc[fed.index >= "2026-04-01"] = 4.0
+    ecb = pd.Series(2.0, index=daily)
+    # Deliberately irregular candle history with a long weekend/holiday gap.
+    candles = pd.to_datetime([
+        "2026-01-01T12:00:00Z",
+        "2026-03-31T12:00:00Z",
+        "2026-04-01T12:00:00Z",
+        "2026-06-30T12:00:00Z",
+        "2026-07-01T12:00:00Z",
+    ])
+    features = build_rate_yield_feature_frame(
+        candles, {"fed_effective": fed, "ecb_deposit": ecb}
     )
+    assert features.iloc[-1]["policy_rate_differential_change_3m_pp"] == pytest.approx(0.0)
+    assert features.iloc[3]["policy_rate_differential_change_3m_pp"] == pytest.approx(1.0)
+
+
+def test_monthly_fed_funds_fills_missing_daily_dff_without_zero_imputation():
+    from macro_rates import build_rate_yield_feature_frame
+
+    candles = pd.to_datetime(["2026-12-01T12:00:00Z", "2026-12-25T12:00:00Z"])
+    series = {
+        "fed_funds_monthly": pd.Series([4.25], index=[pd.Timestamp("2026-11-01")]),
+        "ecb_deposit": pd.Series([2.0], index=[pd.Timestamp("2026-11-30")]),
+    }
+    features = build_rate_yield_feature_frame(candles, series)
+    assert pd.isna(features.iloc[0]["policy_rate_differential_us_euro_pp"])
+    assert features.iloc[1]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.25)

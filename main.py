@@ -1951,10 +1951,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "candidate_features": [],
             "lineage": {},
         }
+        rate_history_status = "unavailable"
         rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
         try:
             rate_history = fetch_rate_yield_history_cached(rate_cache_key)
             if rate_history:
+                rate_history_status = "fetched"
                 macro_frame = build_rate_yield_feature_frame(df.index, rate_history)
                 macro_cpi_vintage_mode = macro_frame.attrs.get("taylor_cpi_vintage_mode", "unknown")
                 for column in macro_frame.columns:
@@ -2020,6 +2022,49 @@ def get_short_term_forecast(req: ShortTermRequest):
             raise ValueError("Live feature vector contains missing or non-finite values.")
 
         df_train = df.dropna(subset=features + ['target']).copy()
+
+        # Runtime lineage audit: each reported source is tied to the actual
+        # model-input columns, rather than merely listing providers configured
+        # elsewhere in the application.
+        technical_feature_names = [
+            name for name in short_term_feature_columns(False, [])
+            if name in features
+        ]
+        dxy_feature_names = [name for name in ("dxy_ret_1h", "dxy_corr") if name in features]
+        advanced_feature_names = [name for name in advanced_features if name in features]
+        source_to_forecast_audit = {
+            "market_candles": {
+                "status": "available",
+                "provider": candle_meta.get("source"),
+                "last_candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc"),
+                "feature_names": technical_feature_names,
+                "used_in_model": bool(technical_feature_names),
+            },
+            "dxy": {
+                "status": "available" if dxy_available else "unavailable_or_quality_rejected",
+                "feature_names": dxy_feature_names,
+                "used_in_model": bool(dxy_feature_names),
+            },
+            "fred_rates_yields_inflation": {
+                "status": rate_history_status,
+                "cpi_vintage_mode": macro_cpi_vintage_mode,
+                "feature_audit": macro_feature_audit,
+                "feature_names": list(macro_features),
+                "used_in_model": bool(macro_features),
+            },
+            "advanced_market_models": {
+                "status": advanced_feature_diagnostics.get("status", "available"),
+                "models": advanced_feature_diagnostics.get("models", {}),
+                "feature_names": advanced_feature_names,
+                "used_in_model": bool(advanced_feature_names),
+            },
+            "final_model_inputs": {
+                "feature_names": list(features),
+                "feature_count": int(len(features)),
+                "complete_training_rows": int(len(df_train)),
+                "latest_row_complete": bool(not X_live.isna().any().any() and np.isfinite(X_live).all().all()),
+            },
+        }
 
         # Leakage-resistant multi-layer probability engine:
         # base learners -> two level-2 stackers -> level-3 combiner ->
@@ -2239,6 +2284,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_names": advanced_features,
             "macro_feature_names": macro_features,
             "macro_feature_audit": macro_feature_audit,
+            "source_to_forecast_audit": source_to_forecast_audit,
             "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),

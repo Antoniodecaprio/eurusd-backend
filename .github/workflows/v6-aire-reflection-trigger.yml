@@ -1,0 +1,35 @@
+name: V6 AIRE daily reflection trigger
+
+on:
+  schedule:
+    # GitHub schedules run from the repository default branch.
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v6-aire-daily-reflection
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-v6-reflection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate V6-only credentials
+        env:
+          V6_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          V6_CRON_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$V6_BASE_URL" || (echo "Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$V6_CRON_SECRET" || (echo "Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+      - name: Trigger V6 AIRE reflection
+        env:
+          V6_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          V6_CRON_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${V6_BASE_URL%/}/v6/aire/reflect" \
+            -H "X-Arena-Cron-Secret: $V6_CRON_SECRET"

@@ -69,8 +69,7 @@ def _ewma_volatility_fallback(returns, asymmetric=False, decay=0.94):
     if not len(valid):
         raise ValueError("No finite returns for volatility fallback.")
     start=int(valid[0])
-    initial=x[start:min(len(x),start+50)]
-    variance=max(float(np.nanvar(initial)),1e-8)
+    variance=max(float(x[start]**2),1e-8)
     for t in range(start,len(x)):
         if not np.isfinite(x[t]):
             continue
@@ -126,6 +125,13 @@ def _fit_markov(x, iterations=80):
         nt=xi/np.maximum(xi.sum(axis=1,keepdims=True),1e-8)
         if np.max(abs(nm-means))<1e-8: means,variances,trans=nm,nv,nt; break
         means,variances,trans=nm,nv,nt
+    if (not np.isfinite(means).all() or not np.isfinite(variances).all()
+            or not np.isfinite(trans).all() or np.any(variances <= 0)):
+        raise ValueError("Markov EM produced non-finite state parameters.")
+    row_sums=trans.sum(axis=1,keepdims=True)
+    if np.any(row_sums <= 0):
+        raise ValueError("Markov EM produced an invalid transition matrix.")
+    trans=trans/row_sums
     order=np.argsort(variances)
     return means[order],variances[order],trans[np.ix_(order,order)]
 

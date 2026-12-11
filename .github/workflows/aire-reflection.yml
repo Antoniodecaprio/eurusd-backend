@@ -14,7 +14,6 @@ permissions:
 
 jobs:
   reflect:
-    if: ${{ vars.V6_ARENA_SCHEDULE_ENABLED == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

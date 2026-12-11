@@ -77,15 +77,23 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
     predictions = {}
     fitted = {}
     for name, factory in factories.items():
+        model_started = time.perf_counter()
         try:
             model = factory()
             model.fit(X_train, y_train)
             predictions[name] = _safe_probability(model, X_test)
             fitted[name] = model
+            logger.info(
+                "Short-term base learner=%s fit_predict_seconds=%.3f train_rows=%d test_rows=%d",
+                name, time.perf_counter() - model_started, len(X_train), len(X_test),
+            )
         except Exception as exc:
             # A challenger may fail due to optional runtime/compute constraints.
             # The remaining validated candidates continue independently.
-            logger.warning("Probability candidate %s skipped: %s", name, exc)
+            logger.warning(
+                "Probability candidate %s skipped after %.3fs: %s",
+                name, time.perf_counter() - model_started, exc,
+            )
     return predictions, fitted
 
 

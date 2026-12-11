@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pandas as pd
+import numpy as np
 import pytest
 
 from macro_rates import build_rate_yield_context
@@ -82,3 +83,23 @@ def test_point_in_time_rate_features_are_lagged_and_never_use_future_observation
     assert pd.isna(features.iloc[1]["yield_differential_10y_us_euro_pp"])
     assert features.iloc[2]["yield_differential_10y_us_euro_pp"] == pytest.approx(1.1)
     assert features.iloc[3]["yield_differential_10y_us_euro_pp"] == pytest.approx(1.2)
+
+
+
+def test_taylor_rule_differential_uses_released_cpi_and_policy_rates():
+    from macro_rates import build_rate_yield_feature_frame
+
+    months = pd.date_range("2024-01-31", periods=30, freq="ME")
+    us_cpi = pd.Series(100.0 * (1.002 ** np.arange(30)), index=months)
+    euro_cpi = pd.Series(100.0 * (1.001 ** np.arange(30)), index=months)
+    daily = pd.date_range("2026-05-01", "2026-07-15", freq="D")
+    series = {
+        "fed_effective": pd.Series(4.0, index=daily),
+        "ecb_deposit": pd.Series(2.0, index=daily),
+        "us_cpi": us_cpi,
+        "euro_cpi": euro_cpi,
+    }
+    candles = pd.to_datetime(["2026-06-10T12:00:00Z", "2026-07-01T12:00:00Z"])
+    result = build_rate_yield_feature_frame(candles, series)
+    assert pd.isna(result.iloc[0]["taylor_rule_differential_us_euro_pp"])
+    assert np.isfinite(result.iloc[1]["taylor_rule_differential_us_euro_pp"])

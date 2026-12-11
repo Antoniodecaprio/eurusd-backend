@@ -1641,6 +1641,23 @@ def validate_hourly_ohlc(frame, source, now_utc=None, max_age_minutes=135, min_r
         "valid_completed_candles": int(len(data)),
     }
 
+def _add_prior_swing_proximity_features(frame, window=5):
+    """Compare the current close with prior completed bars, excluding current bar."""
+    if window < 2:
+        raise ValueError("Swing window must be at least two bars.")
+    prior_high = frame["High"].rolling(window=window, min_periods=window).max().shift(1)
+    prior_low = frame["Low"].rolling(window=window, min_periods=window).min().shift(1)
+    frame["swing_high"] = prior_high
+    frame["swing_low"] = prior_low
+    frame["near_swing_high"] = np.where(
+        prior_high.notna(), (frame["Close"] > prior_high * 0.998).astype(float), np.nan
+    )
+    frame["near_swing_low"] = np.where(
+        prior_low.notna(), (frame["Close"] < prior_low * 1.002).astype(float), np.nan
+    )
+    return frame
+
+
 @app.post("/short_term_forecast")
 def get_short_term_forecast(req: ShortTermRequest):
     request_started = time.perf_counter()
@@ -1688,7 +1705,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Twelve Data is preferred, but row count alone is never evidence of freshness.
         if TWELVE_DATA_KEY:
             try:
-                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=1000&timezone=UTC&apikey={TWELVE_DATA_KEY}"
+                # A 500-row advanced-feature calibration plus purged 5-fold
+                # validation needs materially more than 1,000 raw candles.
+                url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=2500&timezone=UTC&apikey={TWELVE_DATA_KEY}"
                 response = requests.get(url, timeout=8)
                 response.raise_for_status()
                 payload = response.json()
@@ -1706,7 +1725,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Free Yahoo EUR/USD fallback is used only after the same freshness and OHLC checks.
         if df_eur.empty:
             try:
-                candidate = yf.Ticker("EURUSD=X").history(period="90d", interval="1h", timeout=8)
+                candidate = yf.Ticker("EURUSD=X").history(period="180d", interval="1h", timeout=8)
                 df_eur, candle_meta = validate_hourly_ohlc(candidate, "Yahoo Finance EURUSD=X", now_utc)
             except Exception as exc:
                 data_source_errors.append(f"Yahoo Finance: {str(exc)[:180]}")
@@ -1935,11 +1954,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['bullish_sweep'] = np.where((df['Low'] < df['prev_low']) & (df['Close'] > df['prev_low']) & (df['range_spike'] == 1), 1, 0)
         df['net_sweep'] = df['bullish_sweep'] + df['bearish_sweep']
 
-        window = 5
-        df['swing_high'] = df['High'].rolling(window=window).max()
-        df['swing_low'] = df['Low'].rolling(window=window).min()
-        df['near_swing_high'] = np.where(df['Close'] > df['swing_high'] * 0.998, 1, 0)
-        df['near_swing_low'] = np.where(df['Close'] < df['swing_low'] * 1.002, 1, 0)
+        df = _add_prior_swing_proximity_features(df, window=5)
 
         periods_ahead = req.forecast_days * 24
 
@@ -2088,10 +2103,11 @@ def get_short_term_forecast(req: ShortTermRequest):
         # gated residual calibration, all evaluated chronologically.
         if len(df_train) < 250:
             raise ValueError("Insufficient historical samples for reliable validation.")
-        # The nested stack needs enough history inside each outer training
-        # window to create its own purged base-model OOF predictions.
+        # Five expanding outer folds improve regime/time coverage. The raw
+        # candle request is sized to retain enough rows after advanced-feature
+        # calibration and target-window purging; do not silently reduce folds.
         folds = purged_walk_forward_folds(
-            df_train, n_folds=2, min_train=350, min_test=100
+            df_train, n_folds=5, min_train=350, min_test=100
         )
         if not folds:
             raise ValueError("Insufficient data to construct purged walk-forward folds.")

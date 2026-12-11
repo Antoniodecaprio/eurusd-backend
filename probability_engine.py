@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import warnings
+import time
 
 import numpy as np
 import pandas as pd
@@ -420,13 +421,19 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
     rng = np.random.default_rng(seed)
     n_blocks = int(np.ceil(n / block_length))
     starts = np.arange(0, n - block_length + 1)
-    diffs = np.empty(n_bootstrap, dtype=float)
-    for b in range(n_bootstrap):
-        chosen = rng.choice(starts, size=n_blocks, replace=True)
-        idx = np.concatenate([np.arange(s, s + block_length) for s in chosen])[:n]
-        old_bs = brier_score_loss(y[idx], old_p[idx])
-        new_bs = brier_score_loss(y[idx], new_p[idx])
-        diffs[b] = old_bs - new_bs
+
+    # Draw the same moving-block bootstrap samples in one deterministic batch.
+    # Vectorized squared-error means are algebraically identical to Brier scores,
+    # while avoiding thousands of Python/sklearn calls per forecast request.
+    chosen = rng.choice(starts, size=(n_bootstrap, n_blocks), replace=True)
+    offsets = np.arange(block_length, dtype=int)
+    indices = (chosen[:, :, None] + offsets[None, None, :]).reshape(
+        n_bootstrap, n_blocks * block_length
+    )[:, :n]
+    actual = y[indices]
+    old_errors = np.square(actual - old_p[indices])
+    new_errors = np.square(actual - new_p[indices])
+    diffs = np.mean(old_errors - new_errors, axis=1)
     return {
         "low": float(np.quantile(diffs, 0.025)),
         "high": float(np.quantile(diffs, 0.975)),
@@ -446,8 +453,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     legacy_fold_scores = []
     base_live_probs = {}
     calibration_holdout_scores = []
-    for train, test in outer_folds:
+    engine_started = time.perf_counter()
+    for fold_number, (train, test) in enumerate(outer_folds, start=1):
+        fold_started = time.perf_counter()
         inner = _base_oof(train, features, factories)
+        logger.info(
+            "Short-term probability stage outer_fold=%d inner_oof_seconds=%.3f rows=%d",
+            fold_number, time.perf_counter() - fold_started, len(train),
+        )
         # Do not mix fallback equal-weight predictions into the reported
         # stacked-model score: score only folds where the same stack architecture
         # can be trained and applied as it is for the live forecast.
@@ -547,7 +560,12 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     }
 
     # Final live model: all training labels have matured by construction.
+    final_oof_started = time.perf_counter()
     final_inner = _base_oof(df_train, features, factories)
+    logger.info(
+        "Short-term probability stage final_inner_oof_seconds=%.3f rows=%d",
+        time.perf_counter() - final_oof_started, len(df_train),
+    )
     if final_inner.empty or len(final_inner) < 40:
         raise ValueError("Insufficient inner chronological predictions to train the stack.")
     names = [c for c in final_inner.columns if c not in ("target", "target_end_time")]
@@ -564,6 +582,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
+    logger.info(
+        "Short-term probability engine total_seconds=%.3f outer_folds=%d validation_rows=%d",
+        time.perf_counter() - engine_started, len(outer_folds), len(y_arr),
+    )
 
     p_xgb = float(final_bank.get("xgb", np.array([p_live]))[0])
     p_rf = float(final_bank.get("rf", np.array([p_live]))[0])

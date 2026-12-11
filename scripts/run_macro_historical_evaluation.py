@@ -450,6 +450,18 @@ def main() -> None:
         as_of_date=END,
         realized_releases=realized_releases,
     )
+    # Tactical-to-strategic monthly horizons are scored separately from the
+    # legacy 1/3/5-year report so existing report consumers remain compatible.
+    monthly_result = evaluate_macro_forecasts(
+        releases,
+        horizons_months=(1, 3, 6, 12),
+        min_train_months=120,
+        step_months=1,
+        pi_us=0.02,
+        pi_ez=0.02,
+        as_of_date=END,
+        realized_releases=realized_releases,
+    )
     (SOURCE_DATA_DIR / "manifest.json").write_text(
         json.dumps({"generated_at_utc": datetime.now(timezone.utc).isoformat(),
                     "status": "complete", "sources": source_manifest}, indent=2),
@@ -474,12 +486,14 @@ def main() -> None:
         },
         "source_data": source_manifest,
         "evaluation": result,
+        "monthly_evaluation": monthly_result,
     }
     OUTPUT.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps({
         "report": str(OUTPUT),
         "source_data": source_manifest,
         "horizons": result["horizons"],
+        "monthly_horizons": monthly_result["horizons"],
     }, indent=2, allow_nan=False))
 
 

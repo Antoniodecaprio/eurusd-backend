@@ -1,4 +1,4 @@
-"""Read-only API for AIRE operational health and reflection history."""
+"""AIRE operational health, reflection history, and guarded reflection trigger."""
 from __future__ import annotations
 
 import os

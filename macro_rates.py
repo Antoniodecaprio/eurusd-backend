@@ -18,6 +18,8 @@ RATE_SERIES = {
     "ecb_deposit": "ECBDFR",
     "us_10y": "DGS10",
     "euro_10y": "IRLTLT01EZM156N",
+    "us_cpi": "CPIAUCSL",
+    "euro_cpi": "CP0000EZCCM086NEST",
 }
 
 
@@ -181,6 +183,23 @@ def build_rate_yield_context(
     }
 
 
+def asof_values_from_series(series, idx, output_index, lag_days, stale_days):
+    clean = _clean_series(series)
+    if clean.empty:
+        return pd.Series(np.nan, index=output_index, dtype=float)
+    available = clean.index + pd.Timedelta(days=lag_days)
+    positions = np.searchsorted(available.to_numpy(dtype="datetime64[ns]"),
+                                idx.to_numpy(dtype="datetime64[ns]"), side="right") - 1
+    values = np.full(len(idx), np.nan, dtype=float)
+    valid = positions >= 0
+    if valid.any():
+        selected = positions[valid]
+        ages = (idx[valid] - available.take(selected)).days
+        fresh = ages <= stale_days
+        values[np.flatnonzero(valid)[fresh]] = clean.to_numpy(dtype=float)[selected[fresh]]
+    return pd.Series(values, index=output_index, dtype=float)
+
+
 def build_rate_yield_feature_frame(
     index,
     series: Mapping[str, pd.Series] | None,
@@ -230,4 +249,15 @@ def build_rate_yield_feature_frame(
         - out["policy_rate_differential_us_euro_pp"].shift(24 * 90)
     )
     out["yield_differential_10y_us_euro_pp"] = us10 - euro10
+    # CPI YoY inflation is point-in-time aligned using the same conservative
+    # monthly publication delay. No output gap is invented.
+    us_cpi = _clean_series(source.get("us_cpi", pd.Series(dtype=float)))
+    euro_cpi = _clean_series(source.get("euro_cpi", pd.Series(dtype=float)))
+    us_yoy = us_cpi.pct_change(12) * 100.0
+    euro_yoy = euro_cpi.pct_change(12) * 100.0
+    us_infl = asof_values_from_series(us_yoy, idx, index, monthly_publication_lag_days, 75)
+    euro_infl = asof_values_from_series(euro_yoy, idx, index, monthly_publication_lag_days, 75)
+    us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
+    euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
+    out["taylor_rule_differential_us_euro_pp"] = (fed - us_rule) - (ecb - euro_rule)
     return out

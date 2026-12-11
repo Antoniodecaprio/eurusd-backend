@@ -1742,9 +1742,18 @@ def get_short_term_forecast(req: ShortTermRequest):
                 df_dxy = df_dxy[['Close']].rename(
                     columns={'Close': 'Close_DXY'}
                 ).sort_index()
-
+                df_dxy.index = pd.to_datetime(df_dxy.index, utc=True, errors="coerce")
+                df_dxy = df_dxy[~df_dxy.index.isna()]
                 df_dxy = df_dxy[~df_dxy.index.duplicated(keep='last')]
+                df_dxy["Close_DXY"] = pd.to_numeric(df_dxy["Close_DXY"], errors="coerce")
+                df_dxy = df_dxy[np.isfinite(df_dxy["Close_DXY"]) & (df_dxy["Close_DXY"] > 0)]
+                # Yahoo timestamps denote candle opens. Exclude the currently
+                # forming DXY hour before any as-of join with completed EURUSD bars.
+                dxy_hour_start = pd.Timestamp.now(tz="UTC").floor("h")
+                df_dxy = df_dxy.loc[df_dxy.index < dxy_hour_start]
                 df_dxy.index.name = 'datetime'
+                if df_dxy.empty:
+                    raise ValueError("DXY has no valid completed hourly candles")
 
                 left = df_eur.reset_index().sort_values('datetime')
                 right = df_dxy.reset_index().sort_values('datetime')
@@ -1967,8 +1976,8 @@ def get_short_term_forecast(req: ShortTermRequest):
                     "yield_differential_10y_us_euro_pp",
                     "inflation_differential_us_euro_pp",
                     "real_policy_rate_differential_us_euro_pp",
-                    "us_10y_term_spread_pp",
-                    "euro_10y_term_spread_pp",
+                    "us_10y_minus_policy_rate_pp",
+                    "euro_10y_minus_policy_rate_pp",
                     "taylor_rule_implied_rate_differential_us_euro_pp",
                     "taylor_rule_stance_gap_differential_us_euro_pp",
                 ]
@@ -1997,6 +2006,9 @@ def get_short_term_forecast(req: ShortTermRequest):
                     if selected:
                         macro_features.append(column)
                         macro_feature_audit["selected_features"].append(column)
+                if not macro_features:
+                    macro_feature_audit["status"] = "fetched_no_usable_features"
+                    rate_history_status = "fetched_no_usable_features"
         except Exception as macro_feature_exc:
             logger.warning("Point-in-time macro features unavailable; continuing with price features: %s", macro_feature_exc)
 
@@ -2042,6 +2054,11 @@ def get_short_term_forecast(req: ShortTermRequest):
             },
             "dxy": {
                 "status": "available" if dxy_available else "unavailable_or_quality_rejected",
+                "provider_fetch_status": dxy_fetch_status,
+                "latest_matched_age_minutes": (
+                    round((df.index[-1] - df["Close_DXY"].last_valid_index()).total_seconds() / 60.0, 1)
+                    if dxy_available and df["Close_DXY"].last_valid_index() is not None else None
+                ),
                 "feature_names": dxy_feature_names,
                 "used_in_model": bool(dxy_feature_names),
             },

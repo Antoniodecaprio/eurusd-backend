@@ -2077,6 +2077,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "probability_up": float(p_up_pure),
             "raw_probability_up": float(p_up_raw),
             "probability_calibration": calibration_status,
+            "probability_estimator_mode": probability_metrics["probability_estimator_mode"],
+            "probability_is_fallback": bool(probability_metrics["probability_is_fallback"]),
             "calibration_oof_sample_count": calibration_sample_count,
             "calibrated_validation_brier_score": calibrated_validation_brier,
             "calibrated_validation_log_loss": calibrated_validation_log_loss,

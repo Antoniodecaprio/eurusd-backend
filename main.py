@@ -120,7 +120,7 @@ def fetch_dxy_hourly_cached():
 
 
 def _probability_cache_key(df_train, features, x_live, forecast_days):
-    columns = list(features) + ["target", "target_end_time"]
+    columns = list(features) + ["target", "target_end_time", "target_log_return"]
     digest = hashlib.sha256()
     digest.update(str(int(forecast_days)).encode("utf-8"))
     digest.update("|".join(features).encode("utf-8"))

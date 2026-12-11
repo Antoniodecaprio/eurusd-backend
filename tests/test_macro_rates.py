@@ -244,7 +244,7 @@ def test_daily_macro_inputs_expire_when_stale_but_monthly_yields_keep_separate_a
 def test_policy_rate_spread_names_do_not_claim_conventional_term_spread():
     from macro_rates import build_rate_yield_feature_frame
 
-    dates = pd.date_range("2026-11-01", "2026-12-20", freq="D")
+    dates = pd.date_range("2026-11-02", "2026-12-22", freq="B")
     series = {
         "fed_effective": pd.Series(4.0, index=dates),
         "ecb_deposit": pd.Series(2.0, index=dates),
@@ -252,7 +252,7 @@ def test_policy_rate_spread_names_do_not_claim_conventional_term_spread():
         "euro_10y": pd.Series(3.0, index=[pd.Timestamp("2026-10-01")]),
     }
     features = build_rate_yield_feature_frame(
-        pd.to_datetime(["2026-12-20T12:00:00Z"]), series
+        pd.to_datetime(["2026-12-24T12:00:00Z"]), series
     )
     assert features["us_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(0.5)
     assert features["euro_10y_minus_policy_rate_pp"].iloc[-1] == pytest.approx(1.0)

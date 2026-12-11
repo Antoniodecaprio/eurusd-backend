@@ -51,12 +51,14 @@ def _vol_path(r, p, egarch=False):
     for t in range(len(x)):
         if not np.isfinite(x[t]): continue
         if egarch:
-            out[t]=np.exp(np.clip(logh,-18,18))/10000.
-            z=x[t]/np.sqrt(max(np.exp(logh),1e-8))
+            z=x[t]/np.sqrt(max(np.exp(np.clip(logh,-18,18)),1e-8))
             logh=np.clip(p["omega"]+p["alpha"]*(abs(z)-np.sqrt(2/np.pi))+p["gamma"]*z+p["beta"]*logh,-18,18)
+            # At candle close t, return[t] is known; emit the one-step-ahead
+            # conditional variance forecast for the next candle.
+            out[t]=np.exp(np.clip(logh,-18,18))/10000.
         else:
-            out[t]=h/10000.
             h=max(p["omega"]+p["alpha"]*x[t]**2+p["beta"]*h,1e-8)
+            out[t]=h/10000.
     return out
 
 def _fit_markov(x, iterations=80):

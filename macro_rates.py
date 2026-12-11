@@ -255,8 +255,8 @@ def build_rate_yield_feature_frame(
     euro_cpi = _clean_series(source.get("euro_cpi", pd.Series(dtype=float)))
     us_yoy = us_cpi.pct_change(12) * 100.0
     euro_yoy = euro_cpi.pct_change(12) * 100.0
-    us_infl = asof_values_from_series(us_yoy, idx, index, monthly_publication_lag_days, 75)
-    euro_infl = asof_values_from_series(euro_yoy, idx, index, monthly_publication_lag_days, 75)
+    us_infl = asof_values_from_series(us_yoy, idx, index, 20, 45)
+    euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
     euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
     out["taylor_rule_differential_us_euro_pp"] = (fed - us_rule) - (ecb - euro_rule)

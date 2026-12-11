@@ -53,3 +53,30 @@ def test_policy_rate_spread_change_uses_three_month_prior_observations():
     }
     result = build_rate_yield_context(data, "2026-12-10")
     assert result["policy_rate_differential_change_3m_pp"] == pytest.approx(1.0)
+
+
+def test_point_in_time_rate_features_are_lagged_and_never_use_future_observations():
+    from macro_rates import build_rate_yield_feature_frame
+
+    dates = pd.to_datetime(["2026-12-01", "2026-12-03", "2026-12-05"])
+    series = {
+        "fed_effective": pd.Series([4.0, 4.5, 5.0], index=dates),
+        "ecb_deposit": pd.Series([2.0, 2.0, 2.0], index=dates),
+        "us_10y": pd.Series([4.0, 4.1, 4.2], index=dates),
+        "euro_10y": pd.Series([3.0], index=[pd.Timestamp("2026-10-01")]),
+    }
+    candles = pd.to_datetime([
+        "2026-12-01T12:00:00Z",
+        "2026-12-02T12:00:00Z",
+        "2026-12-04T12:00:00Z",
+        "2026-12-06T12:00:00Z",
+    ])
+    features = build_rate_yield_feature_frame(candles, series)
+
+    assert pd.isna(features.iloc[0]["policy_rate_differential_us_euro_pp"])
+    assert features.iloc[1]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.0)
+    assert features.iloc[2]["policy_rate_differential_us_euro_pp"] == pytest.approx(2.5)
+    assert features.iloc[3]["policy_rate_differential_us_euro_pp"] == pytest.approx(3.0)
+    # The October monthly euro yield is not available until its 45-day lag expires.
+    assert pd.isna(features.iloc[0]["yield_differential_10y_us_euro_pp"])
+    assert pd.isna(features.iloc[1]["yield_differential_10y_us_euro_pp"])

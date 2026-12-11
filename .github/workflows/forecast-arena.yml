@@ -15,7 +15,6 @@ permissions:
 
 jobs:
   arena-cycle:
-    if: ${{ vars.V6_ARENA_SCHEDULE_ENABLED == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

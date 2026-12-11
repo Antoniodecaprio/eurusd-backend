@@ -356,11 +356,11 @@ def build_rate_yield_feature_frame(
         euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
     euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
-    # Explicit inflation and ex-post real-rate differentials. These are
+    # Explicit inflation and ex-post real-policy-rate differentials. These are
     # point-in-time features: both policy rates and CPI vintages are selected
     # using only observations available at each candle.
     out["inflation_differential_us_euro_pp"] = us_infl - euro_infl
-    out["real_policy_rate_differential_us_euro_pp"] = (
+    out["ex_post_real_policy_rate_differential_us_euro_pp"] = (
         (fed - us_infl) - (ecb - euro_infl)
     )
     # These are long-yield-minus-policy-rate spreads, not conventional
@@ -381,7 +381,7 @@ def build_rate_yield_feature_frame(
         "policy_rate_differential_change_3m_pp": ["DFF", "ECBDFR", "FEDFUNDS_fallback"],
         "yield_differential_10y_us_euro_pp": ["DGS10", "IRLTLT01EZM156N"],
         "inflation_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],
-        "real_policy_rate_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
+        "ex_post_real_policy_rate_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
         "us_10y_minus_policy_rate_pp": ["DGS10", "DFF"],
         "euro_10y_minus_policy_rate_pp": ["IRLTLT01EZM156N", "ECBDFR"],
         "taylor_rule_implied_rate_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],

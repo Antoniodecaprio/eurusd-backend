@@ -1909,6 +1909,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             (df['Close'].shift(-periods_ahead) > df['Close']).astype(float),
             np.nan
         )
+        # Magnitude target is the absolute future log return over the identical horizon.
+        df["target_log_return"] = np.log(df["Close"].shift(-periods_ahead) / df["Close"])
 
         macro_features = []
         rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")

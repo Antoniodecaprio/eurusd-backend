@@ -339,4 +339,5 @@ def build_rate_yield_feature_frame(
     out["taylor_rule_stance_gap_differential_us_euro_pp"] = (
         (fed - us_rule) - (ecb - euro_rule)
     )
+    out.attrs["taylor_cpi_vintage_mode"] = "alfred" if us_vintage_yoy is not None and euro_vintage_yoy is not None else "publication_lag_proxy_latest_vintage"
     return out

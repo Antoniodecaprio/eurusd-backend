@@ -1,4 +1,5 @@
--- V4.4 forecast outcome ledger.
+-- V4.4 forecast outcome ledger. Resolution is based on completed H1 bar count,
+-- not elapsed clock hours, so weekends and market closures do not consume horizon bars.
 -- Review and apply manually only after confirming the Supabase project and backup.
 create table if not exists public.forecast_outcome_ledger (
     forecast_id uuid primary key default gen_random_uuid(),
@@ -10,6 +11,7 @@ create table if not exists public.forecast_outcome_ledger (
     target_price double precision check (target_price is null or target_price > 0),
     probability_up double precision not null check (probability_up >= 0 and probability_up <= 1),
     horizon_hours double precision not null check (horizon_hours > 0),
+    horizon_candles integer not null check (horizon_candles > 0),
     origin_source text not null,
     outcome_source text,
     outcome_status text not null default 'pending'

@@ -191,14 +191,11 @@ def test_real_rate_and_inflation_differentials_are_point_in_time_features():
         "fed_effective": pd.Series(4.0, index=daily),
         "ecb_deposit": pd.Series(2.0, index=daily),
         "us_10y": pd.Series(4.5, index=daily),
-        "euro_10y": pd.Series(3.0, index=daily),
+        "euro_10y": pd.Series([3.0], index=[pd.Timestamp("2026-01-31")]),
         "us_cpi": us_cpi,
         "euro_cpi": euro_cpi,
     }
-    candles = pd.to_datetime([
-        "2026-03-01T12:00:00Z",
-        "2026-03-25T12:00:00Z",
-    ])
+    candles = pd.to_datetime(["2026-03-25T12:00:00Z"])
     features = build_rate_yield_feature_frame(candles, series)
 
     inflation_gap = features["inflation_differential_us_euro_pp"]

@@ -11,6 +11,8 @@ def _records():
             "forecast_id": f"f{i}",
             "forecast_origin_utc": origin.isoformat(),
             "target_time_utc": (origin + pd.Timedelta(hours=72)).isoformat(),
+            "realized_time_utc": (origin + pd.Timedelta(hours=90)).isoformat(),
+            "horizon_candles": 72,
             "origin_price": 1.10,
             "target_price": 1.11 if i % 2 else 1.09,
             "probability_up": 0.9 if i % 2 else 0.1,
@@ -85,3 +87,26 @@ def test_same_maturity_cohort_does_not_leak_outcomes_into_peer_baselines():
     )
     # Neither forecast may use the other's outcome as a prior observation.
     assert result["baseline_warmup_forecasts"] == 2
+
+
+def test_scoring_waits_for_realized_candle_timestamp_not_nominal_elapsed_target():
+    origin = pd.Timestamp("2026-01-01T00:00:00Z")
+    record = {
+        "forecast_id": "weekend-delayed",
+        "forecast_origin_utc": origin.isoformat(),
+        "target_time_utc": (origin + pd.Timedelta(hours=72)).isoformat(),
+        "realized_time_utc": (origin + pd.Timedelta(hours=96)).isoformat(),
+        "horizon_candles": 72,
+        "origin_price": 1.10,
+        "target_price": 1.11,
+        "probability_up": 0.8,
+    }
+    before_realization = score_matured_forecasts(
+        [record], as_of_utc=(origin + pd.Timedelta(hours=80)).isoformat()
+    )
+    assert before_realization["status"] == "insufficient_data"
+    after_realization = score_matured_forecasts(
+        [record], as_of_utc=(origin + pd.Timedelta(hours=97)).isoformat()
+    )
+    assert after_realization["status"] == "scored"
+    assert after_realization["horizon_candles"] == [72]

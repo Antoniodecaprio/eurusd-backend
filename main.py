@@ -29,7 +29,7 @@ from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
-from macro_rates import RATE_SERIES, build_rate_yield_context
+from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -148,15 +148,18 @@ def run_probability_engine_cached(df_train, features, x_live, outer_folds, forec
             _PROBABILITY_CACHE.pop(oldest_key, None)
     return result, False
 
-def short_term_feature_columns(dxy_available: bool) -> list[str]:
+def short_term_feature_columns(dxy_available: bool, macro_features: list[str] | None = None) -> list[str]:
     """Return model inputs; DXY is included only when its feed passed quality checks."""
     features = [
         "ret_1h", "ret_24h", "dist_sma", "rsi", "rsi_extreme_low",
         "rsi_extreme_high", "range_spike", "net_sweep", "near_swing_high",
         "near_swing_low", "trend_direction", "z_score",
+        "atr_pct", "adx", "di_spread", "macd_pct", "realized_vol_24",
     ]
     if dxy_available:
         features.extend(["dxy_ret_1h", "dxy_corr"])
+    if macro_features:
+        features.extend(macro_features)
     return features
 
 
@@ -622,6 +625,23 @@ def fetch_macro_data_cached(cache_buster: str):
     # FRED DEXUSEU is USD per EUR: q = log(S * EUR_CPI / US_CPI).
     df['q'] = df['s'] + df['p_ez'] - df['p_us']
     return df
+
+@lru_cache(maxsize=1)
+def fetch_rate_yield_history_cached(cache_buster: str):
+    """Fetch raw FRED rate/yield histories once per hour for point-in-time features."""
+    if not FRED_API_KEY:
+        return {}
+    fred = Fred(api_key=FRED_API_KEY)
+    fetched = {}
+    for key, series_id in RATE_SERIES.items():
+        try:
+            values = fred.get_series(series_id, observation_start="1999-01-01")
+            if values is not None and len(values):
+                fetched[key] = pd.Series(values).dropna()
+        except Exception as exc:
+            logger.warning("Short-term macro feature %s unavailable: %s", series_id, exc)
+    return fetched
+
 
 @lru_cache(maxsize=1)
 def fetch_rate_yield_context_cached(cache_buster: str):
@@ -1804,6 +1824,14 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['atr'] = calculate_true_wilder_atr(df, window=14)
         df['adx'], df['plus_di'], df['minus_di'], df['adx_rising'] = calculate_true_wilder_adx(df)
 
+        # Additional volatility/trend/momentum features are model inputs.
+        df["atr_pct"] = df["atr"] / df["Close"].replace(0, np.nan)
+        df["di_spread"] = (df["plus_di"] - df["minus_di"]) / 100.0
+        ema12 = df["Close"].ewm(span=12, adjust=False, min_periods=12).mean()
+        ema26 = df["Close"].ewm(span=26, adjust=False, min_periods=26).mean()
+        df["macd_pct"] = (ema12 - ema26) / df["Close"].replace(0, np.nan)
+        df["realized_vol_24"] = np.log(df["Close"]).diff().rolling(24, min_periods=24).std()
+
         # Materialize every live indicator once. These values are also used by
         # the response serializer and signal filters; keeping them together
         # prevents runtime NameErrors from undeclared locals.
@@ -1881,7 +1909,27 @@ def get_short_term_forecast(req: ShortTermRequest):
             np.nan
         )
 
-        features = short_term_feature_columns(dxy_available)
+        macro_features = []
+        rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+        try:
+            rate_history = fetch_rate_yield_history_cached(rate_cache_key)
+            if rate_history:
+                macro_frame = build_rate_yield_feature_frame(df.index, rate_history)
+                for column in macro_frame.columns:
+                    df[column] = macro_frame[column]
+                candidate_macro_features = [
+                    "policy_rate_differential_us_euro_pp",
+                    "policy_rate_differential_change_3m_pp",
+                    "yield_differential_10y_us_euro_pp",
+                ]
+                for column in candidate_macro_features:
+                    coverage = float(df[column].notna().mean())
+                    if pd.notna(df[column].iloc[-1]) and coverage >= 0.50:
+                        macro_features.append(column)
+        except Exception as macro_feature_exc:
+            logger.warning("Point-in-time macro features unavailable; continuing with price features: %s", macro_feature_exc)
+
+        features = short_term_feature_columns(dxy_available, macro_features)
 
         X_live = df[features].iloc[-1:].copy()
         if X_live.isna().any().any() or not np.isfinite(X_live).all().all():

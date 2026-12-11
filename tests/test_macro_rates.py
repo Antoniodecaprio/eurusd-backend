@@ -119,7 +119,7 @@ def test_three_month_change_uses_calendar_time_not_row_count():
     # Deliberately irregular candle history with a long weekend/holiday gap.
     candles = pd.to_datetime([
         "2026-01-01T12:00:00Z",
-        "2026-03-31T12:00:00Z",
+        "2026-03-30T12:00:00Z",
         "2026-04-01T12:00:00Z",
         "2026-06-30T12:00:00Z",
         "2026-07-01T12:00:00Z",

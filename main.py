@@ -77,6 +77,28 @@ SPREAD_PIPS = 1.5 / 10000.0
 _PROBABILITY_CACHE = {}
 _PROBABILITY_CACHE_LOCK = threading.Lock()
 _PROBABILITY_CACHE_MAX_ITEMS = 6
+_ADVANCED_FEATURE_CACHE = {}
+_ADVANCED_FEATURE_CACHE_LOCK = threading.Lock()
+_ADVANCED_FEATURE_CACHE_MAX_ITEMS = 3
+
+
+def build_advanced_features_cached(frame):
+    """Cache deterministic advanced model output for byte-identical candle history."""
+    close_frame = frame[["Close"]].copy()
+    digest = hashlib.sha256()
+    digest.update(pd.util.hash_pandas_object(close_frame, index=True).to_numpy(dtype="uint64").tobytes())
+    key = digest.hexdigest()
+    with _ADVANCED_FEATURE_CACHE_LOCK:
+        cached = _ADVANCED_FEATURE_CACHE.get(key)
+        if cached is not None:
+            features, diagnostics = cached
+            return features.copy(), copy.deepcopy(diagnostics), True
+    features, diagnostics = build_advanced_feature_frame(close_frame)
+    with _ADVANCED_FEATURE_CACHE_LOCK:
+        _ADVANCED_FEATURE_CACHE[key] = (features.copy(), copy.deepcopy(diagnostics))
+        while len(_ADVANCED_FEATURE_CACHE) > _ADVANCED_FEATURE_CACHE_MAX_ITEMS:
+            _ADVANCED_FEATURE_CACHE.pop(next(iter(_ADVANCED_FEATURE_CACHE)), None)
+    return features, diagnostics, False
 
 # DXY is contextual only. Cache briefly and cool down after provider failure.
 _DXY_CACHE_LOCK = threading.Lock()
@@ -1936,8 +1958,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Causal advanced models: parameters are calibrated on an initial
         # historical window and subsequent rows are filtered recursively.
         advanced_feature_diagnostics = {"status": "unavailable", "models": {}}
+        advanced_feature_cache_hit = False
         try:
-            advanced_frame, advanced_feature_diagnostics = build_advanced_feature_frame(df)
+            advanced_frame, advanced_feature_diagnostics, advanced_feature_cache_hit = build_advanced_features_cached(df)
             for column in advanced_frame.columns:
                 df[column] = advanced_frame[column]
             advanced_features = list(advanced_frame.columns)
@@ -2156,6 +2179,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "ensemble_model_names": probability_metrics["ensemble_model_names"],
             "stacking_method": "two_level_regularized_chronological_stack",
             "advanced_feature_models": advanced_feature_diagnostics,
+            "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
             "macro_feature_names": macro_features,
             "expected_absolute_return": probability_metrics["expected_absolute_return"],

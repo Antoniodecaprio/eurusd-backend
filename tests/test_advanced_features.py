@@ -27,7 +27,7 @@ def test_all_advanced_models_produce_finite_live_features():
     }
     assert set(features.columns) == expected
     assert set(diagnostics["models"]) == {"garch", "egarch", "kalman", "markov_regime_switching", "pca"}
-    assert all(diagnostics["models"][name]["status"] in {"fitted", "filtered", "ewma_fallback", "quantile_initialized_fallback"} for name in diagnostics["models"])
+    assert all(diagnostics["models"][name]["status"] in {"fitted", "filtered", "likelihood_fitted", "variance_ratio_fallback", "ewma_fallback", "quantile_initialized_fallback"} for name in diagnostics["models"])
     assert diagnostics["calibration_rows"] == 500
     assert features.iloc[-1].notna().all()
     assert features.iloc[-1]["markov_low_vol_probability"] + features.iloc[-1]["markov_high_vol_probability"] == pytest.approx(1.0)

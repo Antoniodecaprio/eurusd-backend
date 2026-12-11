@@ -13,10 +13,10 @@ import time
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier, HistGradientBoostingRegressor, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, mean_absolute_error
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -457,6 +457,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     """Return leakage-resistant OOF scores and a live multi-layer probability."""
     factories = _base_factories()
     y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
+    magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
     fold_scores = []
     legacy_fold_scores = []
     base_live_probs = {}
@@ -494,6 +495,24 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         )
         calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
+        # Separate sign classification from absolute move-size regression.
+        # Both use the same purged outer-fold origins and training information.
+        if "target_log_return" not in train or "target_log_return" not in test:
+            raise ValueError("Sign-magnitude decomposition requires target_log_return.")
+        mag_train = train["target_log_return"].abs().to_numpy(dtype=float)
+        mag_test = test["target_log_return"].abs().to_numpy(dtype=float)
+        if not np.isfinite(mag_train).all() or not np.isfinite(mag_test).all():
+            raise ValueError("Magnitude targets contain missing/non-finite values.")
+        magnitude_model = HistGradientBoostingRegressor(
+            max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+            l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+        )
+        magnitude_model.fit(train[features], mag_train)
+        mag_pred = np.maximum(magnitude_model.predict(test[features]), 0.0)
+        mag_base = np.full(len(mag_test), float(np.median(mag_train)))
+        magnitude_actual.extend(mag_test.tolist())
+        magnitude_predicted.extend(mag_pred.tolist())
+        magnitude_baseline.extend(mag_base.tolist())
         prior = float(train["target"].mean())
         baseline = np.full(len(y_test), prior, dtype=float)
 
@@ -590,6 +609,23 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
+    # Refit magnitude learner on all matured origins for the live horizon.
+    magnitude_train = df_train["target_log_return"].abs().to_numpy(dtype=float)
+    if not np.isfinite(magnitude_train).all():
+        raise ValueError("Live magnitude training targets are not fully matured.")
+    magnitude_live_model = HistGradientBoostingRegressor(
+        max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+        l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+    )
+    magnitude_live_model.fit(df_train[features], magnitude_train)
+    expected_abs_return = float(max(0.0, magnitude_live_model.predict(x_live[features])[0]))
+    expected_signed_return = float((2.0*p_live-1.0)*expected_abs_return)
+    mag_y = np.asarray(magnitude_actual, dtype=float)
+    mag_p = np.asarray(magnitude_predicted, dtype=float)
+    mag_b = np.asarray(magnitude_baseline, dtype=float)
+    magnitude_mae = float(mean_absolute_error(mag_y, mag_p))
+    magnitude_baseline_mae = float(mean_absolute_error(mag_y, mag_b))
+    magnitude_skill = float(1.0-magnitude_mae/magnitude_baseline_mae) if magnitude_baseline_mae > 0 else None
     logger.info(
         "Short-term probability engine total_seconds=%.3f outer_folds=%d validation_rows=%d",
         time.perf_counter() - engine_started, len(outer_folds), len(y_arr),
@@ -631,4 +667,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "target_up_rate": float(df_train["target"].mean()),
         "validation_accuracy": float(np.mean((p_arr >= 0.5) == y_arr)),
         "baseline_accuracy": float(np.mean((b_arr >= 0.5) == y_arr)),
+        "expected_absolute_return": expected_abs_return,
+        "expected_signed_return": expected_signed_return,
+        "magnitude_validation_mae": magnitude_mae,
+        "magnitude_baseline_mae": magnitude_baseline_mae,
+        "magnitude_skill_score": magnitude_skill,
+        "magnitude_validation_sample_count": int(len(mag_y)),
     }

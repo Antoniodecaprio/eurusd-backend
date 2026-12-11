@@ -1990,7 +1990,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                     "policy_rate_differential_change_3m_pp",
                     "yield_differential_10y_us_euro_pp",
                     "inflation_differential_us_euro_pp",
-                    "real_policy_rate_differential_us_euro_pp",
+                    "ex_post_real_policy_rate_differential_us_euro_pp",
                     "us_10y_minus_policy_rate_pp",
                     "euro_10y_minus_policy_rate_pp",
                     "taylor_rule_implied_rate_differential_us_euro_pp",

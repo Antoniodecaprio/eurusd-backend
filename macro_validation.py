@@ -147,6 +147,7 @@ def evaluate_macro_forecasts(
     pi_ez: float = 0.02,
     as_of_date=None,
     realized_releases: dict[str, pd.DataFrame] | None = None,
+    horizons_months: tuple[int, ...] | None = None,
 ) -> dict:
     """Replay the production macro rule using only ALFRED releases known at origin.
 
@@ -183,18 +184,31 @@ def evaluate_macro_forecasts(
     if len(evaluation_frame) <= min_train_months:
         raise ValueError("Insufficient completed monthly macro observations.")
 
+    # Preserve the original whole-year interface for existing callers while
+    # allowing the same vintage-aware evaluator to score strategic monthly
+    # horizons. Each monthly horizon is converted to years only at the model
+    # boundary; realized targets remain exact calendar-month offsets.
     normalized_horizons = []
-    for raw_years in horizons_years:
-        years = float(raw_years)
-        if not math.isfinite(years) or years < 1 or not years.is_integer():
-            raise ValueError("Forecast horizons must be positive whole years.")
-        normalized_horizons.append(int(years))
+    if horizons_months is not None:
+        if not horizons_months:
+            raise ValueError("horizons_months must contain at least one horizon.")
+        for raw_months in horizons_months:
+            if isinstance(raw_months, bool) or not isinstance(raw_months, (int, np.integer)) or raw_months < 1:
+                raise ValueError("Monthly forecast horizons must be positive whole months.")
+            months = int(raw_months)
+            normalized_horizons.append((f"{months}m", months, months / 12.0))
+    else:
+        for raw_years in horizons_years:
+            years = float(raw_years)
+            if not math.isfinite(years) or years < 1 or not years.is_integer():
+                raise ValueError("Forecast horizons must be positive whole years.")
+            whole_years = int(years)
+            normalized_horizons.append((str(whole_years), whole_years * 12, float(whole_years)))
 
     reports = {}
     origin_frame_cache = {}
     origin_fit_cache = {}
-    for years in normalized_horizons:
-        horizon_months = years * 12
+    for horizon_label, horizon_months, years in normalized_horizons:
         predictions = {
             "macro_model": [],
             "macro_trailing_5y_inflation": [],
@@ -337,7 +351,7 @@ def evaluate_macro_forecasts(
 
         n = len(actuals)
         if n < 20:
-            reports[str(years)] = {
+            reports[horizon_label] = {
                 "status": "insufficient_origins",
                 "sample_count": n,
                 "minimum_required": 20,

@@ -250,6 +250,7 @@ def build_rate_yield_feature_frame(
     daily_publication_lag_days: int = 1,
     monthly_publication_lag_days: int = 45,
     max_age_days: int = 45,
+    daily_max_age_days: int = 10,
 ) -> pd.DataFrame:
     """Create point-in-time macro features for each market candle.
 
@@ -302,11 +303,11 @@ def build_rate_yield_feature_frame(
 
     # DFF is published on the next business day; a two-business-day delay
     # protects date-only historical timestamps from intraday release leakage.
-    fed = asof_business_values("fed_effective", 2, max_age_days)
+    fed = asof_business_values("fed_effective", 2, min(max_age_days, daily_max_age_days))
     # ECB policy-rate and US Treasury-yield observations are available after
     # their observation-day release; defer them by one business day.
-    ecb = asof_business_values("ecb_deposit", 1, max_age_days)
-    us10 = asof_business_values("us_10y", 1, max_age_days)
+    ecb = asof_business_values("ecb_deposit", 1, min(max_age_days, daily_max_age_days))
+    us10 = asof_business_values("us_10y", 1, min(max_age_days, daily_max_age_days))
     # FEDFUNDS is a monthly effective-rate series. Use it only to fill gaps
     # in DFF, with a conservative monthly release delay; never replace valid DFF.
     fed_monthly_fallback = asof_values("fed_funds_monthly", 20, 45)
@@ -362,9 +363,10 @@ def build_rate_yield_feature_frame(
     out["real_policy_rate_differential_us_euro_pp"] = (
         (fed - us_infl) - (ecb - euro_infl)
     )
-    # Term-structure slopes separate long-yield conditions from policy rates.
-    out["us_10y_term_spread_pp"] = us10 - fed
-    out["euro_10y_term_spread_pp"] = euro10 - ecb
+    # These are long-yield-minus-policy-rate spreads, not conventional
+    # 10y-minus-3m term spreads or estimated term premia. Keep names explicit.
+    out["us_10y_minus_policy_rate_pp"] = us10 - fed
+    out["euro_10y_minus_policy_rate_pp"] = euro10 - ecb
 
     # Keep the Taylor-implied rate differential distinct from the relative
     # policy-stance gap. With a common 2% neutral real rate and 2% target,
@@ -380,8 +382,8 @@ def build_rate_yield_feature_frame(
         "yield_differential_10y_us_euro_pp": ["DGS10", "IRLTLT01EZM156N"],
         "inflation_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],
         "real_policy_rate_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
-        "us_10y_term_spread_pp": ["DGS10", "DFF"],
-        "euro_10y_term_spread_pp": ["IRLTLT01EZM156N", "ECBDFR"],
+        "us_10y_minus_policy_rate_pp": ["DGS10", "DFF"],
+        "euro_10y_minus_policy_rate_pp": ["IRLTLT01EZM156N", "ECBDFR"],
         "taylor_rule_implied_rate_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],
         "taylor_rule_stance_gap_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
     }

@@ -1090,6 +1090,8 @@ def get_resolved_forecast_outcomes(limit=5000):
             "forecast_id": row["forecast_id"],
             "forecast_origin_utc": row["forecast_origin_utc"],
             "target_time_utc": row["target_time_utc"],
+            "realized_time_utc": row["realized_time_utc"],
+            "horizon_candles": row["horizon_candles"],
             "origin_price": row["origin_price"],
             "target_price": row["target_price"],
             "probability_up": row["probability_up"],

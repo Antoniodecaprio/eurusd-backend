@@ -355,11 +355,34 @@ def build_rate_yield_feature_frame(
         euro_infl = asof_values_from_series(euro_yoy, idx, index, 20, 45)
     us_rule = 2.0 + us_infl + 0.5 * (us_infl - 2.0)
     euro_rule = 2.0 + euro_infl + 0.5 * (euro_infl - 2.0)
-    # Keep the Taylor-implied policy-rate differential distinct from the
-    # relative policy-stance gap; they answer different economic questions.
+    # Explicit inflation and ex-post real-rate differentials. These are
+    # point-in-time features: both policy rates and CPI vintages are selected
+    # using only observations available at each candle.
+    out["inflation_differential_us_euro_pp"] = us_infl - euro_infl
+    out["real_policy_rate_differential_us_euro_pp"] = (
+        (fed - us_infl) - (ecb - euro_infl)
+    )
+    # Term-structure slopes separate long-yield conditions from policy rates.
+    out["us_10y_term_spread_pp"] = us10 - fed
+    out["euro_10y_term_spread_pp"] = euro10 - ecb
+
+    # Keep the Taylor-implied rate differential distinct from the relative
+    # policy-stance gap. With a common 2% neutral real rate and 2% target,
+    # the inflation-only rule simplifies to 1 + 1.5 * inflation.
     out["taylor_rule_implied_rate_differential_us_euro_pp"] = us_rule - euro_rule
     out["taylor_rule_stance_gap_differential_us_euro_pp"] = (
         (fed - us_rule) - (ecb - euro_rule)
     )
     out.attrs["taylor_cpi_vintage_mode"] = "alfred" if us_vintage_yoy is not None and euro_vintage_yoy is not None else "publication_lag_proxy_latest_vintage"
+    out.attrs["feature_lineage"] = {
+        "policy_rate_differential_us_euro_pp": ["DFF", "ECBDFR", "FEDFUNDS_fallback"],
+        "policy_rate_differential_change_3m_pp": ["DFF", "ECBDFR", "FEDFUNDS_fallback"],
+        "yield_differential_10y_us_euro_pp": ["DGS10", "IRLTLT01EZM156N"],
+        "inflation_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],
+        "real_policy_rate_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
+        "us_10y_term_spread_pp": ["DGS10", "DFF"],
+        "euro_10y_term_spread_pp": ["IRLTLT01EZM156N", "ECBDFR"],
+        "taylor_rule_implied_rate_differential_us_euro_pp": ["CPIAUCSL", "CP0000EZCCM086NEST"],
+        "taylor_rule_stance_gap_differential_us_euro_pp": ["DFF", "ECBDFR", "CPIAUCSL", "CP0000EZCCM086NEST"],
+    }
     return out

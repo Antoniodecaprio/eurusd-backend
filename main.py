@@ -659,6 +659,13 @@ def fetch_rate_yield_history_cached(cache_buster: str):
     fred = Fred(api_key=FRED_API_KEY)
     fetched = {}
     for key, series_id in RATE_SERIES.items():
+        if key in ("us_cpi", "euro_cpi"):
+            try:
+                releases = fred.get_series_all_releases(series_id)
+                if isinstance(releases, pd.DataFrame) and not releases.empty:
+                    fetched[f"{key}_vintages"] = releases
+            except Exception as exc:
+                logger.warning("ALFRED vintages unavailable for %s; publication-lag proxy may be used: %s", series_id, exc)
         try:
             values = fred.get_series(series_id, observation_start="1999-01-01")
             if values is not None and len(values):

@@ -2034,15 +2034,18 @@ def get_short_term_forecast(req: ShortTermRequest):
         train_df = df_train
         # Validation is accepted only when the pooled score and chronological
         # fold mean both beat the past-only prevalence reference.
-        paired_brier = probability_metrics["model_comparison"]["paired_block_bootstrap_brier_difference"]
+        model_comparison = probability_metrics.get("model_comparison") or {}
+        paired_brier = model_comparison.get("paired_block_bootstrap_brier_difference") or {}
+        logloss_improvement = model_comparison.get("log_loss_improvement")
         validation_pass = (
             bss is not None
             and bss > 0.0
             and val_sample_count >= 100
             and fold_bss_mean is not None
             and fold_bss_mean > 0.0
-            and probability_metrics["model_comparison"]["log_loss_improvement"] > 0.0
-            and probability_metrics["model_comparison"].get("architecture_consistent", False)
+            and logloss_improvement is not None
+            and logloss_improvement > 0.0
+            and model_comparison.get("architecture_consistent", False)
             and probability_metrics.get("magnitude_skill_score") is not None
             and probability_metrics["magnitude_skill_score"] > 0.0
             and probability_metrics.get("signed_return_skill_score") is not None

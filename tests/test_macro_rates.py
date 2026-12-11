@@ -90,8 +90,8 @@ def test_taylor_rule_differential_uses_released_cpi_and_policy_rates():
     from macro_rates import build_rate_yield_feature_frame
 
     months = pd.date_range("2024-01-31", periods=30, freq="ME")
-    us_cpi = pd.Series(100.0 * (1.002 ** np.arange(30)), index=months)
-    euro_cpi = pd.Series(100.0 * (1.001 ** np.arange(30)), index=months)
+    us_cpi = pd.Series(100.0 * (1.002 ** np.arange(30)) * (1.0 + 0.0002 * np.arange(30) ** 2), index=months)
+    euro_cpi = pd.Series(100.0 * (1.001 ** np.arange(30)) * (1.0 + 0.0001 * np.arange(30) ** 2), index=months)
     daily = pd.date_range("2026-05-01", "2026-07-15", freq="D")
     series = {
         "fed_effective": pd.Series(4.0, index=daily),
@@ -99,7 +99,9 @@ def test_taylor_rule_differential_uses_released_cpi_and_policy_rates():
         "us_cpi": us_cpi,
         "euro_cpi": euro_cpi,
     }
-    candles = pd.to_datetime(["2026-06-10T12:00:00Z", "2026-07-01T12:00:00Z"])
+    candles = pd.to_datetime(["2026-05-10T12:00:00Z", "2026-05-21T12:00:00Z"])
     result = build_rate_yield_feature_frame(candles, series)
-    assert pd.isna(result.iloc[0]["taylor_rule_differential_us_euro_pp"])
-    assert np.isfinite(result.iloc[1]["taylor_rule_differential_us_euro_pp"])
+    assert np.isfinite(result["taylor_rule_differential_us_euro_pp"]).all()
+    assert result.iloc[0]["taylor_rule_differential_us_euro_pp"] != pytest.approx(
+        result.iloc[1]["taylor_rule_differential_us_euro_pp"]
+    )

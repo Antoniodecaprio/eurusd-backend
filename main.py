@@ -2042,6 +2042,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             and fold_bss_mean is not None
             and fold_bss_mean > 0.0
             and probability_metrics["model_comparison"]["log_loss_improvement"] > 0.0
+            and probability_metrics["model_comparison"].get("architecture_consistent", False)
             and paired_brier.get("low") is not None
             and paired_brier["low"] > 0.0
         )

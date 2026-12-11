@@ -375,7 +375,7 @@ def test_outcome_snapshot_persists_provenance_and_ignores_duplicate_conflict(mon
     monkeypatch.setattr(main.requests, "post", fake_post)
     result = main.save_forecast_outcome_snapshot(
         "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
-        1.105, 0.63, 72, "Twelve Data",
+        1.105, 0.63, 72, 72, "Twelve Data",
     )
     assert result["status"] == "saved"
     assert captured["url"].endswith("/forecast_outcome_ledger")
@@ -398,7 +398,7 @@ def test_outcome_snapshot_rejects_invalid_probability_without_database_write(mon
     monkeypatch.setattr(main.requests, "post", fake_post)
     result = main.save_forecast_outcome_snapshot(
         "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
-        1.105, 1.2, 72, "Twelve Data",
+        1.105, 1.2, 72, 72, "Twelve Data",
     )
     assert result["status"] == "unavailable"
     assert calls["count"] == 0
@@ -410,13 +410,13 @@ def test_outcome_snapshot_is_nonfatal_when_supabase_is_not_configured(monkeypatc
     monkeypatch.setattr(main, "SUPABASE_KEY", "")
     result = main.save_forecast_outcome_snapshot(
         "2026-12-01T10:00:00Z", "2026-12-04T10:00:00Z",
-        1.105, 0.63, 72, "Twelve Data",
+        1.105, 0.63, 72, 72, "Twelve Data",
     )
     assert result["status"] == "not_configured"
 
 
 
-def test_resolver_uses_first_completed_candle_at_or_after_target_and_same_source(monkeypatch):
+def test_resolver_uses_nth_completed_candle_after_origin_and_same_source(monkeypatch):
     captured = {}
 
     class FakeResponse:
@@ -433,7 +433,8 @@ def test_resolver_uses_first_completed_candle_at_or_after_target_and_same_source
         captured["get"] = kwargs
         return FakeResponse([{
             "forecast_id": "f-123",
-            "target_time_utc": "2026-12-01T12:30:00Z",
+            "forecast_origin_utc": "2026-12-01T12:00:00Z",
+            "horizon_candles": 2,
             "origin_source": "Twelve Data",
         }])
 
@@ -450,13 +451,14 @@ def test_resolver_uses_first_completed_candle_at_or_after_target_and_same_source
         "2026-12-01T12:00:00Z",
         "2026-12-01T13:00:00Z",
         "2026-12-01T14:00:00Z",
+        "2026-12-01T15:00:00Z",
     ])
-    frame = pd.DataFrame({"Close": [1.10, 1.101, 1.102]}, index=idx)
+    frame = pd.DataFrame({"Close": [1.10, 1.101, 1.102, 1.103]}, index=idx)
     result = main.resolve_matured_forecast_outcomes(frame, "Twelve Data")
     assert result["resolved_count"] == 1
     assert captured["get"]["params"]["origin_source"] == "eq.Twelve Data"
-    assert captured["patch"]["json"]["realized_time_utc"] == "2026-12-01T13:00:00+00:00"
-    assert captured["patch"]["json"]["target_price"] == 1.101
+    assert captured["patch"]["json"]["realized_time_utc"] == "2026-12-01T14:00:00+00:00"
+    assert captured["patch"]["json"]["target_price"] == 1.102
     assert captured["patch"]["json"]["outcome_source"] == "Twelve Data"
 
 
@@ -471,3 +473,76 @@ def test_forecast_performance_endpoint_fails_closed_when_ledger_disabled(monkeyp
     monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", False)
     response = client.get("/forecast-performance")
     assert response.status_code == 503
+
+
+def test_resolver_waits_for_full_bar_horizon_across_market_closure(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, payload=None):
+            self.payload = payload or []
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        captured["get"] = kwargs
+        return FakeResponse([{
+            "forecast_id": "weekend-case",
+            "forecast_origin_utc": "2026-12-04T20:00:00Z",
+            "horizon_candles": 3,
+            "origin_source": "Twelve Data",
+        }])
+
+    def fake_patch(url, **kwargs):
+        captured["patch"] = kwargs
+        return FakeResponse()
+
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "service-key")
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    monkeypatch.setattr(main.requests, "patch", fake_patch)
+    idx = pd.to_datetime([
+        "2026-12-04T20:00:00Z",
+        "2026-12-07T00:00:00Z",
+        "2026-12-07T01:00:00Z",
+        "2026-12-07T02:00:00Z",
+    ])
+    frame = pd.DataFrame({"Close": [1.10, 1.11, 1.12, 1.13]}, index=idx)
+    result = main.resolve_matured_forecast_outcomes(frame, "Twelve Data")
+    assert result["resolved_count"] == 1
+    assert captured["patch"]["json"]["realized_time_utc"] == "2026-12-07T02:00:00+00:00"
+    assert captured["patch"]["json"]["target_price"] == 1.13
+
+
+def test_resolver_does_not_resolve_until_horizon_bar_exists(monkeypatch):
+    class FakeResponse:
+        def __init__(self, payload=None):
+            self.payload = payload or []
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        return FakeResponse([{
+            "forecast_id": "not-yet-matured",
+            "forecast_origin_utc": "2026-12-01T12:00:00Z",
+            "horizon_candles": 3,
+            "origin_source": "Twelve Data",
+        }])
+
+    def fail_patch(*args, **kwargs):
+        raise AssertionError("forecast must remain pending until all horizon candles exist")
+
+    monkeypatch.setattr(main, "ENABLE_FORECAST_OUTCOME_LEDGER", True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_KEY", "service-key")
+    monkeypatch.setattr(main.requests, "get", fake_get)
+    monkeypatch.setattr(main.requests, "patch", fail_patch)
+    idx = pd.to_datetime(["2026-12-01T12:00:00Z", "2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z"])
+    frame = pd.DataFrame({"Close": [1.10, 1.11, 1.12]}, index=idx)
+    result = main.resolve_matured_forecast_outcomes(frame, "Twelve Data")
+    assert result["resolved_count"] == 0

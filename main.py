@@ -27,6 +27,7 @@ import io
 import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
+from advanced_features import build_advanced_feature_frame
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
@@ -1921,6 +1922,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                     "policy_rate_differential_us_euro_pp",
                     "policy_rate_differential_change_3m_pp",
                     "yield_differential_10y_us_euro_pp",
+                    "taylor_rule_differential_us_euro_pp",
                 ]
                 for column in candidate_macro_features:
                     coverage = float(df[column].notna().mean())
@@ -1929,7 +1931,21 @@ def get_short_term_forecast(req: ShortTermRequest):
         except Exception as macro_feature_exc:
             logger.warning("Point-in-time macro features unavailable; continuing with price features: %s", macro_feature_exc)
 
-        features = short_term_feature_columns(dxy_available, macro_features)
+        # Causal advanced models: parameters are calibrated on an initial
+        # historical window and subsequent rows are filtered recursively.
+        advanced_feature_diagnostics = {"status": "unavailable", "models": {}}
+        try:
+            advanced_frame, advanced_feature_diagnostics = build_advanced_feature_frame(df)
+            for column in advanced_frame.columns:
+                df[column] = advanced_frame[column]
+            advanced_features = list(advanced_frame.columns)
+            if not pd.notna(df[advanced_features].iloc[-1]).all():
+                raise ValueError("Advanced model live feature vector is incomplete.")
+        except Exception as advanced_exc:
+            logger.exception("Required advanced feature models failed")
+            raise ValueError(f"Advanced volatility/regime/factor models failed: {advanced_exc}") from advanced_exc
+
+        features = short_term_feature_columns(dxy_available, macro_features) + advanced_features
 
         X_live = df[features].iloc[-1:].copy()
         if X_live.isna().any().any() or not np.isfinite(X_live).all().all():
@@ -2137,6 +2153,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             "covariate_drift_gate": float(probability_metrics["covariate_drift_gate"]),
             "ensemble_model_names": probability_metrics["ensemble_model_names"],
             "stacking_method": "two_level_regularized_chronological_stack",
+            "advanced_feature_models": advanced_feature_diagnostics,
+            "advanced_feature_names": advanced_features,
+            "macro_feature_names": macro_features,
             "model_comparison": probability_metrics["model_comparison"],
             "buy_price": buy_price,
             "sell_price": sell_price,

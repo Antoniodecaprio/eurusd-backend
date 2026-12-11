@@ -1198,6 +1198,60 @@ def download_aligned_macro_csv(limit: int = 600):
         raise HTTPException(status_code=503, detail="Macro data is temporarily unavailable")
 
 
+def fetch_fred_all_releases_paginated(series_id: str, observation_start=None, observation_end=None):
+    """Fetch complete FRED/ALFRED vintage rows with explicit pagination."""
+    if not FRED_API_KEY:
+        raise ValueError("FRED API key is not configured")
+
+    url = "https://api.stlouisfed.org/fred/series/observations"
+    params = {
+        "series_id": series_id,
+        "api_key": FRED_API_KEY,
+        "file_type": "json",
+        "output_type": 1,
+        "realtime_start": "1776-07-04",
+        "realtime_end": "9999-12-31",
+        "limit": 1000,
+        "offset": 0,
+    }
+    if observation_start:
+        params["observation_start"] = observation_start
+    if observation_end:
+        params["observation_end"] = observation_end
+
+    rows = []
+    expected_count = None
+    page_size = int(params["limit"])
+    max_rows = 100000
+    while True:
+        response = requests.get(url, params=params, timeout=25)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
+            raise ValueError("FRED returned an invalid observations payload")
+        page = payload["observations"]
+        count = int(payload.get("count", len(page)))
+        if expected_count is None:
+            expected_count = count
+            if expected_count > max_rows:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Vintage export exceeds the 100,000-row safety limit; narrow the date range",
+                )
+        elif count != expected_count:
+            raise ValueError("FRED vintage observation count changed during pagination")
+        if not page and params["offset"] < expected_count:
+            raise ValueError("FRED returned an empty vintage page before completion")
+        rows.extend(page)
+        params["offset"] += len(page)
+        if params["offset"] >= expected_count:
+            break
+        if len(page) < page_size:
+            raise ValueError("FRED returned a short vintage page before completion")
+
+    return pd.DataFrame(rows)
+
+
 @app.get("/macro/source/{series_id}.csv")
 def download_macro_source_csv(
     series_id: str,
@@ -1226,22 +1280,20 @@ def download_macro_source_csv(
     try:
         fred = Fred(api_key=FRED_API_KEY)
         if vintages:
-            source = fred.get_series_all_releases(series_id)
-            if not isinstance(source, pd.DataFrame):
-                raise ValueError("FRED/ALFRED did not return a vintage table")
-            frame = source.copy()
+            # Apply observation-date bounds at the provider and page all
+            # vintage rows. A single-page fetch can omit long daily series.
+            frame = fetch_fred_all_releases_paginated(
+                series_id,
+                observation_start=start,
+                observation_end=end,
+            )
             aliases = {str(col).strip().lower(): col for col in frame.columns}
             date_col = aliases.get("date") or aliases.get("observation_date")
             if date_col is None:
                 raise ValueError("Vintage response did not contain an observation date")
             frame = frame.rename(columns={date_col: "date"})
             frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
-            if start:
-                frame = frame[frame["date"] >= pd.Timestamp(start)]
-            if end:
-                frame = frame[frame["date"] <= pd.Timestamp(end)]
-            if len(frame) > 100000:
-                raise HTTPException(status_code=413, detail="Vintage export exceeds the 100,000-row safety limit; narrow the date range")
+            frame = frame.dropna(subset=["date"])
             filename = f"{series_id}_alfred_vintages.csv"
             provider = "ALFRED"
         else:

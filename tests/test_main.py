@@ -250,7 +250,7 @@ def test_runtime_indicator_and_signal_inputs_are_assigned_before_use():
         'current_trend = int(df["trend_direction"].iloc[-1])',
         'current_z = _finite_last("z_score")',
         'adx_is_rising = bool(df["adx_rising"].iloc[-1])',
-        'expected_move = current_atr * np.sqrt(float(periods_ahead))',
+        'expected_move = current_price * float(probability_metrics["expected_absolute_return"]),'
     ]
     for assignment in required_assignments:
         assert assignment in source
@@ -325,7 +325,24 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
         "covariate_drift_score": 0.0,
         "covariate_drift_gate": 1.0,
         "ensemble_model_names": ["xgb", "rf"],
-        "model_comparison": {"same_oos_samples": True, "sample_count": 200},
+        "model_comparison": {
+            "same_oos_samples": True,
+            "sample_count": 200,
+            "log_loss_improvement": 0.02,
+            "architecture_consistent": True,
+            "paired_block_bootstrap_brier_difference": {"low": 0.001, "high": 0.02},
+        },
+        "magnitude_skill_score": 0.03,
+        "signed_return_skill_score": 0.02,
+        "expected_absolute_return": 0.001,
+        "expected_signed_return": 0.0001,
+        "magnitude_validation_mae": 0.0005,
+        "magnitude_baseline_mae": 0.00052,
+        "magnitude_validation_sample_count": 200,
+        "signed_return_validation_mae": 0.0006,
+        "signed_return_baseline_mae": 0.00061,
+        "magnitude_model_diagnostics": [],
+        "live_magnitude_model_diagnostics": {"up": {"status": "hist_gradient_boosting"}, "down": {"status": "hist_gradient_boosting"}},
         "model_weights": {"xgb": 0.5, "rf": 0.5},
         "target_up_rate": 0.5,
     }

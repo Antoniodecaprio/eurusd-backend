@@ -179,3 +179,55 @@ def build_rate_yield_context(
             "short_rate_parity_carry_proxy": "annualized overnight-rate differential reference; not a spot-price prediction or executable forward quote",
         },
     }
+
+
+def build_rate_yield_feature_frame(
+    index,
+    series: Mapping[str, pd.Series] | None,
+    daily_publication_lag_days: int = 1,
+    monthly_publication_lag_days: int = 45,
+    max_age_days: int = 45,
+) -> pd.DataFrame:
+    """Create point-in-time macro features for each market candle.
+
+    Daily observations become usable one calendar day after their observation
+    date; the monthly OECD euro-area yield is delayed by 45 days. Every value is
+    selected strictly as-of each candle and stale values remain NaN. This is a
+    conservative availability proxy, not an ALFRED vintage reconstruction.
+    """
+    idx = pd.DatetimeIndex(pd.to_datetime(index, utc=True)).tz_convert(None)
+    out = pd.DataFrame(index=index)
+    source = series or {}
+
+    def asof_values(key, lag_days, stale_days):
+        clean = _clean_series(source.get(key, pd.Series(dtype=float)))
+        if clean.empty:
+            return pd.Series(np.nan, index=index, dtype=float)
+        available_dates = clean.index + pd.Timedelta(days=lag_days)
+        positions = np.searchsorted(
+            available_dates.to_numpy(dtype="datetime64[ns]"),
+            idx.to_numpy(dtype="datetime64[ns]"),
+            side="right",
+        ) - 1
+        values = np.full(len(idx), np.nan, dtype=float)
+        valid = positions >= 0
+        if valid.any():
+            selected = positions[valid]
+            ages = (idx[valid] - available_dates.take(selected)).days
+            fresh = ages <= stale_days
+            target_positions = np.flatnonzero(valid)[fresh]
+            values[target_positions] = clean.to_numpy(dtype=float)[selected[fresh]]
+        return pd.Series(values, index=index, dtype=float)
+
+    fed = asof_values("fed_effective", daily_publication_lag_days, max_age_days)
+    ecb = asof_values("ecb_deposit", daily_publication_lag_days, max_age_days)
+    us10 = asof_values("us_10y", daily_publication_lag_days, max_age_days)
+    euro10 = asof_values("euro_10y", monthly_publication_lag_days, 75)
+
+    out["policy_rate_differential_us_euro_pp"] = fed - ecb
+    out["policy_rate_differential_change_3m_pp"] = (
+        out["policy_rate_differential_us_euro_pp"]
+        - out["policy_rate_differential_us_euro_pp"].shift(24 * 90)
+    )
+    out["yield_differential_10y_us_euro_pp"] = us10 - euro10
+    return out

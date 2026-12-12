@@ -940,7 +940,10 @@ def backtest_arima_rolling_origin(
     }
 
 
-_FRED_CACHE: dict[str, Any] = {}
+# Cache validated observations briefly; never let a process retain stale macro data indefinitely.
+# Values are (monotonic fetch time, immutable-by-copy pandas Series).
+_FRED_CACHE: dict[str, tuple[float, pd.Series]] = {}
+FRED_CACHE_TTL_SECONDS = 900
 
 def _parse_fred_observations(payload: Any, series_id: str) -> pd.Series:
     """Validate the FRED JSON envelope and retain only finite numeric observations."""
@@ -979,8 +982,13 @@ def _fred_observations(series_id: str, api_key: str) -> pd.Series:
     # cache identity and never retain the secret in cache keys or diagnostics.
     key = series_id
     cached = _FRED_CACHE.get(key)
+    now = perf_counter()
+    ttl = max(0.0, min(float(os.getenv("FRED_CACHE_TTL_SECONDS", FRED_CACHE_TTL_SECONDS)), 86400.0))
     if cached is not None:
-        return cached.copy()
+        fetched_at, cached_series = cached
+        if now - fetched_at < ttl:
+            return cached_series.copy()
+        _FRED_CACHE.pop(key, None)
     response = requests.get(
         "https://api.stlouisfed.org/fred/series/observations",
         params={
@@ -995,7 +1003,7 @@ def _fred_observations(series_id: str, api_key: str) -> pd.Series:
     except ValueError as exc:
         raise ValueError(f"fred_invalid_json:{series_id}") from exc
     series = _parse_fred_observations(payload, series_id)
-    _FRED_CACHE[key] = series
+    _FRED_CACHE[key] = (perf_counter(), series.copy())
     return series.copy()
 
 def fit_macro_fair_value(prices: Any, horizon_bars: int,
@@ -1013,7 +1021,15 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
         us_cpi = _fred_observations("CPIAUCSL", api_key)
         eu_cpi = _fred_observations("CP0000EZ19M086NEST", api_key)
         fx = _fred_observations("DEXUSEU", api_key)
+    except ValueError as exc:
+        # Parser errors are deliberately sanitized and identify the failed
+        # series/code without exposing request URLs or the FRED API key.
+        reason = str(exc)
+        if reason.startswith(("fred_api_error:", "fred_invalid_", "fred_series_empty:", "fred_request_")):
+            raise ValueError(f"macro_data_fetch_failed:{reason}") from exc
+        raise ValueError(f"macro_data_fetch_failed:{type(exc).__name__}") from exc
     except Exception as exc:
+        # Do not stringify HTTP/client exceptions: their URLs may contain the API key.
         raise ValueError(f"macro_data_fetch_failed:{type(exc).__name__}") from exc
 
     monthly = pd.concat(

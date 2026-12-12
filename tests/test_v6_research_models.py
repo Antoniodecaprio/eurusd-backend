@@ -108,17 +108,19 @@ class ResearchModelTests(unittest.TestCase):
         first = module._parse_fred_observations({
             "observations": [{"date": "2024-01-01", "value": "100"}]
         }, "TESTSERIES")
+        clock = [100.0]
         with patch("v6.research_models.requests.get") as get:
             response = get.return_value
             response.json.return_value = {
                 "observations": [{"date": "2024-01-01", "value": "101"}]
             }
             response.raise_for_status.return_value = None
-            with patch("v6.research_models.perf_counter", side_effect=[100.0, 100.0, 116.0, 116.0]), patch.dict("os.environ", {"FRED_CACHE_TTL_SECONDS": "15"}):
+            with patch("v6.research_models.perf_counter", side_effect=lambda: clock[0]), patch.dict("os.environ", {"FRED_CACHE_TTL_SECONDS": "15"}):
                 module._FRED_CACHE["TESTSERIES"] = (90.0, first)
                 cached = module._fred_observations("TESTSERIES", "test-key")
                 cached.iloc[0] = 999.0
                 self.assertEqual(float(module._FRED_CACHE["TESTSERIES"][1].iloc[0]), 100.0)
+                clock[0] = 116.0
                 refreshed = module._fred_observations("TESTSERIES", "test-key")
             self.assertEqual(float(refreshed.iloc[0]), 101.0)
             self.assertEqual(get.call_count, 1)

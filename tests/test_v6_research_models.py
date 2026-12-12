@@ -74,6 +74,34 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(results["ARIMA"]["status"], "available")
         self.assertEqual(results["CURRENCY_DERIVED"]["status"], "unavailable")
 
+    def test_fred_parser_keeps_only_finite_observations(self):
+        from v6.research_models import _parse_fred_observations
+        parsed = _parse_fred_observations({
+            "observations": [
+                {"date": "2024-01-01", "value": "100.5"},
+                {"date": "2024-02-01", "value": "."},
+                {"date": "2024-03-01", "value": "NaN"},
+                {"date": "invalid", "value": "101"},
+                {"date": "2024-04-01", "value": "101.2"},
+            ]
+        }, "TESTSERIES")
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(float(parsed.iloc[0]), 100.5)
+        self.assertEqual(float(parsed.iloc[-1]), 101.2)
+
+    def test_fred_parser_reports_api_error_without_echoing_secret(self):
+        from v6.research_models import _parse_fred_observations
+        with self.assertRaisesRegex(ValueError, "fred_api_error:TESTSERIES:code_400"):
+            _parse_fred_observations({
+                "error_code": 400,
+                "error_message": "bad api key: DO_NOT_LEAK",
+            }, "TESTSERIES")
+
+    def test_fred_parser_rejects_missing_observations(self):
+        from v6.research_models import _parse_fred_observations
+        with self.assertRaisesRegex(ValueError, "fred_invalid_response:TESTSERIES:observations_missing"):
+            _parse_fred_observations({}, "TESTSERIES")
+
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)
         self.assertEqual(result["status"], "available")

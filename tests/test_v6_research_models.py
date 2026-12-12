@@ -114,8 +114,7 @@ class ResearchModelTests(unittest.TestCase):
                 "observations": [{"date": "2024-01-01", "value": "101"}]
             }
             response.raise_for_status.return_value = None
-            with patch("v6.research_models.perf_counter", side_effect=[100.0, 100.0, 116.0, 116.0]), \\
-                 patch.dict("os.environ", {"FRED_CACHE_TTL_SECONDS": "15"}):
+            with patch("v6.research_models.perf_counter", side_effect=[100.0, 100.0, 116.0, 116.0]), patch.dict("os.environ", {"FRED_CACHE_TTL_SECONDS": "15"}):
                 module._FRED_CACHE["TESTSERIES"] = (90.0, first)
                 cached = module._fred_observations("TESTSERIES", "test-key")
                 cached.iloc[0] = 999.0
@@ -128,8 +127,7 @@ class ResearchModelTests(unittest.TestCase):
     def test_macro_fetch_error_preserves_sanitized_fred_series_code(self):
         from v6.research_models import fit_macro_fair_value
         prices = synthetic_prices()
-        with patch.dict("os.environ", {"FRED_API_KEY": "test-key"}), \\
-             patch("v6.research_models._fred_observations", side_effect=ValueError(
+        with patch.dict("os.environ", {"FRED_API_KEY": "test-key"}), patch("v6.research_models._fred_observations", side_effect=ValueError(
                  "fred_api_error:CPIAUCSL:code_400"
              )):
             with self.assertRaisesRegex(

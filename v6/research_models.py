@@ -942,9 +942,42 @@ def backtest_arima_rolling_origin(
 
 _FRED_CACHE: dict[str, Any] = {}
 
+def _parse_fred_observations(payload: Any, series_id: str) -> pd.Series:
+    """Validate the FRED JSON envelope and retain only finite numeric observations."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"fred_invalid_response:{series_id}:expected_object")
+    if payload.get("error_code") is not None or payload.get("error_message"):
+        # Never include request parameters: they contain the private API key.
+        code = str(payload.get("error_code") or "unknown")
+        raise ValueError(f"fred_api_error:{series_id}:code_{code}")
+    rows = payload.get("observations")
+    if not isinstance(rows, list):
+        raise ValueError(f"fred_invalid_response:{series_id}:observations_missing")
+    values: dict[pd.Timestamp, float] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("value") in (None, ".", ""):
+            continue
+        stamp = pd.to_datetime(row.get("date"), errors="coerce", utc=True)
+        try:
+            value = float(row["value"])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if pd.isna(stamp) or not np.isfinite(value):
+            continue
+        values[pd.Timestamp(stamp)] = value
+    series = pd.Series(values, dtype=float).sort_index()
+    if series.empty:
+        raise ValueError(f"fred_series_empty:{series_id}")
+    return series
+
 
 def _fred_observations(series_id: str, api_key: str) -> pd.Series:
-    key = f"{series_id}:{api_key[-4:]}"
+    series_id = str(series_id).strip().upper()
+    if not series_id or not api_key.strip():
+        raise ValueError("fred_request_missing_series_or_api_key")
+    # The response is independent of the key; avoid weak last-four-character
+    # cache identity and never retain the secret in cache keys or diagnostics.
+    key = series_id
     cached = _FRED_CACHE.get(key)
     if cached is not None:
         return cached.copy()
@@ -954,20 +987,16 @@ def _fred_observations(series_id: str, api_key: str) -> pd.Series:
             "series_id": series_id, "api_key": api_key, "file_type": "json",
             "observation_start": "1999-01-01", "sort_order": "asc",
         },
-        timeout=15,
+        timeout=(4, 20),
     )
     response.raise_for_status()
-    rows = response.json().get("observations", [])
-    values = {
-        pd.Timestamp(row["date"]): float(row["value"])
-        for row in rows if row.get("value") not in (None, ".", "")
-    }
-    series = pd.Series(values, dtype=float).sort_index()
-    if series.empty:
-        raise ValueError(f"fred_series_empty:{series_id}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ValueError(f"fred_invalid_json:{series_id}") from exc
+    series = _parse_fred_observations(payload, series_id)
     _FRED_CACHE[key] = series
     return series.copy()
-
 
 def fit_macro_fair_value(prices: Any, horizon_bars: int,
                          timeframe: str = "H1") -> dict[str, Any]:

@@ -681,6 +681,13 @@ FRED_CONTEXT_SERIES = {
     "us_headline_cpi": {"series_id": "CPIAUCSL", "label": "US CPI", "units": "index_1982_1984_100", "frequency": "monthly"},
     "euro_area_hicp": {"series_id": "CP0000EZ19M086NEST", "label": "Euro area HICP", "units": "index_2015_100", "frequency": "monthly"},
     "eur_usd_reference": {"series_id": "DEXUSEU", "label": "US dollars per euro", "units": "USD_per_EUR", "frequency": "daily"},
+    "us_2y_treasury_yield": {"series_id": "DGS2", "label": "US 2-year Treasury yield", "units": "percent_per_annum", "frequency": "daily"},
+    "us_10y_treasury_yield": {"series_id": "DGS10", "label": "US 10-year Treasury yield", "units": "percent_per_annum", "frequency": "daily"},
+    "euro_area_10y_government_yield": {"series_id": "IRLTLT01EZM156N", "label": "Euro area 10-year government yield", "units": "percent_per_annum", "frequency": "monthly"},
+    "us_3m_treasury_bill": {"series_id": "TB3MS", "label": "US 3-month Treasury bill rate", "units": "percent_per_annum", "frequency": "monthly"},
+    "euro_area_3m_interbank_rate": {"series_id": "IR3TIB01EZM156N", "label": "Euro area 3-month interbank rate", "units": "percent_per_annum", "frequency": "monthly"},
+    "us_effective_federal_funds_rate": {"series_id": "DFF", "label": "US effective federal funds rate", "units": "percent_per_annum", "frequency": "daily"},
+    "broad_usd_trade_weighted_index": {"series_id": "DTWEXBGS", "label": "Broad US dollar trade-weighted index", "units": "index", "frequency": "daily"},
 }
 
 

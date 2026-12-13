@@ -173,7 +173,8 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         ]
         score = _mixture_log_predictive_density(log(0.8), components)
         self.assertIsNotNone(score)
-        self.assertTrue(np.isfinite(score))
+        from math import isfinite
+        self.assertTrue(isfinite(score))
 
 
 if __name__ == "__main__":

@@ -652,5 +652,25 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
 
 
+    def test_regime_weighting_reports_global_fallback_when_both_regimes_are_sparse(self):
+        records = self._regime_records(n=10)
+        weights, diagnostics = _regime_aware_weights(
+            records, ["A", "B"], "BMA",
+            current_high_volatility_probability=0.85,
+            as_of=datetime(2025, 3, 1, tzinfo=timezone.utc),
+        )
+        global_weights = _historical_weights(
+            records, ["A", "B"], "BMA",
+            as_of=datetime(2025, 3, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(weights, global_weights)
+        self.assertEqual(
+            diagnostics["status"],
+            "global_fallback_insufficient_regime_evidence",
+        )
+        self.assertTrue(diagnostics["high_regime"]["global_weights_used"])
+        self.assertTrue(diagnostics["low_regime"]["global_weights_used"])
+
+
 if __name__ == "__main__":
     unittest.main()

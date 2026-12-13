@@ -9,6 +9,13 @@ import math
 import os
 from pathlib import Path
 from typing import Any
+import sys
+
+# Running `python scripts/<name>.py` puts scripts/ rather than the repository
+# root on sys.path. Make root modules importable in both CLI and pytest modes.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import pandas as pd

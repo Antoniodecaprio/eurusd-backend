@@ -756,19 +756,17 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         currency_candles=frame,
     )
 
-    # The issue-time barrier is set only after the model runner has returned
-    # every result (including explicit timeout/unavailable classifications).
-    # This prevents backdating a forecast to before its complete model set exists.
-    issued = _now()
-    target = issued + timedelta(hours=HORIZON_HOURS)
-
-    # Use only outcomes matured by the actual forecast issue time.
-    prior_records = ArenaStore().history(issued - timedelta(days=180), 5000)
+    # Establish an evidence cutoff after standalone forecasts have returned.
+    # The final forecast issue time is set later, after BMA/AFC are also frozen.
+    weight_evidence_as_of = _now()
+    prior_records = ArenaStore().history(
+        weight_evidence_as_of - timedelta(days=180), 5000
+    )
 
     # Apply probability-only calibration from matured, non-overlapping outcomes.
     # No point forecast or uncertainty interval is modified.
     currency_learning = _calibrate_currency_probability(
-        standalone.get("CURRENCY_DERIVED") or {}, prior_records, as_of=issued
+        standalone.get("CURRENCY_DERIVED") or {}, prior_records, as_of=weight_evidence_as_of
     )
 
     # Keep raw macro inputs outside the forecast payload. Persist them only
@@ -797,14 +795,14 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     component_names = list(bma_inputs)
     if bma_inputs:
         try:
-            bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=issued)
+            bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=weight_evidence_as_of)
             supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
             supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
             supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_independent_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
-            afc_weights = _historical_weights(prior_records, component_names, "AFC", as_of=issued)
+            afc_weights = _historical_weights(prior_records, component_names, "AFC", as_of=weight_evidence_as_of)
             supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
             supplementary["AFC"]["diagnostics"]["method"] = "exponentially_time_weighted_brier_skill"
             supplementary["AFC"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS,"half_life_days":AFC_HALF_LIFE_DAYS})
@@ -814,15 +812,21 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         supplementary["BMA"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
         supplementary["AFC"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
 
+    # Freeze the cycle only after standalone and supplementary forecasts are complete.
+    issued = _now()
+    target = issued + timedelta(hours=HORIZON_HOURS)
+
     payload = {
         "cycle_id": str(uuid4()),
         "issued_at": _iso(issued),
         "target_at": _iso(target),
         "forecast_generation": {
             "calculation_started_at": _iso(calculation_started),
+            "component_models_completed_at": _iso(weight_evidence_as_of),
+            "weight_evidence_as_of": _iso(weight_evidence_as_of),
             "model_outputs_frozen_at": _iso(issued),
             "compute_duration_seconds": max(0.0, (issued - calculation_started).total_seconds()),
-            "issue_time_policy": "issued_at_is_set_after_all_model_runner_results_are_fixed",
+            "issue_time_policy": "issued_at_is_set_after_standalone_and_supplementary_model_outputs_are_fixed",
         },
         "input_synchronization": _build_input_synchronization_report(
             frame, metadata, standalone, issued, list(macro_raw)

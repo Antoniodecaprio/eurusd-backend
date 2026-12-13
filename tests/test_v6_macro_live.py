@@ -174,3 +174,25 @@ def test_fred_context_keeps_live_data_available_when_supabase_persistence_fails(
     assert result["series"]["us_headline_cpi"]["status"] == "available"
     assert result["persistence"]["status"] == "partial_or_failed"
     assert result["persistence"]["failures"]["us_headline_cpi"] == "RuntimeError"
+
+
+def test_timezone_naive_consensus_timestamp_is_not_assumed_to_be_utc():
+    result = _cpi_event_actual(
+        {"title": "US Core CPI y/y", "currency": "USD", "country": "United States",
+         "period": "2026-10", "forecast": "3.00",
+         "forecast_updated_at": "2026-11-09T16:00:00"}, _bls()
+    )
+    assert "consensus_vintage_timestamp_missing" in result["reliability_reasons"]
+    assert result["surprise_percentage_points"] is None
+    assert result["reliable_surprise"] is False
+
+
+def test_bls_release_schedule_parser_respects_daylight_saving_time():
+    html = """
+    <table>
+      <tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
+      <tr><td>March 2026</td><td>Apr. 10, 2026</td><td>08:30 AM</td></tr>
+    </table>
+    """
+    result = _parse_bls_release_schedule_html(html)
+    assert result["by_period"]["2026-03"]["release_timestamp_utc"] == "2026-04-10T12:30:00+00:00"

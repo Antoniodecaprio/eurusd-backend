@@ -6,6 +6,7 @@ from unittest.mock import patch
 from v6.forecast_arena import (
     ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
     _combine_distributions, _build_input_synchronization_report,
+    _forecast_log_predictive_score,
 )
 
 
@@ -313,6 +314,31 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             student_score, gaussian_score,
             "Student-t mixture should retain more probability in the far tail",
         )
+
+
+    def test_standalone_arima_scoring_uses_its_student_t_likelihood(self):
+        from v6.forecast_arena import _forecast_log_predictive_score
+
+        forecast = {
+            "median": 1.0,
+            "mean_log_price": 0.0,
+            "variance_log_price": 0.0004,
+            "diagnostics": {
+                "forecast_distribution_method": "aicc_specification_mixture_student_t_ewma",
+                "effective_student_t_degrees_of_freedom": 4.0,
+            },
+        }
+        student_score = _forecast_log_predictive_score(forecast, 0.10)
+        gaussian_score = _forecast_log_predictive_score(
+            {
+                "median": 1.0,
+                "mean_log_price": 0.0,
+                "variance_log_price": 0.0004,
+                "diagnostics": {},
+            },
+            0.10,
+        )
+        self.assertGreater(student_score, gaussian_score)
 
 
 if __name__ == "__main__":

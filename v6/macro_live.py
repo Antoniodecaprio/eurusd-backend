@@ -28,6 +28,8 @@ BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
 BLS_CPI_SCHEDULE_URL = "https://blsmon1.bls.gov/schedule/news_release/cpi.htm"
 BLS_CPI_SCHEDULE_FALLBACK_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
 CALENDAR_TTL = timedelta(minutes=15)
+FRED_CONTEXT_TTL = timedelta(minutes=15)
+FRED_CONTEXT_LOCK = threading.Lock()
 BLS_TTL = timedelta(hours=12)
 BLS_SCHEDULE_TTL = timedelta(hours=24)
 HTTP_TIMEOUT_SECONDS = 15
@@ -706,6 +708,20 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
         return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
     latest = aligned.iloc[-1]
     month = aligned.index[-1]
+    spread = aligned["us"] - aligned["euro_area"]
+    available_at = (
+        pd.DatetimeIndex(aligned.index)
+        + pd.offsets.MonthBegin(1)
+        + pd.Timedelta(days=14)
+    )
+    observations = [
+        {
+            "observation_month": pd.Timestamp(period).strftime("%Y-%m"),
+            "available_at": pd.Timestamp(available).tz_localize("UTC").isoformat(),
+            "spread_percentage_points": float(value),
+        }
+        for period, available, value in zip(aligned.index, available_at, spread.to_numpy(dtype=float))
+    ]
     return {
         "status": "available_context_only",
         "latest_common_observation_month": month.strftime("%Y-%m"),
@@ -713,14 +729,17 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
         "euro_area_value_percent": float(latest["euro_area"]),
         "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
         "formula": "US yield minus euro-area yield",
-        "availability": "matched calendar-month averages; not a point-in-time release-vintage series",
+        "availability": "matched calendar-month averages; one-calendar-month lag plus 15-day buffer; not first-release vintage",
+        "availability_rule": "observation_month_plus_one_calendar_month_plus_15_days",
         "aggregation": "arithmetic monthly mean for both source series",
+        "observations": observations,
+        "observation_count": int(len(observations)),
         "forecast_weight": 0.0,
     }
 
 
-def _fetch_fred_context() -> dict[str, Any]:
-    """Return validated, source-stamped FRED observations for Macro Context."""
+def _fetch_fred_context_uncached() -> dict[str, Any]:
+    """Fetch validated, source-stamped FRED observations for Macro Context."""
     api_key = os.getenv("FRED_API_KEY", "").strip()
     retrieved = _utc_now()
     if not api_key:
@@ -794,6 +813,10 @@ def _fetch_fred_context() -> dict[str, Any]:
             "persistence": {
                 "status": "persisted" if not persistence_failures else "partial_or_failed",
                 "snapshot_ids": persisted_snapshot_ids,
+                "series_ids": {
+                    name: f"FRED:{FRED_CONTEXT_SERIES[name]['series_id']}"
+                    for name in persisted_snapshot_ids
+                },
                 "failures": persistence_failures,
                 "immutable_content_addressed": True,
                 "stored_observations": "full_retrieved_series",
@@ -814,6 +837,24 @@ def _fetch_fred_context() -> dict[str, Any]:
             "error": type(exc).__name__,
             "series": {},
         }
+
+
+def _fetch_fred_context() -> dict[str, Any]:
+    """Return one cached FRED snapshot for all V6 consumers.
+
+    A short single-flight lock prevents the macro endpoint and the currency
+    research model from launching duplicate ten-series FRED retrievals.
+    """
+    cached = _cache_get("fred:macro_context", FRED_CONTEXT_TTL)
+    if cached is not None:
+        return cached
+    with FRED_CONTEXT_LOCK:
+        cached = _cache_get("fred:macro_context", FRED_CONTEXT_TTL)
+        if cached is not None:
+            return cached
+        result = _fetch_fred_context_uncached()
+        _cache_set("fred:macro_context", FRED_CONTEXT_TTL, result)
+        return result
 
 
 @router.get("/v6/macro-context")

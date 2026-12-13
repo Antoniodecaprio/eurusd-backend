@@ -8,7 +8,7 @@ from v6.forecast_arena import (
     ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
     _combine_distributions, _build_input_synchronization_report,
     _forecast_log_predictive_score, _calibrate_model_probability,
-    _forecast_cdf_at_log_price,
+    _forecast_cdf_at_log_price, _regime_aware_weights,
 )
 
 

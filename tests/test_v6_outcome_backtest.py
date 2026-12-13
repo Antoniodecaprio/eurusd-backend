@@ -1,6 +1,7 @@
 import unittest
 import numpy as np
 import pandas as pd
+from unittest.mock import patch
 
 from v6.outcome_backtest import (
     _actual_event, _score, _volatility_scaled_barriers,
@@ -76,14 +77,21 @@ class OutcomeBacktestTests(unittest.TestCase):
             {"close": prices},
             index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
         )
-        result = walk_forward_outcome_validation(
-            frame, "H1", horizon_bars=24, min_train=300,
-            max_origins=25, simulations=1000, seed=9,
-            barrier_mode="volatility_scaled",
-            profit_taking_multiplier=1.25,
-            stop_loss_multiplier=0.9,
-            volatility_lookback=168,
-        )
+        with patch(
+            "v6.outcome_backtest.fit_ou",
+            return_value={"model": "random_walk"},
+        ), patch(
+            "v6.outcome_backtest.outcome_probabilities",
+            return_value={"probabilities": {"buy": 0.40, "sell": 0.35, "hold": 0.25}},
+        ):
+            result = walk_forward_outcome_validation(
+                frame, "H1", horizon_bars=24, min_train=300,
+                max_origins=25, simulations=1000, seed=9,
+                barrier_mode="volatility_scaled",
+                profit_taking_multiplier=1.25,
+                stop_loss_multiplier=0.9,
+                volatility_lookback=168,
+            )
 
         self.assertEqual(
             result["method"],
@@ -123,8 +131,15 @@ class OutcomeBacktestTests(unittest.TestCase):
             horizon_bars=24, min_train=300, max_origins=20,
             simulations=1000, seed=17, barrier_mode="volatility_scaled",
         )
-        original_result = walk_forward_outcome_validation(frame, "H1", **kwargs)
-        changed_result = walk_forward_outcome_validation(changed, "H1", **kwargs)
+        with patch(
+            "v6.outcome_backtest.fit_ou",
+            return_value={"model": "random_walk"},
+        ), patch(
+            "v6.outcome_backtest.outcome_probabilities",
+            return_value={"probabilities": {"buy": 0.40, "sell": 0.35, "hold": 0.25}},
+        ):
+            original_result = walk_forward_outcome_validation(frame, "H1", **kwargs)
+            changed_result = walk_forward_outcome_validation(changed, "H1", **kwargs)
 
         self.assertGreater(len(original_result["scored_forecasts"]), 0)
         first_original = original_result["scored_forecasts"][0]

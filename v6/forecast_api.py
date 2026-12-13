@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -20,6 +21,99 @@ from .research_models import backtest_arima_rolling_origin
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
+
+
+def _build_aire_model_run_rows(forecast_payload: dict) -> list[dict]:
+    """Create one truthful telemetry row for every registered Arena model."""
+    from .aire.registry import MODEL_SPECS
+
+    try:
+        issued = datetime.fromisoformat(str(forecast_payload.get("issued_at")).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        issued = datetime.now(timezone.utc)
+    rows = []
+    for spec in MODEL_SPECS:
+        collection = "supplementary_models" if spec.role == "supplementary" else "standalone_models"
+        model = (forecast_payload.get(collection) or {}).get(spec.model_id)
+        diagnostics = (model or {}).get("diagnostics") or {}
+        runtime_ms = max(0.0, float(diagnostics.get("aire_runtime_ms", 0.0) or 0.0))
+        if model is None:
+            status, error_type, error_message = "failed", "ModelOutputMissing", "model_output_missing_from_forecast_payload"
+        elif model.get("status") == "available":
+            status, error_type, error_message = "succeeded", None, None
+        else:
+            status = "failed"
+            error_type = "ModelExecutionTimeout" if diagnostics.get("execution_timed_out") else "ModelExecutionUnavailable"
+            error_message = str(model.get("reason") or model.get("status") or "model_output_unavailable")[:500]
+        def parse_time(value, fallback):
+            try:
+                return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return fallback
+        started = parse_time(diagnostics.get("aire_started_at_utc"), issued)
+        completed = parse_time(diagnostics.get("aire_completed_at_utc"), issued + timedelta(milliseconds=runtime_ms))
+        rows.append({
+            "model_id": spec.model_id, "status": status,
+            "started_at": started.isoformat(), "completed_at": completed.isoformat(),
+            "duration_ms": runtime_ms, "forecast": model,
+            "error_type": error_type, "error_message": error_message,
+        })
+    return rows
+
+
+def _build_aire_model_health_rows(observed: dict) -> list[dict]:
+    """Expose every registry entry with actionable, non-placeholder health state."""
+    from .aire.registry import MODEL_SPECS
+
+    observed_by_id = {item["model_id"]: item for item in (observed.get("models") or [])}
+    dependencies = ["Forecast Arena model output", "Supabase aire_model_runs telemetry"]
+    rows = []
+    for spec in MODEL_SPECS:
+        item = observed_by_id.get(spec.model_id)
+        if item is None:
+            rows.append({
+                "model_id": spec.model_id, "role": spec.role, "description": spec.description,
+                "health": "awaiting_data", "consecutive_failures": 0, "latest": None,
+                "reason": "No persisted AIRE model-run record exists for this registered model yet.",
+                "dependencies": dependencies, "last_successful_execution": None,
+                "next_action": "Include this model in the next Arena telemetry batch and verify its persisted record.",
+            })
+            continue
+        latest = item.get("latest") or {}
+        health = item.get("health", "awaiting_data")
+        row = dict(item)
+        row.update({
+            "role": spec.role, "description": spec.description,
+            "reason": (
+                latest.get("error_message") or latest.get("error_type") or "latest_model_execution_failed"
+                if health in {"degraded", "failed"} else None
+            ),
+            "dependencies": dependencies,
+            "last_successful_execution": item.get("last_successful_execution"),
+            "next_action": (
+                "Inspect the latest execution error and verify model inputs before the next staging run."
+                if health in {"degraded", "failed"}
+                else "Continue scheduled monitoring and score matured forecast outcomes."
+            ),
+        })
+        rows.append(row)
+    return rows
+
+
+def _run_with_timeout(fetcher, timeframe: str, timeout_seconds: float = 20.0) -> dict:
+    """Bound secondary provider work so it cannot hold the primary forecast cycle."""
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arena-provider-audit")
+    future = pool.submit(fetcher, timeframe)
+    try:
+        result = future.result(timeout=max(0.05, float(timeout_seconds)))
+        return result if isinstance(result, dict) else {"status": "degraded", "reason": "provider_comparison_invalid_response"}
+    except FutureTimeoutError:
+        future.cancel()
+        return {"status": "degraded", "reason": f"provider_comparison_timeout_after_{timeout_seconds:g}_seconds"}
+    except Exception as exc:
+        return {"status": "degraded", "reason": f"provider_comparison_failed:{type(exc).__name__}"}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _require_arena_job_secret(value: Optional[str]) -> None:
@@ -278,40 +372,42 @@ def outcome_validation(
 
 @router.post("/v6/arena/run")
 def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
-    """Issue and persist a frozen 72-hour model competition forecast."""
+    """Issue a frozen forecast, persist AIRE telemetry, then perform bounded secondary checks."""
     _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import run_forecast_cycle
     from uuid import uuid4
+
     lease_store = None
     lease_owner = str(uuid4())
     lease_acquired = False
     try:
-        # Atomic database lease prevents duplicate cycles when AIRE storage is
-        # configured. If AIRE is unavailable, the Arena remains operational;
-        # GitHub Actions concurrency is the fallback protection.
         try:
             from .aire.store import AIREStore
             candidate_store = AIREStore()
-            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=1800):
-                return {"status": "skipped", "reason": "arena_cycle_lease_already_held"}
+            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=600):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"status": "in_progress", "reason": "arena_cycle_lease_already_held",
+                            "next_action": "Wait for the active cycle or stale-lease expiry before retrying."},
+                    headers={"Retry-After": "30"},
+                )
             lease_store = candidate_store
             lease_acquired = True
+        except HTTPException:
+            raise
         except Exception as lease_exc:
-            logger.warning("AIRE cycle lease unavailable; continuing under Arena scheduler concurrency: %s",
-                           type(lease_exc).__name__)
+            logger.warning(
+                "AIRE cycle lease unavailable; continuing under Arena scheduler concurrency: %s",
+                type(lease_exc).__name__,
+            )
 
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
-        # Capture the exact input vintage and compute a transparent focus decision.
-        # Persistence is best-effort: the Forecast Arena remains operational if
-        # intelligence memory is temporarily unavailable, and reports that state.
         intelligence_status = {"snapshot": "unavailable", "focus": "unavailable"}
         try:
             from .intelligence.data_fabric import build_data_snapshot, snapshot_payload
             from .intelligence.focus import build_focus_decision, focus_payload
             snapshot = build_data_snapshot(candles, metadata, symbol="EUR/USD", timeframe="H1")
             focus = build_focus_decision(candles, snapshot.snapshot_id, metadata.get("quality") or {})
-            # Focus is computed locally and applied even if persistent memory is
-            # temporarily unavailable. Persistence is a separate best-effort step.
             metadata["intelligence"] = {
                 "snapshot_id": snapshot.snapshot_id,
                 "focus_decision_id": focus.decision_id,
@@ -323,10 +419,8 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 "provider_comparison": {"status": "deferred_until_forecast_persisted", "snapshot_ids": []},
             }
             intelligence_status.update({
-                "snapshot_id": snapshot.snapshot_id,
-                "focus_decision_id": focus.decision_id,
-                "focus_priority": focus.priority,
-                "focus_profile": focus.compute_profile,
+                "snapshot_id": snapshot.snapshot_id, "focus_decision_id": focus.decision_id,
+                "focus_priority": focus.priority, "focus_profile": focus.compute_profile,
                 "focus_score": focus.focus_score,
             })
             try:
@@ -345,83 +439,77 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
         except Exception as intelligence_exc:
             logger.exception("V6 intelligence focus computation unavailable")
             intelligence_status["error"] = type(intelligence_exc).__name__
+
         result = run_forecast_cycle(candles, metadata, "H1")
-        # Supplementary provider comparison is captured after the immutable
-        # forecast is safely stored, so a slow secondary feed cannot delay it.
+        forecast_payload = result.get("forecast") or {}
+
+        # Persist every registered model immediately after the immutable forecast.
         try:
+            from .aire.store import AIREStore
+            telemetry_store = lease_store or AIREStore()
+            cycle_id = forecast_payload.get("cycle_id")
+            run_rows = _build_aire_model_run_rows(forecast_payload)
+            recorded_count = telemetry_store.record_model_runs(cycle_id, run_rows)
+            telemetry_status = "recorded" if recorded_count == len(run_rows) else "partial"
+            result["aire_telemetry"] = {
+                "status": telemetry_status, "recorded_count": recorded_count,
+                "expected_count": len(run_rows), "cycle_id": cycle_id,
+            }
+            result["aire_telemetry_status"] = telemetry_status
+        except Exception as telemetry_exc:
+            logger.exception("AIRE telemetry failed after Arena forecast persistence")
+            result["aire_telemetry"] = {
+                "status": "degraded", "reason": type(telemetry_exc).__name__,
+                "cycle_id": forecast_payload.get("cycle_id"),
+            }
+            result["aire_telemetry_status"] = "degraded"
+            result["aire_telemetry_error"] = type(telemetry_exc).__name__
+
+        def capture_provider_comparison(timeframe):
             from .provider_comparison import fetch_provider_evidence
             from .intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
             from .intelligence.store import IntelligenceStore
-            provider_evidence = fetch_provider_evidence("H1")
+            provider_evidence = fetch_provider_evidence(timeframe)
             provider_snapshots = build_provider_data_snapshots(provider_evidence)
             memory = IntelligenceStore()
             provider_ids = []
             for provider_snapshot in provider_snapshots.values():
                 memory.save_snapshot(snapshot_payload(provider_snapshot))
                 provider_ids.append(provider_snapshot.snapshot_id)
-            provider_comparison_status = {
-                "status": (provider_evidence.get("comparison") or {}).get("status", "unknown"),
-                "latest_close_difference_pips": (provider_evidence.get("comparison") or {}).get("latest_close_difference_pips"),
-                "deviation_status": (provider_evidence.get("comparison") or {}).get("deviation_status"),
+            comparison = provider_evidence.get("comparison") or {}
+            return {
+                "status": comparison.get("status", "unknown"),
+                "latest_close_difference_pips": comparison.get("latest_close_difference_pips"),
+                "deviation_status": comparison.get("deviation_status"),
                 "snapshot_ids": provider_ids,
             }
-        except Exception as provider_memory_exc:
-            logger.exception("Independent provider evidence capture unavailable")
-            provider_comparison_status = {
-                "status": "unavailable", "error": type(provider_memory_exc).__name__,
-                "snapshot_ids": [],
-            }
+
+        provider_comparison_status = _run_with_timeout(capture_provider_comparison, "H1", 20.0)
         intelligence_status["provider_comparison"] = provider_comparison_status
-        intelligence_status["macro_source_series_memory_status"] = result.get("macro_source_series_memory_status", "not_available")
-        intelligence_status["macro_source_series_snapshot_ids"] = result.get("macro_source_series_snapshot_ids", [])
+        intelligence_status["macro_source_series_memory_status"] = result.get(
+            "macro_source_series_memory_status", "not_available"
+        )
+        intelligence_status["macro_source_series_snapshot_ids"] = result.get(
+            "macro_source_series_snapshot_ids", []
+        )
         result["intelligence_status"] = intelligence_status
-        # AIRE telemetry is best-effort: a telemetry failure must never
-        # invalidate a forecast vintage already persisted by the Arena.
-        try:
-            from .aire.store import AIREStore
-            forecast_payload = result.get("forecast", {})
-            cycle_id = forecast_payload.get("cycle_id")
-            issued_raw = forecast_payload.get("issued_at")
-            issued = datetime.fromisoformat(issued_raw.replace("Z", "+00:00"))
-            run_rows = []
-            for model_id in ("ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"):
-                if model_id in ("BMA", "AFC"):
-                    model = (forecast_payload.get("supplementary_models") or {}).get(model_id)
-                else:
-                    model = (forecast_payload.get("standalone_models") or {}).get(model_id)
-                if model is None:
-                    status, runtime_ms = "not_implemented", 0.0
-                else:
-                    status = "succeeded" if model.get("status") == "available" else "failed"
-                    runtime_ms = float((model.get("diagnostics") or {}).get("aire_runtime_ms", 0.0))
-                diagnostics = (model or {}).get("diagnostics") or {}
-                started_at = datetime.fromisoformat(diagnostics.get("aire_started_at_utc", issued.isoformat()))
-                completed_at = datetime.fromisoformat(diagnostics.get("aire_completed_at_utc", (issued + timedelta(milliseconds=max(0.0, runtime_ms))).isoformat()))
-                run_rows.append({
-                    "model_id": model_id, "status": status,
-                    "started_at": started_at.isoformat(),
-                    "completed_at": completed_at.isoformat(),
-                    "duration_ms": max(0.0, runtime_ms),
-                    "forecast": model,
-                    "error_type": "ForecastUnavailable" if status == "failed" else None,
-                    "error_message": (model or {}).get("reason") if status == "failed" else None,
-                })
-            AIREStore().record_model_runs(cycle_id, run_rows)
-            result["aire_telemetry_status"] = "recorded"
-        except Exception as telemetry_exc:
-            logger.exception("AIRE telemetry failed after Arena forecast persistence")
-            result["aire_telemetry_status"] = "unavailable"
-            result["aire_telemetry_error"] = type(telemetry_exc).__name__
         return result
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Forecast Arena cycle failed")
-        raise HTTPException(status_code=502, detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=f"Forecast Arena failed: {type(exc).__name__}: {str(exc)[:180]}",
+        ) from exc
     finally:
         if lease_acquired and lease_store is not None:
             try:
                 lease_store.release_lease("arena-forecast-cycle", lease_owner)
             except Exception:
                 logger.exception("AIRE forecast-cycle lease release failed")
+
+
 
 
 @router.post("/v6/arena/settle")
@@ -467,32 +555,74 @@ def arena_leaderboard_endpoint(
 
 @router.get("/v6/aire/health")
 def aire_health():
-    """Read-only operational overview for the autonomous operations layer."""
+    """Read-only operational overview for AIRE, its scheduler and every registered model."""
     try:
         from .aire.store import AIREStore
-        from .aire.registry import MODEL_SPECS
+        from .forecast_arena import arena_history
         store = AIREStore()
         observed = store.model_health()
-        observed_by_id = {item["model_id"]: item for item in observed["models"]}
-        model_rows = []
-        for spec in MODEL_SPECS:
-            item = observed_by_id.get(spec.model_id)
-            model_rows.append(item or {
-                "model_id": spec.model_id, "health": "not_observed",
-                "consecutive_failures": 0, "latest": None,
-            })
+        model_rows = _build_aire_model_health_rows(observed)
+        latest_reflection = store.latest_reflection()
+        latest_arena = None
+        history_error = None
+        try:
+            history = arena_history(days=2, limit=1)
+            records = history.get("records") or []
+            latest_arena = records[0] if records else None
+        except Exception as exc:
+            history_error = type(exc).__name__
+
+        latest_payload = (latest_arena or {}).get("payload") or (latest_arena or {}).get("forecast") or {}
+        latest_cycle_id = (
+            (latest_arena or {}).get("cycle_id")
+            or latest_payload.get("cycle_id")
+            or (latest_arena or {}).get("id")
+        )
+        telemetry_complete = bool(latest_cycle_id) and all(
+            ((item.get("latest") or {}).get("cycle_id") == latest_cycle_id)
+            for item in model_rows
+        )
+        if history_error:
+            scheduler_status = "degraded"
+            scheduler_reason = f"latest_arena_cycle_lookup_failed:{history_error}"
+        elif not latest_arena:
+            scheduler_status = "awaiting_data"
+            scheduler_reason = "No recent immutable Arena forecast vintage was found."
+        elif not telemetry_complete:
+            scheduler_status = "degraded"
+            scheduler_reason = "The latest Arena forecast does not yet have telemetry for every registered model."
+        else:
+            scheduler_status = "operational"
+            scheduler_reason = None
+
+        model_health_status = (
+            "degraded"
+            if any(item.get("health") in {"degraded", "failed", "awaiting_data"} for item in model_rows)
+            else "available"
+        )
         return {
-            "service": "EUR/USD AIRE",
-            "status": "available",
-            "model_health": {"status": "available", "model_count": len(model_rows), "models": model_rows},
-            "latest_reflection": store.latest_reflection(),
-            "autonomous_scheduler_enabled": False,
-            "automatic_model_promotion": False,
-            "trading_enabled": False,
+            "service": "EUR/USD AIRE", "status": "available",
+            "model_health": {"status": model_health_status, "model_count": len(model_rows), "models": model_rows},
+            "latest_reflection": latest_reflection,
+            "autonomous_scheduler_enabled": True,
+            "scheduler_status": scheduler_status,
+            "scheduler_control_plane": "GitHub Actions",
+            "scheduler_workflow": ".github/workflows/forecast-arena.yml",
+            "scheduler_last_arena_cycle_issued_at": (latest_arena or {}).get("issued_at"),
+            "scheduler_last_reflection_generated_at": (latest_reflection or {}).get("generated_at"),
+            "scheduler_reason": scheduler_reason,
+            "scheduler_next_action": (
+                "Complete missing model telemetry for the latest Arena cycle, then run AIRE reflection."
+                if scheduler_status == "degraded"
+                else "Continue scheduled Arena cycles and daily AIRE reflection."
+            ),
+            "automatic_model_promotion": False, "trading_enabled": False,
         }
     except Exception as exc:
         logger.exception("AIRE health read failed")
         raise HTTPException(status_code=503, detail=f"AIRE health unavailable: {type(exc).__name__}") from exc
+
+
 
 
 @router.post("/v6/aire/reflect")

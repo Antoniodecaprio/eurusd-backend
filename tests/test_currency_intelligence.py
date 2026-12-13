@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
@@ -210,6 +211,51 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             item["causal"]
             for item in candidate_meta["fractional_differentiation"]["features"]
         ))
+
+
+    def test_fractional_feature_challenger_reports_paired_same_origin_ablation(self):
+        class MeanRegressor:
+            def fit(self, x, y):
+                self.mean_ = float(np.mean(y))
+                return self
+
+            def predict(self, x):
+                return np.full(len(x), self.mean_, dtype=float)
+
+        mocked_source_meta = {
+            "pair_metadata": {},
+            "successful_pairs": sorted(self.histories),
+            "source_independence_status": "not_assumed",
+        }
+        with patch(
+            "v6.currency_intelligence.fetch_currency_inputs",
+            return_value=(
+                self.histories, mocked_source_meta, pd.DataFrame(), {"status": "empty"}
+            ),
+        ), patch(
+            "v6.currency_intelligence._model_factories",
+            return_value={"mean_model": lambda: MeanRegressor()},
+        ):
+            result = fit_currency_derived_forecast(
+                self.candles,
+                horizon_bars=24,
+                timeframe="H1",
+                include_fractional_features=True,
+            )
+
+        self.assertEqual(result["status"], "available")
+        ablation = result["diagnostics"]["fractional_feature_ablation"]
+        self.assertEqual(ablation["status"], "evaluated")
+        self.assertTrue(ablation["same_training_cutoffs_and_validation_origins"])
+        self.assertGreaterEqual(ablation["paired_validation_origins"], 3)
+        self.assertIn("mean_model", ablation["models"])
+        model_result = ablation["models"]["mean_model"]
+        self.assertEqual(model_result["status"], "paired")
+        self.assertEqual(
+            model_result["n"], ablation["paired_validation_origins"]
+        )
+        self.assertIn("rmse_improvement_log_return", model_result)
+        self.assertFalse(ablation["promotion_authorized"])
 
 
 if __name__ == "__main__":

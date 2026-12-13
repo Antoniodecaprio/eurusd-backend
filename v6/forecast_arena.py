@@ -273,7 +273,7 @@ def _weighted_mixture_quantile(
     probability: float,
     components: list[dict[str, float]],
 ) -> float:
-    """Invert a weighted Gaussian mixture CDF in log-price space."""
+    """Invert a weighted Gaussian/Student-t mixture CDF in log-price space."""
     if not 0.0 < probability < 1.0:
         raise ValueError("mixture_quantile_probability_out_of_range")
     lower = min(
@@ -436,7 +436,7 @@ def _combine_distributions(
         "diagnostics": {
             "weights": {item["name"]: float(item["weight"]) for item in components},
             "components": [item["name"] for item in components],
-            "distribution_aggregation": "weighted_mixture_of_component_gaussian_log_price_distributions",
+            "distribution_aggregation": "weighted_mixture_of_component_gaussian_and_student_t_log_price_distributions",
             "quantile_method": "numerical_inversion_of_weighted_mixture_cdf",
             "probability_aggregation": "weighted_average_of_component_event_probabilities",
             "component_probability_calibration_preserved": True,
@@ -449,7 +449,7 @@ def _mixture_log_predictive_density(
     observed_log_price: float,
     components: list[dict[str, Any]],
 ) -> float | None:
-    """Evaluate log predictive density for a persisted Gaussian mixture."""
+    """Evaluate log predictive density for a persisted Gaussian/Student-t mixture."""
     from math import log, pi
 
     terms = []

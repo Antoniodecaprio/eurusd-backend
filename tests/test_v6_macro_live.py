@@ -92,3 +92,63 @@ def test_calendar_coverage_rejects_missing_or_invalid_boundaries():
     end = server + timedelta(days=7)
     assert _calendar_coverage_verified(server, None, end, 7) is False
     assert _calendar_coverage_verified(server, start, None, 7) is False
+
+
+
+def test_fred_context_reports_missing_runtime_credential(monkeypatch):
+    from v6.macro_live import _fetch_fred_context
+
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    result = _fetch_fred_context()
+    assert result["status"] == "awaiting_credentials"
+    assert result["series"] == {}
+
+
+def test_fred_context_fetches_and_labels_each_series(monkeypatch):
+    import pandas as pd
+    from unittest.mock import patch
+    from v6.macro_live import _fetch_fred_context, FRED_CONTEXT_SERIES
+
+    monkeypatch.setenv("FRED_API_KEY", "test-secret")
+    calls = []
+
+    def fake_observations(series_id, api_key):
+        calls.append((series_id, api_key))
+        return pd.Series(
+            [100.0, 101.0],
+            index=pd.to_datetime(["2026-09-01", "2026-10-01"], utc=True),
+        )
+
+    with patch("v6.research_models._fred_observations", side_effect=fake_observations):
+        result = _fetch_fred_context()
+
+    assert result["status"] == "available"
+    assert len(calls) == 3
+    assert result["series"]["us_headline_cpi"]["latest_value"] == 101.0
+    assert result["series"]["euro_area_hicp"]["units"] == "index_2015_100"
+    assert result["series"]["eur_usd_reference"]["units"] == "USD_per_EUR"
+    assert "test-secret" not in str(result)
+    assert {item[0] for item in calls} == {
+        definition["series_id"] for definition in FRED_CONTEXT_SERIES.values()
+    }
+
+
+def test_fred_context_reports_partial_failure_without_hiding_valid_series(monkeypatch):
+    import pandas as pd
+    from unittest.mock import patch
+    from v6.macro_live import _fetch_fred_context
+
+    monkeypatch.setenv("FRED_API_KEY", "test-secret")
+
+    def fake_observations(series_id, api_key):
+        if series_id == "DEXUSEU":
+            raise ValueError("fred_api_error:DEXUSEU:code_400")
+        return pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))
+
+    with patch("v6.research_models._fred_observations", side_effect=fake_observations):
+        result = _fetch_fred_context()
+
+    assert result["status"] == "degraded"
+    assert result["series"]["us_headline_cpi"]["status"] == "available"
+    assert result["series"]["eur_usd_reference"]["status"] == "failed"
+    assert "test-secret" not in str(result)

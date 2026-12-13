@@ -358,14 +358,37 @@ def _regime_aware_weights(
             age_days = max(0.0, (cutoff - issued).total_seconds() / 86400.0)
             rows.append((high_probability, common, age_days))
 
-    effective_high = float(sum(row[0] for row in rows))
-    effective_low = float(sum(1.0 - row[0] for row in rows))
+    def regime_sample_size(regime: str) -> tuple[float, float]:
+        sample_weights = []
+        for high_probability, _scores, age_days in rows:
+            regime_probability = (
+                high_probability if regime == "high"
+                else 1.0 - high_probability
+            )
+            time_decay = (
+                np.exp(-np.log(2.0) * age_days / AFC_HALF_LIFE_DAYS)
+                if method.upper() == "AFC" else 1.0
+            )
+            sample_weights.append(regime_probability * time_decay)
+        values = np.asarray(sample_weights, dtype=float)
+        values = values[np.isfinite(values) & (values > 0.0)]
+        mass = float(values.sum())
+        squared_mass = float(np.sum(values ** 2))
+        effective_n = mass ** 2 / squared_mass if squared_mass > 0 else 0.0
+        return float(effective_n), mass
 
-    def conditional_weights(regime: str, effective_n: float) -> tuple[dict[str, float], dict[str, Any]]:
+    effective_high, mass_high = regime_sample_size("high")
+    effective_low, mass_low = regime_sample_size("low")
+
+    def conditional_weights(
+        regime: str, effective_n: float, regime_mass: float
+    ) -> tuple[dict[str, float], dict[str, Any]]:
         if effective_n < MIN_WEIGHT_OBSERVATIONS:
             return global_weights, {
                 "status": "global_fallback_insufficient_regime_evidence",
+                "effective_sample_size": effective_n,
                 "effective_observations": effective_n,
+                "regime_weight_mass": regime_mass,
                 "global_weights_used": True,
             }
         raw = {}
@@ -405,7 +428,9 @@ def _regime_aware_weights(
         if not np.isfinite(raw_total) or raw_total <= 0:
             return global_weights, {
                 "status": "global_fallback_invalid_regime_posterior",
+                "effective_sample_size": effective_n,
                 "effective_observations": effective_n,
+                "regime_weight_mass": regime_mass,
                 "global_weights_used": True,
             }
         local = {name: value / raw_total for name, value in raw.items()}
@@ -421,15 +446,17 @@ def _regime_aware_weights(
         pooled = {name: value / total for name, value in pooled.items()}
         return pooled, {
             "status": "partially_pooled",
+            "effective_sample_size": effective_n,
             "effective_observations": effective_n,
+            "regime_weight_mass": regime_mass,
             "shrinkage_toward_regime_estimate": shrinkage,
             "local_weights_before_pooling": local,
             "pooled_weights": pooled,
             "global_weights_used": False,
         }
 
-    high_weights, high_diag = conditional_weights("high", effective_high)
-    low_weights, low_diag = conditional_weights("low", effective_low)
+    high_weights, high_diag = conditional_weights("high", effective_high, mass_high)
+    low_weights, low_diag = conditional_weights("low", effective_low, mass_low)
     final = {
         name: (
             current_q * high_weights.get(name, 0.0)
@@ -457,8 +484,13 @@ def _regime_aware_weights(
         "method": "soft_msm_regime_conditioned_partially_pooled_" + method.lower(),
         "current_high_volatility_probability": current_q,
         "global_weights": global_weights,
+        "effective_high_regime_sample_size": effective_high,
+        "effective_low_regime_sample_size": effective_low,
         "effective_high_regime_observations": effective_high,
         "effective_low_regime_observations": effective_low,
+        "high_regime_weight_mass": mass_high,
+        "low_regime_weight_mass": mass_low,
+        "effective_sample_size_method": "kish_weighted_effective_sample_size_using_regime_responsibility_and_afc_time_decay",
         "high_regime": high_diag,
         "low_regime": low_diag,
         "mixture_rule": (

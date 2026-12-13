@@ -188,7 +188,19 @@ def build_paired_forecasts(
     daily = pd.Series(current_spot).dropna().copy()
     daily.index = pd.to_datetime(daily.index).tz_localize(None)
     daily = pd.to_numeric(daily, errors="coerce").dropna()
-    monthly_current = daily.groupby(daily.index.to_period("M")).mean().sort_index()
+    period_index = daily.index.to_period("M")
+    monthly_group = daily.groupby(period_index)
+    monthly_counts = monthly_group.size()
+    monthly_means = monthly_group.mean().sort_index()
+    observed_periods = set(monthly_counts.index)
+    # Match the production macro evaluator: the next month must have begun,
+    # and the target month must have adequate daily coverage before scoring.
+    completed_periods = [
+        period for period in monthly_means.index
+        if period + 1 in observed_periods
+        and int(monthly_counts.loc[period]) >= minimum_monthly_observations
+    ]
+    monthly_current = monthly_means.loc[completed_periods]
 
     rows: list[dict] = []
     skipped = {
@@ -457,6 +469,6 @@ if __name__ == "__main__":
         "non_overlapping_sample_count": evaluation["non_overlapping_12m_origins"]["sample_count"],
         "mae_skill_vs_random_walk": full.get("mae_skill_vs_random_walk"),
         "block_bootstrap_skill_95": full.get("block_bootstrap_skill_95"),
-        "non_overlapping_skill_vs_random_walk": nonoverlap.get("mae_skill_skill_vs_random_walk"),
+        "non_overlapping_skill_vs_random_walk": nonoverlap.get("mae_skill_vs_random_walk"),
         "promotion_assessment": report["promotion_assessment"],
     }, indent=2))

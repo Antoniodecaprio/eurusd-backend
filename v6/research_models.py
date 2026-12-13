@@ -262,6 +262,9 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     filtered = best["alpha"][-1, order]
     filtered /= filtered.sum()
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("msm_cancelled_after_model_timeout")
+
     # Exact first two moments of cumulative future return under the fitted
     # Markov-additive Gaussian model. This includes covariance from regime
     # persistence, which a sum of independent per-step variances omits.
@@ -1243,6 +1246,7 @@ def run_new_models(prices: Any, horizon_bars: int,
 
     def execute(model_id, runner):
         started_at = datetime.now(timezone.utc)
+        execution_started_at[model_id] = started_at
         clock = perf_counter()
         try:
             result = runner(prices, horizon_bars)
@@ -1266,8 +1270,9 @@ def run_new_models(prices: Any, horizon_bars: int,
     except (TypeError, ValueError):
         timeout_seconds = 180.0
     results = {}
+    execution_started_at = {}
+    submitted_at = {name: datetime.now(timezone.utc) for name in runners}
     pool = ThreadPoolExecutor(max_workers=min(2, len(runners)), thread_name_prefix="eurusd-model")
-    submission_times = {name: datetime.now(timezone.utc) for name in runners}
     futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
     done, pending = wait(futures, timeout=timeout_seconds)
     for future in done:
@@ -1279,14 +1284,20 @@ def run_new_models(prices: Any, horizon_bars: int,
             cancel_events[model_id].set()
         future.cancel()
         now = datetime.now(timezone.utc)
-        started_at = submission_times[model_id]
+        started_at = execution_started_at.get(model_id)
+        started = started_at is not None
         results[model_id] = {
             "status": "unavailable",
-            "reason": f"model_execution_timeout_after_{timeout_seconds:g}_seconds",
+            "reason": (
+                f"model_execution_timeout_after_{timeout_seconds:g}_seconds"
+                if started else "model_not_started_before_cycle_timeout"
+            ),
             "diagnostics": {
-                "aire_runtime_ms": max(0.0, (now - started_at).total_seconds() * 1000.0),
-                "aire_started_at_utc": started_at.isoformat(),
+                "aire_runtime_ms": max(0.0, (now - started_at).total_seconds() * 1000.0) if started else 0.0,
+                "aire_started_at_utc": started_at.isoformat() if started else None,
+                "aire_submitted_at_utc": submitted_at[model_id].isoformat(),
                 "aire_completed_at_utc": now.isoformat(),
+                "execution_started": started,
                 "execution_timed_out": True,
                 "execution_cancel_requested": True,
                 "focus_compute_profile": focus_profile,

@@ -56,10 +56,15 @@ class V6ArenaOperationalTests(unittest.TestCase):
         self.assertEqual(by_id["ARIMA"]["last_successful_execution"], "2026-12-12T12:00:00+00:00")
 
     def test_provider_comparison_timeout_is_degraded_not_blocking(self):
+        from threading import Event
+        release = Event()
         def slow_fetch(_timeframe):
-            time.sleep(0.05)
+            release.wait(1.0)
             return {"status": "available"}
-        result = _run_with_timeout(slow_fetch, "H1", timeout_seconds=0.001)
+        try:
+            result = _run_with_timeout(slow_fetch, "H1", timeout_seconds=0.01)
+        finally:
+            release.set()
         self.assertEqual(result["status"], "degraded")
         self.assertIn("timeout", result["reason"])
 

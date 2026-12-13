@@ -200,7 +200,7 @@ class ResearchModelTests(unittest.TestCase):
 
     def test_arima_candidate_grid_is_bounded_and_explicit(self):
         self.assertEqual(len(ARIMA_CANDIDATE_PQ), 4)
-        self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 6)
+        self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 4)
         self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
 
@@ -247,11 +247,13 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
         self.assertIn("aicc_ensemble", diagnostics)
-        self.assertEqual(diagnostics["candidate_orders_searched"], 6)
+        self.assertEqual(diagnostics["candidate_orders_searched"], 4)
         self.assertEqual(len({order[1] for order in diagnostics["candidate_orders"]}), 1)
         self.assertIn("differencing_selection", diagnostics)
-        self.assertEqual(diagnostics["candidate_orders_searched"], len(ARIMA_CANDIDATE_ORDERS))
-        self.assertEqual(diagnostics["candidate_search_profile"], "compact_parsimonious_aicc_grid_v1")
+        self.assertEqual(diagnostics["candidate_orders_searched"], len(ARIMA_CANDIDATE_PQ))
+        self.assertEqual(diagnostics["candidate_search_profile"], "four_specification_aicc_grid_fixed_d_v3")
+        self.assertEqual(diagnostics["candidate_maxiter"], 40)
+        self.assertEqual(len(diagnostics["candidate_fit_summaries"]), 4)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
         self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
         if diagnostics["garch_challenger_status"] == "available":

@@ -245,32 +245,148 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
         sources["ecb"] = {"status": "unavailable", "reason": type(exc).__name__}
 
     try:
-        response = requests.get(
-            FRED_CSV_URL, params={"id": "DTWEXBGS"},
-            timeout=(3, 8), headers={"Accept": "text/csv"},
-        )
-        response.raise_for_status()
-        raw = pd.read_csv(StringIO(response.text))
-        if {"observation_date", "DTWEXBGS"}.issubset(raw.columns):
-            dates = pd.to_datetime(raw["observation_date"], utc=True, errors="coerce")
-            values = pd.to_numeric(raw["DTWEXBGS"], errors="coerce")
-            valid = dates.notna() & values.notna() & (values > 0)
-            series = pd.Series(
-                np.log(values[valid].to_numpy(dtype=float)),
-                index=pd.DatetimeIndex(dates[valid]),
+        # Reuse the same cached, source-stamped FRED context exposed by V6
+        # Macro Context. This avoids a second independent fetch of the same
+        # rate/yield and broad-dollar series during a single forecast cycle.
+        from .macro_live import FRED_CONTEXT_SERIES, _fetch_fred_context
+        fred_context = _fetch_fred_context()
+        fred_status = str(fred_context.get("status", "unavailable"))
+        fred_series = fred_context.get("series") or {}
+        derived_factors = fred_context.get("derived_factors") or {}
+        persistence = fred_context.get("persistence") or {}
+        persisted_series_ids = persistence.get("series_ids") or {}
+        persisted_snapshot_ids = persistence.get("snapshot_ids") or {}
+
+        dxy = fred_series.get("broad_usd_trade_weighted_index") or {}
+        dxy_rows = dxy.get("observations") or []
+        dxy_dates, dxy_values = [], []
+        for row in dxy_rows:
+            try:
+                stamp = pd.Timestamp(row["observation_date"])
+                if stamp.tzinfo is None:
+                    stamp = stamp.tz_localize("UTC")
+                else:
+                    stamp = stamp.tz_convert("UTC")
+                value = float(row["value"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if np.isfinite(value) and value > 0:
+                dxy_dates.append(stamp + pd.Timedelta(days=1))
+                dxy_values.append(value)
+        if dxy_dates:
+            dxy_log = pd.Series(
+                np.log(np.asarray(dxy_values, dtype=float)),
+                index=pd.DatetimeIndex(dxy_dates),
                 name="fred_usd_broad_log_level",
             ).sort_index()
-            # Conservative one-day availability lag. DTWEXBGS is a broad,
-            # trade-weighted USD index, not an EUR/USD-specific independent vote.
-            series.index = series.index + pd.Timedelta(days=1)
-            pieces["fred_usd_broad_return"] = series.diff()
+            pieces["fred_usd_broad_return"] = dxy_log.diff()
             sources["fred_dtwexbgs"] = {
-                "status": "available", "observations": int(len(series)),
+                "status": "available",
+                "observations": int(len(dxy_log)),
                 "interpretation": "broad_trade_weighted_usd_context_not_pair_specific",
                 "availability_rule": "observation_date_plus_one_utc_day",
+                "source_series_id": persisted_series_ids.get(
+                    "broad_usd_trade_weighted_index",
+                    "FRED:" + FRED_CONTEXT_SERIES["broad_usd_trade_weighted_index"]["series_id"],
+                ),
+                "snapshot_id": persisted_snapshot_ids.get("broad_usd_trade_weighted_index"),
             }
+        else:
+            sources["fred_dtwexbgs"] = {
+                "status": "unavailable",
+                "reason": "no_valid_broad_usd_observations_in_cached_fred_context",
+            }
+
+        rate_source_ids = {}
+        rate_snapshot_ids = {}
+        rate_context_status = {}
+        rate_feature_map = {
+            "us_minus_euro_10y_yield_spread": "fred_us_minus_euro_10y_yield_spread",
+            "us_minus_euro_3m_rate_spread": "fred_us_minus_euro_3m_rate_spread",
+        }
+        for factor_name, feature_name in rate_feature_map.items():
+            factor = derived_factors.get(factor_name) or {}
+            rows = factor.get("observations") or []
+            dates, values = [], []
+            for row in rows:
+                try:
+                    stamp = pd.Timestamp(row["available_at"])
+                    if stamp.tzinfo is None:
+                        stamp = stamp.tz_localize("UTC")
+                    else:
+                        stamp = stamp.tz_convert("UTC")
+                    value = float(row["spread_percentage_points"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if np.isfinite(value):
+                    dates.append(stamp)
+                    values.append(value)
+            if dates:
+                pieces[feature_name] = pd.Series(
+                    np.asarray(values, dtype=float),
+                    index=pd.DatetimeIndex(dates),
+                    name=feature_name,
+                ).sort_index()
+                rate_context_status[factor_name] = "available"
+            else:
+                rate_context_status[factor_name] = factor.get(
+                    "status", "unavailable"
+                )
+            if factor_name == "us_minus_euro_10y_yield_spread":
+                components = (
+                    "us_10y_treasury_yield",
+                    "euro_area_10y_government_yield",
+                )
+            else:
+                components = (
+                    "us_3m_treasury_bill",
+                    "euro_area_3m_interbank_rate",
+                )
+            rate_source_ids[factor_name] = [
+                persisted_series_ids.get(
+                    item,
+                    "FRED:" + FRED_CONTEXT_SERIES[item]["series_id"],
+                )
+                for item in components
+            ]
+            rate_snapshot_ids[factor_name] = {
+                item: persisted_snapshot_ids.get(item) for item in components
+            }
+
+        sources["fred_rate_differentials"] = {
+            "status": (
+                "available" if any(
+                    item == "available" for item in rate_context_status.values()
+                ) else fred_status
+            ),
+            "factor_status": rate_context_status,
+            "source_series_ids": rate_source_ids,
+            "source_snapshot_ids": rate_snapshot_ids,
+            "availability_rule": "matched_monthly_average_plus_one_calendar_month_and_15_day_buffer",
+            "maximum_feature_age_days": 75,
+            "lineage": "FRED source series; not treated as independent from other FRED macro inputs",
+        }
+        sources["fred_context"] = {
+            "status": fred_status,
+            "retrieved_at_utc": fred_context.get("retrieved_at_utc"),
+            "cache_ttl_seconds": fred_context.get("cache_ttl_seconds", 900),
+            "source_series_ids": persisted_series_ids,
+            "source_snapshot_ids": persisted_snapshot_ids,
+        }
     except Exception as exc:
-        sources["fred_dtwexbgs"] = {"status": "unavailable", "reason": type(exc).__name__}
+        sources["fred_context"] = {
+            "status": "unavailable",
+            "reason": type(exc).__name__,
+        }
+        sources["fred_dtwexbgs"] = {
+            "status": "unavailable", "reason": type(exc).__name__
+        }
+        sources["fred_rate_differentials"] = {
+            "status": "unavailable", "reason": type(exc).__name__,
+            "factor_status": {},
+            "source_series_ids": {},
+            "source_snapshot_ids": {},
+        }
 
     if not pieces:
         return pd.DataFrame(), {"status": "unavailable", "sources": sources}
@@ -384,10 +500,15 @@ def _merge_slow_context(
         joined = series.reindex(index, method="ffill")
         stamps = pd.Series(series.index, index=series.index).reindex(index, method="ffill")
         age_days = (pd.Series(index, index=index) - stamps).dt.total_seconds() / 86400.0
-        joined = joined.where(age_days <= 10.0)
+        maximum_age_days = (
+            75.0 if column.startswith("fred_us_minus_euro_") else 10.0
+        )
+        joined = joined.where(age_days <= maximum_age_days)
         if joined.notna().sum() >= 80:
             features[column] = joined.to_numpy(dtype=float)
-            features[f"{column}_age_days"] = age_days.where(age_days <= 10.0).to_numpy(dtype=float)
+            features[f"{column}_age_days"] = age_days.where(
+                age_days <= maximum_age_days
+            ).to_numpy(dtype=float)
     return features
 
 

@@ -717,7 +717,11 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
     observations = [
         {
             "observation_month": pd.Timestamp(period).strftime("%Y-%m"),
-            "available_at": pd.Timestamp(available).tz_localize("UTC").isoformat(),
+            "available_at": (
+                pd.Timestamp(available).tz_localize("UTC")
+                if pd.Timestamp(available).tzinfo is None
+                else pd.Timestamp(available).tz_convert("UTC")
+            ).isoformat(),
             "spread_percentage_points": float(value),
         }
         for period, available, value in zip(aligned.index, available_at, spread.to_numpy(dtype=float))

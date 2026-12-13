@@ -244,7 +244,9 @@ def _high_volatility_state_probability(
     model_forecast: dict[str, Any] | None,
 ) -> float | None:
     """Return filtered probability of the higher-volatility MSM state."""
-    diagnostics = (model_forecast or {}).get("diagnostics") or {}
+    if not isinstance(model_forecast, dict) or model_forecast.get("status") != "available":
+        return None
+    diagnostics = model_forecast.get("diagnostics") or {}
     states = diagnostics.get("states") or []
     valid = []
     for state in states:
@@ -1262,12 +1264,25 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
 
     supplementary: dict[str, dict[str, Any]] = {}
     component_names = list(bma_inputs)
+    current_high_volatility_probability = _high_volatility_state_probability(
+        standalone.get("MSM")
+    )
+    regime_weighting: dict[str, dict[str, Any]] = {}
     if bma_inputs:
         try:
-            bma_weights = _historical_weights(prior_records, component_names, "BMA", as_of=weight_evidence_as_of)
+            bma_weights, bma_regime = _regime_aware_weights(
+                prior_records, component_names, "BMA",
+                current_high_volatility_probability=current_high_volatility_probability,
+                as_of=weight_evidence_as_of,
+            )
+            regime_weighting["BMA"] = bma_regime
             supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
             supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
-            supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_independent_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
+            supplementary["BMA"]["diagnostics"].update({
+                "weight_evidence": "matured_prior_forecasts_only",
+                "minimum_independent_observations_per_model": MIN_WEIGHT_OBSERVATIONS,
+                "regime_weighting": bma_regime,
+            })
             probability_calibrations["BMA"] = _calibrate_model_probability(
                 supplementary["BMA"], prior_records, "BMA",
                 as_of=weight_evidence_as_of,
@@ -1275,10 +1290,20 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
-            afc_weights = _historical_weights(prior_records, component_names, "AFC", as_of=weight_evidence_as_of)
+            afc_weights, afc_regime = _regime_aware_weights(
+                prior_records, component_names, "AFC",
+                current_high_volatility_probability=current_high_volatility_probability,
+                as_of=weight_evidence_as_of,
+            )
+            regime_weighting["AFC"] = afc_regime
             supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
             supplementary["AFC"]["diagnostics"]["method"] = "exponentially_time_weighted_brier_skill"
-            supplementary["AFC"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS,"half_life_days":AFC_HALF_LIFE_DAYS})
+            supplementary["AFC"]["diagnostics"].update({
+                "weight_evidence": "matured_prior_forecasts_only",
+                "minimum_observations_per_model": MIN_WEIGHT_OBSERVATIONS,
+                "half_life_days": AFC_HALF_LIFE_DAYS,
+                "regime_weighting": afc_regime,
+            })
             probability_calibrations["AFC"] = _calibrate_model_probability(
                 supplementary["AFC"], prior_records, "AFC",
                 as_of=weight_evidence_as_of,
@@ -1296,6 +1321,12 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             supplementary["AFC"], prior_records, "AFC",
             as_of=weight_evidence_as_of,
         )
+        regime_weighting["BMA"] = {
+            "status": "not_applied",
+            "reason": "no_usable_component_distributions",
+            "global_weights_used": True,
+        }
+        regime_weighting["AFC"] = dict(regime_weighting["BMA"])
 
     # Freeze the cycle only after standalone and supplementary forecasts are complete.
     issued = _now()
@@ -1323,6 +1354,12 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "supplementary_models": supplementary,
         "currency_learning": currency_learning,
         "probability_calibrations": probability_calibrations,
+        "regime_weighting": {
+            "current_high_volatility_probability": current_high_volatility_probability,
+            "models": regime_weighting,
+            "standalone_models_gated": False,
+            "global_fallback_when_regime_evidence_is_insufficient": True,
+        },
         "incumbent_displayed_forecast": incumbent,
         "model_registry": MODEL_IDS,
         "intelligence": metadata.get("intelligence", {"status": "not_attached"}),

@@ -391,13 +391,87 @@ def _merge_slow_context(
     return features
 
 
+
+def _fractional_difference_weights(
+    order: float,
+    *,
+    threshold: float = 1e-4,
+    max_window: int = 500,
+) -> np.ndarray:
+    """Generate fixed-width binomial weights for fractional differencing.
+
+    The differencing order and truncation rule must be fixed before a
+    historical validation fold is evaluated. This helper does not estimate
+    the order from the full sample.
+    """
+    d = float(order)
+    if not np.isfinite(d) or not 0.0 < d <= 1.0:
+        raise ValueError("fractional_difference_order_must_be_in_(0,1]")
+    if not np.isfinite(threshold) or not 0.0 < threshold < 1.0:
+        raise ValueError("fractional_difference_threshold_must_be_in_(0,1)")
+    if int(max_window) < 2:
+        raise ValueError("fractional_difference_max_window_too_short")
+    weights = [1.0]
+    for k in range(1, int(max_window)):
+        next_weight = -weights[-1] * (d - k + 1.0) / k
+        if abs(next_weight) < threshold:
+            break
+        weights.append(float(next_weight))
+    return np.asarray(weights, dtype=float)
+
+
+def _fractional_difference_fixed_width(
+    series: pd.Series,
+    order: float,
+    *,
+    threshold: float = 1e-4,
+    max_window: int = 500,
+) -> tuple[pd.Series, dict[str, Any]]:
+    """Causal fixed-width fractional differentiation of a chronological series.
+
+    Each output uses only the current and preceding observations. The first
+    complete value appears after the full truncated weight window is present.
+    Missing inputs invalidate only windows that contain them.
+    """
+    values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    weights = _fractional_difference_weights(
+        order, threshold=threshold, max_window=max_window
+    )
+    width = len(weights)
+    output = np.full(len(values), np.nan, dtype=float)
+    reversed_weights = weights[::-1]
+    for end in range(width - 1, len(values)):
+        window = values[end - width + 1:end + 1]
+        if np.isfinite(window).all():
+            output[end] = float(np.dot(window, reversed_weights))
+    result = pd.Series(output, index=series.index, name=series.name)
+    first_valid = result.first_valid_index()
+    return result, {
+        "order": float(order),
+        "weight_threshold": float(threshold),
+        "weight_count": int(width),
+        "max_window": int(max_window),
+        "truncated": bool(width < int(max_window)),
+        "first_valid_timestamp": (
+            pd.Timestamp(first_valid).isoformat() if first_valid is not None else None
+        ),
+        "causal": True,
+        "uses_future_observations": False,
+    }
+
 def build_currency_features(
     candles: pd.DataFrame,
     histories: dict[str, pd.Series],
     reference_context: pd.DataFrame | None = None,
     timeframe: str = "H1",
+    *,
+    include_fractional_features: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Create timestamp-exact currency strength features; never forward-fill crosses."""
+    """Create timestamp-exact currency strength features; never forward-fill crosses.
+
+    AFML fixed-width fractional price features are an opt-in research challenger
+    and remain excluded from the default Forecast Arena feature set.
+    """
     if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
         raise CurrencyIntelligenceError("eurusd_timestamps_must_be_unique_datetime_index")
     if "close" not in candles:
@@ -511,6 +585,39 @@ def build_currency_features(
             window, min_periods=window
         ).std(ddof=1) * sqrt(window)
 
+    fractional_diagnostics: dict[str, Any] = {
+        "status": "not_enabled",
+        "method": "afml_fixed_width_fractional_differentiation",
+        "orders": [],
+        "affects_default_arena_forecast": False,
+    }
+    if include_fractional_features:
+        fractional_orders = (0.4, 0.6)
+        fractional_metadata = []
+        for order in fractional_orders:
+            transformed, details = _fractional_difference_fixed_width(
+                log_price,
+                order,
+                threshold=1e-4,
+                max_window=500,
+            )
+            column = f"eurusd_log_price_fracdiff_d{int(order * 10):02d}"
+            features[column] = transformed
+            fractional_metadata.append(details)
+            details["feature"] = column
+        fractional_diagnostics = {
+            "status": "available",
+            "method": "afml_fixed_width_fractional_differentiation",
+            "orders": list(fractional_orders),
+            "features": fractional_metadata,
+            "weight_threshold": 1e-4,
+            "max_window": 500,
+            "order_selection": "pre_specified_research_grid_not_selected_using_full_sample",
+            "causal": True,
+            "uses_future_observations": False,
+            "affects_default_arena_forecast": False,
+        }
+
     # Preserve official slow context and its age; it is never treated as intraday data.
     for column in list(features.columns):
         if column.startswith("ecb_") or column.startswith("fred_"):
@@ -552,6 +659,7 @@ def build_currency_features(
         "latest": latest_summary,
         "features": list(features.columns),
         "feature_timestamp_policy": "exact_completed_bar_alignment_no_forward_fill_for_crosses",
+        "fractional_differentiation": fractional_diagnostics,
     }
     return features, metadata
 
@@ -637,6 +745,7 @@ def fit_currency_derived_forecast(
     horizon_bars: int = 72,
     timeframe: str = "H1",
     cancel_event: Event | None = None,
+    include_fractional_features: bool = False,
 ) -> dict[str, Any]:
     """Fit a bounded, leakage-safe ensemble and validate it against a zero-return baseline."""
     tf = timeframe.strip().upper()
@@ -649,7 +758,10 @@ def fit_currency_derived_forecast(
         histories, source_meta, reference, reference_meta = fetch_currency_inputs(tf, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
-        features, feature_meta = build_currency_features(candles, histories, reference, timeframe=tf)
+        features, feature_meta = build_currency_features(
+            candles, histories, reference, timeframe=tf,
+            include_fractional_features=include_fractional_features,
+        )
         close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
         close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
         close = close.where(np.isfinite(close) & (close > 0))

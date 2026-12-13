@@ -1223,6 +1223,21 @@ def settle_matured(candles: Any) -> dict[str, Any]:
             log_predictive_score = _forecast_log_predictive_score(
                 forecast, actual_log_price
             )
+            pit_value = _forecast_cdf_at_log_price(
+                forecast, actual_log_price
+            )
+            interval_50 = forecast.get("interval_50") or {}
+            interval_90 = forecast.get("interval_90") or {}
+            lower_50, upper_50 = interval_50.get("lower"), interval_50.get("upper")
+            lower_90, upper_90 = interval_90.get("lower"), interval_90.get("upper")
+            covered_50 = (
+                bool(float(lower_50) <= actual <= float(upper_50))
+                if lower_50 is not None and upper_50 is not None else None
+            )
+            covered_90 = (
+                bool(float(lower_90) <= actual <= float(upper_90))
+                if lower_90 is not None and upper_90 is not None else None
+            )
             models[name] = {
                 "status": "scored",
                 "median": float(forecast["median"]),
@@ -1234,6 +1249,21 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 "signed_error_pips": (float(forecast["median"]) - actual) * 10000.0,
                 "brier_score": (p_up - int(actual > float(record["spot"]))) ** 2,
                 "log_predictive_score": float(log_predictive_score),
+                "pit_value": float(pit_value) if pit_value is not None else None,
+                "pit_status": (
+                    "scored" if pit_value is not None
+                    else "distribution_cdf_not_available"
+                ),
+                "covered_50": covered_50,
+                "covered_90": covered_90,
+                "interval_width_50_pips": (
+                    (float(upper_50) - float(lower_50)) * 10000.0
+                    if lower_50 is not None and upper_50 is not None else None
+                ),
+                "interval_width_90_pips": (
+                    (float(upper_90) - float(lower_90)) * 10000.0
+                    if lower_90 is not None and upper_90 is not None else None
+                ),
             }
         outcome = {
             "status": "scored",

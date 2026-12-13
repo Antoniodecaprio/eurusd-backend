@@ -4,7 +4,8 @@ import pandas as pd
 
 from v6.currency_intelligence import (
     build_currency_features, _robust_cross_section, _parse_biquote,
-    CurrencyIntelligenceError,
+    CurrencyIntelligenceError, _model_factories, CURRENCY_VALIDATION_ORIGIN_BUDGET,
+    CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
 )
 
 
@@ -23,6 +24,24 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             self.histories[pair] = pd.Series(
                 1.2 * np.exp(np.cumsum(returns)), index=self.index, name=pair
             )
+
+    def test_currency_ensemble_uses_bounded_cpu_profile(self):
+        factories = _model_factories()
+        extra_trees = factories["extra_trees"]()
+        gradient_boosting = factories["hist_gradient_boosting"]()
+        self.assertEqual(extra_trees.n_estimators, 60)
+        self.assertEqual(extra_trees.n_jobs, 1)
+        self.assertEqual(gradient_boosting.max_iter, 50)
+        self.assertEqual(CURRENCY_VALIDATION_ORIGIN_BUDGET, 4)
+        self.assertEqual(CURRENCY_MODEL_FIT_PROFILE, "bounded_cpu_four_origin_v2")
+
+    def test_currency_model_honours_pre_set_cancellation(self):
+        from threading import Event
+        cancel = Event()
+        cancel.set()
+        result = fit_currency_derived_forecast(self.candles, 72, "H1", cancel_event=cancel)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reason"], "currency_model_cancelled_after_timeout")
 
     def test_builds_synchronized_currency_strength_features(self):
         features, metadata = build_currency_features(self.candles, self.histories)

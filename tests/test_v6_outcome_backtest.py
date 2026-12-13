@@ -2,7 +2,10 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from v6.outcome_backtest import _actual_event, _score, walk_forward_outcome_validation
+from v6.outcome_backtest import (
+    _actual_event, _score, _volatility_scaled_barriers,
+    walk_forward_outcome_validation,
+)
 
 
 class OutcomeBacktestTests(unittest.TestCase):
@@ -35,6 +38,101 @@ class OutcomeBacktestTests(unittest.TestCase):
         self.assertIn("scoring",result)
         self.assertIn("historical_frequency_baseline",result)
         self.assertIn("model_rejections",result)
+
+
+    def test_volatility_scaled_barriers_use_log_volatility_and_horizon_scaling(self):
+        rng = np.random.default_rng(22)
+        returns = rng.normal(0.0, 0.0006, 240)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        reference = float(prices[-1])
+        short = _volatility_scaled_barriers(prices, reference, 12)
+        long = _volatility_scaled_barriers(prices, reference, 48)
+
+        self.assertGreater(short["target_pips"], 0.0)
+        self.assertGreater(short["adverse_pips"], 0.0)
+        self.assertAlmostEqual(
+            long["target_horizon_log_volatility"] / short["target_horizon_log_volatility"],
+            2.0,
+            places=12,
+        )
+        self.assertAlmostEqual(
+            short["upper_barrier_price"],
+            reference + short["target_pips"] * 0.0001,
+            places=10,
+        )
+        self.assertAlmostEqual(
+            short["lower_barrier_price"],
+            reference - short["adverse_pips"] * 0.0001,
+            places=10,
+        )
+
+    def test_volatility_scaled_walk_forward_scores_matching_triple_barriers(self):
+        rng = np.random.default_rng(31)
+        n = 1400
+        returns = rng.normal(0.0, 0.00065, n)
+        returns[850:] = rng.normal(0.0, 0.00125, n - 850)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        frame = pd.DataFrame(
+            {"close": prices},
+            index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
+        )
+        result = walk_forward_outcome_validation(
+            frame, "H1", horizon_bars=24, min_train=300,
+            max_origins=25, simulations=1000, seed=9,
+            barrier_mode="volatility_scaled",
+            profit_taking_multiplier=1.25,
+            stop_loss_multiplier=0.9,
+            volatility_lookback=168,
+        )
+
+        self.assertEqual(
+            result["method"],
+            "expanding_window_afml_volatility_scaled_triple_barrier_walk_forward",
+        )
+        self.assertEqual(
+            result["event_definition"]["barrier_method"], "volatility_scaled"
+        )
+        self.assertEqual(result["event_definition"]["profit_taking_multiplier"], 1.25)
+        self.assertEqual(result["event_definition"]["stop_loss_multiplier"], 0.9)
+        self.assertIn("scoring", result)
+        self.assertIn("historical_frequency_baseline", result)
+        self.assertGreater(len(result["scored_forecasts"]), 0)
+        for row in result["scored_forecasts"]:
+            self.assertEqual(row["barrier_mode"], "volatility_scaled")
+            self.assertGreater(row["target_pips"], 0.0)
+            self.assertGreater(row["adverse_pips"], 0.0)
+            self.assertAlmostEqual(
+                row["barrier_diagnostics"]["target_pips"], row["target_pips"]
+            )
+
+    def test_volatility_scaled_barriers_do_not_use_future_candles(self):
+        rng = np.random.default_rng(41)
+        n = 1100
+        returns = rng.normal(0.0, 0.0006, n)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        frame = pd.DataFrame(
+            {"close": prices},
+            index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
+        )
+        changed = frame.copy()
+        changed.loc[changed.index[300]:, "close"] *= np.exp(
+            np.linspace(0.0, 0.08, len(changed) - 300)
+        )
+
+        kwargs = dict(
+            horizon_bars=24, min_train=300, max_origins=20,
+            simulations=1000, seed=17, barrier_mode="volatility_scaled",
+        )
+        original_result = walk_forward_outcome_validation(frame, "H1", **kwargs)
+        changed_result = walk_forward_outcome_validation(changed, "H1", **kwargs)
+
+        self.assertGreater(len(original_result["scored_forecasts"]), 0)
+        first_original = original_result["scored_forecasts"][0]
+        first_changed = changed_result["scored_forecasts"][0]
+        self.assertEqual(first_original["origin"], first_changed["origin"])
+        self.assertAlmostEqual(first_original["target_pips"], first_changed["target_pips"], places=12)
+        self.assertAlmostEqual(first_original["adverse_pips"], first_changed["adverse_pips"], places=12)
+        self.assertEqual(first_original["probabilities"], first_changed["probabilities"])
 
 
 if __name__ == "__main__":

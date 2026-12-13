@@ -175,6 +175,10 @@ def currency_derived_forecast(
         False,
         description="Research challenger: add causal AFML fixed-width fractional-price features",
     ),
+    rate_spread_ablation: bool = Query(
+        False,
+        description="Research challenger: compare cached US-euro yield spreads against the same model without them",
+    ),
 ):
     """Run the standalone currency-strength-derived EUR/USD research forecast."""
     tf = timeframe.strip().upper()
@@ -186,6 +190,7 @@ def currency_derived_forecast(
         result = fit_currency_derived_forecast(
             candles, horizon_bars=horizon_bars, timeframe=tf,
             include_fractional_features=fractional_features,
+            include_rate_spread_ablation=rate_spread_ablation,
         )
         result["data"] = {
             "source": metadata.get("source"),

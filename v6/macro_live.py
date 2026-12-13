@@ -410,7 +410,9 @@ def _fetch_bls_uncached() -> dict[str, Any]:
         },
         "limitations": [
             "Monthly and annual rates are calculated from published index levels.",
-            "The API response does not provide a precise release timestamp or full revision-vintage history.",
+            "The BLS API response provides current observations, not historical release-vintage snapshots.",
+            "The official BLS release schedule is fetched separately; it does not provide the original first-release actual values.",
+            "Consensus differences remain descriptive unless a timezone-aware pre-release consensus vintage and first-release actual snapshot are both available.",
         ],
     }
 
@@ -480,7 +482,17 @@ def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, A
     release = (schedule.get("by_period") or {}).get(data_period or "") or {}
     release_timestamp = release.get("release_timestamp_utc")
     consensus_timestamp = event.get("forecast_updated_at")
-    consensus_stamp = _parse_utc(consensus_timestamp)
+    consensus_stamp = None
+    if consensus_timestamp:
+        try:
+            parsed_consensus_stamp = datetime.fromisoformat(
+                str(consensus_timestamp).replace("Z", "+00:00")
+            )
+            # A naive provider timestamp has no reliable timezone semantics.
+            if parsed_consensus_stamp.tzinfo is not None:
+                consensus_stamp = parsed_consensus_stamp.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            consensus_stamp = None
     release_stamp = _parse_utc(release_timestamp)
     reasons: list[str] = []
     if not matches:

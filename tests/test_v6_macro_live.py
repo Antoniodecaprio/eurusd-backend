@@ -10,6 +10,15 @@ def _bls():
         "periods_aligned": True,
         "headline": {"latest_period": "2026-10", "mom_percent": 0.2, "yoy_percent": 3.0},
         "core": {"latest_period": "2026-10", "mom_percent": 0.3, "yoy_percent": 3.1},
+        "retrieved_at_utc": "2026-12-11T12:00:00+00:00",
+        "revision_policy": {"first_release_snapshot_available": False},
+        "data_vintage": {"type": "current_api_vintage", "retrieved_at_utc": "2026-12-11T12:00:00+00:00"},
+        "release_schedule": {"status": "available", "by_period": {"2026-10": {
+            "release_timestamp_utc": "2026-11-10T13:30:00+00:00",
+            "release_timestamp_local": "2026-11-10T08:30:00-05:00",
+            "release_timezone": "America/New_York",
+            "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+        }}},
     }
 
 
@@ -29,9 +38,11 @@ def test_usd_cpi_event_with_us_country_can_reconcile_matching_period():
         {"title": "US Core CPI y/y", "currency": "USD", "country": "United States",
          "period": "2026-10", "forecast": "3.0"}, _bls()
     )
-    assert result["status"] == "matched_period"
+    assert result["status"] == "matched_values_vintages_unverified"
     assert result["actual_percent"] == 3.1
-    assert abs(result["surprise_percentage_points"] - 0.1) < 1e-12
+    assert abs(result["observed_difference_percentage_points"] - 0.1) < 1e-12
+    assert result["surprise_percentage_points"] is None
+    assert result["reliable_surprise"] is False
 
 
 def test_usd_event_explicitly_attributed_to_euro_area_is_rejected():
@@ -66,7 +77,8 @@ def test_build_macro_context_keeps_eur_cpi_visible_but_unmatched():
     }
     assert reconciliations["EUR"]["status"] == "currency_or_country_mismatch"
     assert reconciliations["EUR"]["surprise_percentage_points"] is None
-    assert reconciliations["USD"]["status"] == "matched_period"
+    assert reconciliations["USD"]["status"] == "matched_values_vintages_unverified"
+    assert reconciliations["USD"]["reliable_surprise"] is False
 
 
 from v6.macro_live import _calendar_coverage_verified
@@ -176,23 +188,66 @@ def test_fred_context_keeps_live_data_available_when_supabase_persistence_fails(
     assert result["persistence"]["failures"]["us_headline_cpi"] == "RuntimeError"
 
 
+from v6.macro_live import _parse_bls_release_schedule_html
+
+
+def test_bls_release_schedule_parser_converts_eastern_time_to_utc():
+    html = """<table><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
+    <tr><td>November 2026</td><td>Dec. 10, 2026</td><td>08:30 AM</td></tr></table>"""
+    result = _parse_bls_release_schedule_html(html, retrieved_at=datetime(2026, 12, 13, tzinfo=timezone.utc))
+    release = result["by_period"]["2026-11"]
+    assert release["release_timestamp_utc"] == "2026-12-10T13:30:00+00:00"
+    assert release["release_timezone"] == "America/New_York"
+
+
+def test_bls_release_schedule_parser_respects_daylight_saving_time():
+    html = """<table><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
+    <tr><td>March 2026</td><td>Apr. 10, 2026</td><td>08:30 AM</td></tr></table>"""
+    result = _parse_bls_release_schedule_html(html)
+    assert result["by_period"]["2026-03"]["release_timestamp_utc"] == "2026-04-10T12:30:00+00:00"
+
+
+def test_bls_release_metadata_is_attached_to_latest_cpi_period():
+    result = build_macro_context(calendar=None, bls=_bls(), retrieved_at_utc=datetime(2026, 12, 11, tzinfo=timezone.utc))
+    latest = result["cpi"]["latest_release"]
+    assert latest["reference_period"] == "2026-10"
+    assert latest["release_timestamp_utc"] == "2026-11-10T13:30:00+00:00"
+    assert latest["actual_data_vintage"] == "current_api_vintage"
+    assert latest["first_release_vintage_available"] is False
+    assert latest["reliable_surprise"] is False
+    assert latest["consensus"] is None
+
+
+def test_cpi_difference_is_not_reliable_without_consensus_vintage():
+    result = _cpi_event_actual(
+        {"title": "US Core CPI y/y", "currency": "USD", "country": "United States",
+         "period": "2026-10", "forecast": "3.0", "forecast_updated_at": None}, _bls()
+    )
+    assert result["observed_difference_percentage_points"] == 0.1
+    assert result["surprise_percentage_points"] is None
+    assert result["reliable_surprise"] is False
+    assert "consensus_vintage_timestamp_missing_or_timezone_naive" in result["reliability_reasons"]
+
+
+def test_cpi_difference_is_not_reliable_when_consensus_is_rounded_to_one_decimal():
+    result = _cpi_event_actual(
+        {"title": "US Core CPI y/y", "currency": "USD", "country": "United States",
+         "period": "2026-10", "forecast": "3.0",
+         "forecast_updated_at": "2026-11-09T16:00:00+00:00"}, _bls()
+    )
+    assert result["observed_difference_percentage_points"] == 0.1
+    assert result["surprise_percentage_points"] is None
+    assert "consensus_precision_too_coarse" in result["reliability_reasons"]
+
+
 def test_timezone_naive_consensus_timestamp_is_not_assumed_to_be_utc():
     result = _cpi_event_actual(
         {"title": "US Core CPI y/y", "currency": "USD", "country": "United States",
          "period": "2026-10", "forecast": "3.00",
          "forecast_updated_at": "2026-11-09T16:00:00"}, _bls()
     )
-    assert "consensus_vintage_timestamp_missing" in result["reliability_reasons"]
+    assert "consensus_vintage_timestamp_missing_or_timezone_naive" in result["reliability_reasons"]
     assert result["surprise_percentage_points"] is None
     assert result["reliable_surprise"] is False
 
 
-def test_bls_release_schedule_parser_respects_daylight_saving_time():
-    html = """
-    <table>
-      <tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
-      <tr><td>March 2026</td><td>Apr. 10, 2026</td><td>08:30 AM</td></tr>
-    </table>
-    """
-    result = _parse_bls_release_schedule_html(html)
-    assert result["by_period"]["2026-03"]["release_timestamp_utc"] == "2026-04-10T12:30:00+00:00"

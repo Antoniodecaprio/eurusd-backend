@@ -64,6 +64,70 @@ def _ols(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return beta, residuals
 
 
+def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarray,
+                    transition: np.ndarray, initial: np.ndarray,
+                    variance_floor: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """Scaled two-state forward/backward E-step with vectorized transition statistics."""
+    n = len(returns)
+    log_emission = np.empty((n, 2), dtype=float)
+    for state in range(2):
+        var = max(float(variances[state]), variance_floor)
+        log_emission[:, state] = -0.5 * (
+            np.log(2.0 * pi * var) + (returns - means[state]) ** 2 / var
+        )
+
+    log_transition = np.log(np.maximum(transition, 1e-300))
+    log_alpha = np.empty((n, 2), dtype=float)
+    scales = np.empty(n, dtype=float)
+    raw0 = np.log(max(float(initial[0]), 1e-300)) + log_emission[0, 0]
+    raw1 = np.log(max(float(initial[1]), 1e-300)) + log_emission[0, 1]
+    scales[0] = np.logaddexp(raw0, raw1)
+    log_alpha[0] = (raw0 - scales[0], raw1 - scales[0])
+
+    for t in range(1, n):
+        raw0 = np.logaddexp(
+            log_alpha[t - 1, 0] + log_transition[0, 0],
+            log_alpha[t - 1, 1] + log_transition[1, 0],
+        ) + log_emission[t, 0]
+        raw1 = np.logaddexp(
+            log_alpha[t - 1, 0] + log_transition[0, 1],
+            log_alpha[t - 1, 1] + log_transition[1, 1],
+        ) + log_emission[t, 1]
+        scales[t] = np.logaddexp(raw0, raw1)
+        log_alpha[t] = (raw0 - scales[t], raw1 - scales[t])
+
+    log_beta = np.zeros((n, 2), dtype=float)
+    for t in range(n - 2, -1, -1):
+        log_beta[t, 0] = np.logaddexp(
+            log_transition[0, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
+            log_transition[0, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
+        ) - scales[t + 1]
+        log_beta[t, 1] = np.logaddexp(
+            log_transition[1, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
+            log_transition[1, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
+        ) - scales[t + 1]
+
+    gamma_log = log_alpha + log_beta
+    gamma_norm = np.logaddexp(gamma_log[:, 0], gamma_log[:, 1])
+    gamma = np.exp(gamma_log - gamma_norm[:, None])
+
+    log_xi = (
+        log_alpha[:-1, :, None]
+        + log_transition[None, :, :]
+        + log_emission[1:, None, :]
+        + log_beta[1:, None, :]
+    )
+    xi_norm = np.logaddexp(
+        np.logaddexp(log_xi[:, 0, 0], log_xi[:, 0, 1]),
+        np.logaddexp(log_xi[:, 1, 0], log_xi[:, 1, 1]),
+    )
+    xi_sum = np.array([
+        [np.exp(log_xi[:, i, j] - xi_norm).sum() for j in range(2)]
+        for i in range(2)
+    ])
+    return float(scales.sum()), np.exp(log_alpha), gamma, xi_sum
+
+
 def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             n_starts: int = 8, random_seed: int = 2026) -> dict[str, Any]:
     """Fit a two-state Gaussian Markov-switching return model robustly.
@@ -89,49 +153,9 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     start_summaries = []
 
     def expectation(means, variances, transition, initial):
-        n = len(returns)
-        log_emission = np.empty((n, 2), dtype=float)
-        for state in range(2):
-            var = max(float(variances[state]), variance_floor)
-            log_emission[:, state] = -0.5 * (
-                np.log(2.0 * pi * var) + (returns - means[state]) ** 2 / var
-            )
-
-        # Scaled forward recursion in log space prevents emission underflow.
-        alpha = np.zeros((n, 2), dtype=float)
-        scales = np.zeros(n, dtype=float)
-        raw = np.log(np.maximum(initial, 1e-300)) + log_emission[0]
-        shift = float(np.max(raw))
-        scales[0] = shift + log(float(np.exp(raw - shift).sum()))
-        alpha[0] = np.exp(raw - scales[0])
-        log_transition = np.log(np.maximum(transition, 1e-300))
-        for t in range(1, n):
-            raw = np.empty(2, dtype=float)
-            for j in range(2):
-                terms = np.log(np.maximum(alpha[t-1], 1e-300)) + log_transition[:, j]
-                m = float(np.max(terms))
-                raw[j] = m + log(float(np.exp(terms-m).sum())) + log_emission[t, j]
-            shift = float(np.max(raw))
-            scales[t] = shift + log(float(np.exp(raw-shift).sum()))
-            alpha[t] = np.exp(raw-scales[t])
-
-        beta = np.ones((n, 2), dtype=float)
-        for t in range(n-2, -1, -1):
-            for i in range(2):
-                terms = log_transition[i] + log_emission[t+1] + np.log(
-                    np.maximum(beta[t+1], 1e-300)
-                )
-                m = float(np.max(terms))
-                beta[t, i] = exp(m + log(float(np.exp(terms-m).sum())) - scales[t+1])
-
-        gamma = alpha * beta
-        gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
-        xi_sum = np.zeros((2, 2), dtype=float)
-        for t in range(n-1):
-            xi = (alpha[t, :, None] * transition *
-                  (np.exp(log_emission[t+1]) * beta[t+1])[None, :])
-            xi_sum += xi / max(float(xi.sum()), 1e-300)
-        return float(scales.sum()), alpha, gamma, xi_sum
+        return _msm_expectation(
+            returns, means, variances, transition, initial, variance_floor
+        )
 
     q10, q90 = np.quantile(returns, [0.10, 0.90])
     for start_id in range(int(n_starts)):
@@ -308,6 +332,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             "attempted_initializations": int(n_starts),
             "initialization_diagnostics": start_summaries,
             "predictive_variance_method": "markov_additive_state_conditional_first_second_moment_recursion_includes_regime_persistence_covariance",
+            "expectation_method": "scaled_two_state_log_forward_backward_with_vectorized_transition_statistics",
             "interpretation": "two-state Gaussian Markov regime model; states are statistical regimes, not causal market labels",
             "limitations": [
                 "Two states are a hypothesis; model order must be compared out of sample.",
@@ -445,6 +470,12 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
         "diagnostic_fits": 34,
         "note": "Research diagnostic only; not executed by the routine forecast path.",
     }
+
+
+ARIMA_CANDIDATE_ORDERS = (
+    (0, 1, 1), (1, 1, 0), (1, 1, 1),
+    (2, 1, 0), (0, 1, 2), (1, 0, 1),
+)
 
 
 def _arima_heavy_tail_distribution(
@@ -588,33 +619,29 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         candidates = []
         failures = 0
-        for d in (0, 1):
-            for p in range(3):
-                for q in range(3):
-                    if p == 0 and d == 0 and q == 0:
-                        continue
-                    trend = "c" if d == 0 else "n"
-                    try:
-                        fitted_candidate = ARIMA(
-                            sample, order=(p, d, q), trend=trend,
-                            enforce_stationarity=True, enforce_invertibility=True,
-                        ).fit(method_kwargs={"maxiter": 80})
-                        n = int(fitted_candidate.nobs)
-                        k = int(len(fitted_candidate.params))
-                        aic = float(fitted_candidate.aic)
-                        if not np.isfinite(aic) or n <= k + 1:
-                            failures += 1
-                            continue
-                        aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
-                        converged = bool(
-                            getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
-                        )
-                        if not converged:
-                            failures += 1
-                            continue
-                        candidates.append((float(aicc), (p, d, q), fitted_candidate))
-                    except Exception:
-                        failures += 1
+        for p, d, q in ARIMA_CANDIDATE_ORDERS:
+            trend = "c" if d == 0 else "n"
+            try:
+                fitted_candidate = ARIMA(
+                    sample, order=(p, d, q), trend=trend,
+                    enforce_stationarity=True, enforce_invertibility=True,
+                ).fit(method_kwargs={"maxiter": 80})
+                n = int(fitted_candidate.nobs)
+                k = int(len(fitted_candidate.params))
+                aic = float(fitted_candidate.aic)
+                if not np.isfinite(aic) or n <= k + 1:
+                    failures += 1
+                    continue
+                aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
+                converged = bool(
+                    getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
+                )
+                if not converged:
+                    failures += 1
+                    continue
+                candidates.append((float(aicc), (p, d, q), fitted_candidate))
+            except Exception:
+                failures += 1
         if not candidates:
             raise ValueError("arima_no_converged_candidate")
 
@@ -766,7 +793,9 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "order": list(order),
             "selection_criterion": "AICc",
             "selected_aicc": float(aicc),
-            "candidate_orders_searched": 17,
+            "candidate_orders_searched": len(ARIMA_CANDIDATE_ORDERS),
+            "candidate_orders": [list(item) for item in ARIMA_CANDIDATE_ORDERS],
+            "candidate_search_profile": "compact_parsimonious_aicc_grid_v1",
             "converged_candidates": len(candidates),
             "failed_or_nonconverged_candidates": failures,
             "training_observations": int(len(sample)),

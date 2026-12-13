@@ -524,6 +524,27 @@ def _mixture_log_predictive_density(
                 - log(scale)
                 - ((degrees + 1.0) / 2.0) * log1p((z * z) / degrees)
             )
+        elif family == "empirical_residual":
+            from math import log
+            samples = np.asarray(
+                component.get("residual_samples_log_return") or [], dtype=float
+            )
+            samples = samples[np.isfinite(samples)]
+            if len(samples) < 3:
+                return None
+            sample_sigma = float(np.std(samples, ddof=1))
+            bandwidth = max(
+                1.06 * sample_sigma * (len(samples) ** -0.2),
+                float(np.sqrt(variance)) * 0.05,
+                1e-8,
+            )
+            z = (delta - samples) / bandwidth
+            log_kernel = -0.5 * z ** 2 - log(bandwidth * np.sqrt(2.0 * pi))
+            peak = float(np.max(log_kernel))
+            component_log_density = (
+                peak + log(float(np.exp(log_kernel - peak).sum()))
+                - log(float(len(samples)))
+            )
         else:
             component_log_density = -0.5 * (
                 log(2.0 * pi * variance) + (delta ** 2) / variance
@@ -1023,7 +1044,30 @@ def _forecast_log_predictive_score(
     diagnostics = forecast.get("diagnostics") or {}
     components = diagnostics.get("predictive_components") or []
     if not components:
-        method = str(diagnostics.get("forecast_distribution_method") or "").lower()
+        method = str(
+            diagnostics.get("forecast_distribution_method")
+            or diagnostics.get("distribution_method") or ""
+        ).lower()
+        raw_samples = diagnostics.get("predictive_residual_samples_log_return") or []
+        try:
+            residual_samples = [
+                float(value) for value in raw_samples if np.isfinite(float(value))
+            ]
+        except (TypeError, ValueError, OverflowError):
+            residual_samples = []
+        if len(residual_samples) >= 3:
+            variance = float(forecast.get("variance_log_price", 1e-8))
+            mean = float(
+                forecast.get("mean_log_price", np.log(float(forecast["median"])))
+            )
+            if np.isfinite(variance) and variance > 0 and np.isfinite(mean):
+                components = [{
+                    "weight": 1.0,
+                    "mean_log_price": mean,
+                    "variance_log_price": variance,
+                    "distribution_family": "empirical_residual",
+                    "residual_samples_log_return": residual_samples,
+                }]
         raw_degrees = diagnostics.get("effective_student_t_degrees_of_freedom")
         try:
             degrees = float(raw_degrees)

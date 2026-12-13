@@ -200,6 +200,27 @@ def test_bls_release_schedule_parser_converts_eastern_time_to_utc():
     assert release["release_timezone"] == "America/New_York"
 
 
+def test_bls_release_schedule_fetch_falls_back_to_second_official_bls_host():
+    from unittest.mock import Mock, patch
+    from requests import HTTPError
+    from v6.macro_live import (
+        _fetch_bls_release_schedule_uncached,
+        BLS_CPI_SCHEDULE_FALLBACK_URL,
+    )
+    html = """<table><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
+    <tr><td>November 2026</td><td>Dec. 10, 2026</td><td>08:30 AM</td></tr></table>"""
+    blocked = Mock()
+    blocked.raise_for_status.side_effect = HTTPError("403 Forbidden")
+    available = Mock()
+    available.text = html
+    available.raise_for_status.return_value = None
+    with patch("v6.macro_live.requests.get", side_effect=[blocked, available]):
+        result = _fetch_bls_release_schedule_uncached()
+    assert result["status"] == "available"
+    assert result["retrieval_attempts"] == 2
+    assert result["source_url"] == BLS_CPI_SCHEDULE_FALLBACK_URL
+
+
 def test_bls_release_schedule_parser_respects_daylight_saving_time():
     html = """<table><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>
     <tr><td>March 2026</td><td>Apr. 10, 2026</td><td>08:30 AM</td></tr></table>"""

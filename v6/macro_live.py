@@ -25,7 +25,8 @@ router = APIRouter()
 
 CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
 BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
-BLS_CPI_SCHEDULE_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
+BLS_CPI_SCHEDULE_URL = "https://blsmon1.bls.gov/schedule/news_release/cpi.htm"
+BLS_CPI_SCHEDULE_FALLBACK_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
 CALENDAR_TTL = timedelta(minutes=15)
 BLS_TTL = timedelta(hours=12)
 BLS_SCHEDULE_TTL = timedelta(hours=24)
@@ -291,7 +292,7 @@ class _BLSReleaseScheduleParser(HTMLParser):
             self._cell = None
 
 
-def _parse_bls_release_schedule_html(html: str, *, retrieved_at: datetime | None = None) -> dict[str, Any]:
+def _parse_bls_release_schedule_html(html: str, *, retrieved_at: datetime | None = None, source_url: str = BLS_CPI_SCHEDULE_URL) -> dict[str, Any]:
     """Parse BLS reference-month release dates and convert Eastern time to UTC."""
     parser = _BLSReleaseScheduleParser()
     parser.feed(html)
@@ -324,7 +325,7 @@ def _parse_bls_release_schedule_html(html: str, *, retrieved_at: datetime | None
             "release_date_local": local_date.isoformat(),
             "release_time_local": release_time.strftime("%H:%M"),
             "source": "US Bureau of Labor Statistics CPI release schedule",
-            "source_url": BLS_CPI_SCHEDULE_URL,
+            "source_url": source_url,
         }
     if not by_period:
         raise MacroLiveError("bls_cpi_release_schedule_has_no_parseable_rows")
@@ -332,18 +333,31 @@ def _parse_bls_release_schedule_html(html: str, *, retrieved_at: datetime | None
     return {
         "status": "available", "provider": "US Bureau of Labor Statistics",
         "retrieved_at_utc": retrieved.isoformat(), "timezone": "America/New_York",
-        "source_url": BLS_CPI_SCHEDULE_URL, "by_period": by_period,
+        "source_url": source_url, "by_period": by_period,
     }
 
 
 def _fetch_bls_release_schedule_uncached() -> dict[str, Any]:
-    response = requests.get(
-        BLS_CPI_SCHEDULE_URL,
-        headers={"Accept": "text/html", "User-Agent": "EURUSD-V6-Research/1.0 (CPI release schedule)"},
-        timeout=HTTP_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return _parse_bls_release_schedule_html(response.text)
+    failures: list[str] = []
+    headers = {
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.bls.gov/",
+    }
+    for url in (BLS_CPI_SCHEDULE_URL, BLS_CPI_SCHEDULE_FALLBACK_URL):
+        try:
+            response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
+            response.raise_for_status()
+            result = _parse_bls_release_schedule_html(response.text, source_url=url)
+            result["retrieval_attempts"] = len(failures) + 1
+            return result
+        except Exception as exc:
+            failures.append(f"{url}:{type(exc).__name__}")
+    raise MacroLiveError("bls_cpi_release_schedule_unavailable:" + ";".join(failures))
 
 
 def _fetch_bls_release_schedule() -> dict[str, Any]:

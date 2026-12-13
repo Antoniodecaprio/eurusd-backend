@@ -867,6 +867,7 @@ def fit_currency_derived_forecast(
     timeframe: str = "H1",
     cancel_event: Event | None = None,
     include_fractional_features: bool = False,
+    include_rate_spread_ablation: bool = False,
 ) -> dict[str, Any]:
     """Fit a bounded, leakage-safe ensemble and validate it against a zero-return baseline."""
     tf = timeframe.strip().upper()
@@ -893,6 +894,31 @@ def fit_currency_derived_forecast(
                 raise CurrencyIntelligenceError(
                     "fractional_ablation_feature_origins_not_aligned"
                 )
+
+        rate_baseline_features = None
+        rate_feature_columns = [
+            "fred_us_minus_euro_10y_yield_spread",
+            "fred_us_minus_euro_3m_rate_spread",
+        ]
+        available_rate_columns = [
+            column for column in rate_feature_columns
+            if column in features.columns
+        ]
+        if include_rate_spread_ablation and available_rate_columns:
+            reference_without_rates = (
+                reference.drop(
+                    columns=available_rate_columns, errors="ignore"
+                )
+                if reference is not None else reference
+            )
+            rate_baseline_features, _rate_baseline_meta = build_currency_features(
+                candles, histories, reference_without_rates, timeframe=tf,
+                include_fractional_features=include_fractional_features,
+            )
+            if not features.index.equals(rate_baseline_features.index):
+                raise CurrencyIntelligenceError(
+                    "rate_spread_ablation_feature_origins_not_aligned"
+                )
         close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
         close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
         close = close.where(np.isfinite(close) & (close > 0))
@@ -906,6 +932,10 @@ def fit_currency_derived_forecast(
         x_baseline_all = (
             baseline_features.to_numpy(dtype=float)
             if baseline_features is not None else None
+        )
+        x_rate_baseline_all = (
+            rate_baseline_features.to_numpy(dtype=float)
+            if rate_baseline_features is not None else None
         )
         y_all = target.reindex(features.index).to_numpy(dtype=float)
         matured = np.isfinite(y_all) & ((positions + horizon) < len(close))
@@ -924,6 +954,9 @@ def fit_currency_derived_forecast(
         # that origin. The origin's own target is used only for scoring.
         validation_predictions: dict[str, list[float]] = {name: [] for name in model_names}
         baseline_validation_predictions: dict[str, list[float]] = {
+            name: [] for name in model_names
+        }
+        rate_baseline_validation_predictions: dict[str, list[float]] = {
             name: [] for name in model_names
         }
         validation_actual: list[float] = []
@@ -949,8 +982,12 @@ def fit_currency_derived_forecast(
             if x_baseline_all is not None:
                 x_baseline_fit = x_baseline_all[train_mask]
                 x_baseline_test = x_baseline_all[row_index].reshape(1, -1)
+            if x_rate_baseline_all is not None:
+                x_rate_baseline_fit = x_rate_baseline_all[train_mask]
+                x_rate_baseline_test = x_rate_baseline_all[row_index].reshape(1, -1)
             row_predictions = {}
             baseline_row_predictions = {}
+            rate_baseline_row_predictions = {}
             for name, factory in factories.items():
                 if cancel_event is not None and cancel_event.is_set():
                     raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
@@ -974,11 +1011,29 @@ def fit_currency_derived_forecast(
                             name, type(exc).__name__,
                         )
                         baseline_row_predictions[name] = float("nan")
+                if x_rate_baseline_all is not None:
+                    try:
+                        rate_baseline_row_predictions[name] = float(
+                            _fit_predict(
+                                factory(), x_rate_baseline_fit, y_fit,
+                                x_rate_baseline_test,
+                            )[0]
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "currency rate-spread ablation model %s failed: %s",
+                            name, type(exc).__name__,
+                        )
+                        rate_baseline_row_predictions[name] = float("nan")
             for name in model_names:
                 validation_predictions[name].append(row_predictions[name])
                 if x_baseline_all is not None:
                     baseline_validation_predictions[name].append(
                         baseline_row_predictions[name]
+                    )
+                if x_rate_baseline_all is not None:
+                    rate_baseline_validation_predictions[name].append(
+                        rate_baseline_row_predictions[name]
                     )
             validation_actual.append(float(y_all[row_index]))
             validation_origins.append(features.index[row_index].isoformat())
@@ -999,6 +1054,10 @@ def fit_currency_derived_forecast(
                 if x_baseline_all is not None:
                     common &= np.isfinite(
                         np.asarray(baseline_validation_predictions[name], dtype=float)
+                    )
+                if x_rate_baseline_all is not None:
+                    common &= np.isfinite(
+                        np.asarray(rate_baseline_validation_predictions[name], dtype=float)
                     )
         else:
             common = np.zeros(len(actual), dtype=bool)
@@ -1085,6 +1144,77 @@ def fit_currency_derived_forecast(
                 "Descriptive paired feature-set challenger only. The small "
                 "non-overlapping validation-origin count is not sufficient for "
                 "statistical promotion; compare again as matured Arena evidence grows."
+            )
+
+        rate_spread_ablation: dict[str, Any] = {
+            "status": "not_enabled",
+            "paired_validation_origins": 0,
+            "rate_spread_features_removed": [],
+            "models": {},
+            "promotion_authorized": False,
+        }
+        if include_rate_spread_ablation:
+            rate_spread_ablation["status"] = (
+                "not_available"
+                if x_rate_baseline_all is None
+                else "evaluated" if len(common_actual) >= 3
+                else "insufficient_paired_validation_origins"
+            )
+            rate_spread_ablation["paired_validation_origins"] = (
+                int(len(common_actual)) if x_rate_baseline_all is not None else 0
+            )
+            rate_spread_ablation["rate_spread_features_removed"] = (
+                available_rate_columns
+            )
+            rate_spread_ablation["same_training_cutoffs_and_validation_origins"] = (
+                x_rate_baseline_all is not None
+            )
+            rate_spread_ablation["models"] = {}
+            if x_rate_baseline_all is not None:
+                for name in model_names:
+                    candidate_predictions = np.asarray(
+                        validation_predictions[name], dtype=float
+                    )[common]
+                    baseline_predictions = np.asarray(
+                        rate_baseline_validation_predictions[name], dtype=float
+                    )[common]
+                    if len(common_actual) < 3:
+                        rate_spread_ablation["models"][name] = {
+                            "status": "insufficient_paired_validation_origins",
+                            "n": int(len(common_actual)),
+                        }
+                        continue
+                    candidate_error = candidate_predictions - common_actual
+                    baseline_error = baseline_predictions - common_actual
+                    candidate_rmse = float(np.sqrt(np.mean(candidate_error ** 2)))
+                    baseline_rmse_model = float(np.sqrt(np.mean(baseline_error ** 2)))
+                    rate_spread_ablation["models"][name] = {
+                        "status": "paired",
+                        "n": int(len(common_actual)),
+                        "baseline_without_rate_spreads_rmse_log_return": baseline_rmse_model,
+                        "candidate_with_rate_spreads_rmse_log_return": candidate_rmse,
+                        "rmse_improvement_log_return": baseline_rmse_model - candidate_rmse,
+                        "rmse_improvement_fraction": (
+                            (baseline_rmse_model - candidate_rmse) / baseline_rmse_model
+                            if baseline_rmse_model > 1e-12 else 0.0
+                        ),
+                        "baseline_without_rate_spreads_mae_log_return": float(
+                            np.mean(np.abs(baseline_error))
+                        ),
+                        "candidate_with_rate_spreads_mae_log_return": float(
+                            np.mean(np.abs(candidate_error))
+                        ),
+                        "baseline_without_rate_spreads_directional_accuracy": float(
+                            np.mean((baseline_predictions >= 0) == (common_actual >= 0))
+                        ),
+                        "candidate_with_rate_spreads_directional_accuracy": float(
+                            np.mean((candidate_predictions >= 0) == (common_actual >= 0))
+                        ),
+                    }
+            rate_spread_ablation["interpretation"] = (
+                "Paired same-origin rate-spread feature challenger. Positive "
+                "RMSE improvement is descriptive only and does not itself "
+                "authorize feature promotion or model-weight changes."
             )
 
         skill_total = sum(raw_skill.values())
@@ -1210,6 +1340,7 @@ def fit_currency_derived_forecast(
                 "feature_importance": _feature_importance(final_models, features.columns),
                 "currency_strength": feature_meta,
                 "fractional_feature_ablation": fractional_ablation,
+                "rate_spread_feature_ablation": rate_spread_ablation,
                 "pair_sources": source_meta,
                 "latest_aligned_pair_source_series": sorted(latest_pair_observations),
                 "latest_pair_source_lineage_policy": (

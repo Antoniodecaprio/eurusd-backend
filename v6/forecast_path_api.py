@@ -23,6 +23,7 @@ from .forecast_products import (
     summarise_simulated_paths,
 )
 from .technical_context import build_technical_context
+from .scenario_forecasts import build_factor_scenarios
 
 logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
@@ -194,6 +195,9 @@ def timestamped_forecast_path(
         summary = summarise_simulated_paths(
             paths, timestamps=future_times, reference_price=reference,
         )
+        factor_scenarios = build_factor_scenarios(
+            frame, fit, summary["path"], reference,
+        )
         # Add path-local momentum separately from probability relative to the
         # origin. These are empirical model-conditional frequencies, not
         # calibrated real-world probabilities.
@@ -294,6 +298,7 @@ def timestamped_forecast_path(
             "model_selection_reason": fit.get("selection_reason"),
             "fit_diagnostics": fit.get("diagnostics"),
             "forecast_path": summary["path"],
+            "factor_scenarios": factor_scenarios,
             "terminal_directional_probability": {
                 "up": terminal["probability_up"],
                 "down": terminal["probability_down"],

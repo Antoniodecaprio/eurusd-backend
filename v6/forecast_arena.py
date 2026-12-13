@@ -443,7 +443,14 @@ def _regime_aware_weights(
         final_status = "global_fallback_invalid_mixture"
     else:
         final = {name: value / total_final for name, value in final.items()}
-        final_status = "applied"
+        high_fallback = bool(high_diag.get("global_weights_used", False))
+        low_fallback = bool(low_diag.get("global_weights_used", False))
+        if high_fallback and low_fallback:
+            final_status = "global_fallback_insufficient_regime_evidence"
+        elif high_fallback or low_fallback:
+            final_status = "applied_with_single_regime_global_fallback"
+        else:
+            final_status = "applied"
 
     return final, {
         "status": final_status,

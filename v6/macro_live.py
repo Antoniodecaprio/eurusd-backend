@@ -695,8 +695,12 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
     """Align comparable US/euro monthly yields without interpolating missing months."""
     if us is None or euro is None or us.empty or euro.empty:
         return {"status": "awaiting_matching_series", "spread_percentage_points": None}
-    us_monthly = us.resample("MS").last().dropna()
-    euro_monthly = euro.resample("MS").last().dropna()
+    # Compare like with like: euro-area series are monthly observations
+    # (monthly averages), while DGS10 is daily. Aggregate both to the
+    # arithmetic mean for each calendar month instead of comparing a US
+    # month-end close with a euro-area monthly average.
+    us_monthly = us.resample("MS").mean().dropna()
+    euro_monthly = euro.resample("MS").mean().dropna()
     aligned = pd.concat({"us": us_monthly, "euro_area": euro_monthly}, axis=1).dropna()
     if aligned.empty:
         return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
@@ -709,7 +713,8 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
         "euro_area_value_percent": float(latest["euro_area"]),
         "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
         "formula": "US yield minus euro-area yield",
-        "availability": "observation-period alignment only; not a point-in-time release-vintage series",
+        "availability": "matched calendar-month averages; not a point-in-time release-vintage series",
+        "aggregation": "arithmetic monthly mean for both source series",
         "forecast_weight": 0.0,
     }
 

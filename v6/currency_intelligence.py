@@ -812,6 +812,16 @@ def fit_currency_derived_forecast(
                 "promotion_state": promotion_state,
                 "distribution_method": interval_method,
                 "validation_residual_count": int(len(residuals)),
+                "predictive_residual_samples_log_return": (
+                    [float(value) for value in residuals]
+                    if interval_method == "chronological_out_of_sample_empirical_residual_quantiles"
+                    else []
+                ),
+                "predictive_residual_distribution": (
+                    "empirical_chronological_oos_residuals"
+                    if interval_method == "chronological_out_of_sample_empirical_residual_quantiles"
+                    else "gaussian_historical_target_volatility_fallback"
+                ),
                 "final_component_predictions_log_return": final_predictions,
                 "feature_importance": _feature_importance(final_models, features.columns),
                 "currency_strength": feature_meta,

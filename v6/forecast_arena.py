@@ -239,42 +239,202 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
     return {n:v/total for n,v in result.items()}
 
 
-def _combine_distributions(distributions: dict[str, dict[str, Any]],
-                           weights: dict[str, float], spot: float) -> dict[str, Any]:
-    available = {name: value for name, value in distributions.items()
-                 if value.get("status") == "available" and
-                 value.get("median") is not None and
-                 value.get("variance_log_price") is not None}
-    active_weights = {name: max(0.0, float(weights.get(name, 0.0))) for name in available}
-    total = sum(active_weights.values())
-    if not available or total <= 0:
-        raise ValueError("no_usable_component_distributions")
-    active_weights = {name: value / total for name, value in active_weights.items()}
-    means = {name: float(np.log(value["median"])) for name, value in available.items()}
-    mean = sum(active_weights[name] * means[name] for name in available)
-    variance = sum(
-        active_weights[name] * (
-            float(available[name]["variance_log_price"]) +
-            (means[name] - mean) ** 2
-        ) for name in available
+def _normal_cdf(value: float) -> float:
+    from math import erf, sqrt
+    return 0.5 * (1.0 + erf(float(value) / sqrt(2.0)))
+
+
+def _weighted_mixture_quantile(
+    probability: float,
+    components: list[dict[str, float]],
+) -> float:
+    """Invert a weighted Gaussian mixture CDF in log-price space."""
+    if not 0.0 < probability < 1.0:
+        raise ValueError("mixture_quantile_probability_out_of_range")
+    lower = min(
+        item["mean_log_price"] - 12.0 * item["sd_log_price"]
+        for item in components
     )
-    sd = max(variance, 1e-14) ** 0.5
-    from math import erf
-    cdf = lambda z: 0.5 * (1.0 + erf(z / (2.0 ** 0.5)))
+    upper = max(
+        item["mean_log_price"] + 12.0 * item["sd_log_price"]
+        for item in components
+    )
+    for _ in range(120):
+        midpoint = 0.5 * (lower + upper)
+        cdf = sum(
+            item["weight"] * _normal_cdf(
+                (midpoint - item["mean_log_price"]) / item["sd_log_price"]
+            )
+            for item in components
+        )
+        if cdf < probability:
+            lower = midpoint
+        else:
+            upper = midpoint
+    return 0.5 * (lower + upper)
+
+
+def _combine_distributions(
+    distributions: dict[str, dict[str, Any]],
+    weights: dict[str, float],
+    spot: float,
+) -> dict[str, Any]:
+    """Combine component predictive distributions as a true weighted mixture.
+
+    Component distributions are represented as Gaussian approximations in
+    log-price space. Point probabilities are averaged from the component
+    forecasts themselves, preserving probability-only calibration applied to
+    an individual model. Quantiles are obtained from the mixture CDF rather
+    than from a moment-matched single Gaussian.
+    """
+    if not np.isfinite(spot) or spot <= 0:
+        raise ValueError("invalid_ensemble_reference_price")
+
+    components = []
+    for name, value in distributions.items():
+        if (
+            value.get("status") != "available"
+            or value.get("median") is None
+            or value.get("variance_log_price") is None
+        ):
+            continue
+        try:
+            median = float(value["median"])
+            variance = float(value["variance_log_price"])
+            weight = float(weights.get(name, 0.0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (
+            not np.isfinite(median) or median <= 0
+            or not np.isfinite(variance) or variance < 0
+            or not np.isfinite(weight) or weight < 0
+        ):
+            continue
+        mean_log = value.get("mean_log_price")
+        try:
+            mean_log = float(mean_log) if mean_log is not None else float(np.log(median))
+        except (TypeError, ValueError, OverflowError):
+            mean_log = float(np.log(median))
+        if not np.isfinite(mean_log):
+            continue
+        sd = max(float(np.sqrt(variance)), 1e-8)
+
+        component_probability = value.get("probability_up")
+        try:
+            component_probability = float(component_probability)
+        except (TypeError, ValueError, OverflowError):
+            component_probability = _normal_cdf(
+                (mean_log - float(np.log(spot))) / sd
+            )
+        if not np.isfinite(component_probability) or not 0.0 <= component_probability <= 1.0:
+            component_probability = _normal_cdf(
+                (mean_log - float(np.log(spot))) / sd
+            )
+
+        components.append({
+            "name": name,
+            "weight": weight,
+            "mean_log_price": mean_log,
+            "variance_log_price": variance,
+            "sd_log_price": sd,
+            "probability_up": component_probability,
+        })
+
+    total = sum(item["weight"] for item in components)
+    if not components or total <= 0:
+        raise ValueError("no_usable_component_distributions")
+
+    for item in components:
+        item["weight"] /= total
+
+    mean_log = sum(
+        item["weight"] * item["mean_log_price"] for item in components
+    )
+    variance_log = sum(
+        item["weight"] * (
+            item["variance_log_price"]
+            + (item["mean_log_price"] - mean_log) ** 2
+        )
+        for item in components
+    )
+
+    q05 = _weighted_mixture_quantile(0.05, components)
+    q25 = _weighted_mixture_quantile(0.25, components)
+    q50 = _weighted_mixture_quantile(0.50, components)
+    q75 = _weighted_mixture_quantile(0.75, components)
+    q95 = _weighted_mixture_quantile(0.95, components)
+
+    # Model-averaged event probability. This deliberately respects a
+    # component's probability-only calibration, when one has been applied.
+    probability_up = float(sum(
+        item["weight"] * item["probability_up"] for item in components
+    ))
+    probability_up = float(np.clip(probability_up, 0.0, 1.0))
+
+    serialised_components = [
+        {
+            "name": item["name"],
+            "weight": float(item["weight"]),
+            "mean_log_price": float(item["mean_log_price"]),
+            "variance_log_price": float(item["variance_log_price"]),
+        }
+        for item in components
+    ]
+
     return {
         "status": "available",
-        "median": float(np.exp(mean)),
-        "variance_log_price": float(variance),
-        "interval_50": {"lower": float(np.exp(mean - 0.6744897501960817 * sd)),
-                        "upper": float(np.exp(mean + 0.6744897501960817 * sd))},
-        "interval_90": {"lower": float(np.exp(mean - 1.6448536269514722 * sd)),
-                        "upper": float(np.exp(mean + 1.6448536269514722 * sd))},
-        "probability_up": cdf((mean - np.log(spot)) / sd),
-        "probability_down": cdf((np.log(spot) - mean) / sd),
-        "reference_price": spot,
-        "diagnostics": {"weights": active_weights, "components": list(available)},
+        "median": float(np.exp(q50)),
+        "mean_log_price": float(mean_log),
+        "variance_log_price": float(variance_log),
+        "interval_50": {"lower": float(np.exp(q25)), "upper": float(np.exp(q75))},
+        "interval_90": {"lower": float(np.exp(q05)), "upper": float(np.exp(q95))},
+        "probability_up": probability_up,
+        "probability_down": float(1.0 - probability_up),
+        "reference_price": float(spot),
+        "diagnostics": {
+            "weights": {item["name"]: float(item["weight"]) for item in components},
+            "components": [item["name"] for item in components],
+            "distribution_aggregation": "weighted_mixture_of_component_gaussian_log_price_distributions",
+            "quantile_method": "numerical_inversion_of_weighted_mixture_cdf",
+            "probability_aggregation": "weighted_average_of_component_event_probabilities",
+            "component_probability_calibration_preserved": True,
+            "predictive_components": serialised_components,
+        },
     }
 
+
+def _mixture_log_predictive_density(
+    observed_log_price: float,
+    components: list[dict[str, Any]],
+) -> float | None:
+    """Evaluate log predictive density for a persisted Gaussian mixture."""
+    from math import log, pi
+
+    terms = []
+    for component in components or []:
+        try:
+            weight = float(component["weight"])
+            mean = float(component["mean_log_price"])
+            variance = float(component["variance_log_price"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if (
+            not np.isfinite(weight) or weight <= 0
+            or not np.isfinite(mean)
+            or not np.isfinite(variance) or variance <= 0
+        ):
+            return None
+        terms.append(
+            log(weight)
+            - 0.5 * (
+                log(2.0 * pi * variance)
+                + (float(observed_log_price) - mean) ** 2 / variance
+            )
+        )
+    if not terms:
+        return None
+    peak = max(terms)
+    return float(peak + log(sum(np.exp(value - peak) for value in terms)))
 
 def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
     # De-overlap the 72-hour target windows before reporting effective sample size.

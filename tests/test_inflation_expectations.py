@@ -6,6 +6,7 @@ import pytest
 from inflation_expectations import (
     ecb_round_from_p12m_target,
     parse_ecb_release_dates,
+    validate_ecb_release_calendar,
     parse_philly_release_dates,
     select_latest_philly_expectation,
 )
@@ -85,5 +86,8 @@ SPF round Questionnaire sent out Deadline to reply Results published
 
 
 def test_ecb_release_register_fails_closed_on_truncated_document():
+    partial = parse_ecb_release_dates(
+        "1999Q4 27/10/1999 03/11/1999 09/12/1999"
+    )
     with pytest.raises(ValueError, match="too few published rounds"):
-        parse_ecb_release_dates("1999Q4 27/10/1999 03/11/1999 09/12/1999")
+        validate_ecb_release_calendar(partial)

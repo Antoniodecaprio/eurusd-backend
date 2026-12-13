@@ -166,12 +166,17 @@ def parse_ecb_release_dates(document_text: str) -> dict[str, date]:
         result[match.group("round")] = datetime.strptime(
             raw_release, "%d/%m/%Y"
         ).date()
-    if len(result) < 50:
+    return result
+
+
+def validate_ecb_release_calendar(release_dates: dict[str, date]) -> dict[str, date]:
+    """Reject truncated/incomplete calendar downloads instead of guessing dates."""
+    if len(release_dates) < 50:
         raise ValueError(
             "ECB SPF release-date register yielded too few published rounds; "
             "refusing to infer historical release dates."
         )
-    return result
+    return release_dates
 
 
 @lru_cache(maxsize=1)
@@ -182,7 +187,7 @@ def fetch_ecb_release_calendar() -> dict[str, date]:
     response = _get(ECB_RELEASE_DATES_URL)
     reader = PdfReader(BytesIO(response.content))
     text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    return parse_ecb_release_dates(text)
+    return validate_ecb_release_calendar(parse_ecb_release_dates(text))
 
 
 def _ecb_report_release_date(round_id: str) -> tuple[date, str]:

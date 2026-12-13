@@ -10,6 +10,7 @@ an EUR/USD direction or alter the production forecast path.
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
 from datetime import datetime, timedelta, timezone
@@ -487,6 +488,75 @@ def build_macro_context(
     }
 
 
+
+FRED_CONTEXT_SERIES = {
+    "us_headline_cpi": {"series_id": "CPIAUCSL", "label": "US CPI", "units": "index_1982_1984_100", "frequency": "monthly"},
+    "euro_area_hicp": {"series_id": "CP0000EZ19M086NEST", "label": "Euro area HICP", "units": "index_2015_100", "frequency": "monthly"},
+    "eur_usd_reference": {"series_id": "DEXUSEU", "label": "US dollars per euro", "units": "USD_per_EUR", "frequency": "daily"},
+}
+
+
+def _fetch_fred_context() -> dict[str, Any]:
+    """Return validated, source-stamped FRED observations for Macro Context."""
+    api_key = os.getenv("FRED_API_KEY", "").strip()
+    retrieved = _utc_now()
+    if not api_key:
+        return {
+            "status": "awaiting_credentials",
+            "provider": "Federal Reserve Bank of St. Louis FRED",
+            "retrieved_at_utc": retrieved.isoformat(),
+            "reason": "FRED_API_KEY is not available to the V6 runtime.",
+            "series": {},
+        }
+    try:
+        from .research_models import _fred_observations
+        output: dict[str, Any] = {}
+        failures: dict[str, str] = {}
+        for name, definition in FRED_CONTEXT_SERIES.items():
+            try:
+                observations = _fred_observations(definition["series_id"], api_key)
+                tail = observations.tail(24)
+                rows = [
+                    {"observation_date": stamp.isoformat(), "value": float(value)}
+                    for stamp, value in tail.items()
+                ]
+                if not rows:
+                    raise ValueError("fred_series_empty")
+                output[name] = {
+                    **definition,
+                    "status": "available",
+                    "observation_count_returned": len(observations),
+                    "latest_observation_date": rows[-1]["observation_date"],
+                    "latest_value": rows[-1]["value"],
+                    "observations": rows,
+                }
+            except Exception as exc:
+                failures[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                output[name] = {**definition, "status": "failed", "error": failures[name], "observations": []}
+        return {
+            "status": "available" if not failures else "degraded",
+            "provider": "Federal Reserve Bank of St. Louis FRED",
+            "retrieved_at_utc": retrieved.isoformat(),
+            "cache_ttl_seconds": 900,
+            "series": output,
+            "failed_series": failures,
+            "limitations": [
+                "FRED observations are dated by observation period, not release timestamp.",
+                "This response does not claim point-in-time revision vintages or CPI consensus-surprise semantics.",
+                "Daily FX observations are not period-aligned with monthly CPI indices.",
+            ],
+            "attribution": {"text": "Federal Reserve Bank of St. Louis, FRED", "url": "https://fred.stlouisfed.org/"},
+        }
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "provider": "Federal Reserve Bank of St. Louis FRED",
+            "retrieved_at_utc": retrieved.isoformat(),
+            "error": type(exc).__name__,
+            "series": {},
+        }
+
+
 @router.get("/v6/macro-context")
 def live_macro_context(days: int = Query(7, ge=1, le=14)):
     """Return source-stamped EUR/USD calendar and official CPI context."""
@@ -502,8 +572,11 @@ def live_macro_context(days: int = Query(7, ge=1, le=14)):
     except Exception as exc:
         bls = {"status": "unavailable", "provider": "US Bureau of Labor Statistics", "error": f"{type(exc).__name__}"}
     result = build_macro_context(calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days)
+    fred = _fetch_fred_context()
+    result["fred"] = fred
     result["source_health"] = {
         "calendar": "available" if calendar and calendar.get("status") == "available" else "unavailable",
         "official_cpi": "available" if bls and bls.get("status") == "available" else "partial_or_unavailable",
+        "fred": fred.get("status", "unknown"),
     }
     return result

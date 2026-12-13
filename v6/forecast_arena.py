@@ -263,6 +263,23 @@ def _component_cdf(value: float, component: dict[str, Any]) -> float:
     return _normal_cdf((value - mean) / np.sqrt(variance))
 
 
+
+def _component_mid_cdf(value: float, component: dict[str, Any]) -> float:
+    """Use mid-rank PIT for discrete empirical residual distributions."""
+    if component.get("distribution_family") != "empirical_residual":
+        return _component_cdf(value, component)
+    mean = float(component["mean_log_price"])
+    samples = np.asarray(
+        component.get("residual_samples_log_return") or [], dtype=float
+    )
+    samples = samples[np.isfinite(samples)]
+    if len(samples) < 3:
+        raise ValueError("empirical_residual_distribution_insufficient_samples")
+    threshold = float(value) - mean
+    below = int(np.sum(samples < threshold))
+    tied = int(np.sum(samples == threshold))
+    return float((below + 0.5 * tied) / len(samples))
+
 def _component_survival(value: float, component: dict[str, Any]) -> float:
     """Upper-tail probability for a component at a log-price threshold."""
     mean = float(component["mean_log_price"])
@@ -1221,7 +1238,7 @@ def _forecast_cdf_at_log_price(
             return None
         try:
             value = sum(
-                (weight / total) * _component_cdf(observed_log_price, component)
+                (weight / total) * _component_mid_cdf(observed_log_price, component)
                 for weight, component in usable
             )
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -1259,7 +1276,7 @@ def _forecast_cdf_at_log_price(
         }
         try:
             return float(np.clip(
-                _component_cdf(observed_log_price, component), 0.0, 1.0
+                _component_mid_cdf(observed_log_price, component), 0.0, 1.0
             ))
         except (KeyError, TypeError, ValueError, OverflowError):
             return None

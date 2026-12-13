@@ -346,6 +346,9 @@ def outcome_validation(
     profit_taking_multiplier: float = Query(1.0, gt=0.05, le=5.0),
     stop_loss_multiplier: float = Query(1.0, gt=0.05, le=5.0),
     volatility_lookback: int = Query(168, ge=24, le=2000),
+    origin_sampling: str = Query("horizon_spaced", description="horizon_spaced or cusum"),
+    cusum_threshold_multiplier: float = Query(1.0, gt=0.05, le=5.0),
+    cusum_volatility_lookback: int = Query(168, ge=24, le=2000),
 ):
     """Walk-forward score BUY/SELL/HOLD barrier outcomes against unseen candles."""
     tf = timeframe.strip().upper()
@@ -353,6 +356,8 @@ def outcome_validation(
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     if barrier_mode not in {"fixed_pips", "volatility_scaled"}:
         raise HTTPException(status_code=400, detail="Use barrier_mode=fixed_pips or volatility_scaled")
+    if origin_sampling not in {"horizon_spaced", "cusum"}:
+        raise HTTPException(status_code=400, detail="Use origin_sampling=horizon_spaced or cusum")
     try:
         candles, metadata = fetch_timeframe(tf, minimum_candles=400)
         result = walk_forward_outcome_validation(
@@ -362,6 +367,9 @@ def outcome_validation(
             profit_taking_multiplier=profit_taking_multiplier,
             stop_loss_multiplier=stop_loss_multiplier,
             volatility_lookback=volatility_lookback,
+            origin_sampling=origin_sampling,
+            cusum_threshold_multiplier=cusum_threshold_multiplier,
+            cusum_volatility_lookback=cusum_volatility_lookback,
         )
         result["data"] = {
             "source": metadata.get("source"),

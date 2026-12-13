@@ -962,6 +962,36 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             "evaluable_n": 0,
             "reason": "No matured record contains a valid predictive CDF value.",
         }
+    quantile_labels = {
+        "q05": 0.05, "q25": 0.25, "q50": 0.50,
+        "q75": 0.75, "q95": 0.95,
+    }
+    quantile_metrics = {}
+    for quantile_name, quantile_probability in quantile_labels.items():
+        values = []
+        for row in independent:
+            loss = (row.get("pinball_loss_pips") or {}).get(quantile_name)
+            try:
+                numeric = float(loss)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if np.isfinite(numeric) and numeric >= 0:
+                values.append(numeric)
+        if values:
+            quantile_metrics[quantile_name] = {
+                "probability": quantile_probability,
+                "mean_pinball_loss_pips": float(np.mean(values)),
+                "evaluable_n": len(values),
+            }
+    metrics["quantile_pinball_loss"] = {
+        "status": "evaluated" if quantile_metrics else "not_evaluable",
+        "lower_is_better": True,
+        "quantiles": quantile_metrics,
+        "interpretation": (
+            "Pinball loss evaluates quantile accuracy and penalizes both "
+            "miscalibration and excessively wide forecast quantiles."
+        ),
+    }
     metrics["posterior_predictive_checks"] = {
         "interval_50_coverage_available": bool(covered_50),
         "interval_90_coverage_available": bool(covered_90),
@@ -1539,6 +1569,50 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
 
 
 
+
+def _pinball_loss_pips(
+    actual_price: float,
+    forecast_quantile_price: float,
+    quantile_probability: float,
+) -> float:
+    """Pinball loss for a price quantile, measured in EUR/USD pips."""
+    actual = float(actual_price)
+    predicted = float(forecast_quantile_price)
+    probability = float(quantile_probability)
+    if (
+        not np.isfinite(actual) or actual <= 0
+        or not np.isfinite(predicted) or predicted <= 0
+        or not np.isfinite(probability) or not 0.0 < probability < 1.0
+    ):
+        raise ValueError("invalid_pinball_loss_input")
+    error = actual - predicted
+    loss = max(probability * error, (probability - 1.0) * error)
+    return float(loss * 10000.0)
+
+
+def _forecast_quantile_points(
+    forecast: dict[str, Any],
+) -> dict[str, float]:
+    """Read the five standard quantiles from the issued median and intervals."""
+    interval_50 = forecast.get("interval_50") or {}
+    interval_90 = forecast.get("interval_90") or {}
+    candidates = {
+        "q05": interval_90.get("lower"),
+        "q25": interval_50.get("lower"),
+        "q50": forecast.get("median"),
+        "q75": interval_50.get("upper"),
+        "q95": interval_90.get("upper"),
+    }
+    quantiles = {}
+    for name, value in candidates.items():
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if np.isfinite(numeric) and numeric > 0:
+            quantiles[name] = numeric
+    return quantiles
+
 def _forecast_log_predictive_score(
     forecast: dict[str, Any],
     observed_log_price: float,
@@ -1741,6 +1815,15 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 bool(float(lower_90) <= actual <= float(upper_90))
                 if lower_90 is not None and upper_90 is not None else None
             )
+            quantile_points = _forecast_quantile_points(forecast)
+            quantile_probabilities = {
+                "q05": 0.05, "q25": 0.25, "q50": 0.50,
+                "q75": 0.75, "q95": 0.95,
+            }
+            pinball_losses = {
+                key: _pinball_loss_pips(actual, value, quantile_probabilities[key])
+                for key, value in quantile_points.items()
+            }
             models[name] = {
                 "status": "scored",
                 "median": float(forecast["median"]),
@@ -1759,6 +1842,8 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 ),
                 "covered_50": covered_50,
                 "covered_90": covered_90,
+                "forecast_quantiles": quantile_points,
+                "pinball_loss_pips": pinball_losses,
                 "interval_width_50_pips": (
                     (float(upper_50) - float(lower_50)) * 10000.0
                     if lower_50 is not None and upper_50 is not None else None

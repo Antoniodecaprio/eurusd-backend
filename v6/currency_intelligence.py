@@ -587,6 +587,51 @@ def _fit_predict(model: Any, x_train: np.ndarray, y_train: np.ndarray,
     return prediction
 
 
+
+def _latest_aligned_pair_source_observations(
+    histories: dict[str, pd.Series],
+    origin_timestamp: Any,
+    pair_metadata: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    """Capture compact, exact-origin cross-rate observations for the Arena.
+
+    Only pair observations whose timestamp exactly matches the primary
+    completed-candle origin are retained. The histories may merge live and
+    archived observations, so the provider label explicitly avoids claiming
+    per-observation upstream independence.
+    """
+    target = pd.Timestamp(origin_timestamp)
+    if target.tzinfo is None:
+        target = target.tz_localize("UTC")
+    else:
+        target = target.tz_convert("UTC")
+    meta_by_pair = pair_metadata or {}
+    observations: dict[str, list[dict[str, Any]]] = {}
+    providers: dict[str, str] = {}
+    for pair, original in histories.items():
+        if not isinstance(original, pd.Series) or original.empty:
+            continue
+        series = pd.to_numeric(original, errors="coerce").copy()
+        series.index = pd.DatetimeIndex(pd.to_datetime(series.index, utc=True, errors="coerce"))
+        series = series[~series.index.duplicated(keep="last")].sort_index()
+        if target not in series.index:
+            continue
+        value = float(series.loc[target])
+        if not np.isfinite(value) or value <= 0:
+            continue
+        series_id = f"FX:{str(pair).upper()}:latest_aligned_completed_bar"
+        observations[series_id] = [{
+            "observed_at": target.isoformat(),
+            "value": value,
+        }]
+        metadata = meta_by_pair.get(pair) or {}
+        live_provider = str(metadata.get("provider") or "unknown")
+        providers[series_id] = (
+            f"{live_provider}; merged_live_and_archived_history; "
+            "per_observation_upstream_lineage_unverified"
+        )
+    return observations, providers
+
 def fit_currency_derived_forecast(
     candles: pd.DataFrame,
     horizon_bars: int = 72,
@@ -778,6 +823,12 @@ def fit_currency_derived_forecast(
 
         spot = float(close.dropna().iloc[-1])
         median = float(spot * np.exp(expected_log_return + q50))
+        latest_pair_observations, latest_pair_providers = (
+            _latest_aligned_pair_source_observations(
+                histories, features.index[-1],
+                source_meta.get("pair_metadata") or {},
+            )
+        )
         result = {
             "status": "available",
             "median": median,
@@ -826,6 +877,11 @@ def fit_currency_derived_forecast(
                 "feature_importance": _feature_importance(final_models, features.columns),
                 "currency_strength": feature_meta,
                 "pair_sources": source_meta,
+                "latest_aligned_pair_source_series": sorted(latest_pair_observations),
+                "latest_pair_source_lineage_policy": (
+                    "exact_timestamp_match_to_latest_completed_primary_candle;"
+                    "merged_live_archive_upstream_lineage_not_assumed"
+                ),
                 "slow_reference_context": reference_meta,
                 "limitations": [
                     "Cross-pair returns are correlated exposures, not independent votes.",
@@ -835,6 +891,11 @@ def fit_currency_derived_forecast(
                     "This model is research-only and never controls broker execution.",
                 ],
             },
+            # Private payload consumed by the Forecast Arena after the immutable
+            # forecast record is committed. It stores only the exact latest
+            # cross-rate values used at the primary candle origin.
+            "_source_observations": latest_pair_observations,
+            "_source_observation_providers": latest_pair_providers,
         }
         return result
     except Exception as exc:

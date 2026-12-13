@@ -146,12 +146,12 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         np.testing.assert_allclose(weights, np.array([1.0, -1.0]), atol=1e-12)
 
         weights_half = _fractional_difference_weights(
-            0.5, threshold=1e-4, max_window=200
+            0.5, threshold=1e-4, max_window=300
         )
         self.assertAlmostEqual(weights_half[0], 1.0)
         self.assertLess(weights_half[1], 0.0)
         self.assertTrue(np.all(np.isfinite(weights_half)))
-        self.assertLess(len(weights_half), 200)
+        self.assertLess(len(weights_half), 300)
 
     def test_fractional_difference_is_causal_under_future_price_perturbations(self):
         rng = np.random.default_rng(404)

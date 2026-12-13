@@ -728,6 +728,22 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 models[name] = {"status": "unavailable"}
                 continue
             p_up = float(forecast.get("probability_up", 0.5))
+            actual_log_price = float(np.log(actual))
+            mixture_components = (
+                (forecast.get("diagnostics") or {}).get("predictive_components") or []
+            )
+            log_predictive_score = _mixture_log_predictive_density(
+                actual_log_price, mixture_components
+            )
+            if log_predictive_score is None:
+                variance = max(
+                    float(forecast.get("variance_log_price", 1e-8)), 1e-12
+                )
+                log_predictive_score = -0.5 * (
+                    np.log(2.0 * np.pi * variance)
+                    + (actual_log_price - np.log(float(forecast["median"]))) ** 2
+                    / variance
+                )
             models[name] = {
                 "status": "scored",
                 "median": float(forecast["median"]),
@@ -738,13 +754,7 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 "absolute_error_pips": abs(float(forecast["median"]) - actual) * 10000.0,
                 "signed_error_pips": (float(forecast["median"]) - actual) * 10000.0,
                 "brier_score": (p_up - int(actual > float(record["spot"]))) ** 2,
-                "log_predictive_score": float(
-                    -0.5 * (
-                        np.log(2.0 * np.pi * max(float(forecast.get("variance_log_price", 1e-8)), 1e-12))
-                        + (np.log(actual) - np.log(float(forecast["median"]))) ** 2
-                        / max(float(forecast.get("variance_log_price", 1e-8)), 1e-12)
-                    )
-                ),
+                "log_predictive_score": float(log_predictive_score),
             }
         outcome = {
             "status": "scored",

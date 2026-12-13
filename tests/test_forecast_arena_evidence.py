@@ -241,7 +241,9 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             },
         }
         report = _build_input_synchronization_report(
-            frame, metadata, standalone, issued, ["CPIAUCSL", "CP0000EZ19M086NEST"]
+            frame, metadata, standalone, issued,
+            ["CPIAUCSL", "CP0000EZ19M086NEST"],
+            ["FX:EURGBP:latest_aligned_completed_bar", "FX:USDJPY:latest_aligned_completed_bar"],
         )
         self.assertTrue(report["synchronization_checks"]["primary_snapshot_available"])
         self.assertTrue(report["synchronization_checks"]["currency_feature_matches_primary_candle"])
@@ -252,6 +254,14 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(
             report["currency_cross_market"]["eur_pair_coverage"], 3
+        )
+        self.assertEqual(
+            report["currency_cross_market"]["source_series_ids"],
+            ["FX:EURGBP:latest_aligned_completed_bar", "FX:USDJPY:latest_aligned_completed_bar"],
+        )
+        self.assertEqual(
+            report["macro_context"]["source_series_ids"],
+            ["CPIAUCSL", "CP0000EZ19M086NEST"],
         )
         self.assertEqual(
             report["as_of_policy"]["all_model_outputs_frozen_before_issued_at"], True

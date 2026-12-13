@@ -740,8 +740,12 @@ def build_currency_features(
         }
 
     # Preserve official slow context and its age; it is never treated as intraday data.
+    # Expired monthly rate spreads must remain missing until the common
+    # optional-feature handling below adds an explicit missingness flag.
     for column in list(features.columns):
         if column.startswith("ecb_") or column.startswith("fred_"):
+            if column.startswith("fred_us_minus_euro_"):
+                continue
             features[column] = features[column].fillna(0.0)
     features = features.replace([np.inf, -np.inf], np.nan)
     required = [

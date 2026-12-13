@@ -31,6 +31,7 @@ from advanced_features import build_advanced_feature_frame
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
+from inflation_expectations import fetch_current_expectations
 from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
@@ -1243,6 +1244,17 @@ def get_macro_catalog():
             "source_current_csv": "/macro/source/{series_id}.csv",
             "source_vintages_csv": "/macro/source/{series_id}.csv?vintages=true",
         },
+    }
+
+
+@app.get("/macro/inflation-expectations")
+def get_macro_inflation_expectations():
+    """Research-only forward-looking inflation expectations; never used in /forecast."""
+    cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
+    return {
+        "status": "success",
+        "schema_version": "1.0",
+        "data": fetch_current_expectations(cache_key),
     }
 
 

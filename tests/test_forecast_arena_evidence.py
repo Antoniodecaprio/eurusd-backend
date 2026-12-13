@@ -9,7 +9,8 @@ from v6.forecast_arena import (
     _combine_distributions, _build_input_synchronization_report,
     _forecast_log_predictive_score, _calibrate_model_probability,
     _forecast_cdf_at_log_price, _regime_aware_weights,
-    _persist_source_series_snapshots,
+    _persist_source_series_snapshots, _pinball_loss_pips,
+    _forecast_quantile_points,
 )
 
 
@@ -80,6 +81,10 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
                     "interval_width_50_pips": 12.0,
                     "interval_width_90_pips": 24.0,
                     "pit_value": (i + 1) / 37.0,
+                    "pinball_loss_pips": {
+                        "q05": 5.0, "q25": 7.0, "q50": 9.0,
+                        "q75": 11.0, "q95": 13.0,
+                    },
                 }}},
             })
         metrics = _metrics(rows, "MODEL")
@@ -92,6 +97,16 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertEqual(metrics["pit_diagnostics"]["status"], "descriptive_only")
         self.assertEqual(metrics["pit_diagnostics"]["evaluable_n"], metrics["n"])
         self.assertEqual(len(metrics["pit_diagnostics"]["histogram"]), 10)
+        self.assertEqual(metrics["quantile_pinball_loss"]["status"], "evaluated")
+        self.assertTrue(metrics["quantile_pinball_loss"]["lower_is_better"])
+        self.assertEqual(
+            metrics["quantile_pinball_loss"]["quantiles"]["q95"]["mean_pinball_loss_pips"],
+            13.0,
+        )
+        self.assertEqual(
+            metrics["quantile_pinball_loss"]["quantiles"]["q50"]["evaluable_n"],
+            metrics["n"],
+        )
 
     def test_supabase_is_mandatory_and_no_local_fallback_exists(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}, clear=False):
@@ -757,6 +772,36 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertEqual(result["source_series_snapshot_ids"], [])
         self.assertEqual(result["macro_source_series_memory_status"], "not_available")
         self.assertEqual(result["currency_source_series_memory_status"], "not_available")
+
+
+    def test_pinball_loss_is_asymmetric_and_measured_in_pips(self):
+        self.assertAlmostEqual(
+            _pinball_loss_pips(1.1010, 1.1000, 0.90),
+            9.0,
+            places=10,
+        )
+        self.assertAlmostEqual(
+            _pinball_loss_pips(1.0990, 1.1000, 0.10),
+            9.0,
+            places=10,
+        )
+
+    def test_forecast_quantile_extraction_uses_issued_interval_endpoints(self):
+        forecast = {
+            "median": 1.1000,
+            "interval_50": {"lower": 1.0990, "upper": 1.1010},
+            "interval_90": {"lower": 1.0980, "upper": 1.1020},
+        }
+        self.assertEqual(
+            _forecast_quantile_points(forecast),
+            {
+                "q05": 1.0980,
+                "q25": 1.0990,
+                "q50": 1.1000,
+                "q75": 1.1010,
+                "q95": 1.1020,
+            },
+        )
 
 
 if __name__ == "__main__":

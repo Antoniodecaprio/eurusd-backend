@@ -342,16 +342,26 @@ def outcome_validation(
     adverse_pips: float = Query(10.0, gt=0, le=500),
     max_origins: int = Query(100, ge=20, le=250),
     simulations: int = Query(3000, ge=1000, le=10000),
+    barrier_mode: str = Query("fixed_pips", description="fixed_pips or volatility_scaled"),
+    profit_taking_multiplier: float = Query(1.0, gt=0.05, le=5.0),
+    stop_loss_multiplier: float = Query(1.0, gt=0.05, le=5.0),
+    volatility_lookback: int = Query(168, ge=24, le=2000),
 ):
     """Walk-forward score BUY/SELL/HOLD barrier outcomes against unseen candles."""
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    if barrier_mode not in {"fixed_pips", "volatility_scaled"}:
+        raise HTTPException(status_code=400, detail="Use barrier_mode=fixed_pips or volatility_scaled")
     try:
         candles, metadata = fetch_timeframe(tf, minimum_candles=400)
         result = walk_forward_outcome_validation(
             candles, tf, horizon_bars=horizon_bars, target_pips=target_pips,
             adverse_pips=adverse_pips, max_origins=max_origins, simulations=simulations,
+            barrier_mode=barrier_mode,
+            profit_taking_multiplier=profit_taking_multiplier,
+            stop_loss_multiplier=stop_loss_multiplier,
+            volatility_lookback=volatility_lookback,
         )
         result["data"] = {
             "source": metadata.get("source"),

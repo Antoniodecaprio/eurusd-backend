@@ -9,6 +9,7 @@ from v6.forecast_arena import (
     _combine_distributions, _build_input_synchronization_report,
     _forecast_log_predictive_score, _calibrate_model_probability,
     _forecast_cdf_at_log_price, _regime_aware_weights,
+    _persist_source_series_snapshots,
 )
 
 
@@ -680,6 +681,82 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
         self.assertTrue(diagnostics["high_regime"]["global_weights_used"])
         self.assertTrue(diagnostics["low_regime"]["global_weights_used"])
+
+
+    def test_source_snapshot_persistence_records_macro_and_unverified_currency_lineage(self):
+        class FakeIntelligenceStore:
+            def __init__(self):
+                self.snapshots = []
+
+            def save_source_series_snapshot(self, snapshot):
+                self.snapshots.append(snapshot)
+                return True
+
+        store = FakeIntelligenceStore()
+        macro = {
+            "FRED:CPIAUCSL": [
+                {"observed_at": "2026-12-01T00:00:00+00:00", "value": 330.0}
+            ],
+        }
+        currency = {
+            "FX:EURGBP:latest_aligned_completed_bar": [
+                {"observed_at": "2026-12-13T12:00:00+00:00", "value": 0.85}
+            ],
+        }
+        providers = {
+            "FX:EURGBP:latest_aligned_completed_bar": (
+                "BiQuote; merged_live_and_archived_history; "
+                "per_observation_upstream_lineage_unverified"
+            )
+        }
+        result = _persist_source_series_snapshots(
+            macro, currency, providers, intelligence_store=store
+        )
+
+        self.assertEqual(result["source_series_memory_status"], "persisted")
+        self.assertEqual(result["macro_source_series_memory_status"], "persisted")
+        self.assertEqual(result["currency_source_series_memory_status"], "persisted")
+        self.assertEqual(len(result["source_series_snapshot_ids"]), 2)
+        self.assertEqual(len(store.snapshots), 2)
+        currency_snapshot = next(
+            item for item in store.snapshots
+            if item["series_id"].startswith("FX:")
+        )
+        self.assertIn("per_observation_upstream_lineage_unverified", currency_snapshot["provider"])
+
+    def test_source_snapshot_persistence_reports_partial_family_failure(self):
+        class FakeIntelligenceStore:
+            def save_source_series_snapshot(self, snapshot):
+                return snapshot["series_id"] != "FRED:BAD"
+
+        result = _persist_source_series_snapshots(
+            {
+                "FRED:GOOD": [
+                    {"observed_at": "2026-12-01T00:00:00+00:00", "value": 100.0}
+                ],
+                "FRED:BAD": [
+                    {"observed_at": "2026-12-01T00:00:00+00:00", "value": 101.0}
+                ],
+            },
+            {
+                "FX:EURGBP:latest_aligned_completed_bar": [
+                    {"observed_at": "2026-12-13T12:00:00+00:00", "value": 0.85}
+                ],
+            },
+            {"FX:EURGBP:latest_aligned_completed_bar": "merged_lineage_unverified"},
+            intelligence_store=FakeIntelligenceStore(),
+        )
+        self.assertEqual(result["macro_source_series_memory_status"], "partial")
+        self.assertEqual(result["currency_source_series_memory_status"], "persisted")
+        self.assertEqual(result["source_series_memory_status"], "partial")
+        self.assertIn("FRED:BAD", result["source_series_errors"])
+
+    def test_source_snapshot_persistence_reports_not_available_when_no_inputs_exist(self):
+        result = _persist_source_series_snapshots({}, {}, {})
+        self.assertEqual(result["source_series_memory_status"], "not_available")
+        self.assertEqual(result["source_series_snapshot_ids"], [])
+        self.assertEqual(result["macro_source_series_memory_status"], "not_available")
+        self.assertEqual(result["currency_source_series_memory_status"], "not_available")
 
 
 if __name__ == "__main__":

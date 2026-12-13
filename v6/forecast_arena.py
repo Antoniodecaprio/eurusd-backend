@@ -572,6 +572,109 @@ def _calibrate_currency_probability(
     return diagnostics["probability_calibration"]
 
 
+
+def _build_input_synchronization_report(
+    frame: Any,
+    metadata: dict[str, Any],
+    standalone: dict[str, dict[str, Any]],
+    issued_at: datetime,
+    macro_series_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Describe the as-of alignment and provenance of the inputs used in a cycle."""
+    primary_open = frame.index[-1]
+    try:
+        if primary_open.tzinfo is None:
+            primary_open = primary_open.replace(tzinfo=timezone.utc)
+        else:
+            primary_open = primary_open.astimezone(timezone.utc)
+        primary_open_iso = _iso(primary_open)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        primary_open_iso = str(primary_open)
+
+    intelligence = metadata.get("intelligence") or {}
+    currency = standalone.get("CURRENCY_DERIVED") or {}
+    currency_diag = currency.get("diagnostics") or {}
+    currency_strength = currency_diag.get("currency_strength") or {}
+    currency_latest = currency_strength.get("latest") or {}
+    currency_timestamp = currency_latest.get("observed_at")
+    currency_aligned = currency_timestamp is not None and str(currency_timestamp) == primary_open_iso
+
+    pair_sources = currency_diag.get("pair_sources") or {}
+    pair_metadata = pair_sources.get("pair_metadata") or {}
+    pair_summary = {
+        str(pair): {
+            "provider": details.get("provider"),
+            "provider_family": details.get("provider_family"),
+            "independence_status": details.get("independence_status", "unknown"),
+            "last_timestamp": details.get("last_timestamp"),
+            "observations": details.get("observations"),
+            "open_bars_excluded": details.get("open_bars_excluded"),
+        }
+        for pair, details in pair_metadata.items()
+    }
+
+    macro = standalone.get("MACRO_FAIR_VALUE") or {}
+    macro_diag = macro.get("diagnostics") or {}
+    macro_series = sorted(str(item) for item in (macro_series_ids or []))
+
+    quality = metadata.get("quality") or {}
+    return {
+        "schema_version": "1.0",
+        "forecast_issued_at_utc": _iso(issued_at),
+        "primary_market_origin": {
+            "provider": metadata.get("source"),
+            "snapshot_id": intelligence.get("snapshot_id"),
+            "last_candle_open_utc": primary_open_iso,
+            "last_completed_candle_close_utc": quality.get("last_candle_close_utc"),
+            "quality_ready": quality.get("ready"),
+            "quality_stale": quality.get("stale"),
+        },
+        "technical_indicators": {
+            "status": "same_primary_candle_frame_where_computed",
+            "source_snapshot_id": intelligence.get("snapshot_id"),
+            "timestamp_basis": "latest_completed_primary_h1_candle",
+            "note": "Technical diagnostics computed from the primary frame share its candle timestamp; they are not counted as independent data providers.",
+        },
+        "currency_cross_market": {
+            "status": currency.get("status", "unavailable"),
+            "feature_timestamp": currency_timestamp,
+            "aligned_to_primary_candle": bool(currency_aligned),
+            "feature_timestamp_policy": currency_diag.get("currency_strength", {}).get(
+                "feature_timestamp_policy",
+                "exact_completed_bar_alignment_no_forward_fill_for_crosses",
+            ),
+            "eur_pair_coverage": currency_latest.get("eur_pair_coverage"),
+            "usd_pair_coverage": currency_latest.get("usd_pair_coverage"),
+            "source_independence_status": pair_sources.get("source_independence_status", "not_assumed"),
+            "pair_sources": pair_summary,
+            "slow_reference_context": currency_diag.get("slow_reference_context", {}),
+        },
+        "macro_context": {
+            "status": macro.get("status", "unavailable"),
+            "cpi_availability_alignment": macro_diag.get("cpi_availability_alignment"),
+            "historical_revision_vintage_status": macro_diag.get("historical_revision_vintage_status"),
+            "source_series_ids": macro_series,
+            "forecast_integration": macro_diag.get("forecast_integration", "model-specific"),
+            "interpretation": "Slow macro observations are retained as their own dated evidence; an observation month is not treated as its publication timestamp.",
+        },
+        "as_of_policy": {
+            "all_model_outputs_frozen_before_issued_at": True,
+            "primary_market_reference_is_last_completed_candle": True,
+            "cross_pair_features_require_primary_candle_timestamp_match": True,
+            "cross_pair_forward_fill_allowed": False,
+            "slow_macro_series_require_release_or_observation_lag_metadata": True,
+            "missing_or_unavailable_sources_are_not_imputed_as_independent_votes": True,
+        },
+        "synchronization_checks": {
+            "primary_snapshot_available": bool(intelligence.get("snapshot_id")),
+            "currency_feature_matches_primary_candle": bool(currency_aligned) if currency.get("status") == "available" else None,
+            "macro_first_release_vintages_verified": bool(
+                macro_diag.get("historical_revision_vintage_status") == "first_release_vintages_verified"
+            ),
+            "interpretation": "A failed or unavailable family remains visible and is not silently assigned a directional contribution.",
+        },
+    }
+
 def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                        timeframe: str = "H1") -> dict[str, Any]:
     """Freeze one complete set of standalone and supplementary 72h forecasts."""
@@ -584,11 +687,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     if len(prices) < 300:
         raise ValueError("arena_insufficient_h1_history")
     spot = float(prices[-1])
-    issued = _now()
-    target = issued + timedelta(hours=HORIZON_HOURS)
-    # Retrieve only prior frozen vintages; their outcomes are used for learning,
-    # never as features for the historical forecasts that produced them.
-    prior_records = ArenaStore().history(_now() - timedelta(days=180), 5000)
+    calculation_started = _now()
 
     # Keep the legacy adaptive forecast available for UI comparison only.
     # It is not a seventh Arena participant and cannot influence BMA/AFC.
@@ -598,6 +697,15 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
         currency_candles=frame,
     )
+
+    # The issue-time barrier is set only after the model runner has returned
+    # every result (including explicit timeout/unavailable classifications).
+    # This prevents backdating a forecast to before its complete model set exists.
+    issued = _now()
+    target = issued + timedelta(hours=HORIZON_HOURS)
+
+    # Use only outcomes matured by the actual forecast issue time.
+    prior_records = ArenaStore().history(issued - timedelta(days=180), 5000)
 
     # Apply probability-only calibration from matured, non-overlapping outcomes.
     # No point forecast or uncertainty interval is modified.
@@ -652,6 +760,15 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "cycle_id": str(uuid4()),
         "issued_at": _iso(issued),
         "target_at": _iso(target),
+        "forecast_generation": {
+            "calculation_started_at": _iso(calculation_started),
+            "model_outputs_frozen_at": _iso(issued),
+            "compute_duration_seconds": max(0.0, (issued - calculation_started).total_seconds()),
+            "issue_time_policy": "issued_at_is_set_after_all_model_runner_results_are_fixed",
+        },
+        "input_synchronization": _build_input_synchronization_report(
+            frame, metadata, standalone, issued, list(macro_raw)
+        ),
         "horizon_hours": HORIZON_HOURS,
         "refresh_interval_hours": REFRESH_HOURS,
         "reference_price": spot,

@@ -171,6 +171,10 @@ def probabilistic_forecast(
 def currency_derived_forecast(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
     horizon_bars: int = Query(72, ge=1, le=240),
+    fractional_features: bool = Query(
+        False,
+        description="Research challenger: add causal AFML fixed-width fractional-price features",
+    ),
 ):
     """Run the standalone currency-strength-derived EUR/USD research forecast."""
     tf = timeframe.strip().upper()
@@ -180,7 +184,8 @@ def currency_derived_forecast(
         candles, metadata = fetch_timeframe(tf, minimum_candles=900)
         from .currency_intelligence import fit_currency_derived_forecast
         result = fit_currency_derived_forecast(
-            candles, horizon_bars=horizon_bars, timeframe=tf
+            candles, horizon_bars=horizon_bars, timeframe=tf,
+            include_fractional_features=fractional_features,
         )
         result["data"] = {
             "source": metadata.get("source"),

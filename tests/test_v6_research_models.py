@@ -25,6 +25,17 @@ def synthetic_prices(n=900, seed=7):
 
 
 class ResearchModelTests(unittest.TestCase):
+    def test_arena_msm_uses_bounded_fit_profile(self):
+        quick = {"status": "available", "median": 1.08, "diagnostics": {}}
+        with patch("v6.research_models.fit_msm", return_value=quick) as fit, \
+             patch("v6.research_models.BASE_MODEL_RUNNERS", {"MSM": fit, "ARIMA": lambda p, h: quick}), \
+             patch("v6.research_models.fit_macro_fair_value", return_value=quick):
+            run_new_models(synthetic_prices(), 72)
+        fit.assert_called_once()
+        self.assertEqual(fit.call_args.kwargs["max_iter"], 150)
+        self.assertEqual(fit.call_args.kwargs["n_starts"], 5)
+        self.assertIsNotNone(fit.call_args.kwargs["cancel_event"])
+
     def test_run_new_models_starts_arima_without_waiting_for_msm(self):
         arima_started = Event()
         def slow_msm(prices, horizon):
@@ -188,7 +199,7 @@ class ResearchModelTests(unittest.TestCase):
         np.testing.assert_allclose(actual[3], reference[3], rtol=1e-9, atol=1e-10)
 
     def test_arima_candidate_grid_is_bounded_and_explicit(self):
-        self.assertEqual(len(ARIMA_CANDIDATE_PQ), 6)
+        self.assertEqual(len(ARIMA_CANDIDATE_PQ), 4)
         self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 6)
         self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)

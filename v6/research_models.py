@@ -9,6 +9,7 @@ from math import erf, exp, isfinite, log, pi, sqrt
 import os
 import warnings
 from typing import Any
+from threading import Event
 from time import perf_counter
 from datetime import datetime, timezone
 
@@ -130,7 +131,8 @@ def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarr
 
 
 def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
-            n_starts: int = 8, random_seed: int = 2026) -> dict[str, Any]:
+            n_starts: int = 8, random_seed: int = 2026,
+            cancel_event: Event | None = None) -> dict[str, Any]:
     """Fit a two-state Gaussian Markov-switching return model robustly.
 
     Uses deterministic multi-start EM, explicit convergence/collapse checks,
@@ -160,6 +162,8 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
 
     q10, q90 = np.quantile(returns, [0.10, 0.90])
     for start_id in range(int(n_starts)):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("msm_cancelled_after_model_timeout")
         # FX regimes often differ mainly in volatility, not mean return.
         # Initialise variance-separated states instead of forcing artificial
         # mean separation, while allowing alternative mean/variance starts.
@@ -178,6 +182,8 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
         iterations = 0
 
         for iteration in range(int(max_iter)):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("msm_cancelled_after_model_timeout")
             ll, alpha, gamma, xi_sum = expectation(
                 means, variances, transition, initial
             )
@@ -473,10 +479,8 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
     }
 
 
-ARIMA_CANDIDATE_PQ = (
-    (0, 1), (1, 0), (1, 1),
-    (2, 0), (0, 2), (2, 1),
-)
+ARIMA_CANDIDATE_PQ = ((0, 1), (1, 0), (1, 1), (2, 0))
+ARIMA_MAXITER = 40
 
 
 def _select_arima_differencing_order(sample: np.ndarray) -> tuple[int, dict[str, Any]]:
@@ -664,30 +668,40 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         differencing_order, differencing_diagnostics = _select_arima_differencing_order(sample)
         candidate_orders = tuple((p, differencing_order, q) for p, q in ARIMA_CANDIDATE_PQ)
         candidates = []
+        candidate_summaries: list[dict[str, Any]] = []
         failures = 0
         for p, d, q in candidate_orders:
+            candidate_started = perf_counter()
+            summary: dict[str, Any] = {"order": [p, d, q]}
             trend = "c" if d == 0 else "n"
             try:
                 fitted_candidate = ARIMA(
                     sample, order=(p, d, q), trend=trend,
                     enforce_stationarity=True, enforce_invertibility=True,
-                ).fit(method_kwargs={"maxiter": 80})
+                ).fit(method_kwargs={"maxiter": ARIMA_MAXITER})
                 n = int(fitted_candidate.nobs)
                 k = int(len(fitted_candidate.params))
                 aic = float(fitted_candidate.aic)
+                retvals = getattr(fitted_candidate, "mle_retvals", {}) or {}
+                iterations = retvals.get("iterations", retvals.get("nit"))
+                summary["iterations"] = int(iterations) if iterations is not None else None
+                converged = bool(retvals.get("converged", True))
                 if not np.isfinite(aic) or n <= k + 1:
                     failures += 1
-                    continue
-                aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
-                converged = bool(
-                    getattr(fitted_candidate, "mle_retvals", {}).get("converged", True)
-                )
-                if not converged:
+                    summary["status"] = "invalid_information_criterion"
+                elif not converged:
                     failures += 1
-                    continue
-                candidates.append((float(aicc), (p, d, q), fitted_candidate))
-            except Exception:
+                    summary["status"] = "optimizer_not_converged"
+                else:
+                    aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
+                    candidates.append((float(aicc), (p, d, q), fitted_candidate))
+                    summary.update({"status": "converged", "aicc": float(aicc)})
+            except Exception as exc:
                 failures += 1
+                summary.update({"status": "failed", "error_type": type(exc).__name__})
+            summary["runtime_ms"] = round((perf_counter() - candidate_started) * 1000.0, 3)
+            candidate_summaries.append(summary)
+
         if not candidates:
             raise ValueError("arima_no_converged_candidate")
 
@@ -841,7 +855,9 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "selected_aicc": float(aicc),
             "candidate_orders_searched": len(candidate_orders),
             "candidate_orders": [list(item) for item in candidate_orders],
-            "candidate_search_profile": "compact_parsimonious_aicc_grid_fixed_d_v2",
+            "candidate_search_profile": "four_specification_aicc_grid_fixed_d_v3",
+            "candidate_maxiter": ARIMA_MAXITER,
+            "candidate_fit_summaries": candidate_summaries,
             "differencing_selection": differencing_diagnostics,
             "converged_candidates": len(candidates),
             "failed_or_nonconverged_candidates": failures,
@@ -1193,15 +1209,21 @@ BASE_MODEL_RUNNERS = {
 def run_new_models(prices: Any, horizon_bars: int,
                    timeframe: str = "H1", *, focus_profile: str = "standard",
                    currency_candles: Any | None = None) -> dict[str, dict[str, Any]]:
-    """Run all four standalone models concurrently with isolated outcomes.
-
-    MSM, TAR/SETAR, ARIMA and Macro Fair Value all start independently.
-    A slow fit can delay completion of the aggregate cycle, but it cannot
-    prevent another model from starting or completing its own computation.
-    """
+    """Run Arena models with bounded CPU concurrency and cooperative cancellation."""
     from concurrent.futures import ThreadPoolExecutor, wait
 
     runners = dict(BASE_MODEL_RUNNERS)
+    cancel_events = {name: Event() for name in runners}
+    if runners.get("MSM") is fit_msm:
+        def arena_msm(values, horizon):
+            result = fit_msm(
+                values, horizon, max_iter=150, n_starts=5,
+                cancel_event=cancel_events["MSM"],
+            )
+            if isinstance(result, dict):
+                result.setdefault("diagnostics", {})["fit_profile"] = "arena_5_starts_150_iterations"
+            return result
+        runners["MSM"] = arena_msm
     if focus_profile == "expanded_diagnostics":
         runners["ARIMA"] = lambda values, horizon: fit_arima(
             values, horizon, expensive_diagnostics=True
@@ -1210,12 +1232,12 @@ def run_new_models(prices: Any, horizon_bars: int,
         values, horizon, timeframe=timeframe
     )
     if currency_candles is not None:
-        # Lazy import and an isolated runner ensure optional currency data,
-        # provider outages and model failures cannot affect existing models.
+        cancel_events["CURRENCY_DERIVED"] = Event()
         def currency_runner(values, horizon):
             from .currency_intelligence import fit_currency_derived_forecast
             return fit_currency_derived_forecast(
-                currency_candles, horizon_bars=horizon, timeframe=timeframe
+                currency_candles, horizon_bars=horizon, timeframe=timeframe,
+                cancel_event=cancel_events["CURRENCY_DERIVED"],
             )
         runners["CURRENCY_DERIVED"] = currency_runner
 
@@ -1227,11 +1249,7 @@ def run_new_models(prices: Any, horizon_bars: int,
             if not isinstance(result, dict):
                 raise TypeError("model_runner_must_return_a_distribution_dictionary")
         except Exception as exc:
-            result = {
-                "status": "unavailable",
-                "reason": str(exc)[:240],
-                "diagnostics": {},
-            }
+            result = {"status": "unavailable", "reason": str(exc)[:240], "diagnostics": {}}
         completed_at = datetime.now(timezone.utc)
         if not isinstance(result.get("diagnostics"), dict):
             result["diagnostics"] = {}
@@ -1248,7 +1266,7 @@ def run_new_models(prices: Any, horizon_bars: int,
     except (TypeError, ValueError):
         timeout_seconds = 180.0
     results = {}
-    pool = ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model")
+    pool = ThreadPoolExecutor(max_workers=min(2, len(runners)), thread_name_prefix="eurusd-model")
     submission_times = {name: datetime.now(timezone.utc) for name in runners}
     futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
     done, pending = wait(futures, timeout=timeout_seconds)
@@ -1257,6 +1275,8 @@ def run_new_models(prices: Any, horizon_bars: int,
         results[model_id] = result
     for future in pending:
         model_id = futures[future]
+        if model_id in cancel_events:
+            cancel_events[model_id].set()
         future.cancel()
         now = datetime.now(timezone.utc)
         started_at = submission_times[model_id]
@@ -1268,11 +1288,9 @@ def run_new_models(prices: Any, horizon_bars: int,
                 "aire_started_at_utc": started_at.isoformat(),
                 "aire_completed_at_utc": now.isoformat(),
                 "execution_timed_out": True,
+                "execution_cancel_requested": True,
                 "focus_compute_profile": focus_profile,
             },
         }
-    # Do not wait for a timed-out peer. Its isolated worker may finish in the
-    # background, but its late result is not allowed to mutate this frozen cycle.
     pool.shutdown(wait=False, cancel_futures=True)
-    # Stable output ordering keeps ensemble diagnostics and serialized payloads reproducible.
     return {model_id: results[model_id] for model_id in runners}

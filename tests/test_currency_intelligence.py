@@ -7,6 +7,7 @@ from v6.currency_intelligence import (
     CurrencyIntelligenceError, _model_factories, CURRENCY_VALIDATION_ORIGIN_BUDGET,
     CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
     _latest_aligned_pair_source_observations,
+    _fractional_difference_weights, _fractional_difference_fixed_width,
 )
 
 
@@ -136,6 +137,79 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             "per_observation_upstream_lineage_unverified",
             providers["FX:EURGBP:latest_aligned_completed_bar"],
         )
+
+
+    def test_fractional_difference_weights_match_binomial_recursion(self):
+        weights = _fractional_difference_weights(
+            1.0, threshold=1e-6, max_window=20
+        )
+        np.testing.assert_allclose(weights, np.array([1.0, -1.0]), atol=1e-12)
+
+        weights_half = _fractional_difference_weights(
+            0.5, threshold=1e-4, max_window=200
+        )
+        self.assertAlmostEqual(weights_half[0], 1.0)
+        self.assertLess(weights_half[1], 0.0)
+        self.assertTrue(np.all(np.isfinite(weights_half)))
+        self.assertLess(len(weights_half), 200)
+
+    def test_fractional_difference_is_causal_under_future_price_perturbations(self):
+        rng = np.random.default_rng(404)
+        returns = rng.normal(0.0, 0.0005, len(self.index))
+        log_price = pd.Series(
+            np.log(1.08) + np.cumsum(returns), index=self.index
+        )
+        altered = log_price.copy()
+        cutoff = 550
+        altered.iloc[cutoff:] += np.linspace(
+            0.0, 0.12, len(altered) - cutoff
+        )
+
+        original, metadata = _fractional_difference_fixed_width(
+            log_price, 0.4, threshold=1e-4, max_window=300
+        )
+        changed, _ = _fractional_difference_fixed_width(
+            altered, 0.4, threshold=1e-4, max_window=300
+        )
+        np.testing.assert_allclose(
+            original.iloc[:cutoff].to_numpy(),
+            changed.iloc[:cutoff].to_numpy(),
+            equal_nan=True,
+            atol=1e-12,
+        )
+        self.assertTrue(metadata["causal"])
+        self.assertFalse(metadata["uses_future_observations"])
+        self.assertEqual(metadata["weight_count"], len(_fractional_difference_weights(
+            0.4, threshold=1e-4, max_window=300
+        )))
+
+    def test_fractional_currency_features_are_opt_in_and_preserve_timestamps(self):
+        default_features, default_meta = build_currency_features(
+            self.candles, self.histories
+        )
+        candidate_features, candidate_meta = build_currency_features(
+            self.candles, self.histories, include_fractional_features=True
+        )
+        fractional_columns = {
+            "eurusd_log_price_fracdiff_d04",
+            "eurusd_log_price_fracdiff_d06",
+        }
+        self.assertTrue(fractional_columns.issubset(candidate_features.columns))
+        self.assertTrue(fractional_columns.isdisjoint(default_features.columns))
+        self.assertEqual(candidate_features.index[-1], self.index[-1])
+        self.assertEqual(
+            candidate_meta["fractional_differentiation"]["status"], "available"
+        )
+        self.assertFalse(
+            candidate_meta["fractional_differentiation"]["affects_default_arena_forecast"]
+        )
+        self.assertEqual(
+            default_meta["fractional_differentiation"]["status"], "not_enabled"
+        )
+        self.assertTrue(all(
+            item["causal"]
+            for item in candidate_meta["fractional_differentiation"]["features"]
+        ))
 
 
 if __name__ == "__main__":

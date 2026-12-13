@@ -149,7 +149,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertGreater(result["interval_90"]["upper"], 1.19)
         self.assertEqual(
             result["diagnostics"]["distribution_aggregation"],
-            "weighted_mixture_of_component_gaussian_log_price_distributions",
+            "weighted_mixture_of_component_gaussian_and_student_t_log_price_distributions",
         )
         self.assertEqual(
             len(result["diagnostics"]["predictive_components"]), 2

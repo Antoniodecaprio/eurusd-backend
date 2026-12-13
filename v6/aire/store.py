@@ -62,7 +62,7 @@ class AIREStore:
 
     def model_health(self, limit: int = 500) -> dict[str, Any]:
         rows = self._request("GET", "aire_model_runs", params={
-            "select": "model_id,status,started_at,completed_at,duration_ms,error_type,error_message",
+            "select": "model_id,cycle_id,status,started_at,completed_at,duration_ms,error_type,error_message",
             "order": "completed_at.desc", "limit": str(max(1, min(limit, 2000))),
         })
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -76,10 +76,20 @@ class AIREStore:
                 if row.get("status") != "failed":
                     break
                 failures += 1
+            last_success = next((row for row in history if row.get("status") == "succeeded"), None)
+            health = "failed" if failures >= 3 else ("degraded" if failures else "healthy")
             models.append({
                 "model_id": name, "latest": latest,
                 "consecutive_failures": failures,
-                "health": "failed" if failures >= 3 else ("degraded" if failures else "healthy"),
+                "health": health,
+                "last_successful_execution": last_success.get("completed_at") if last_success else None,
+                "reason": (latest.get("error_message") or latest.get("error_type"))
+                if latest.get("status") != "succeeded" else None,
+                "next_action": (
+                    "Inspect the latest execution error and verify model inputs before the next staging run."
+                    if health != "healthy"
+                    else "Continue scheduled monitoring and score matured forecast outcomes."
+                ),
             })
         return {"status": "available", "model_count": len(models), "models": models}
 

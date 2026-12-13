@@ -691,6 +691,29 @@ FRED_CONTEXT_SERIES = {
 }
 
 
+def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dict[str, Any]:
+    """Align comparable US/euro monthly yields without interpolating missing months."""
+    if us is None or euro is None or us.empty or euro.empty:
+        return {"status": "awaiting_matching_series", "spread_percentage_points": None}
+    us_monthly = us.resample("MS").last().dropna()
+    euro_monthly = euro.resample("MS").last().dropna()
+    aligned = pd.concat({"us": us_monthly, "euro_area": euro_monthly}, axis=1).dropna()
+    if aligned.empty:
+        return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
+    latest = aligned.iloc[-1]
+    month = aligned.index[-1]
+    return {
+        "status": "available_context_only",
+        "latest_common_observation_month": month.strftime("%Y-%m"),
+        "us_value_percent": float(latest["us"]),
+        "euro_area_value_percent": float(latest["euro_area"]),
+        "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
+        "formula": "US yield minus euro-area yield",
+        "availability": "observation-period alignment only; not a point-in-time release-vintage series",
+        "forecast_weight": 0.0,
+    }
+
+
 def _fetch_fred_context() -> dict[str, Any]:
     """Return validated, source-stamped FRED observations for Macro Context."""
     api_key = os.getenv("FRED_API_KEY", "").strip()
@@ -751,32 +774,10 @@ def _fetch_fred_context() -> dict[str, Any]:
             except Exception as exc:
                 failures[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 output[name] = {**definition, "status": "failed", "error": failures[name], "observations": []}
-        def matched_monthly_spread(us_name: str, euro_name: str) -> dict[str, Any]:
-            us = raw_series.get(us_name)
-            euro = raw_series.get(euro_name)
-            if us is None or euro is None or us.empty or euro.empty:
-                return {"status": "awaiting_matching_series", "spread_percentage_points": None}
-            us_monthly = us.resample("MS").last().dropna()
-            euro_monthly = euro.resample("MS").last().dropna()
-            aligned = pd.concat({"us": us_monthly, "euro_area": euro_monthly}, axis=1).dropna()
-            if aligned.empty:
-                return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
-            latest = aligned.iloc[-1]
-            month = aligned.index[-1]
-            return {
-                "status": "available_context_only",
-                "latest_common_observation_month": month.strftime("%Y-%m"),
-                "us_value_percent": float(latest["us"]),
-                "euro_area_value_percent": float(latest["euro_area"]),
-                "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
-                "formula": "US yield minus euro-area yield",
-                "availability": "observation-period alignment only; not a point-in-time release-vintage series",
-                "forecast_weight": 0.0,
-            }
 
         derived_factors = {
-            "us_minus_euro_10y_yield_spread": matched_monthly_spread("us_10y_treasury_yield", "euro_area_10y_government_yield"),
-            "us_minus_euro_3m_rate_spread": matched_monthly_spread("us_3m_treasury_bill", "euro_area_3m_interbank_rate"),
+            "us_minus_euro_10y_yield_spread": _matched_monthly_spread(raw_series.get("us_10y_treasury_yield"), raw_series.get("euro_area_10y_government_yield")),
+            "us_minus_euro_3m_rate_spread": _matched_monthly_spread(raw_series.get("us_3m_treasury_bill"), raw_series.get("euro_area_3m_interbank_rate")),
         }
         return {
             "status": "available" if not failures else "degraded",

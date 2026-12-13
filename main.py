@@ -31,6 +31,7 @@ from advanced_features import build_advanced_feature_frame
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
+from fred_fetch import fetch_fred_series_map
 from inflation_expectations import fetch_current_expectations
 from macro_math import (
     fit_real_rate_dynamics,
@@ -654,18 +655,31 @@ def send_telegram_alert(message: str):
 def fetch_macro_data_cached(cache_buster: str):
     if not FRED_API_KEY:
         raise ValueError("FRED_API_KEY not set")
-    fred = Fred(api_key=FRED_API_KEY)
     def to_month_end(series, aggregation="last"):
         series = pd.Series(series).dropna()
         series.index = pd.to_datetime(series.index).tz_localize(None)
         monthly = series.resample("ME")
         return monthly.mean() if aggregation == "mean" else monthly.last()
 
+    # Fetch independent inputs concurrently. The previous serial FRED calls
+    # made the first cold-cache forecast exceed the frontend request timeout.
+    required_series = {
+        "spot": SERIES_IDS["spot"],
+        "us_cpi": SERIES_IDS["us_cpi"],
+        "ez_cpi": SERIES_IDS["ez_cpi"],
+    }
+    fetched = fetch_fred_series_map(
+        required_series, FRED_API_KEY, observation_start="1999-01-01"
+    )
+    missing = sorted(set(required_series) - set(fetched))
+    if missing:
+        raise ValueError(f"Required FRED macro series unavailable: {missing}")
+
     # Match the ALFRED evaluator: monthly-average DEXUSEU and the
     # composition-consistent euro-area HICP series across the full history.
-    spot = to_month_end(fred.get_series("DEXUSEU"), aggregation="mean")
-    us_cpi = to_month_end(fred.get_series("CPIAUCSL")).shift(1)
-    ez_cpi = to_month_end(fred.get_series("CP0000EZCCM086NEST")).shift(1)
+    spot = to_month_end(fetched["spot"], aggregation="mean")
+    us_cpi = to_month_end(fetched["us_cpi"]).shift(1)
+    ez_cpi = to_month_end(fetched["ez_cpi"]).shift(1)
 
     df = pd.DataFrame({'spot': spot, 'us_cpi': us_cpi, 'ez_cpi': ez_cpi}).dropna()
     df = df[df.index >= '1999-01-01']
@@ -706,17 +720,15 @@ def fetch_rate_yield_context_cached(cache_buster: str):
     empty = {}
     if not FRED_API_KEY:
         return build_rate_yield_context(empty)
-    fred = Fred(api_key=FRED_API_KEY)
-    fetched = {}
-    for key, series_id in RATE_SERIES.items():
-        try:
-            values = fred.get_series(series_id, observation_start="1999-01-01")
-            if values is not None and len(values):
-                fetched[key] = pd.Series(values)
-            else:
-                logger.warning("Optional FRED series %s returned no observations", series_id)
-        except Exception as exc:
-            logger.warning("Optional FRED series %s unavailable: %s", series_id, exc)
+    # These five inputs are independent and diagnostic-only. Fetch them in
+    # parallel and exclude CPI series already loaded by the core macro path.
+    context_keys = (
+        "fed_effective", "fed_funds_monthly", "ecb_deposit", "us_10y", "euro_10y"
+    )
+    context_series = {key: RATE_SERIES[key] for key in context_keys}
+    fetched = fetch_fred_series_map(
+        context_series, FRED_API_KEY, observation_start="1999-01-01"
+    )
     return build_rate_yield_context(fetched)
 
 

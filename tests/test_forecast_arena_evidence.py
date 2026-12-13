@@ -243,7 +243,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         }
         report = _build_input_synchronization_report(
             frame, metadata, standalone, issued,
-            ["CPIAUCSL", "CP0000EZ19M086NEST"],
+            ["CP0000EZ19M086NEST", "CPIAUCSL"],
             ["FX:EURGBP:latest_aligned_completed_bar", "FX:USDJPY:latest_aligned_completed_bar"],
         )
         self.assertTrue(report["synchronization_checks"]["primary_snapshot_available"])

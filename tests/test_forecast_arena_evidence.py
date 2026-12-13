@@ -262,7 +262,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(
             report["macro_context"]["source_series_ids"],
-            ["CPIAUCSL", "CP0000EZ19M086NEST"],
+            ["CP0000EZ19M086NEST", "CPIAUCSL"],
         )
         self.assertEqual(
             report["as_of_policy"]["all_model_outputs_frozen_before_issued_at"], True

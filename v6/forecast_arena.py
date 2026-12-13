@@ -245,7 +245,7 @@ def _normal_cdf(value: float) -> float:
 
 
 def _component_cdf(value: float, component: dict[str, Any]) -> float:
-    """CDF for the component's declared predictive distribution family."""
+    """CDF for Gaussian, Student-t, or empirical-residual forecast components."""
     mean = float(component["mean_log_price"])
     variance = float(component["variance_log_price"])
     family = component.get("distribution_family", "gaussian")
@@ -254,6 +254,12 @@ def _component_cdf(value: float, component: dict[str, Any]) -> float:
         degrees = float(component["degrees_of_freedom"])
         scale = np.sqrt(variance * (degrees - 2.0) / degrees)
         return float(student_t.cdf((value - mean) / scale, df=degrees))
+    if family == "empirical_residual":
+        samples = np.asarray(component.get("residual_samples_log_return") or [], dtype=float)
+        samples = samples[np.isfinite(samples)]
+        if len(samples) < 3:
+            raise ValueError("empirical_residual_distribution_insufficient_samples")
+        return float(np.mean(samples <= (float(value) - mean)))
     return _normal_cdf((value - mean) / np.sqrt(variance))
 
 
@@ -261,11 +267,18 @@ def _component_survival(value: float, component: dict[str, Any]) -> float:
     """Upper-tail probability for a component at a log-price threshold."""
     mean = float(component["mean_log_price"])
     variance = float(component["variance_log_price"])
-    if component.get("distribution_family", "gaussian") == "student_t":
+    family = component.get("distribution_family", "gaussian")
+    if family == "student_t":
         from scipy.stats import t as student_t
         degrees = float(component["degrees_of_freedom"])
         scale = np.sqrt(variance * (degrees - 2.0) / degrees)
         return float(student_t.sf((value - mean) / scale, df=degrees))
+    if family == "empirical_residual":
+        samples = np.asarray(component.get("residual_samples_log_return") or [], dtype=float)
+        samples = samples[np.isfinite(samples)]
+        if len(samples) < 3:
+            raise ValueError("empirical_residual_distribution_insufficient_samples")
+        return float(np.mean(samples > (float(value) - mean)))
     return float(1.0 - _normal_cdf((value - mean) / np.sqrt(variance)))
 
 
@@ -273,17 +286,26 @@ def _weighted_mixture_quantile(
     probability: float,
     components: list[dict[str, float]],
 ) -> float:
-    """Invert a weighted Gaussian/Student-t mixture CDF in log-price space."""
+    """Invert a weighted Gaussian/Student-t/empirical-residual mixture CDF."""
     if not 0.0 < probability < 1.0:
         raise ValueError("mixture_quantile_probability_out_of_range")
-    lower = min(
-        item["mean_log_price"] - 12.0 * item["sd_log_price"]
-        for item in components
-    )
-    upper = max(
-        item["mean_log_price"] + 12.0 * item["sd_log_price"]
-        for item in components
-    )
+    bounds = []
+    for item in components:
+        if item.get("distribution_family") == "empirical_residual":
+            samples = np.asarray(
+                item.get("residual_samples_log_return") or [], dtype=float
+            )
+            samples = samples[np.isfinite(samples)]
+            if len(samples) < 3:
+                raise ValueError("empirical_residual_distribution_insufficient_samples")
+            lower = item["mean_log_price"] + float(np.min(samples)) - item["sd_log_price"]
+            upper = item["mean_log_price"] + float(np.max(samples)) + item["sd_log_price"]
+        else:
+            lower = item["mean_log_price"] - 12.0 * item["sd_log_price"]
+            upper = item["mean_log_price"] + 12.0 * item["sd_log_price"]
+        bounds.append((lower, upper))
+    lower = min(item[0] for item in bounds)
+    upper = max(item[1] for item in bounds)
     for _ in range(120):
         midpoint = 0.5 * (lower + upper)
         cdf = sum(
@@ -350,9 +372,21 @@ def _combine_distributions(
             degrees = float(raw_degrees)
         except (TypeError, ValueError, OverflowError):
             degrees = float("nan")
+        residual_samples = component_diagnostics.get(
+            "predictive_residual_samples_log_return"
+        ) or []
+        try:
+            residual_samples = [
+                float(value) for value in residual_samples
+                if np.isfinite(float(value))
+            ]
+        except (TypeError, ValueError, OverflowError):
+            residual_samples = []
         distribution_family = (
             "student_t" if "student_t" in distribution_method
             and np.isfinite(degrees) and degrees > 2.0
+            else "empirical_residual"
+            if len(residual_samples) >= 3
             else "gaussian"
         )
 
@@ -366,6 +400,8 @@ def _combine_distributions(
         }
         if distribution_family == "student_t":
             component["degrees_of_freedom"] = degrees
+        elif distribution_family == "empirical_residual":
+            component["residual_samples_log_return"] = residual_samples
 
         component_probability = value.get("probability_up")
         try:
@@ -419,6 +455,10 @@ def _combine_distributions(
                 {"degrees_of_freedom": float(item["degrees_of_freedom"])}
                 if item["distribution_family"] == "student_t" else {}
             ),
+            **(
+                {"residual_samples_log_return": item["residual_samples_log_return"]}
+                if item["distribution_family"] == "empirical_residual" else {}
+            ),
         }
         for item in components
     ]
@@ -436,7 +476,7 @@ def _combine_distributions(
         "diagnostics": {
             "weights": {item["name"]: float(item["weight"]) for item in components},
             "components": [item["name"] for item in components],
-            "distribution_aggregation": "weighted_mixture_of_component_gaussian_and_student_t_log_price_distributions",
+            "distribution_aggregation": "weighted_mixture_of_component_gaussian_student_t_and_empirical_log_price_distributions",
             "quantile_method": "numerical_inversion_of_weighted_mixture_cdf",
             "probability_aggregation": "weighted_average_of_component_event_probabilities",
             "component_probability_calibration_preserved": True,

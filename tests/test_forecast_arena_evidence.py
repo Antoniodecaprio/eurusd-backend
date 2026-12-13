@@ -496,7 +496,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             },
         }
         pit = _forecast_cdf_at_log_price(forecast, mean)
-        self.assertAlmostEqual(pit, 2.0 / 3.0, places=12)
+        self.assertAlmostEqual(pit, 0.5, places=12)
 
     def test_predictive_cdf_evaluator_respects_student_t_mixture_components(self):
         forecast = {

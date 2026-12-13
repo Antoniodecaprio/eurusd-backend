@@ -194,15 +194,18 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
 
     def test_arima_differencing_is_selected_before_aicc_order_search(self):
-        from unittest.mock import patch
-        with patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.01, 1, 100, {}, 0.0)), \\
-             patch("statsmodels.tsa.stattools.kpss", return_value=(0.0, 0.10, 2, {})):
+        with (
+            patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.01, 1, 100, {}, 0.0)),
+            patch("statsmodels.tsa.stattools.kpss", return_value=(0.0, 0.10, 2, {})),
+        ):
             d, diagnostics = _select_arima_differencing_order(np.arange(120, dtype=float))
         self.assertEqual(d, 0)
         self.assertTrue(diagnostics["level_stationarity_supported"])
 
-        with patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.40, 1, 100, {}, 0.0)), \\
-             patch("statsmodels.tsa.stattools.kpss", return_value=(0.2, 0.01, 2, {})):
+        with (
+            patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.40, 1, 100, {}, 0.0)),
+            patch("statsmodels.tsa.stattools.kpss", return_value=(0.2, 0.01, 2, {})),
+        ):
             d, diagnostics = _select_arima_differencing_order(np.arange(120, dtype=float))
         self.assertEqual(d, 1)
         self.assertFalse(diagnostics["level_stationarity_supported"])

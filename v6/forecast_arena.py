@@ -883,6 +883,50 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     }
 
 
+
+def _forecast_log_predictive_score(
+    forecast: dict[str, Any],
+    observed_log_price: float,
+) -> float:
+    """Score a forecast using its persisted mixture or declared component family."""
+    diagnostics = forecast.get("diagnostics") or {}
+    components = diagnostics.get("predictive_components") or []
+    if not components:
+        method = str(diagnostics.get("forecast_distribution_method") or "").lower()
+        raw_degrees = diagnostics.get("effective_student_t_degrees_of_freedom")
+        try:
+            degrees = float(raw_degrees)
+            variance = float(forecast.get("variance_log_price", 1e-8))
+            mean = float(forecast.get("mean_log_price", np.log(float(forecast["median"]))))
+        except (TypeError, ValueError, OverflowError, KeyError):
+            degrees, variance, mean = float("nan"), float("nan"), float("nan")
+        if (
+            "student_t" in method
+            and np.isfinite(degrees) and degrees > 2.0
+            and np.isfinite(variance) and variance > 0
+            and np.isfinite(mean)
+        ):
+            components = [{
+                "weight": 1.0,
+                "mean_log_price": mean,
+                "variance_log_price": variance,
+                "distribution_family": "student_t",
+                "degrees_of_freedom": degrees,
+            }]
+
+    score = _mixture_log_predictive_density(observed_log_price, components)
+    if score is not None:
+        return float(score)
+
+    variance = max(float(forecast.get("variance_log_price", 1e-8)), 1e-12)
+    median = float(forecast["median"])
+    return float(
+        -0.5 * (
+            np.log(2.0 * np.pi * variance)
+            + (float(observed_log_price) - np.log(median)) ** 2 / variance
+        )
+    )
+
 def settle_matured(candles: Any) -> dict[str, Any]:
     """Score matured forecast vintages using the first completed H1 close at/after target."""
     frame = candles.sort_index()
@@ -908,21 +952,9 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 continue
             p_up = float(forecast.get("probability_up", 0.5))
             actual_log_price = float(np.log(actual))
-            mixture_components = (
-                (forecast.get("diagnostics") or {}).get("predictive_components") or []
+            log_predictive_score = _forecast_log_predictive_score(
+                forecast, actual_log_price
             )
-            log_predictive_score = _mixture_log_predictive_density(
-                actual_log_price, mixture_components
-            )
-            if log_predictive_score is None:
-                variance = max(
-                    float(forecast.get("variance_log_price", 1e-8)), 1e-12
-                )
-                log_predictive_score = -0.5 * (
-                    np.log(2.0 * np.pi * variance)
-                    + (actual_log_price - np.log(float(forecast["median"]))) ** 2
-                    / variance
-                )
             models[name] = {
                 "status": "scored",
                 "median": float(forecast["median"]),

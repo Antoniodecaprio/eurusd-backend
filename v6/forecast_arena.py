@@ -408,7 +408,9 @@ def _regime_aware_weights(
             if total_mass <= 0:
                 return global_weights, {
                     "status": "global_fallback_zero_regime_weight",
+                    "effective_sample_size": effective_n,
                     "effective_observations": effective_n,
+                    "regime_weight_mass": regime_mass,
                     "global_weights_used": True,
                 }
             if method.upper() == "BMA":

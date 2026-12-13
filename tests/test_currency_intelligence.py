@@ -394,5 +394,69 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             macro_live._CACHE.pop("fred:macro_context", None)
 
 
+    def test_rate_spread_ablation_uses_identical_origins_and_training_cutoffs(self):
+        class MeanRegressor:
+            def fit(self, x, y):
+                self.mean_ = float(np.mean(y))
+                self.n_features_ = x.shape[1]
+                return self
+
+            def predict(self, x):
+                return np.full(len(x), self.mean_, dtype=float)
+
+        reference = pd.DataFrame(
+            {
+                "fred_us_minus_euro_10y_yield_spread": np.linspace(
+                    1.0, 1.5, len(self.index)
+                ),
+                "fred_us_minus_euro_3m_rate_spread": np.linspace(
+                    0.5, 0.8, len(self.index)
+                ),
+            },
+            index=self.index,
+        )
+        mocked_source_meta = {
+            "pair_metadata": {},
+            "successful_pairs": sorted(self.histories),
+            "source_independence_status": "not_assumed",
+        }
+        with patch(
+            "v6.currency_intelligence.fetch_currency_inputs",
+            return_value=(
+                self.histories, mocked_source_meta, reference,
+                {"sources": {"fred_rate_differentials": {"status": "available"}}},
+            ),
+        ), patch(
+            "v6.currency_intelligence._model_factories",
+            return_value={"mean_model": lambda: MeanRegressor()},
+        ):
+            result = fit_currency_derived_forecast(
+                self.candles,
+                horizon_bars=24,
+                timeframe="H1",
+                include_rate_spread_ablation=True,
+            )
+
+        self.assertEqual(result["status"], "available")
+        ablation = result["diagnostics"]["rate_spread_feature_ablation"]
+        self.assertEqual(ablation["status"], "evaluated")
+        self.assertTrue(ablation["same_training_cutoffs_and_validation_origins"])
+        self.assertGreaterEqual(ablation["paired_validation_origins"], 3)
+        self.assertEqual(
+            set(ablation["rate_spread_features_removed"]),
+            {
+                "fred_us_minus_euro_10y_yield_spread",
+                "fred_us_minus_euro_3m_rate_spread",
+            },
+        )
+        model_result = ablation["models"]["mean_model"]
+        self.assertEqual(model_result["status"], "paired")
+        self.assertEqual(
+            model_result["n"], ablation["paired_validation_origins"]
+        )
+        self.assertIn("rmse_improvement_log_return", model_result)
+        self.assertFalse(ablation["promotion_authorized"])
+
+
 if __name__ == "__main__":
     unittest.main()

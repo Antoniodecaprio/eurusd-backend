@@ -7,6 +7,7 @@ from v6.forecast_arena import (
     ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
     _combine_distributions, _build_input_synchronization_report,
     _forecast_log_predictive_score, _calibrate_model_probability,
+    _forecast_cdf_at_log_price,
 )
 
 
@@ -72,12 +73,23 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
                 "outcome": {"models": {"MODEL": {
                     "status": "scored", "actual_price": 1.1,
                     "median": 1.101, "probability_up": 0.6, "actual_up": 1,
+                    "covered_50": bool(i % 24 == 0),
+                    "covered_90": True,
+                    "interval_width_50_pips": 12.0,
+                    "interval_width_90_pips": 24.0,
+                    "pit_value": (i + 1) / 37.0,
                 }}},
             })
         metrics = _metrics(rows, "MODEL")
         self.assertEqual(metrics["raw_matured_n"], 36)
         self.assertLess(metrics["n"], 30)
         self.assertEqual(metrics["status"], "provisional")
+        self.assertAlmostEqual(metrics["interval_90_coverage"], 1.0)
+        self.assertAlmostEqual(metrics["interval_50_coverage"], 2.0 / 3.0)
+        self.assertEqual(metrics["mean_interval_90_width_pips"], 24.0)
+        self.assertEqual(metrics["pit_diagnostics"]["status"], "descriptive_only")
+        self.assertEqual(metrics["pit_diagnostics"]["evaluable_n"], metrics["n"])
+        self.assertEqual(len(metrics["pit_diagnostics"]["histogram"]), 10)
 
     def test_supabase_is_mandatory_and_no_local_fallback_exists(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}, clear=False):
@@ -469,6 +481,62 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "not_applied")
         self.assertEqual(result["effective_observations"], 2)
         self.assertEqual(forecast["probability_up"], 0.70)
+
+
+    def test_predictive_cdf_evaluator_respects_empirical_residual_distribution(self):
+        mean = np.log(1.10)
+        forecast = {
+            "status": "available",
+            "median": 1.10,
+            "mean_log_price": mean,
+            "variance_log_price": 0.0001,
+            "diagnostics": {
+                "distribution_method": "chronological_out_of_sample_empirical_residual_quantiles",
+                "predictive_residual_samples_log_return": [-0.01, 0.0, 0.01],
+            },
+        }
+        pit = _forecast_cdf_at_log_price(forecast, mean)
+        self.assertAlmostEqual(pit, 2.0 / 3.0, places=12)
+
+    def test_predictive_cdf_evaluator_respects_student_t_mixture_components(self):
+        forecast = {
+            "status": "available",
+            "diagnostics": {
+                "predictive_components": [{
+                    "weight": 1.0,
+                    "mean_log_price": 0.0,
+                    "variance_log_price": 0.0004,
+                    "distribution_family": "student_t",
+                    "degrees_of_freedom": 4.0,
+                }],
+            },
+        }
+        pit = _forecast_cdf_at_log_price(forecast, 0.0)
+        self.assertAlmostEqual(pit, 0.5, places=12)
+
+    def test_bma_mixture_preserves_empirical_residual_component_for_pit(self):
+        mean = np.log(1.10)
+        component = {
+            "status": "available",
+            "median": 1.10,
+            "mean_log_price": mean,
+            "variance_log_price": 0.0001,
+            "probability_up": 0.55,
+            "diagnostics": {
+                "distribution_method": "chronological_out_of_sample_empirical_residual_quantiles",
+                "predictive_residual_samples_log_return": [-0.01, 0.0, 0.01],
+            },
+        }
+        mixture = _combine_distributions(
+            {"CURRENCY_DERIVED": component},
+            {"CURRENCY_DERIVED": 1.0},
+            1.10,
+        )
+        persisted = mixture["diagnostics"]["predictive_components"][0]
+        self.assertEqual(persisted["distribution_family"], "empirical_residual")
+        self.assertEqual(persisted["residual_samples_log_return"], [-0.01, 0.0, 0.01])
+        pit = _forecast_cdf_at_log_price(mixture, mean)
+        self.assertAlmostEqual(pit, 2.0 / 3.0, places=12)
 
 
 if __name__ == "__main__":

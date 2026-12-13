@@ -239,6 +239,226 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
     return {n:v/total for n,v in result.items()}
 
 
+
+def _high_volatility_state_probability(
+    model_forecast: dict[str, Any] | None,
+) -> float | None:
+    """Return filtered probability of the higher-volatility MSM state."""
+    diagnostics = (model_forecast or {}).get("diagnostics") or {}
+    states = diagnostics.get("states") or []
+    valid = []
+    for state in states:
+        try:
+            volatility = float(state["volatility_log_per_bar"])
+            probability = float(state["filtered_probability"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if (
+            np.isfinite(volatility) and volatility >= 0
+            and np.isfinite(probability) and 0.0 <= probability <= 1.0
+        ):
+            valid.append((volatility, probability))
+    if len(valid) < 2:
+        return None
+    total_probability = sum(item[1] for item in valid)
+    if total_probability <= 0:
+        return None
+    high_state = max(valid, key=lambda item: item[0])
+    return float(np.clip(high_state[1] / total_probability, 0.0, 1.0))
+
+
+def _record_high_volatility_probability(
+    record: dict[str, Any],
+) -> float | None:
+    payload = record.get("payload") or record.get("forecast") or {}
+    standalone = payload.get("standalone_models") or {}
+    return _high_volatility_state_probability(standalone.get("MSM"))
+
+
+def _regime_aware_weights(
+    records: list[dict[str, Any]],
+    model_names: list[str],
+    method: str,
+    *,
+    current_high_volatility_probability: float | None,
+    as_of: datetime | None = None,
+    pooling_strength: float = 20.0,
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Partially pooled soft-regime BMA/AFC weights using matured evidence only.
+
+    Each historical forecast contributes fractionally to high- and low-
+    volatility evidence according to the MSM filtered probability stored in
+    that forecast vintage. Regime estimates are shrunk toward the global
+    matured-evidence weights. The current MSM probability softly combines the
+    two weight sets; it never gates or suppresses a standalone forecast.
+    """
+    global_weights = _historical_weights(records, model_names, method, as_of=as_of)
+    try:
+        current_q = float(current_high_volatility_probability)
+    except (TypeError, ValueError, OverflowError):
+        current_q = float("nan")
+    if not np.isfinite(current_q) or not 0.0 <= current_q <= 1.0:
+        return global_weights, {
+            "status": "global_fallback",
+            "reason": "current_msm_high_volatility_probability_unavailable",
+            "current_high_volatility_probability": None,
+            "global_weights": global_weights,
+        }
+
+    cutoff = as_of or _now()
+    ordered = []
+    for record in records:
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
+            continue
+        if issued < cutoff:
+            ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+
+    independent = []
+    last_issued = None
+    for issued, record in ordered:
+        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
+            independent.append((issued, record))
+            last_issued = issued
+
+    rows = []
+    for issued, record in independent:
+        outcome = record.get("outcome") or {}
+        if outcome.get("status") != "scored":
+            continue
+        high_probability = _record_high_volatility_probability(record)
+        if high_probability is None:
+            continue
+        common = {}
+        for name in model_names:
+            item = (outcome.get("models") or {}).get(name) or {}
+            if item.get("status") != "scored":
+                common = {}
+                break
+            try:
+                probability = float(item["probability_up"])
+                actual = int(item["actual_up"])
+                log_score = float(item["log_predictive_score"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                common = {}
+                break
+            if (
+                not np.isfinite(probability) or not 0.0 <= probability <= 1.0
+                or actual not in (0, 1) or not np.isfinite(log_score)
+            ):
+                common = {}
+                break
+            brier = (probability - actual) ** 2
+            common[name] = (brier, log_score)
+        if len(common) == len(model_names):
+            age_days = max(0.0, (cutoff - issued).total_seconds() / 86400.0)
+            rows.append((high_probability, common, age_days))
+
+    effective_high = float(sum(row[0] for row in rows))
+    effective_low = float(sum(1.0 - row[0] for row in rows))
+
+    def conditional_weights(regime: str, effective_n: float) -> tuple[dict[str, float], dict[str, Any]]:
+        if effective_n < MIN_WEIGHT_OBSERVATIONS:
+            return global_weights, {
+                "status": "global_fallback_insufficient_regime_evidence",
+                "effective_observations": effective_n,
+                "global_weights_used": True,
+            }
+        raw = {}
+        for name in model_names:
+            weighted_rows = []
+            for high_probability, scores, age_days in rows:
+                regime_probability = (
+                    high_probability if regime == "high"
+                    else 1.0 - high_probability
+                )
+                time_decay = (
+                    np.exp(-np.log(2.0) * age_days / AFC_HALF_LIFE_DAYS)
+                    if method.upper() == "AFC" else 1.0
+                )
+                weighted_rows.append((scores[name], regime_probability * time_decay))
+            total_mass = sum(weight for _, weight in weighted_rows)
+            if total_mass <= 0:
+                return global_weights, {
+                    "status": "global_fallback_zero_regime_weight",
+                    "effective_observations": effective_n,
+                    "global_weights_used": True,
+                }
+            if method.upper() == "BMA":
+                raw[name] = float(np.exp(max(
+                    -700.0,
+                    sum(weight * score[1] for score, weight in weighted_rows)
+                )))
+            elif method.upper() == "AFC":
+                mean_brier = sum(
+                    weight * score[0] for score, weight in weighted_rows
+                ) / total_mass
+                raw[name] = float(np.exp(-mean_brier / AFC_BRIER_TEMPERATURE))
+            else:
+                raise ValueError("unknown_combination_method")
+
+        raw_total = sum(raw.values())
+        if not np.isfinite(raw_total) or raw_total <= 0:
+            return global_weights, {
+                "status": "global_fallback_invalid_regime_posterior",
+                "effective_observations": effective_n,
+                "global_weights_used": True,
+            }
+        local = {name: value / raw_total for name, value in raw.items()}
+        shrinkage = float(effective_n / (effective_n + max(1.0, pooling_strength)))
+        pooled = {
+            name: (
+                (1.0 - shrinkage) * global_weights.get(name, 0.0)
+                + shrinkage * local[name]
+            )
+            for name in model_names
+        }
+        total = sum(pooled.values())
+        pooled = {name: value / total for name, value in pooled.items()}
+        return pooled, {
+            "status": "partially_pooled",
+            "effective_observations": effective_n,
+            "shrinkage_toward_regime_estimate": shrinkage,
+            "local_weights_before_pooling": local,
+            "pooled_weights": pooled,
+            "global_weights_used": False,
+        }
+
+    high_weights, high_diag = conditional_weights("high", effective_high)
+    low_weights, low_diag = conditional_weights("low", effective_low)
+    final = {
+        name: (
+            current_q * high_weights.get(name, 0.0)
+            + (1.0 - current_q) * low_weights.get(name, 0.0)
+        )
+        for name in model_names
+    }
+    total_final = sum(final.values())
+    if total_final <= 0 or not np.isfinite(total_final):
+        final = global_weights
+        final_status = "global_fallback_invalid_mixture"
+    else:
+        final = {name: value / total_final for name, value in final.items()}
+        final_status = "applied"
+
+    return final, {
+        "status": final_status,
+        "method": "soft_msm_regime_conditioned_partially_pooled_" + method.lower(),
+        "current_high_volatility_probability": current_q,
+        "global_weights": global_weights,
+        "effective_high_regime_observations": effective_high,
+        "effective_low_regime_observations": effective_low,
+        "high_regime": high_diag,
+        "low_regime": low_diag,
+        "mixture_rule": (
+            "P(high_volatility|current_data)*high_regime_weights + "
+            "P(low_volatility|current_data)*low_regime_weights"
+        ),
+        "automatic_model_promotion": False,
+    }
+
 def _normal_cdf(value: float) -> float:
     from math import erf, sqrt
     return 0.5 * (1.0 + erf(float(value) / sqrt(2.0)))

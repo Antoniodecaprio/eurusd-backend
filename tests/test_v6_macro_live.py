@@ -290,3 +290,20 @@ def test_fred_context_registers_comparable_rate_and_broad_usd_factors():
         assert FRED_CONTEXT_SERIES[name]["series_id"] == series_id
         assert FRED_CONTEXT_SERIES[name]["frequency"] == frequency
         assert FRED_CONTEXT_SERIES[name]["units"]
+
+
+def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight():
+    import pandas as pd
+    from v6.macro_live import _matched_monthly_spread
+
+    us = pd.Series([4.2, 4.1], index=pd.to_datetime(["2026-10-01", "2026-11-01"], utc=True))
+    euro = pd.Series([2.8, 2.7], index=pd.to_datetime(["2026-10-01", "2026-11-01"], utc=True))
+    result = _matched_monthly_spread(us, euro)
+    assert result["status"] == "available_context_only"
+    assert result["latest_common_observation_month"] == "2026-11"
+    assert abs(result["spread_percentage_points"] - 1.4) < 1e-12
+    assert result["forecast_weight"] == 0.0
+
+    unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
+    assert unmatched["status"] == "awaiting_common_observation_month"
+    assert unmatched["spread_percentage_points"] is None

@@ -459,27 +459,23 @@ def test_macro_data_builder_uses_usd_per_eur_real_rate_convention(monkeypatch):
     us_cpi = pd.Series(np.linspace(200.0, 250.0, len(idx)), index=idx)
     euro_cpi = pd.Series(np.linspace(100.0, 125.0, len(idx)), index=idx)
 
-    class FakeFred:
-        def __init__(self, api_key):
-            pass
-
-        def get_series(self, series_id):
-            return {
-                "DEXUSEU": spot,
-                "CPIAUCSL": us_cpi,
-                "CP0000EZCCM086NEST": euro_cpi,
-            }[series_id]
+    def fake_fetch(series_map, api_key, observation_start):
+        assert api_key == "test-key"
+        assert set(series_map.values()) == {"DEXUSEU", "CPIAUCSL", "CP0000EZCCM086NEST"}
+        return {"spot": spot, "us_cpi": us_cpi, "ez_cpi": euro_cpi}
 
     monkeypatch.setattr(main, "FRED_API_KEY", "test-key")
-    monkeypatch.setattr(main, "Fred", FakeFred)
+    monkeypatch.setattr(main, "fetch_fred_series_map", fake_fetch)
     main.fetch_macro_data_cached.cache_clear()
-    frame = main.fetch_macro_data_cached("macro-convention-test")
+    try:
+        frame = main.fetch_macro_data_cached("macro-convention-test")
+    finally:
+        main.fetch_macro_data_cached.cache_clear()
     row = frame.iloc[-1]
     expected = np.log(row["spot"]) + np.log(row["ez_cpi"]) - np.log(row["us_cpi"])
     reversed_convention = np.log(row["spot"]) + np.log(row["us_cpi"]) - np.log(row["ez_cpi"])
     assert np.isclose(row["q"], expected)
     assert not np.isclose(row["q"], reversed_convention)
-    main.fetch_macro_data_cached.cache_clear()
 
 
 def test_dxy_features_are_excluded_when_feed_is_unavailable():

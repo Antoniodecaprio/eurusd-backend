@@ -296,13 +296,22 @@ def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight()
     import pandas as pd
     from v6.macro_live import _matched_monthly_spread
 
-    us = pd.Series([4.2, 4.1], index=pd.to_datetime(["2026-10-01", "2026-11-01"], utc=True))
-    euro = pd.Series([2.8, 2.7], index=pd.to_datetime(["2026-10-01", "2026-11-01"], utc=True))
+    # US DGS10 is daily while the euro-area series is monthly. The helper
+    # must compare monthly averages, not the final US observation of the month.
+    us = pd.Series(
+        [4.0, 4.2, 4.1],
+        index=pd.to_datetime(["2026-10-01", "2026-10-30", "2026-11-30"], utc=True),
+    )
+    euro = pd.Series(
+        [2.8, 2.7],
+        index=pd.to_datetime(["2026-10-01", "2026-11-01"], utc=True),
+    )
     result = _matched_monthly_spread(us, euro)
     assert result["status"] == "available_context_only"
     assert result["latest_common_observation_month"] == "2026-11"
     assert abs(result["spread_percentage_points"] - 1.4) < 1e-12
     assert result["forecast_weight"] == 0.0
+    assert result["aggregation"] == "arithmetic monthly mean for both source series"
 
     unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
     assert unmatched["status"] == "awaiting_common_observation_month"

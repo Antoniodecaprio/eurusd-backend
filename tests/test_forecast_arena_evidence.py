@@ -1,5 +1,6 @@
 import os
 import unittest
+import numpy as np
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 

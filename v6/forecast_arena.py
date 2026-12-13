@@ -1102,6 +1102,99 @@ def _forecast_log_predictive_score(
         )
     )
 
+
+def _forecast_cdf_at_log_price(
+    forecast: dict[str, Any],
+    observed_log_price: float,
+) -> float | None:
+    """Evaluate the issued predictive CDF at an observed log price.
+
+    Supports persisted Gaussian/Student-t mixtures and the currency model's
+    empirical chronological residual distribution. Returns None rather than
+    silently imposing a Gaussian CDF on an empirical quantile-only forecast.
+    """
+    diagnostics = forecast.get("diagnostics") or {}
+    components = diagnostics.get("predictive_components") or []
+    if components:
+        usable = []
+        for component in components:
+            try:
+                weight = float(component["weight"])
+                if np.isfinite(weight) and weight > 0:
+                    usable.append((weight, component))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+        total = sum(weight for weight, _ in usable)
+        if total <= 0:
+            return None
+        try:
+            value = sum(
+                (weight / total) * _component_cdf(observed_log_price, component)
+                for weight, component in usable
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return float(np.clip(value, 0.0, 1.0)) if np.isfinite(value) else None
+
+    method = str(
+        diagnostics.get("forecast_distribution_method")
+        or diagnostics.get("distribution_method") or ""
+    ).lower()
+    raw_samples = diagnostics.get("predictive_residual_samples_log_return") or []
+    try:
+        samples = [
+            float(value) for value in raw_samples if np.isfinite(float(value))
+        ]
+    except (TypeError, ValueError, OverflowError):
+        samples = []
+
+    try:
+        mean = float(
+            forecast.get("mean_log_price", np.log(float(forecast["median"])))
+        )
+        variance = float(forecast.get("variance_log_price"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 0:
+        return None
+
+    if len(samples) >= 3:
+        component = {
+            "mean_log_price": mean,
+            "variance_log_price": variance,
+            "distribution_family": "empirical_residual",
+            "residual_samples_log_return": samples,
+        }
+        try:
+            return float(np.clip(
+                _component_cdf(observed_log_price, component), 0.0, 1.0
+            ))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    if "chronological_out_of_sample_empirical_residual_quantiles" in method:
+        return None
+
+    if "student_t" in method:
+        try:
+            degrees = float(
+                diagnostics["effective_student_t_degrees_of_freedom"]
+            )
+            return _component_cdf(observed_log_price, {
+                "mean_log_price": mean,
+                "variance_log_price": variance,
+                "distribution_family": "student_t",
+                "degrees_of_freedom": degrees,
+            })
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    return _component_cdf(observed_log_price, {
+        "mean_log_price": mean,
+        "variance_log_price": variance,
+        "distribution_family": "gaussian",
+    })
+
 def settle_matured(candles: Any) -> dict[str, Any]:
     """Score matured forecast vintages using the first completed H1 close at/after target."""
     frame = candles.sort_index()

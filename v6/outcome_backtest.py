@@ -104,6 +104,89 @@ def _volatility_scaled_barriers(
         "stop_loss_multiplier": float(stop_loss_multiplier),
     }
 
+
+def _cusum_event_origins(
+    prices: np.ndarray,
+    *,
+    min_train: int,
+    horizon_bars: int,
+    volatility_lookback: int = 168,
+    threshold_multiplier: float = 1.0,
+) -> tuple[list[int], dict[str, Any]]:
+    """Select AFML-style CUSUM events using only volatility known at each origin.
+
+    The latest observed return at each origin is compared with a threshold
+    derived from the preceding rolling volatility window. Positive/negative
+    cumulative sums reset when an event is triggered. Event origins are then
+    spaced by at least the forecast horizon so scored outcomes do not overlap.
+    """
+    close = np.asarray(prices, dtype=float)
+    if (
+        not np.isfinite(close).all()
+        or np.any(close <= 0)
+    ):
+        raise ValueError("cusum_prices_must_be_finite_and_positive")
+    if min_train < 1 or horizon_bars < 1:
+        raise ValueError("cusum_train_and_horizon_must_be_positive")
+    if volatility_lookback < 24:
+        raise ValueError("cusum_volatility_lookback_too_short")
+    if not np.isfinite(threshold_multiplier) or threshold_multiplier <= 0:
+        raise ValueError("cusum_threshold_multiplier_must_be_positive")
+
+    log_returns = np.diff(np.log(close))
+    first_origin = max(int(min_train), int(volatility_lookback) + 2)
+    last_origin = len(close) - int(horizon_bars)
+    if first_origin >= last_origin:
+        return [], {
+            "candidate_event_count": 0,
+            "horizon_spaced_event_count": 0,
+            "deoverlap_discarded_count": 0,
+            "status": "insufficient_history_for_cusum_sampling",
+        }
+
+    positive_sum = 0.0
+    negative_sum = 0.0
+    candidate_origins = []
+    for origin in range(first_origin, last_origin):
+        # At origin, close[origin - 1] is the latest completed market price.
+        # The return ending at that close is log_returns[origin - 2].
+        current_return_index = origin - 2
+        history_end = current_return_index
+        history_start = max(0, history_end - int(volatility_lookback))
+        prior_returns = log_returns[history_start:history_end]
+        if len(prior_returns) < 24:
+            continue
+        sigma = float(np.std(prior_returns, ddof=1))
+        if not np.isfinite(sigma) or sigma <= 1e-12:
+            continue
+        threshold = float(threshold_multiplier) * sigma
+        observed_return = float(log_returns[current_return_index])
+        positive_sum = max(0.0, positive_sum + observed_return)
+        negative_sum = min(0.0, negative_sum + observed_return)
+        if positive_sum >= threshold or negative_sum <= -threshold:
+            candidate_origins.append(origin)
+            positive_sum = 0.0
+            negative_sum = 0.0
+
+    spaced = []
+    last_selected = None
+    for origin in candidate_origins:
+        if last_selected is None or origin - last_selected >= int(horizon_bars):
+            spaced.append(origin)
+            last_selected = origin
+
+    return spaced, {
+        "status": "available" if spaced else "no_cusum_events",
+        "candidate_event_count": len(candidate_origins),
+        "horizon_spaced_event_count": len(spaced),
+        "deoverlap_discarded_count": len(candidate_origins) - len(spaced),
+        "volatility_lookback_bars": int(volatility_lookback),
+        "threshold_multiplier": float(threshold_multiplier),
+        "threshold_method": "prior_rolling_std_of_one_bar_log_returns",
+        "event_clock": "symmetric_cumulative_sum",
+        "no_forward_fill_or_future_volatility": True,
+    }
+
 def walk_forward_outcome_validation(
     candles: pd.DataFrame, timeframe: str, *, horizon_bars: int = 24,
     target_pips: float = 10.0, adverse_pips: float = 10.0,
@@ -112,8 +195,15 @@ def walk_forward_outcome_validation(
     profit_taking_multiplier: float = 1.0,
     stop_loss_multiplier: float = 1.0,
     volatility_lookback: int = 168,
+    origin_sampling: str = "horizon_spaced",
+    cusum_threshold_multiplier: float = 1.0,
+    cusum_volatility_lookback: int = 168,
 ) -> dict[str, Any]:
-    """Fit only past closes and score fixed-pip or volatility-scaled triple barriers."""
+    """Fit only past closes and score fixed or volatility-scaled triple barriers.
+
+    Origins can be horizon-spaced (default) or sampled by a volatility-adaptive
+    symmetric CUSUM filter followed by horizon de-overlap.
+    """
     if candles is None or candles.empty or "close" not in candles:
         raise ForecastModelError("no_candles_for_outcome_validation")
     frame = candles.sort_index()
@@ -128,8 +218,34 @@ def walk_forward_outcome_validation(
     barrier_mode = str(barrier_mode).strip().lower()
     if barrier_mode not in {"fixed_pips", "volatility_scaled"}:
         raise ForecastModelError("unsupported_barrier_mode")
-    step = max(1, horizon_bars)
-    origins = list(range(min_train, len(close) - horizon_bars, step))
+    origin_sampling = str(origin_sampling).strip().lower()
+    if origin_sampling not in {"horizon_spaced", "cusum"}:
+        raise ForecastModelError("unsupported_origin_sampling")
+    sampling_diagnostics: dict[str, Any] = {
+        "status": "available",
+        "method": origin_sampling,
+    }
+    if origin_sampling == "cusum":
+        candidate_origins, sampling_diagnostics = _cusum_event_origins(
+            close,
+            min_train=min_train,
+            horizon_bars=horizon_bars,
+            volatility_lookback=cusum_volatility_lookback,
+            threshold_multiplier=cusum_threshold_multiplier,
+        )
+    else:
+        candidate_origins = list(
+            range(min_train, len(close) - horizon_bars, max(1, horizon_bars))
+        )
+        sampling_diagnostics.update({
+            "candidate_event_count": len(candidate_origins),
+            "horizon_spaced_event_count": len(candidate_origins),
+            "deoverlap_discarded_count": 0,
+            "event_clock": "fixed_horizon_spacing",
+            "no_forward_fill_or_future_volatility": True,
+        })
+
+    origins = list(candidate_origins)
     if len(origins) > max_origins:
         origins = origins[::int(np.ceil(len(origins) / max_origins))]
     rows, baseline_rows, rejects = [], [], {}
@@ -161,11 +277,18 @@ def walk_forward_outcome_validation(
             # Historical baseline events are reconstructed at their own origins.
             # Each event's volatility estimate uses only the price prefix available then.
             prior_events = []
-            for past_origin in range(
-                max(1, min_train - horizon_bars),
-                origin - horizon_bars + 1,
-                horizon_bars,
-            ):
+            if origin_sampling == "cusum":
+                prior_origins = [
+                    past_origin for past_origin in candidate_origins
+                    if past_origin + horizon_bars <= origin
+                ]
+            else:
+                prior_origins = range(
+                    max(1, min_train - horizon_bars),
+                    origin - horizon_bars + 1,
+                    horizon_bars,
+                )
+            for past_origin in prior_origins:
                 past_ref = float(close[past_origin - 1])
                 past_future = close[past_origin:past_origin + horizon_bars]
                 if barrier_mode == "volatility_scaled":
@@ -220,10 +343,18 @@ def walk_forward_outcome_validation(
     return {
         "symbol": "EUR/USD", "timeframe": timeframe.upper(),
         "method": (
-            "expanding_window_afml_volatility_scaled_triple_barrier_walk_forward"
+            "expanding_window_afml_cusum_volatility_scaled_triple_barrier_walk_forward"
+            if origin_sampling == "cusum" and barrier_mode == "volatility_scaled"
+            else "expanding_window_afml_cusum_triple_barrier_walk_forward"
+            if origin_sampling == "cusum"
+            else "expanding_window_afml_volatility_scaled_triple_barrier_walk_forward"
             if barrier_mode == "volatility_scaled"
             else "expanding_window_first_passage_walk_forward_close_only"
         ),
+        "origin_sampling": origin_sampling,
+        "sampling_diagnostics": sampling_diagnostics,
+        "candidate_origins_before_max_origin_limit": len(candidate_origins),
+        "origins_evaluated": len(origins),
         "event_definition": {
             "buy": "upper profit-taking barrier first close touch",
             "sell": "lower stop-loss barrier first close touch",

@@ -831,7 +831,10 @@ def fit_currency_derived_forecast(
         logger.exception("Currency-derived forecast unavailable")
         return {
             "status": "unavailable",
-            "reason": f"{type(exc).__name__}:{str(exc)[:200]}",
+            "reason": (
+                str(exc) if isinstance(exc, CurrencyIntelligenceError)
+                else f"{type(exc).__name__}:{str(exc)[:200]}"
+            ),
             "diagnostics": {
                 "model_family": "currency_strength_supervised_walk_forward_ensemble",
                 "trading_enabled": False,

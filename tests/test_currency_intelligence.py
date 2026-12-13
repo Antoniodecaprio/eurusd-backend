@@ -458,5 +458,45 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertFalse(ablation["promotion_authorized"])
 
 
+    def test_expired_rate_spread_is_missing_flagged_not_silently_neutralized(self):
+        index = pd.date_range(
+            "2026-01-01", periods=100 * 24, freq="h", tz="UTC"
+        )
+        rng = np.random.default_rng(515)
+        close = 1.08 * np.exp(np.cumsum(
+            rng.normal(0.0, 0.00045, len(index))
+        ))
+        candles = pd.DataFrame({"close": close}, index=index)
+        histories = {}
+        for pair in (
+            "EURGBP", "EURJPY", "EURCHF", "EURAUD",
+            "USDJPY", "USDCHF", "USDCAD", "GBPUSD", "AUDUSD",
+        ):
+            returns = rng.normal(0.0, 0.0004, len(index))
+            histories[pair] = pd.Series(
+                1.2 * np.exp(np.cumsum(returns)), index=index, name=pair
+            )
+        reference = pd.DataFrame(
+            {
+                "fred_us_minus_euro_10y_yield_spread": [1.25],
+                "fred_us_minus_euro_3m_rate_spread": [0.75],
+            },
+            index=pd.DatetimeIndex([index[0]]),
+        )
+
+        features, _metadata = build_currency_features(
+            candles, histories, reference, timeframe="H1"
+        )
+        value_column = "fred_us_minus_euro_10y_yield_spread"
+        missing_column = value_column + "_missing"
+
+        self.assertIn(value_column, features.columns)
+        self.assertIn(missing_column, features.columns)
+        self.assertEqual(features.iloc[60 * 24][missing_column], 0.0)
+        self.assertEqual(features.iloc[60 * 24][value_column], 1.25)
+        self.assertEqual(features.iloc[-1][missing_column], 1.0)
+        self.assertEqual(features.iloc[-1][value_column], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

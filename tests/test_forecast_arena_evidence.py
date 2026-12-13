@@ -6,7 +6,7 @@ from unittest.mock import patch
 from v6.forecast_arena import (
     ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
     _combine_distributions, _build_input_synchronization_report,
-    _forecast_log_predictive_score,
+    _forecast_log_predictive_score, _calibrate_model_probability,
 )
 
 
@@ -339,6 +339,136 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             0.10,
         )
         self.assertGreater(student_score, gaussian_score)
+
+
+    def test_model_specific_calibration_uses_only_its_own_matured_outcomes(self):
+        from datetime import datetime, timedelta, timezone
+
+        issued = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        records = []
+        for i in range(24):
+            records.append({
+                "issued_at": (issued + timedelta(hours=72 * i)).isoformat(),
+                "outcome": {
+                    "status": "scored",
+                    "models": {
+                        # BMA's own outcomes contradict its high raw probability.
+                        "BMA": {
+                            "status": "scored",
+                            "probability_up": 0.70,
+                            "actual_up": 0,
+                        },
+                        # Currency evidence points in the opposite direction.
+                        "CURRENCY_DERIVED": {
+                            "status": "scored",
+                            "probability_up": 0.70,
+                            "actual_up": 1,
+                        },
+                    },
+                },
+            })
+        forecast = {
+            "status": "available",
+            "probability_up": 0.70,
+            "probability_down": 0.30,
+            "median": 1.09,
+            "interval_90": {"lower": 1.08, "upper": 1.10},
+        }
+        result = _calibrate_model_probability(
+            forecast, records, "BMA",
+            as_of=issued + timedelta(days=100),
+        )
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["model_id"], "BMA")
+        self.assertLess(forecast["probability_up"], 0.70)
+        self.assertAlmostEqual(
+            forecast["probability_down"], 1.0 - forecast["probability_up"]
+        )
+        self.assertEqual(forecast["median"], 1.09)
+        self.assertEqual(
+            forecast["interval_90"], {"lower": 1.08, "upper": 1.10}
+        )
+        self.assertEqual(
+            forecast["diagnostics"]["probability_calibration"]["evidence_source"],
+            "matured_outcomes.models.BMA",
+        )
+
+    def test_model_specific_calibration_does_not_borrow_another_models_evidence(self):
+        from datetime import datetime, timedelta, timezone
+
+        issued = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        records = [{
+            "issued_at": (issued + timedelta(hours=72 * i)).isoformat(),
+            "outcome": {
+                "status": "scored",
+                "models": {
+                    "CURRENCY_DERIVED": {
+                        "status": "scored",
+                        "probability_up": 0.95,
+                        "actual_up": 1,
+                    }
+                },
+            },
+        } for i in range(30)]
+        forecast = {
+            "status": "available",
+            "probability_up": 0.60,
+            "probability_down": 0.40,
+            "median": 1.10,
+        }
+        result = _calibrate_model_probability(
+            forecast, records, "BMA",
+            as_of=issued + timedelta(days=100),
+        )
+
+        self.assertEqual(result["status"], "not_applied")
+        self.assertEqual(result["effective_observations"], 0)
+        self.assertEqual(forecast["probability_up"], 0.60)
+        self.assertEqual(forecast["probability_down"], 0.40)
+
+    def test_model_specific_calibration_excludes_immature_and_overlapping_records(self):
+        from datetime import datetime, timedelta, timezone
+
+        issued = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        records = []
+        # 24 six-hour records represent only two non-overlapping 72h horizons.
+        for i in range(24):
+            records.append({
+                "issued_at": (issued + timedelta(hours=6 * i)).isoformat(),
+                "outcome": {
+                    "status": "scored",
+                    "models": {
+                        "ARIMA": {
+                            "status": "scored",
+                            "probability_up": 0.70,
+                            "actual_up": 1,
+                        }
+                    },
+                },
+            })
+        # A future-issued record must never enter calibration.
+        records.append({
+            "issued_at": (issued + timedelta(days=101)).isoformat(),
+            "outcome": {
+                "status": "scored",
+                "models": {
+                    "ARIMA": {
+                        "status": "scored",
+                        "probability_up": 0.70,
+                        "actual_up": 1,
+                    }
+                },
+            },
+        })
+        forecast = {"status": "available", "probability_up": 0.70}
+        result = _calibrate_model_probability(
+            forecast, records, "ARIMA",
+            as_of=issued + timedelta(days=100),
+        )
+        self.assertEqual(result["status"], "not_applied")
+        self.assertEqual(result["effective_observations"], 2)
+        self.assertEqual(forecast["probability_up"], 0.70)
 
 
 if __name__ == "__main__":

@@ -26,8 +26,7 @@ def main() -> int:
         print("Missing required GitHub Actions secrets: " + ", ".join(missing), file=sys.stderr)
         return 2
 
-    import main as app
-
+    # Executing a script from scripts/ places that directory, not the repository\n    # root, first on sys.path. Add the root so the production module resolves.\n    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n    import main as app\n
     # The forecast calculation is unchanged. Replace only persistence,
     # alerting and mutable signal-state helpers for this isolated runner.
     app.save_journal_record = lambda record: None

@@ -512,6 +512,8 @@ def _fetch_fred_context() -> dict[str, Any]:
         from .research_models import _fred_observations
         output: dict[str, Any] = {}
         failures: dict[str, str] = {}
+        persistence_failures: dict[str, str] = {}
+        persisted_snapshot_ids: dict[str, str] = {}
         for name, definition in FRED_CONTEXT_SERIES.items():
             try:
                 observations = _fred_observations(definition["series_id"], api_key)
@@ -530,6 +532,25 @@ def _fetch_fred_context() -> dict[str, Any]:
                     "latest_value": rows[-1]["value"],
                     "observations": rows,
                 }
+                # Persist the complete retrieved series, not just the 24-row
+                # display tail. The snapshot is content-addressed and immutable.
+                try:
+                    from .intelligence.data_fabric import build_source_series_snapshot
+                    from .intelligence.store import IntelligenceStore
+                    full_rows = [
+                        {"observed_at": stamp.isoformat(), "value": float(value)}
+                        for stamp, value in observations.items()
+                    ]
+                    snapshot = build_source_series_snapshot(
+                        f"FRED:{definition['series_id']}", full_rows,
+                        provider="FRED", retrieved_at=retrieved.isoformat(),
+                    )
+                    if IntelligenceStore().save_source_series_snapshot(snapshot):
+                        persisted_snapshot_ids[name] = snapshot["snapshot_id"]
+                    else:
+                        persistence_failures[name] = "supabase_insert_not_confirmed"
+                except Exception as persist_exc:
+                    persistence_failures[name] = type(persist_exc).__name__
             except Exception as exc:
                 failures[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 output[name] = {**definition, "status": "failed", "error": failures[name], "observations": []}
@@ -539,6 +560,13 @@ def _fetch_fred_context() -> dict[str, Any]:
             "retrieved_at_utc": retrieved.isoformat(),
             "cache_ttl_seconds": 900,
             "series": output,
+            "persistence": {
+                "status": "persisted" if not persistence_failures else "partial_or_failed",
+                "snapshot_ids": persisted_snapshot_ids,
+                "failures": persistence_failures,
+                "immutable_content_addressed": True,
+                "stored_observations": "full_retrieved_series",
+            },
             "failed_series": failures,
             "limitations": [
                 "FRED observations are dated by observation period, not release timestamp.",

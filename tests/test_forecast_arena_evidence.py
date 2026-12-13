@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from v6.forecast_arena import (
     ArenaStore, MIN_WEIGHT_OBSERVATIONS, _historical_weights, _metrics,
-    _combine_distributions,
+    _combine_distributions, _build_input_synchronization_report,
 )
 
 
@@ -175,6 +175,98 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertIsNotNone(score)
         from math import isfinite
         self.assertTrue(isfinite(score))
+
+
+    def test_cycle_input_report_checks_currency_timestamp_and_macro_vintage(self):
+        from types import SimpleNamespace
+
+        primary_open = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+        frame = SimpleNamespace(index=[primary_open])
+        issued = primary_open + timedelta(minutes=3)
+        metadata = {
+            "source": "Twelve Data",
+            "quality": {
+                "ready": True,
+                "stale": False,
+                "last_candle_close_utc": "2026-12-13T13:00:00+00:00",
+            },
+            "intelligence": {"snapshot_id": "primary-snapshot-1"},
+        }
+        standalone = {
+            "CURRENCY_DERIVED": {
+                "status": "available",
+                "diagnostics": {
+                    "currency_strength": {
+                        "latest": {
+                            "observed_at": primary_open.isoformat(),
+                            "eur_pair_coverage": 3,
+                            "usd_pair_coverage": 4,
+                        },
+                    },
+                    "pair_sources": {
+                        "source_independence_status": "not_assumed",
+                        "pair_metadata": {
+                            "EURGBP": {
+                                "provider": "Twelve Data",
+                                "provider_family": "twelve_data",
+                                "independence_status": "provider_declared",
+                                "last_timestamp": primary_open.isoformat(),
+                                "observations": 900,
+                                "open_bars_excluded": True,
+                            },
+                        },
+                    },
+                },
+            },
+            "MACRO_FAIR_VALUE": {
+                "status": "available",
+                "diagnostics": {
+                    "cpi_availability_alignment": "one_observation_month_lag_proxy",
+                    "historical_revision_vintage_status": "current_revised_series_not_ALFRED_first_release_vintages",
+                },
+            },
+        }
+        report = _build_input_synchronization_report(
+            frame, metadata, standalone, issued, ["CPIAUCSL", "CP0000EZ19M086NEST"]
+        )
+        self.assertTrue(report["synchronization_checks"]["primary_snapshot_available"])
+        self.assertTrue(report["synchronization_checks"]["currency_feature_matches_primary_candle"])
+        self.assertFalse(report["synchronization_checks"]["macro_first_release_vintages_verified"])
+        self.assertEqual(
+            report["macro_context"]["cpi_availability_alignment"],
+            "one_observation_month_lag_proxy",
+        )
+        self.assertEqual(
+            report["currency_cross_market"]["eur_pair_coverage"], 3
+        )
+        self.assertEqual(
+            report["as_of_policy"]["all_model_outputs_frozen_before_issued_at"], True
+        )
+
+    def test_cycle_input_report_flags_currency_timestamp_mismatch(self):
+        from types import SimpleNamespace
+
+        primary_open = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+        older = primary_open - timedelta(hours=1)
+        frame = SimpleNamespace(index=[primary_open])
+        report = _build_input_synchronization_report(
+            frame,
+            {"quality": {}, "intelligence": {"snapshot_id": "snap"}},
+            {
+                "CURRENCY_DERIVED": {
+                    "status": "available",
+                    "diagnostics": {
+                        "currency_strength": {
+                            "latest": {"observed_at": older.isoformat()}
+                        }
+                    },
+                }
+            },
+            primary_open + timedelta(minutes=2),
+        )
+        self.assertFalse(
+            report["synchronization_checks"]["currency_feature_matches_primary_candle"]
+        )
 
 
 if __name__ == "__main__":

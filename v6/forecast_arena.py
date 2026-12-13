@@ -1243,6 +1243,99 @@ def _build_input_synchronization_report(
         },
     }
 
+
+def _persist_source_series_snapshots(
+    macro_observations: dict[str, list[dict[str, Any]]],
+    currency_observations: dict[str, list[dict[str, Any]]],
+    currency_providers: dict[str, str] | None = None,
+    *,
+    intelligence_store: Any | None = None,
+) -> dict[str, Any]:
+    """Persist compact source snapshots without misrepresenting merged lineage."""
+    macro_status = "not_available"
+    currency_status = "not_available"
+    macro_ids: list[str] = []
+    currency_ids: list[str] = []
+    errors: dict[str, str] = {}
+    if not macro_observations and not currency_observations:
+        return {
+            "source_series_memory_status": "not_available",
+            "source_series_snapshot_ids": [],
+            "source_series_errors": {},
+            "macro_source_series_memory_status": macro_status,
+            "macro_source_series_snapshot_ids": macro_ids,
+            "currency_source_series_memory_status": currency_status,
+            "currency_source_series_snapshot_ids": currency_ids,
+        }
+    try:
+        if intelligence_store is None:
+            from .intelligence.store import IntelligenceStore
+            intelligence_store = IntelligenceStore()
+        from .intelligence.data_fabric import build_source_series_snapshot
+    except Exception as exc:
+        errors["store"] = type(exc).__name__
+        macro_status = "unavailable" if macro_observations else "not_available"
+        currency_status = "unavailable" if currency_observations else "not_available"
+    else:
+        def persist_family(
+            family: str,
+            observations_by_id: dict[str, list[dict[str, Any]]],
+            providers: dict[str, str],
+        ) -> tuple[str, list[str]]:
+            if not observations_by_id:
+                return "not_available", []
+            saved: list[str] = []
+            failed = []
+            for series_id, observations in observations_by_id.items():
+                try:
+                    provider = providers.get(series_id, family)
+                    snapshot = build_source_series_snapshot(
+                        series_id, observations, provider=provider
+                    )
+                    if intelligence_store.save_source_series_snapshot(snapshot):
+                        saved.append(snapshot["snapshot_id"])
+                    else:
+                        failed.append(series_id)
+                        errors[series_id] = "snapshot_save_not_confirmed"
+                except Exception as exc:
+                    failed.append(series_id)
+                    errors[series_id] = type(exc).__name__
+            if failed and saved:
+                return "partial", saved
+            if failed:
+                return "unavailable", saved
+            return "persisted", saved
+
+        macro_status, macro_ids = persist_family(
+            "FRED", macro_observations, {}
+        )
+        currency_status, currency_ids = persist_family(
+            "merged_currency_history_lineage_unverified",
+            currency_observations,
+            currency_providers or {},
+        )
+
+    all_ids = macro_ids + currency_ids
+    active_statuses = [
+        status for status in (macro_status, currency_status)
+        if status != "not_available"
+    ]
+    overall = (
+        "not_available" if not active_statuses
+        else "persisted" if all(status == "persisted" for status in active_statuses)
+        else "partial" if any(status in {"persisted", "partial"} for status in active_statuses)
+        else "unavailable"
+    )
+    return {
+        "source_series_memory_status": overall,
+        "source_series_snapshot_ids": all_ids,
+        "source_series_errors": errors,
+        "macro_source_series_memory_status": macro_status,
+        "macro_source_series_snapshot_ids": macro_ids,
+        "currency_source_series_memory_status": currency_status,
+        "currency_source_series_snapshot_ids": currency_ids,
+    }
+
 def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                        timeframe: str = "H1") -> dict[str, Any]:
     """Freeze one complete set of standalone and supplementary 72h forecasts."""
@@ -1432,85 +1525,14 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     store = ArenaStore()
     store.insert(record)
 
-    macro_source_series_status = "not_available"
-    macro_source_series_ids: list[str] = []
-    currency_source_series_status = "not_available"
-    currency_source_series_ids: list[str] = []
-    source_series_errors: dict[str, str] = {}
-    if macro_raw or currency_raw:
-        try:
-            from .intelligence.data_fabric import build_source_series_snapshot
-            from .intelligence.store import IntelligenceStore
-            intelligence_store = IntelligenceStore()
-
-            def persist_series_family(
-                family: str,
-                series_payload: dict[str, list[dict[str, Any]]],
-                providers: dict[str, str],
-            ) -> tuple[str, list[str]]:
-                if not series_payload:
-                    return "not_available", []
-                saved_ids: list[str] = []
-                failed = []
-                for series_id, observations in series_payload.items():
-                    try:
-                        provider = providers.get(series_id, family)
-                        snapshot = build_source_series_snapshot(
-                            series_id, observations, provider=provider
-                        )
-                        if intelligence_store.save_source_series_snapshot(snapshot):
-                            saved_ids.append(snapshot["snapshot_id"])
-                        else:
-                            failed.append(series_id)
-                    except Exception as series_exc:
-                        failed.append(series_id)
-                        source_series_errors[series_id] = type(series_exc).__name__
-                if failed and saved_ids:
-                    return "partial", saved_ids
-                if failed:
-                    return "unavailable", saved_ids
-                return "persisted", saved_ids
-
-            macro_source_series_status, macro_source_series_ids = persist_series_family(
-                "FRED", macro_raw, {}
-            )
-            currency_source_series_status, currency_source_series_ids = persist_series_family(
-                "merged_currency_history_lineage_unverified",
-                currency_raw,
-                currency_source_providers,
-            )
-        except Exception as memory_exc:
-            if macro_raw:
-                macro_source_series_status = "unavailable"
-            if currency_raw:
-                currency_source_series_status = "unavailable"
-            source_series_errors["store"] = type(memory_exc).__name__
-            logger.warning(
-                "Source-series memory unavailable after Arena persistence: %s",
-                type(memory_exc).__name__,
-            )
-
-    all_source_ids = macro_source_series_ids + currency_source_series_ids
-    active_statuses = [
-        status for status in (macro_source_series_status, currency_source_series_status)
-        if status != "not_available"
-    ]
-    source_series_status = (
-        "not_available" if not active_statuses
-        else "persisted" if all(status == "persisted" for status in active_statuses)
-        else "partial" if any(status in {"persisted", "partial"} for status in active_statuses)
-        else "unavailable"
+    source_series_persistence = _persist_source_series_snapshots(
+        macro_raw, currency_raw, currency_source_providers
     )
+
     return {
         "status": "recorded",
         "storage_mode": store.storage_mode,
-        "source_series_memory_status": source_series_status,
-        "source_series_snapshot_ids": all_source_ids,
-        "source_series_errors": source_series_errors,
-        "macro_source_series_memory_status": macro_source_series_status,
-        "macro_source_series_snapshot_ids": macro_source_series_ids,
-        "currency_source_series_memory_status": currency_source_series_status,
-        "currency_source_series_snapshot_ids": currency_source_series_ids,
+        **source_series_persistence,
         "forecast": payload,
         "note": "This is a frozen forecast vintage. Later six-hour updates create new records; this record is never overwritten.",
     }

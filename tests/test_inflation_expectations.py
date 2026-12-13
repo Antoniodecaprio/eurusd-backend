@@ -5,6 +5,7 @@ import pytest
 
 from inflation_expectations import (
     ecb_round_from_p12m_target,
+    parse_ecb_release_dates,
     parse_philly_release_dates,
     select_latest_philly_expectation,
 )
@@ -64,3 +65,25 @@ def test_ecb_p12m_target_period_maps_to_correct_survey_round():
 def test_ecb_p12m_rejects_invalid_target_period():
     with pytest.raises(ValueError, match="Invalid ECB P12M"):
         ecb_round_from_p12m_target("not-a-month")
+
+
+
+def test_ecb_release_register_parses_historical_rounds_and_skips_unpublished():
+    text = """
+European Central Bank Survey of Professional Forecasters (SPF)
+SPF round Questionnaire sent out Deadline to reply Results published
+1999Q1 05/02/1999 12/02/1999 not published
+1999Q4 27/10/1999 03/11/1999 09/12/1999
+2000Q1 02/02/2000 09/02/2000 09/03/2000
+2026Q4 02/10/2026 07/10/2026 30/10/2026
+"""
+    result = parse_ecb_release_dates(text)
+    assert "1999Q1" not in result
+    assert result["1999Q4"] == date(1999, 12, 9)
+    assert result["2000Q1"] == date(2000, 3, 9)
+    assert result["2026Q4"] == date(2026, 10, 30)
+
+
+def test_ecb_release_register_fails_closed_on_truncated_document():
+    with pytest.raises(ValueError, match="too few published rounds"):
+        parse_ecb_release_dates("1999Q4 27/10/1999 03/11/1999 09/12/1999")

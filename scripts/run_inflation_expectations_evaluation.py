@@ -1,7 +1,6 @@
 """Point-in-time one-year inflation-expectations challenger evaluation."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 from io import BytesIO, StringIO
 import json
@@ -24,10 +23,11 @@ import requests
 from fred_fetch import fetch_fred_series
 from inflation_expectations import (
     ECB_P12M_URL,
+    ECB_RELEASE_DATES_URL,
     PHILLY_INFLATION_URL,
     PHILLY_RELEASE_DATES_URL,
-    _ecb_report_release_date,
     ecb_round_from_p12m_target,
+    fetch_ecb_release_calendar,
     parse_philly_release_dates,
 )
 from macro_data import (
@@ -154,28 +154,17 @@ def load_ecb_history() -> dict[str, dict]:
 
 
 def fetch_ecb_release_dates(
-    round_ids: list[str], max_workers: int = 8
+    round_ids: list[str],
 ) -> tuple[dict[str, date], list[str]]:
-    if not round_ids:
-        return {}, []
-    release_dates: dict[str, date] = {}
-    failures: list[str] = []
-    with ThreadPoolExecutor(
-        max_workers=min(max_workers, len(round_ids)),
-        thread_name_prefix="ecb-spf-release",
-    ) as executor:
-        futures = {
-            executor.submit(_ecb_report_release_date, round_id): round_id
-            for round_id in round_ids
-        }
-        for future in as_completed(futures):
-            round_id = futures[future]
-            try:
-                release_date, _ = future.result()
-                release_dates[round_id] = release_date
-            except Exception:
-                failures.append(round_id)
-    return release_dates, sorted(failures)
+    """Select dates from the official register; missing rounds were not listed."""
+    register = fetch_ecb_release_calendar()
+    release_dates = {
+        round_id: register[round_id]
+        for round_id in round_ids
+        if round_id in register
+    }
+    unlisted = sorted(set(round_ids) - set(release_dates))
+    return release_dates, unlisted
 
 
 def build_paired_forecasts(
@@ -356,7 +345,7 @@ def run_evaluation() -> dict:
     philly, philly_calendar = load_philly_history()
     ecb = load_ecb_history()
     common_rounds = sorted(set(philly) & set(ecb))
-    ecb_releases, ecb_release_failures = fetch_ecb_release_dates(common_rounds)
+    ecb_releases, ecb_rounds_without_publication = fetch_ecb_release_dates(common_rounds)
 
     vintages = fetch_fred_spot_vintages(api_key)
     current = fetch_fred_series(SERIES_IDS["spot"], api_key, "1999-01-01")
@@ -429,7 +418,8 @@ def run_evaluation() -> dict:
             "ecb_survey_rounds": len(ecb),
             "common_survey_rounds": len(common_rounds),
             "ecb_release_dates_found": len(ecb_releases),
-            "ecb_release_date_failures": ecb_release_failures,
+            "ecb_rounds_without_publication": ecb_rounds_without_publication,
+            "ecb_release_calendar_url": ECB_RELEASE_DATES_URL,
         },
         "evaluation": {
             "status": "scored" if len(rows) >= 20 else "insufficient_origins",

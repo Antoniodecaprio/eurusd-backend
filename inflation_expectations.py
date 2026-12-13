@@ -33,6 +33,10 @@ ECB_P12M_URL = (
     "https://data-api.ecb.europa.eu/service/data/SPF/"
     "M.U2.HICP.POINT.P12M.Q.AVG?format=csvdata"
 )
+ECB_RELEASE_DATES_URL = (
+    "https://www.ecb.europa.eu/stats/prices/indic/forecast/shared/files/"
+    "SPF_rounds_dates.pdf"
+)
 ECB_REPORT_BASE = (
     "https://www.ecb.europa.eu/stats/ecb_surveys/"
     "survey_of_professional_forecasters/html/"
@@ -141,6 +145,46 @@ def ecb_round_from_p12m_target(target_period: str) -> str:
     return f"{survey_month.year}Q{survey_month.quarter}"
 
 
+def parse_ecb_release_dates(document_text: str) -> dict[str, date]:
+    """Parse the ECB's official historical SPF publication-date register.
+
+    The register contains one row per survey round, including an explicit
+    'not published' state. Its date convention is DD/MM/YYYY.
+    """
+    pattern = re.compile(
+        r"(?P<round>\d{4}Q[1-4])\s+"
+        r"(?P<sent>\d{2}/\d{2}/\d{4})\s+"
+        r"(?P<deadline>\d{2}/\d{2}/\d{4})\s+"
+        r"(?P<release>not\s+published|\d{2}/\d{2}/\d{4})",
+        flags=re.IGNORECASE,
+    )
+    result: dict[str, date] = {}
+    for match in pattern.finditer(document_text):
+        raw_release = match.group("release").strip()
+        if raw_release.lower().replace(" ", "") == "notpublished":
+            continue
+        result[match.group("round")] = datetime.strptime(
+            raw_release, "%d/%m/%Y"
+        ).date()
+    if len(result) < 50:
+        raise ValueError(
+            "ECB SPF release-date register yielded too few published rounds; "
+            "refusing to infer historical release dates."
+        )
+    return result
+
+
+@lru_cache(maxsize=1)
+def fetch_ecb_release_calendar() -> dict[str, date]:
+    """Download and parse official ECB SPF publication dates once per process."""
+    from pypdf import PdfReader
+
+    response = _get(ECB_RELEASE_DATES_URL)
+    reader = PdfReader(BytesIO(response.content))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    return parse_ecb_release_dates(text)
+
+
 def _ecb_report_release_date(round_id: str) -> tuple[date, str]:
     if not re.fullmatch(r"\d{4}Q[1-4]", round_id):
         raise ValueError(f"Invalid ECB SPF round: {round_id!r}")
@@ -176,8 +220,8 @@ def fetch_latest_ecb_expectation(as_of_date: date) -> dict:
     for _, row in frame.iterrows():
         target_period = str(row["target_period"])
         round_id = ecb_round_from_p12m_target(target_period)
-        release_date, report_url = _ecb_report_release_date(round_id)
-        if release_date > as_of_date:
+        release_date = fetch_ecb_release_calendar().get(round_id)
+        if release_date is None or release_date > as_of_date:
             continue
         value = float(row["value_pct"])
         if not math.isfinite(value):
@@ -197,7 +241,7 @@ def fetch_latest_ecb_expectation(as_of_date: date) -> dict:
             ),
             "source": "European Central Bank Survey of Professional Forecasters",
             "source_url": ECB_P12M_URL,
-            "report_url": report_url,
+            "release_calendar_url": ECB_RELEASE_DATES_URL,
         }
     raise ValueError(
         "No ECB SPF P12M observation has a verified report release date "

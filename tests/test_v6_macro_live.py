@@ -119,10 +119,15 @@ def test_fred_context_fetches_and_labels_each_series(monkeypatch):
             index=pd.to_datetime(["2026-09-01", "2026-10-01"], utc=True),
         )
 
-    with patch("v6.research_models._fred_observations", side_effect=fake_observations):
+    with patch("v6.research_models._fred_observations", side_effect=fake_observations), \
+         patch("v6.intelligence.store.IntelligenceStore.save_source_series_snapshot", return_value=True) as save_snapshot:
         result = _fetch_fred_context()
 
     assert result["status"] == "available"
+    assert result["persistence"]["status"] == "persisted"
+    assert len(result["persistence"]["snapshot_ids"]) == 3
+    assert save_snapshot.call_count == 3
+    assert all(call.args[0]["observation_count"] == 2 for call in save_snapshot.call_args_list)
     assert len(calls) == 3
     assert result["series"]["us_headline_cpi"]["latest_value"] == 101.0
     assert result["series"]["euro_area_hicp"]["units"] == "index_2015_100"
@@ -152,3 +157,20 @@ def test_fred_context_reports_partial_failure_without_hiding_valid_series(monkey
     assert result["series"]["us_headline_cpi"]["status"] == "available"
     assert result["series"]["eur_usd_reference"]["status"] == "failed"
     assert "test-secret" not in str(result)
+
+
+def test_fred_context_keeps_live_data_available_when_supabase_persistence_fails(monkeypatch):
+    import pandas as pd
+    from unittest.mock import patch
+    from v6.macro_live import _fetch_fred_context
+
+    monkeypatch.setenv("FRED_API_KEY", "test-secret")
+    series = pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))
+    with patch("v6.research_models._fred_observations", return_value=series), \
+         patch("v6.intelligence.store.IntelligenceStore.save_source_series_snapshot", side_effect=RuntimeError("database unavailable")):
+        result = _fetch_fred_context()
+
+    assert result["status"] == "available"
+    assert result["series"]["us_headline_cpi"]["status"] == "available"
+    assert result["persistence"]["status"] == "partial_or_failed"
+    assert result["persistence"]["failures"]["us_headline_cpi"] == "RuntimeError"

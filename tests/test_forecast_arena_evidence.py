@@ -269,5 +269,51 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
 
 
+    def test_bma_preserves_student_t_tail_component(self):
+        import math
+        from v6.forecast_arena import _mixture_log_predictive_density
+
+        result = _combine_distributions(
+            {
+                "ARIMA": {
+                    "status": "available",
+                    "median": 1.0,
+                    "mean_log_price": 0.0,
+                    "variance_log_price": 0.0004,
+                    "probability_up": 0.5,
+                    "diagnostics": {
+                        "forecast_distribution_method": "aicc_specification_mixture_student_t_ewma",
+                        "effective_student_t_degrees_of_freedom": 4.0,
+                    },
+                }
+            },
+            {"ARIMA": 1.0},
+            1.0,
+        )
+        component = result["diagnostics"]["predictive_components"][0]
+        self.assertEqual(component["distribution_family"], "student_t")
+        self.assertEqual(component["degrees_of_freedom"], 4.0)
+
+        tail_log_price = 0.10
+        student_score = _mixture_log_predictive_density(
+            tail_log_price, [component]
+        )
+        gaussian_score = _mixture_log_predictive_density(
+            tail_log_price,
+            [{
+                "weight": 1.0,
+                "mean_log_price": 0.0,
+                "variance_log_price": 0.0004,
+                "distribution_family": "gaussian",
+            }],
+        )
+        self.assertTrue(math.isfinite(student_score))
+        self.assertTrue(math.isfinite(gaussian_score))
+        self.assertGreater(
+            student_score, gaussian_score,
+            "Student-t mixture should retain more probability in the far tail",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

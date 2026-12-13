@@ -244,6 +244,31 @@ def _normal_cdf(value: float) -> float:
     return 0.5 * (1.0 + erf(float(value) / sqrt(2.0)))
 
 
+def _component_cdf(value: float, component: dict[str, Any]) -> float:
+    """CDF for the component's declared predictive distribution family."""
+    mean = float(component["mean_log_price"])
+    variance = float(component["variance_log_price"])
+    family = component.get("distribution_family", "gaussian")
+    if family == "student_t":
+        from scipy.stats import t as student_t
+        degrees = float(component["degrees_of_freedom"])
+        scale = np.sqrt(variance * (degrees - 2.0) / degrees)
+        return float(student_t.cdf((value - mean) / scale, df=degrees))
+    return _normal_cdf((value - mean) / np.sqrt(variance))
+
+
+def _component_survival(value: float, component: dict[str, Any]) -> float:
+    """Upper-tail probability for a component at a log-price threshold."""
+    mean = float(component["mean_log_price"])
+    variance = float(component["variance_log_price"])
+    if component.get("distribution_family", "gaussian") == "student_t":
+        from scipy.stats import t as student_t
+        degrees = float(component["degrees_of_freedom"])
+        scale = np.sqrt(variance * (degrees - 2.0) / degrees)
+        return float(student_t.sf((value - mean) / scale, df=degrees))
+    return float(1.0 - _normal_cdf((value - mean) / np.sqrt(variance)))
+
+
 def _weighted_mixture_quantile(
     probability: float,
     components: list[dict[str, float]],
@@ -262,9 +287,7 @@ def _weighted_mixture_quantile(
     for _ in range(120):
         midpoint = 0.5 * (lower + upper)
         cdf = sum(
-            item["weight"] * _normal_cdf(
-                (midpoint - item["mean_log_price"]) / item["sd_log_price"]
-            )
+            item["weight"] * _component_cdf(midpoint, item)
             for item in components
         )
         if cdf < probability:
@@ -318,27 +341,41 @@ def _combine_distributions(
         if not np.isfinite(mean_log):
             continue
         sd = max(float(np.sqrt(variance)), 1e-8)
-
-        component_probability = value.get("probability_up")
+        component_diagnostics = value.get("diagnostics") or {}
+        distribution_method = str(
+            component_diagnostics.get("forecast_distribution_method") or ""
+        ).lower()
+        raw_degrees = component_diagnostics.get("effective_student_t_degrees_of_freedom")
         try:
-            component_probability = float(component_probability)
+            degrees = float(raw_degrees)
         except (TypeError, ValueError, OverflowError):
-            component_probability = _normal_cdf(
-                (mean_log - float(np.log(spot))) / sd
-            )
-        if not np.isfinite(component_probability) or not 0.0 <= component_probability <= 1.0:
-            component_probability = _normal_cdf(
-                (mean_log - float(np.log(spot))) / sd
-            )
+            degrees = float("nan")
+        distribution_family = (
+            "student_t" if "student_t" in distribution_method
+            and np.isfinite(degrees) and degrees > 2.0
+            else "gaussian"
+        )
 
-        components.append({
+        component = {
             "name": name,
             "weight": weight,
             "mean_log_price": mean_log,
             "variance_log_price": variance,
             "sd_log_price": sd,
-            "probability_up": component_probability,
-        })
+            "distribution_family": distribution_family,
+        }
+        if distribution_family == "student_t":
+            component["degrees_of_freedom"] = degrees
+
+        component_probability = value.get("probability_up")
+        try:
+            component_probability = float(component_probability)
+        except (TypeError, ValueError, OverflowError):
+            component_probability = _component_survival(float(np.log(spot)), component)
+        if not np.isfinite(component_probability) or not 0.0 <= component_probability <= 1.0:
+            component_probability = _component_survival(float(np.log(spot)), component)
+        component["probability_up"] = component_probability
+        components.append(component)
 
     total = sum(item["weight"] for item in components)
     if not components or total <= 0:
@@ -377,6 +414,11 @@ def _combine_distributions(
             "weight": float(item["weight"]),
             "mean_log_price": float(item["mean_log_price"]),
             "variance_log_price": float(item["variance_log_price"]),
+            "distribution_family": item["distribution_family"],
+            **(
+                {"degrees_of_freedom": float(item["degrees_of_freedom"])}
+                if item["distribution_family"] == "student_t" else {}
+            ),
         }
         for item in components
     ]
@@ -424,13 +466,29 @@ def _mixture_log_predictive_density(
             or not np.isfinite(variance) or variance <= 0
         ):
             return None
-        terms.append(
-            log(weight)
-            - 0.5 * (
-                log(2.0 * pi * variance)
-                + (float(observed_log_price) - mean) ** 2 / variance
+        family = component.get("distribution_family", "gaussian")
+        delta = float(observed_log_price) - mean
+        if family == "student_t":
+            from math import lgamma, log1p
+            degrees = float(component.get("degrees_of_freedom", 0.0))
+            if not np.isfinite(degrees) or degrees <= 2.0:
+                return None
+            scale = float(np.sqrt(variance * (degrees - 2.0) / degrees))
+            if not np.isfinite(scale) or scale <= 0:
+                return None
+            z = delta / scale
+            component_log_density = (
+                lgamma((degrees + 1.0) / 2.0)
+                - lgamma(degrees / 2.0)
+                - 0.5 * log(degrees * pi)
+                - log(scale)
+                - ((degrees + 1.0) / 2.0) * log1p((z * z) / degrees)
             )
-        )
+        else:
+            component_log_density = -0.5 * (
+                log(2.0 * pi * variance) + (delta ** 2) / variance
+            )
+        terms.append(log(weight) + component_log_density)
     if not terms:
         return None
     peak = max(terms)

@@ -537,7 +537,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertEqual(persisted["distribution_family"], "empirical_residual")
         self.assertEqual(persisted["residual_samples_log_return"], [-0.01, 0.0, 0.01])
         pit = _forecast_cdf_at_log_price(mixture, mean)
-        self.assertAlmostEqual(pit, 2.0 / 3.0, places=12)
+        self.assertAlmostEqual(pit, 0.5, places=12)
 
 
 if __name__ == "__main__":

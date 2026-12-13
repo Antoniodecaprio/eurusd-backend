@@ -258,5 +258,141 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertFalse(ablation["promotion_authorized"])
 
 
+    def test_reference_context_reuses_cached_fred_yield_spreads(self):
+        from v6.currency_intelligence import fetch_reference_context
+
+        fred_payload = {
+            "status": "available",
+            "retrieved_at_utc": "2026-12-13T00:00:00+00:00",
+            "cache_ttl_seconds": 900,
+            "series": {
+                "broad_usd_trade_weighted_index": {
+                    "status": "available",
+                    "observations": [
+                        {"observation_date": "2026-12-11T00:00:00+00:00", "value": 120.0},
+                        {"observation_date": "2026-12-12T00:00:00+00:00", "value": 121.0},
+                    ],
+                },
+            },
+            "derived_factors": {
+                "us_minus_euro_10y_yield_spread": {
+                    "status": "available_context_only",
+                    "observations": [{
+                        "observation_month": "2026-10",
+                        "available_at": "2026-11-15T00:00:00+00:00",
+                        "spread_percentage_points": 1.25,
+                    }],
+                },
+                "us_minus_euro_3m_rate_spread": {
+                    "status": "available_context_only",
+                    "observations": [{
+                        "observation_month": "2026-10",
+                        "available_at": "2026-11-15T00:00:00+00:00",
+                        "spread_percentage_points": 0.75,
+                    }],
+                },
+            },
+            "persistence": {
+                "series_ids": {
+                    "us_10y_treasury_yield": "FRED:DGS10",
+                    "euro_area_10y_government_yield": "FRED:IRLTLT01EZM156N",
+                    "us_3m_treasury_bill": "FRED:TB3MS",
+                    "euro_area_3m_interbank_rate": "FRED:IR3TIB01EZM156N",
+                },
+                "snapshot_ids": {
+                    "us_10y_treasury_yield": "snap-dgs10",
+                    "euro_area_10y_government_yield": "snap-eu10y",
+                    "us_3m_treasury_bill": "snap-tb3ms",
+                    "euro_area_3m_interbank_rate": "snap-eu3m",
+                },
+            },
+        }
+        with patch(
+            "v6.currency_intelligence.requests.get",
+            side_effect=TimeoutError("ECB temporary outage"),
+        ), patch(
+            "v6.macro_live._fetch_fred_context",
+            return_value=fred_payload,
+        ) as shared_fred:
+            reference, metadata = fetch_reference_context()
+
+        self.assertIn("fred_usd_broad_return", reference.columns)
+        self.assertIn("fred_us_minus_euro_10y_yield_spread", reference.columns)
+        self.assertIn("fred_us_minus_euro_3m_rate_spread", reference.columns)
+        self.assertEqual(
+            reference["fred_us_minus_euro_10y_yield_spread"].dropna().iloc[0],
+            1.25,
+        )
+        self.assertEqual(
+            metadata["sources"]["fred_rate_differentials"]["source_series_ids"][
+                "us_minus_euro_10y_yield_spread"
+            ],
+            ["FRED:DGS10", "FRED:IRLTLT01EZM156N"],
+        )
+        self.assertEqual(
+            metadata["sources"]["fred_rate_differentials"]["availability_rule"],
+            "matched_monthly_average_plus_one_calendar_month_and_15_day_buffer",
+        )
+        self.assertIn(
+            "not treated as independent",
+            metadata["sources"]["fred_rate_differentials"]["lineage"],
+        )
+        shared_fred.assert_called_once()
+
+    def test_slow_context_uses_longer_age_limit_for_monthly_rate_spreads(self):
+        from v6.currency_intelligence import _merge_slow_context
+
+        index = pd.date_range(
+            "2026-01-01", periods=90 * 24, freq="h", tz="UTC"
+        )
+        reference_index = pd.DatetimeIndex([index[0]])
+        reference = pd.DataFrame(
+            {
+                "fred_us_minus_euro_10y_yield_spread": [1.25],
+                "fred_usd_broad_return": [0.01],
+            },
+            index=reference_index,
+        )
+        merged = _merge_slow_context(
+            pd.DataFrame(index=index), reference, index
+        )
+
+        at_20_days = index[20 * 24]
+        at_20d = merged.loc[at_20_days]
+        self.assertAlmostEqual(
+            at_20d["fred_us_minus_euro_10y_yield_spread"], 1.25
+        )
+        self.assertTrue(np.isnan(at_20d["fred_usd_broad_return"]))
+        self.assertGreater(
+            at_20d["fred_us_minus_euro_10y_yield_spread_age_days"], 10.0
+        )
+        self.assertLessEqual(
+            at_20d["fred_us_minus_euro_10y_yield_spread_age_days"], 75.0
+        )
+
+        at_80_days = merged.loc[index[80 * 24]]
+        self.assertTrue(
+            np.isnan(at_80_days["fred_us_minus_euro_10y_yield_spread"])
+        )
+
+    def test_shared_fred_context_cache_avoids_duplicate_series_fetch(self):
+        from v6 import macro_live
+
+        with macro_live._CACHE_LOCK:
+            macro_live._CACHE.pop("fred:macro_context", None)
+        payload = {"status": "available", "series": {}, "derived_factors": {}}
+        with patch(
+            "v6.macro_live._fetch_fred_context_uncached",
+            return_value=payload,
+        ) as uncached:
+            first = macro_live._fetch_fred_context()
+            second = macro_live._fetch_fred_context()
+        self.assertIs(first, payload)
+        self.assertIs(second, payload)
+        uncached.assert_called_once()
+        with macro_live._CACHE_LOCK:
+            macro_live._CACHE.pop("fred:macro_context", None)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -635,7 +635,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         )
 
     def test_regime_weighting_partially_pools_sparse_regime_evidence(self):
-        records = self._regime_records(n=24)
+        records = self._regime_records(n=100)
         weights, diagnostics = _regime_aware_weights(
             records, ["A", "B"], "AFC",
             current_high_volatility_probability=0.90,

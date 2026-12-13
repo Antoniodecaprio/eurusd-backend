@@ -26,19 +26,26 @@ def fetch_fred_series(
     if not isinstance(series_id, str) or not series_id.strip():
         raise ValueError("A non-empty FRED series ID is required.")
 
-    response = requests.get(
-        FRED_OBSERVATIONS_URL,
-        params={
-            "series_id": series_id,
-            "api_key": api_key,
-            "file_type": "json",
-            "observation_start": observation_start,
-            "sort_order": "asc",
-            "limit": 100000,
-        },
-        timeout=FRED_REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
+    # Never allow requests' exception string to expose the API key embedded
+    # in the query URL. Only the series ID and HTTP status/type are logged.
+    try:
+        response = requests.get(
+            FRED_OBSERVATIONS_URL,
+            params={
+                "series_id": series_id,
+                "api_key": api_key,
+                "file_type": "json",
+                "observation_start": observation_start,
+                "sort_order": "asc",
+                "limit": 100000,
+            },
+            timeout=FRED_REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP {status_code}" if status_code is not None else type(exc).__name__
+        raise RuntimeError(f"FRED request failed for {series_id} ({reason}).") from None
     payload = response.json()
     if not isinstance(payload, dict):
         raise ValueError(f"FRED returned an invalid response for {series_id}.")

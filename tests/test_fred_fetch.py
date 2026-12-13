@@ -84,3 +84,26 @@ def test_fetch_fred_series_map_validates_worker_count_and_mapping():
         fred_fetch.fetch_fred_series_map([], "test-key")
     with pytest.raises(ValueError, match="max_workers"):
         fred_fetch.fetch_fred_series_map({"spot": "DEXUSEU"}, "test-key", max_workers=0)
+
+
+
+def test_http_error_does_not_leak_fred_api_key_in_exception(monkeypatch):
+    secret = "sensitive-fred-token"
+
+    class FailingResponse:
+        def raise_for_status(self):
+            raise fred_fetch.requests.HTTPError(
+                "400 Client Error for url: "
+                f"https://api.stlouisfed.org/fred/series/observations?api_key={secret}"
+            )
+
+    monkeypatch.setattr(
+        fred_fetch.requests,
+        "get",
+        lambda *args, **kwargs: FailingResponse(),
+    )
+    with pytest.raises(RuntimeError) as error:
+        fred_fetch.fetch_fred_series("DFF", secret)
+
+    assert "DFF" in str(error.value)
+    assert secret not in str(error.value)

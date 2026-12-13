@@ -686,8 +686,11 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             ],
             "interpretation": (
                 "For a calibrated continuous predictive distribution, PIT values "
-                "should be approximately uniform. This descriptive diagnostic has "
-                "no iid p-value because financial forecast origins remain dependent."
+                "should be approximately uniform. PIT evaluates the stored full "
+                "predictive distribution; a separately calibrated probability_up "
+                "is evaluated by Brier score and log loss and does not alter PIT or "
+                "the predictive quantiles. This descriptive diagnostic has no iid "
+                "p-value because financial forecast origins remain dependent."
             ),
         }
     else:
@@ -840,6 +843,8 @@ def _calibrate_model_probability(
         "raw_probability_up": raw,
         "calibrated_probability_up": calibrated,
         "evidence_fraction": evidence_fraction,
+        "calibration_scope": "directional_event_probability_only",
+        "distribution_and_quantiles_changed": False,
         "median_and_intervals_changed": False,
         "evidence_source": f"matured_outcomes.models.{name}",
         "reflection": {

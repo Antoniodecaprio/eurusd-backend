@@ -20,6 +20,47 @@ def _actual_event(future: np.ndarray, origin: float, up: float, down: float) -> 
     return "hold"
 
 
+
+def _actual_event_ohlc(
+    future_bars: np.ndarray,
+    upper: float,
+    lower: float,
+) -> str:
+    """Determine OHLC first touch without inventing intrabar barrier order.
+
+    Each row is [open, high, low, close]. A gap through a barrier is observed
+    at the open. If neither barrier is crossed at the open and both horizontal
+    barriers are crossed within the same candle, the event is ambiguous.
+    """
+    bars = np.asarray(future_bars, dtype=float)
+    if bars.ndim != 2 or bars.shape[1] != 4:
+        raise ValueError("ohlc_event_bars_must_have_four_columns")
+    if not np.isfinite(bars).all():
+        raise ValueError("ohlc_event_bars_must_be_finite")
+    for open_price, high_price, low_price, close_price in bars:
+        if min(open_price, high_price, low_price, close_price) <= 0:
+            raise ValueError("ohlc_event_prices_must_be_positive")
+        if high_price < max(open_price, close_price, low_price):
+            raise ValueError("ohlc_event_high_inconsistent")
+        if low_price > min(open_price, close_price, high_price):
+            raise ValueError("ohlc_event_low_inconsistent")
+
+        # A gap is known at the open, so it precedes all intrabar touches.
+        if open_price >= upper:
+            return "buy"
+        if open_price <= lower:
+            return "sell"
+
+        hit_up = high_price >= upper
+        hit_down = low_price <= lower
+        if hit_up and hit_down:
+            return "ambiguous"
+        if hit_up:
+            return "buy"
+        if hit_down:
+            return "sell"
+    return "hold"
+
 def _score(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if not rows:
         return {"status": "insufficient_evaluable_origins", "n": 0}
@@ -205,19 +246,48 @@ def walk_forward_outcome_validation(
     origin_sampling: str = "horizon_spaced",
     cusum_threshold_multiplier: float = 1.0,
     cusum_volatility_lookback: int = 168,
+    event_price_mode: str = "close_only",
 ) -> dict[str, Any]:
     """Fit only past closes and score fixed or volatility-scaled triple barriers.
 
-    Origins can be horizon-spaced (default) or sampled by a volatility-adaptive
-    symmetric CUSUM filter followed by horizon de-overlap.
+    Origins can be horizon-spaced or CUSUM sampled. Historical first touches
+    can use closes or OHLC bars, with same-bar dual touches excluded as
+    ambiguous rather than assigned an invented touch order.
     """
     if candles is None or candles.empty or "close" not in candles:
         raise ForecastModelError("no_candles_for_outcome_validation")
     frame = candles.sort_index()
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
         raise ForecastModelError("timestamps_must_be_unique_datetime_index")
+    event_price_mode = str(event_price_mode).strip().lower()
+    if event_price_mode not in {"close_only", "ohlc_ambiguous_excluded"}:
+        raise ForecastModelError("unsupported_event_price_mode")
     close = pd.to_numeric(frame["close"], errors="coerce").to_numpy(float)
     good = np.isfinite(close) & (close > 0)
+    event_bars = None
+    if event_price_mode == "ohlc_ambiguous_excluded":
+        missing_ohlc = [column for column in ("open", "high", "low") if column not in frame]
+        if missing_ohlc:
+            raise ForecastModelError(
+                "ohlc_event_mode_requires_open_high_low:" + ",".join(missing_ohlc)
+            )
+        ohlc_frame = frame[["open", "high", "low", "close"]].apply(
+            pd.to_numeric, errors="coerce"
+        )
+        raw_ohlc = ohlc_frame.to_numpy(dtype=float)
+        valid_ohlc = (
+            np.isfinite(raw_ohlc).all(axis=1)
+            & (raw_ohlc > 0).all(axis=1)
+            & (raw_ohlc[:, 1] >= np.maximum.reduce(
+                [raw_ohlc[:, 0], raw_ohlc[:, 3], raw_ohlc[:, 2]]
+            ))
+            & (raw_ohlc[:, 2] <= np.minimum(
+                raw_ohlc[:, 0], raw_ohlc[:, 3]
+            ))
+        )
+        if np.any(good & ~valid_ohlc):
+            raise ForecastModelError("ohlc_event_mode_contains_invalid_candles")
+        event_bars = raw_ohlc[good]
     close, dates = close[good], frame.index[good]
     if len(close) < min_train + horizon_bars + 1:
         raise ForecastModelError("insufficient_history_for_outcome_validation")
@@ -263,10 +333,16 @@ def walk_forward_outcome_validation(
     if len(origins) > max_origins:
         origins = origins[::int(np.ceil(len(origins) / max_origins))]
     rows, baseline_rows, rejects = [], [], {}
+    ambiguous_event_count = 0
+    baseline_ambiguous_event_count = 0
     for j, origin in enumerate(origins):
         train = close[:origin]
         ref = float(close[origin - 1])
         future = close[origin:origin + horizon_bars]
+        future_bars = (
+            event_bars[origin:origin + horizon_bars]
+            if event_bars is not None else None
+        )
         try:
             if barrier_mode == "volatility_scaled":
                 barrier = _volatility_scaled_barriers(
@@ -286,7 +362,14 @@ def walk_forward_outcome_validation(
                 event_adverse_pips = float(adverse_pips)
             up = ref + event_target_pips * pip
             down = ref - event_adverse_pips * pip
-            actual = _actual_event(future, ref, up, down)
+            actual = (
+                _actual_event_ohlc(future_bars, up, down)
+                if future_bars is not None
+                else _actual_event(future, ref, up, down)
+            )
+            if actual == "ambiguous":
+                ambiguous_event_count += 1
+                continue
 
             # Historical baseline events are reconstructed at their own origins.
             # Each event's volatility estimate uses only the price prefix available then.
@@ -305,6 +388,10 @@ def walk_forward_outcome_validation(
             for past_origin in prior_origins:
                 past_ref = float(close[past_origin - 1])
                 past_future = close[past_origin:past_origin + horizon_bars]
+                past_future_bars = (
+                    event_bars[past_origin:past_origin + horizon_bars]
+                    if event_bars is not None else None
+                )
                 if barrier_mode == "volatility_scaled":
                     prior_barrier = _volatility_scaled_barriers(
                         close[:past_origin], past_ref, horizon_bars,
@@ -316,11 +403,19 @@ def walk_forward_outcome_validation(
                     past_adverse = prior_barrier["adverse_pips"]
                 else:
                     past_target, past_adverse = float(target_pips), float(adverse_pips)
-                prior_events.append(_actual_event(
-                    past_future, past_ref,
-                    past_ref + past_target * pip,
-                    past_ref - past_adverse * pip,
-                ))
+                past_up = past_ref + past_target * pip
+                past_down = past_ref - past_adverse * pip
+                past_actual = (
+                    _actual_event_ohlc(past_future_bars, past_up, past_down)
+                    if past_future_bars is not None
+                    else _actual_event(
+                        past_future, past_ref, past_up, past_down
+                    )
+                )
+                if past_actual == "ambiguous":
+                    baseline_ambiguous_event_count += 1
+                    continue
+                prior_events.append(past_actual)
             if len(prior_events) >= 20:
                 prior_probs = {
                     name: float(prior_events.count(name) / len(prior_events))
@@ -341,6 +436,7 @@ def walk_forward_outcome_validation(
                 "actual": actual,
                 "probabilities": predicted,
                 "barrier_mode": barrier_mode,
+                "event_price_mode": event_price_mode,
                 "target_pips": float(event_target_pips),
                 "adverse_pips": float(event_adverse_pips),
                 "barrier_diagnostics": barrier,
@@ -366,14 +462,35 @@ def walk_forward_outcome_validation(
             else "expanding_window_first_passage_walk_forward_close_only"
         ),
         "origin_sampling": origin_sampling,
+        "event_price_mode": event_price_mode,
+        "ambiguous_event_count": ambiguous_event_count,
+        "baseline_ambiguous_event_count": baseline_ambiguous_event_count,
+        "ambiguous_event_policy": (
+            "same_bar_dual_horizontal_touch_excluded_from_scoring"
+            if event_price_mode == "ohlc_ambiguous_excluded"
+            else "close_only_first_touch"
+        ),
         "sampling_diagnostics": sampling_diagnostics,
         "candidate_origins_before_max_origin_limit": len(candidate_origins),
         "origins_evaluated": len(origins),
         "event_definition": {
-            "buy": "upper profit-taking barrier first close touch",
-            "sell": "lower stop-loss barrier first close touch",
+            "buy": (
+                "upper profit-taking barrier first open/high touch"
+                if event_price_mode == "ohlc_ambiguous_excluded"
+                else "upper profit-taking barrier first close touch"
+            ),
+            "sell": (
+                "lower stop-loss barrier first open/low touch"
+                if event_price_mode == "ohlc_ambiguous_excluded"
+                else "lower stop-loss barrier first close touch"
+            ),
+            "ambiguous": (
+                "both horizontal barriers crossed within the same candle; excluded"
+                if event_price_mode == "ohlc_ambiguous_excluded" else None
+            ),
             "hold": "vertical time barrier reached before either horizontal barrier",
             "barrier_method": barrier_mode,
+            "event_price_mode": event_price_mode,
             "target_pips": float(target_pips) if barrier_mode == "fixed_pips" else None,
             "adverse_pips": float(adverse_pips) if barrier_mode == "fixed_pips" else None,
             "profit_taking_multiplier": float(profit_taking_multiplier) if barrier_mode == "volatility_scaled" else None,
@@ -391,7 +508,12 @@ def walk_forward_outcome_validation(
         "baseline_description": "Expanding historical first-touch event-frequency baseline, using only outcomes fully observed before each origin; uniform probabilities used until 20 prior events exist.",
         "scored_forecasts": rows,
         "limitations": [
-            "Close-only first-touch labels; intrabar high/low touch order is unresolved.",
+            (
+                "OHLC first touches use open/high/low. Same-bar dual touches are "
+                "excluded because intrabar order is unresolved."
+                if event_price_mode == "ohlc_ambiguous_excluded"
+                else "Close-only first-touch labels; intrabar high/low touch order is unresolved."
+            ),
             "Volatility-scaled barriers use trailing realised volatility, not option-implied volatility.",
             "The volatility-scaled barrier target is a research event definition, not a broker stop or take-profit instruction.",
             "Model probabilities remain Gaussian OU-conditional.",

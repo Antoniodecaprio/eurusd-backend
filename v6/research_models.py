@@ -647,10 +647,11 @@ def _arima_heavy_tail_distribution(
 def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = False) -> dict[str, Any]:
     """Fit and AICc-average compact ARIMA specifications with robust tails.
 
-    Candidate selection remains deterministic and bounded. Close specifications
-    with the same differencing order are averaged, reducing dependence on one
-    information-criterion winner. Forecast uncertainty then uses recent EWMA
-    residual volatility and finite-horizon Student-t tails.
+    Candidate selection remains deterministic and bounded. ADF/KPSS tests
+    choose differencing separately; AICc compares p/q orders only at that fixed d.
+    Close specifications with the same differencing order are averaged, reducing
+    dependence on one information-criterion winner. Forecast uncertainty then
+    uses recent EWMA residual volatility and finite-horizon Student-t tails.
     """
     x = _valid_log_prices(prices)
     if int(horizon_bars) < 1 or int(horizon_bars) > 1000:

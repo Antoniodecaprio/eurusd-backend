@@ -514,6 +514,21 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
         intelligence_status["macro_source_series_snapshot_ids"] = result.get(
             "macro_source_series_snapshot_ids", []
         )
+        intelligence_status["currency_source_series_memory_status"] = result.get(
+            "currency_source_series_memory_status", "not_available"
+        )
+        intelligence_status["currency_source_series_snapshot_ids"] = result.get(
+            "currency_source_series_snapshot_ids", []
+        )
+        intelligence_status["source_series_memory_status"] = result.get(
+            "source_series_memory_status", "not_available"
+        )
+        intelligence_status["source_series_snapshot_ids"] = result.get(
+            "source_series_snapshot_ids", []
+        )
+        intelligence_status["source_series_errors"] = result.get(
+            "source_series_errors", {}
+        )
         result["intelligence_status"] = intelligence_status
         return result
     except HTTPException:

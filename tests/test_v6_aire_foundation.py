@@ -12,10 +12,10 @@ class AIREFoundationTests(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
         self.context = ForecastContext("cycle-test", self.now, "EUR/USD", "H1", 72, 1.08, "snapshot-test", {"ready": True})
 
-    def test_registry_declares_four_independent_and_two_supplementary_systems(self):
+    def test_registry_declares_five_independent_and_two_supplementary_systems(self):
         standalone = [s for s in MODEL_SPECS if s.role == "standalone"]
         supplementary = [s for s in MODEL_SPECS if s.role == "supplementary"]
-        self.assertEqual({s.model_id for s in standalone}, {"ARIMA","MSM","TAR_SETAR","MACRO_FAIR_VALUE"})
+        self.assertEqual({s.model_id for s in standalone}, {"ARIMA","MSM","TAR_SETAR","MACRO_FAIR_VALUE","CURRENCY_DERIVED"})
         self.assertEqual({s.model_id for s in supplementary}, {"BMA","AFC"})
 
     def test_arima_failure_does_not_block_other_models(self):

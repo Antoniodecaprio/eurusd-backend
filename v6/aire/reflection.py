@@ -6,7 +6,7 @@ from uuid import uuid4
 import math
 from .contracts import ReflectionReport
 
-REFLECTED_MODEL_IDS = {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "BMA", "AFC"}
+REFLECTED_MODEL_IDS = {"ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC"}
 
 def build_reflection_report(settled_evidence: Iterable[dict[str, Any]], *, window_start: datetime, window_end: datetime) -> ReflectionReport:
     """Calculate descriptive per-model evidence summaries without changing models."""

@@ -6,6 +6,7 @@ MODEL_SPECS = (
     ModelSpec("MSM", "standalone", "Independent market-regime model and conditional forecaster."),
     ModelSpec("TAR_SETAR", "standalone", "Independent threshold autoregressive forecaster."),
     ModelSpec("MACRO_FAIR_VALUE", "standalone", "Independent macroeconomic valuation benchmark."),
+    ModelSpec("CURRENCY_DERIVED", "standalone", "Independent cross-currency-derived EUR/USD benchmark."),
     ModelSpec("BMA", "supplementary", "Bayesian combination of eligible independent forecasts.", True),
     ModelSpec("AFC", "supplementary", "Adaptive combination using matured, time-decayed performance.", True),
 )

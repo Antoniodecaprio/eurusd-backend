@@ -26,6 +26,21 @@ class AIREOperationsTests(unittest.TestCase):
             },
         }
 
+    def test_reflection_includes_currency_derived_arena_model(self):
+        record = self._record(self.now - timedelta(hours=72))
+        record["outcome"]["models"]["CURRENCY_DERIVED"] = {
+            "status": "scored", "brier_score": 0.12,
+            "absolute_error_pips": 3.0, "signed_error_pips": 1.0,
+            "direction_correct": True,
+        }
+        report = build_reflection_report(
+            [record], window_start=self.now - timedelta(days=28), window_end=self.now
+        )
+        summaries = report.findings[0]["models"]
+        self.assertIn("CURRENCY_DERIVED", summaries)
+        self.assertEqual(summaries["CURRENCY_DERIVED"]["effective_matured_n"], 1)
+        self.assertEqual(summaries["CURRENCY_DERIVED"]["evidence_status"], "provisional")
+
     def test_reflection_reports_effective_non_overlapping_sample_and_never_promotes(self):
         rows = [
             self._record(self.now - timedelta(hours=72 * n), brier=0.1 + n / 100)

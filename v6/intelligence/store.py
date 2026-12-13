@@ -94,7 +94,11 @@ class IntelligenceStore:
         rows = self._request("POST", "v6_source_series_snapshots",
             params={"on_conflict": "snapshot_id"}, payload=snapshot,
             prefer="resolution=ignore-duplicates,return=representation")
-        return bool(rows)
+        if rows:
+            return True
+        # An immutable content-addressed snapshot may already exist. Treat
+        # that idempotent duplicate as success only after confirming the row.
+        return self.get_source_series_snapshot(str(snapshot["snapshot_id"])) is not None
 
     def recent_source_series(self, limit: int = 20) -> list[dict[str, Any]]:
         return self._request("GET", "v6_source_series_snapshots", params={

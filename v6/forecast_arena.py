@@ -578,15 +578,23 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             independent.append(score)
             last_issued = issued
     if not independent:
-        return {"status": "insufficient_matured_forecasts", "n": 0,
-                "raw_matured_n": raw_matured, "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window"}
+        return {
+            "status": "insufficient_matured_forecasts",
+            "n": 0,
+            "raw_matured_n": raw_matured,
+            "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
+        }
+
     actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
     predicted = np.asarray([r["median"] for r in independent], dtype=float)
-    p_up = np.clip(np.asarray([r["probability_up"] for r in independent], dtype=float), 1e-9, 1-1e-9)
+    p_up = np.clip(
+        np.asarray([r["probability_up"] for r in independent], dtype=float),
+        1e-9, 1 - 1e-9,
+    )
     up = np.asarray([r["actual_up"] for r in independent], dtype=float)
     errors_pips = (predicted - actual) * 10000.0
     n = len(independent)
-    return {
+    metrics = {
         "status": "provisional" if n < 30 else "evaluated",
         "n": n,
         "raw_matured_n": raw_matured,
@@ -598,6 +606,90 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
         "log_loss": float(-np.mean(up*np.log(p_up)+(1-up)*np.log(1-p_up))),
         "mean_signed_error_pips": float(np.mean(errors_pips)),
     }
+
+    def optional_mean(field: str) -> float | None:
+        values = [
+            float(row[field]) for row in independent
+            if row.get(field) is not None and np.isfinite(float(row[field]))
+        ]
+        return float(np.mean(values)) if values else None
+
+    covered_50 = [bool(row["covered_50"]) for row in independent if row.get("covered_50") is not None]
+    covered_90 = [bool(row["covered_90"]) for row in independent if row.get("covered_90") is not None]
+    widths_50 = [
+        float(row["interval_width_50_pips"]) for row in independent
+        if row.get("interval_width_50_pips") is not None
+        and np.isfinite(float(row["interval_width_50_pips"]))
+    ]
+    widths_90 = [
+        float(row["interval_width_90_pips"]) for row in independent
+        if row.get("interval_width_90_pips") is not None
+        and np.isfinite(float(row["interval_width_90_pips"]))
+    ]
+    if covered_50:
+        metrics["interval_50_coverage"] = float(np.mean(covered_50))
+        metrics["interval_50_evaluable_n"] = len(covered_50)
+    if covered_90:
+        metrics["interval_90_coverage"] = float(np.mean(covered_90))
+        metrics["interval_90_evaluable_n"] = len(covered_90)
+    if widths_50:
+        metrics["mean_interval_50_width_pips"] = float(np.mean(widths_50))
+    if widths_90:
+        metrics["mean_interval_90_width_pips"] = float(np.mean(widths_90))
+
+    pit_values = np.asarray([
+        float(row["pit_value"]) for row in independent
+        if row.get("pit_value") is not None and np.isfinite(float(row["pit_value"]))
+        and 0.0 <= float(row["pit_value"]) <= 1.0
+    ], dtype=float)
+    if len(pit_values):
+        ordered_pit = np.sort(pit_values)
+        pit_n = len(ordered_pit)
+        ranks = np.arange(1, pit_n + 1, dtype=float) / pit_n
+        previous_ranks = np.arange(0, pit_n, dtype=float) / pit_n
+        d_plus = float(np.max(ranks - ordered_pit))
+        d_minus = float(np.max(ordered_pit - previous_ranks))
+        counts, edges = np.histogram(
+            pit_values, bins=np.linspace(0.0, 1.0, 11), range=(0.0, 1.0)
+        )
+        metrics["pit_diagnostics"] = {
+            "status": "descriptive_only",
+            "evaluable_n": int(pit_n),
+            "mean_pit": float(np.mean(pit_values)),
+            "uniform_reference_mean": 0.5,
+            "kolmogorov_distance_from_uniform": max(d_plus, d_minus),
+            "histogram": [
+                {
+                    "lower": float(edges[i]),
+                    "upper": float(edges[i + 1]),
+                    "count": int(counts[i]),
+                    "expected_count_under_uniform": float(pit_n / 10.0),
+                }
+                for i in range(10)
+            ],
+            "interpretation": (
+                "For a calibrated continuous predictive distribution, PIT values "
+                "should be approximately uniform. This descriptive diagnostic has "
+                "no iid p-value because financial forecast origins remain dependent."
+            ),
+        }
+    else:
+        metrics["pit_diagnostics"] = {
+            "status": "not_evaluable",
+            "evaluable_n": 0,
+            "reason": "No matured record contains a valid predictive CDF value.",
+        }
+    metrics["posterior_predictive_checks"] = {
+        "interval_50_coverage_available": bool(covered_50),
+        "interval_90_coverage_available": bool(covered_90),
+        "pit_available": bool(len(pit_values)),
+        "note": (
+            "Coverage and PIT assess the predictive distribution, not directional "
+            "accuracy. Compare coverage with nominal levels over sufficient "
+            "non-overlapping matured outcomes."
+        ),
+    }
+    return metrics
 
 
 def _calibrate_model_probability(

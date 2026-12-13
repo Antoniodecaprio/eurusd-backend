@@ -185,6 +185,13 @@ def _cusum_event_origins(
         "threshold_method": "prior_rolling_std_of_one_bar_log_returns",
         "event_clock": "symmetric_cumulative_sum",
         "no_forward_fill_or_future_volatility": True,
+        "label_concurrency_policy": "selected_origins_spaced_at_least_horizon_bars",
+        "selected_event_average_uniqueness": 1.0,
+        "uniqueness_sample_weights_applied": False,
+        "uniqueness_note": (
+            "Selected event outcome windows do not overlap after horizon spacing; "
+            "AFML uniqueness weights would be constant one for this validation sample."
+        ),
     }
 
 def walk_forward_outcome_validation(
@@ -243,6 +250,13 @@ def walk_forward_outcome_validation(
             "deoverlap_discarded_count": 0,
             "event_clock": "fixed_horizon_spacing",
             "no_forward_fill_or_future_volatility": True,
+            "label_concurrency_policy": "selected_origins_spaced_at_least_horizon_bars",
+            "selected_event_average_uniqueness": 1.0,
+            "uniqueness_sample_weights_applied": False,
+            "uniqueness_note": (
+                "Outcome windows are non-overlapping by construction, so "
+                "average-uniqueness weights would be constant one."
+            ),
         })
 
     origins = list(candidate_origins)

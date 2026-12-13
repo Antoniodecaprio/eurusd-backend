@@ -13,7 +13,9 @@ import math
 import os
 import re
 import threading
+from html.parser import HTMLParser
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any
 
 import requests
@@ -23,8 +25,10 @@ router = APIRouter()
 
 CALENDAR_URL = "https://showmytrades.com/api/public/calendar/v1"
 BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
+BLS_CPI_SCHEDULE_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
 CALENDAR_TTL = timedelta(minutes=15)
 BLS_TTL = timedelta(hours=12)
+BLS_SCHEDULE_TTL = timedelta(hours=24)
 HTTP_TIMEOUT_SECONDS = 15
 
 BLS_SERIES = {
@@ -256,6 +260,110 @@ def _metric_from_index_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class _BLSReleaseScheduleParser(HTMLParser):
+    """Extract the official CPI release schedule table without extra dependencies."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag == "tr":
+            self._row = []
+        elif tag in {"td", "th"} and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"td", "th"} and self._cell is not None and self._row is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+            self._cell = None
+
+
+def _parse_bls_release_schedule_html(
+    html: str, *, retrieved_at: datetime | None = None
+) -> dict[str, Any]:
+    """Parse BLS reference-month release dates and convert ET to UTC."""
+    parser = _BLSReleaseScheduleParser()
+    parser.feed(html)
+    rows = parser.rows
+    header_index = next((
+        index for index, row in enumerate(rows)
+        if len(row) >= 3
+        and row[0].casefold() == "reference month"
+        and row[1].casefold() == "release date"
+        and row[2].casefold() == "release time"
+    ), None)
+    if header_index is None:
+        raise MacroLiveError("bls_cpi_release_schedule_table_missing")
+
+    zone = ZoneInfo("America/New_York")
+    by_period: dict[str, dict[str, Any]] = {}
+    for row in rows[header_index + 1:]:
+        if len(row) < 3:
+            continue
+        try:
+            reference = datetime.strptime(row[0], "%B %Y")
+            release_date = re.sub(r"(?<=\b[A-Za-z]{3})\.", "", row[1])
+            local_date = datetime.strptime(release_date, "%b %d, %Y").date()
+            release_time = datetime.strptime(row[2], "%I:%M %p").time()
+            local_stamp = datetime.combine(local_date, release_time, tzinfo=zone)
+        except ValueError:
+            continue
+        period = reference.strftime("%Y-%m")
+        by_period[period] = {
+            "reference_period": period,
+            "release_timestamp_local": local_stamp.isoformat(),
+            "release_timezone": "America/New_York",
+            "release_timestamp_utc": local_stamp.astimezone(timezone.utc).isoformat(),
+            "release_date_local": local_date.isoformat(),
+            "release_time_local": release_time.strftime("%H:%M"),
+            "source": "US Bureau of Labor Statistics CPI release schedule",
+            "source_url": BLS_CPI_SCHEDULE_URL,
+        }
+    if not by_period:
+        raise MacroLiveError("bls_cpi_release_schedule_has_no_parseable_rows")
+    retrieved = retrieved_at or _utc_now()
+    return {
+        "status": "available",
+        "provider": "US Bureau of Labor Statistics",
+        "retrieved_at_utc": retrieved.isoformat(),
+        "timezone": "America/New_York",
+        "source_url": BLS_CPI_SCHEDULE_URL,
+        "by_period": by_period,
+    }
+
+
+def _fetch_bls_release_schedule_uncached() -> dict[str, Any]:
+    response = requests.get(
+        BLS_CPI_SCHEDULE_URL,
+        headers={"Accept": "text/html", "User-Agent": "EURUSD-V6-Research/1.0 (CPI release schedule)"},
+        timeout=HTTP_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return _parse_bls_release_schedule_html(response.text)
+
+
+def _fetch_bls_release_schedule() -> dict[str, Any]:
+    cached = _cache_get("bls:cpi-release-schedule", BLS_SCHEDULE_TTL)
+    if cached is not None:
+        return cached
+    result = _fetch_bls_release_schedule_uncached()
+    _cache_set("bls:cpi-release-schedule", BLS_SCHEDULE_TTL, result)
+    return result
+
+
 def _fetch_bls_uncached() -> dict[str, Any]:
     now = _utc_now()
     payload = {
@@ -287,6 +395,19 @@ def _fetch_bls_uncached() -> dict[str, Any]:
         "core": core,
         "periods_aligned": period_match,
         "revision_history": "not supplied by BLS Public Data API v1 response",
+        "revision_policy": {
+            "status": "known_policy_current_vintage_only",
+            "series_adjustment": "seasonally_adjusted",
+            "description": "BLS recalculates seasonal factors annually; seasonally adjusted CPI indexes may be revised for the previous five years.",
+            "point_in_time_vintages_available": False,
+            "first_release_snapshot_available": False,
+            "source_url": "https://www.bls.gov/cpi/seasonal-adjustment/",
+        },
+        "data_vintage": {
+            "type": "current_api_vintage",
+            "retrieved_at_utc": now.isoformat(),
+            "first_release_vintage_verified": False,
+        },
         "limitations": [
             "Monthly and annual rates are calculated from published index levels.",
             "The API response does not provide a precise release timestamp or full revision-vintage history.",
@@ -322,19 +443,11 @@ def _period_key(value: Any) -> str | None:
 
 
 def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, Any]:
-    """Reconcile only US CPI calendar releases with US BLS observations.
-
-    Currency is the primary calendar-country discriminator. If a provider also
-    supplies a country field, it must identify the United States. A mismatch
-    returns an explicit non-match and never exposes a US value as the event's
-    actual or surprise.
-    """
+    """Compare matching-period values without mislabelling unverified vintages as surprises."""
     currency = str(event.get("currency") or "").strip().upper()
     country_value = event.get("country") or event.get("country_name") or event.get("country_code")
     country = str(country_value or "").strip().casefold()
-    accepted_us_country = {
-        "", "us", "usa", "united states", "united states of america",
-    }
+    accepted_us_country = {"", "us", "usa", "united states", "united states of america"}
     if currency != "USD" or country not in accepted_us_country:
         return {
             "status": "currency_or_country_mismatch",
@@ -342,8 +455,9 @@ def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, A
             "event_country": country_value,
             "official_source_country": "United States",
             "actual_percent": None,
-            "calendar_consensus_percent": _number(event.get("forecast")),
+            "observed_difference_percentage_points": None,
             "surprise_percentage_points": None,
+            "reliable_surprise": False,
             "directional_fx_signal": "NOT_COMPUTED",
             "reason": "US BLS CPI observations may only reconcile with USD events explicitly attributable to the United States.",
         }
@@ -358,33 +472,61 @@ def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, A
     data_period = metric.get("latest_period")
     forecast = _number(event.get("forecast"))
     matches = event_period is not None and event_period == data_period and actual is not None
-    surprise = actual - forecast if matches and forecast is not None else None
-    forecast_decimals = None
-    if event.get("forecast"):
-        token = re.search(r"[-+]?(?:\d+(?:\.(\d*))?|\.(\d+))", event["forecast"])
-        if token:
-            forecast_decimals = len(token.group(1) if token.group(1) is not None else token.group(2) or "")
+    observed_difference = actual - forecast if matches and forecast is not None else None
+    token = re.search(r"[-+]?(?:\d+(?:\.(\d*))?|\.(\d+))", str(event.get("forecast") or ""))
+    precision = len(token.group(1) if token and token.group(1) is not None else token.group(2) or "") if token else None
+
+    schedule = bls.get("release_schedule") or {}
+    release = (schedule.get("by_period") or {}).get(data_period or "") or {}
+    release_timestamp = release.get("release_timestamp_utc")
+    consensus_timestamp = event.get("forecast_updated_at")
+    consensus_stamp = _parse_utc(consensus_timestamp)
+    release_stamp = _parse_utc(release_timestamp)
+    reasons: list[str] = []
+    if not matches:
+        reasons.append("official_period_not_matched")
+    if not release_stamp:
+        reasons.append("official_release_timestamp_unavailable")
+    if forecast is None:
+        reasons.append("consensus_value_missing")
+    if not consensus_stamp:
+        reasons.append("consensus_vintage_timestamp_missing")
+    elif release_stamp and consensus_stamp >= release_stamp:
+        reasons.append("consensus_vintage_not_pre_release")
+    if precision is None or precision < 2:
+        reasons.append("consensus_precision_too_coarse")
+    revision = bls.get("revision_policy") or {}
+    if not revision.get("first_release_snapshot_available", False):
+        reasons.append("official_first_release_vintage_unavailable")
+
+    reliable = matches and not reasons
     return {
-        "status": "matched_period" if matches else "awaiting_matching_official_period",
+        "status": "reliable_matched_surprise" if reliable else (
+            "awaiting_matching_official_period" if not matches else "matched_values_vintages_unverified"
+        ),
         "measure": measure,
         "series_type": "core" if is_core else "headline",
         "period": event_period,
         "official_period": data_period,
         "actual_percent": actual if matches else None,
-        "actual_percent_rounded_1dp": round(actual, 1) if matches else None,
         "calendar_consensus_percent": forecast,
-        "surprise_percentage_points": surprise,
-        "consensus_precision_decimals": forecast_decimals,
-        "consensus_vintage_timestamp": event.get("forecast_updated_at"),
-        "consensus_vintage_status": "timestamp_available" if event.get("forecast_updated_at") else "timestamp_not_supplied",
-        "interpretation": (
-            "Low-resolution comparison: calendar consensus is rounded and its exact vintage timestamp is unavailable."
-            if matches and forecast is not None and (forecast_decimals or 0) <= 1
-            else "Descriptive source comparison only; no EUR/USD reaction is inferred."
-        ),
+        "observed_difference_percentage_points": observed_difference,
+        "surprise_percentage_points": observed_difference if reliable else None,
+        "reliable_surprise": bool(reliable),
+        "reliability_reasons": reasons,
+        "official_release_timestamp_utc": release_timestamp,
+        "official_release_timestamp_source": release.get("source_url"),
+        "actual_data_vintage": (bls.get("data_vintage") or {}).get("type", "unknown"),
+        "actual_data_retrieved_at_utc": (bls.get("data_vintage") or {}).get("retrieved_at_utc"),
+        "actual_first_release_vintage_available": bool(revision.get("first_release_snapshot_available", False)),
+        "consensus_vintage_timestamp": consensus_timestamp,
+        "consensus_precision_decimals": precision,
         "directional_fx_signal": "NOT_COMPUTED",
+        "interpretation": (
+            "A numerical difference is shown for research only. It is not a reliable release surprise until "
+            "the original consensus vintage, release-time ordering, precision and first-release actual vintage are verified."
+        ),
     }
-
 
 def build_macro_context(
     *,
@@ -439,8 +581,47 @@ def build_macro_context(
                     },
                 })
 
-    headline = bls.get("headline") if bls_ok else None
-    core = bls.get("core") if bls_ok else None
+    schedule = bls.get("release_schedule") if bls_ok else None
+    release_by_period = (schedule or {}).get("by_period") or {}
+    revision_policy = (bls or {}).get("revision_policy") or {}
+
+    def attach_release(metric: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not metric:
+            return None
+        release = release_by_period.get(metric.get("latest_period", "")) or {}
+        return {
+            **metric,
+            "release_timestamp_utc": release.get("release_timestamp_utc"),
+            "release_timestamp_local": release.get("release_timestamp_local"),
+            "release_timezone": release.get("release_timezone"),
+            "release_timestamp_status": "verified_from_official_bls_schedule" if release else "awaiting_official_schedule_match",
+            "release_schedule_source": release.get("source_url"),
+        }
+
+    headline = attach_release(bls.get("headline")) if bls_ok else None
+    core = attach_release(bls.get("core")) if bls_ok else None
+    latest_period = headline.get("latest_period") if headline else None
+    latest_release = {
+        "reference_period": latest_period,
+        "release_timestamp_utc": headline.get("release_timestamp_utc") if headline else None,
+        "release_timestamp_local": headline.get("release_timestamp_local") if headline else None,
+        "release_timezone": headline.get("release_timezone") if headline else None,
+        "release_timestamp_status": headline.get("release_timestamp_status") if headline else "awaiting_data",
+        "release_schedule_source": headline.get("release_schedule_source") if headline else None,
+        "actual": {
+            "headline_mom_percent": headline.get("mom_percent") if headline else None,
+            "headline_yoy_percent": headline.get("yoy_percent") if headline else None,
+            "core_mom_percent": core.get("mom_percent") if core else None,
+            "core_yoy_percent": core.get("yoy_percent") if core else None,
+        },
+        "actual_data_vintage": (bls.get("data_vintage") or {}).get("type", "unknown") if bls_ok else "unavailable",
+        "actual_data_retrieved_at_utc": (bls.get("data_vintage") or {}).get("retrieved_at_utc") if bls_ok else None,
+        "first_release_vintage_available": bool(revision_policy.get("first_release_snapshot_available", False)),
+        "consensus": None,
+        "reconciliation_status": "consensus_archive_not_available",
+        "reliable_surprise": False,
+        "reliability_reason": "No point-in-time consensus archive and original first-release actual snapshot are currently connected.",
+    }
     return {
         "service": "eurusd-v6-live-macro",
         "status": "available" if calendar_ok or bls_ok else "unavailable",
@@ -469,6 +650,9 @@ def build_macro_context(
             "periods_aligned": bls.get("periods_aligned") if bls else False,
             "headline": headline,
             "core": core,
+            "latest_release": latest_release,
+            "release_schedule": schedule or {"status": "unavailable"},
+            "revision_policy": revision_policy,
             "calendar_reconciliation": cpi_events,
             "limitations": bls.get("limitations", []) if bls else ["Official CPI source unavailable."],
         },
@@ -599,6 +783,17 @@ def live_macro_context(days: int = Query(7, ge=1, le=14)):
         bls = _fetch_bls()
     except Exception as exc:
         bls = {"status": "unavailable", "provider": "US Bureau of Labor Statistics", "error": f"{type(exc).__name__}"}
+    try:
+        release_schedule = _fetch_bls_release_schedule()
+    except Exception as exc:
+        release_schedule = {
+            "status": "unavailable",
+            "provider": "US Bureau of Labor Statistics",
+            "error": type(exc).__name__,
+            "source_url": BLS_CPI_SCHEDULE_URL,
+        }
+    if bls and bls.get("status") in {"available", "partial"}:
+        bls = {**bls, "release_schedule": release_schedule}
     result = build_macro_context(calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days)
     fred = _fetch_fred_context()
     result["fred"] = fred

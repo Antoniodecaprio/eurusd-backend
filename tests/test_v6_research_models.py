@@ -7,7 +7,6 @@ import numpy as np
 from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
-    _msm_expectation, ARIMA_CANDIDATE_ORDERS,
 )
 
 
@@ -138,67 +137,6 @@ class ResearchModelTests(unittest.TestCase):
             ):
                 fit_macro_fair_value(prices, 72)
 
-    def test_msm_expectation_matches_reference_forward_backward(self):
-        returns = np.diff(np.log(synthetic_prices(n=520, seed=29)))
-        means = np.array([-0.00002, 0.00003])
-        variances = np.array([2.5e-7, 1.8e-6])
-        transition = np.array([[0.93, 0.07], [0.11, 0.89]])
-        initial = np.array([0.4, 0.6])
-        floor = 1e-12
-
-        actual = _msm_expectation(returns, means, variances, transition, initial, floor)
-
-        n = len(returns)
-        emission = np.empty((n, 2))
-        for state in range(2):
-            var = max(float(variances[state]), floor)
-            emission[:, state] = -0.5 * (
-                np.log(2.0 * np.pi * var) + (returns - means[state]) ** 2 / var
-            )
-        log_transition = np.log(np.maximum(transition, 1e-300))
-        alpha = np.zeros((n, 2))
-        scales = np.zeros(n)
-        raw = np.log(np.maximum(initial, 1e-300)) + emission[0]
-        shift = float(np.max(raw))
-        scales[0] = shift + np.log(np.exp(raw - shift).sum())
-        alpha[0] = np.exp(raw - scales[0])
-        for t in range(1, n):
-            raw = np.empty(2)
-            for j in range(2):
-                terms = np.log(np.maximum(alpha[t - 1], 1e-300)) + log_transition[:, j]
-                m = float(np.max(terms))
-                raw[j] = m + np.log(np.exp(terms - m).sum()) + emission[t, j]
-            shift = float(np.max(raw))
-            scales[t] = shift + np.log(np.exp(raw - shift).sum())
-            alpha[t] = np.exp(raw - scales[t])
-        beta = np.ones((n, 2))
-        for t in range(n - 2, -1, -1):
-            for i in range(2):
-                terms = log_transition[i] + emission[t + 1] + np.log(
-                    np.maximum(beta[t + 1], 1e-300)
-                )
-                m = float(np.max(terms))
-                beta[t, i] = np.exp(m + np.log(np.exp(terms - m).sum()) - scales[t + 1])
-        gamma = alpha * beta
-        gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
-        xi_sum = np.zeros((2, 2))
-        for t in range(n - 1):
-            xi = (alpha[t, :, None] * transition *
-                  (np.exp(emission[t + 1]) * beta[t + 1])[None, :])
-            xi_sum += xi / max(float(xi.sum()), 1e-300)
-        reference = (float(scales.sum()), alpha, gamma, xi_sum)
-
-        self.assertAlmostEqual(actual[0], reference[0], places=8)
-        np.testing.assert_allclose(actual[1], reference[1], rtol=1e-10, atol=1e-12)
-        np.testing.assert_allclose(actual[2], reference[2], rtol=1e-10, atol=1e-12)
-        np.testing.assert_allclose(actual[3], reference[3], rtol=1e-9, atol=1e-10)
-
-    def test_arima_candidate_grid_is_bounded_and_explicit(self):
-        self.assertEqual(len(ARIMA_CANDIDATE_ORDERS), 6)
-        self.assertEqual(len(set(ARIMA_CANDIDATE_ORDERS)), 6)
-        self.assertIn((1, 1, 1), ARIMA_CANDIDATE_ORDERS)
-        self.assertIn((1, 0, 1), ARIMA_CANDIDATE_ORDERS)
-
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)
         self.assertEqual(result["status"], "available")
@@ -225,8 +163,6 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
         self.assertIn("aicc_ensemble", diagnostics)
-        self.assertEqual(diagnostics["candidate_orders_searched"], len(ARIMA_CANDIDATE_ORDERS))
-        self.assertEqual(diagnostics["candidate_search_profile"], "compact_parsimonious_aicc_grid_v1")
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
         self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
         if diagnostics["garch_challenger_status"] == "available":

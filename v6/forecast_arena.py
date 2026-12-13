@@ -829,10 +829,18 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         weight_evidence_as_of - timedelta(days=180), 5000
     )
 
-    # Apply probability-only calibration from matured, non-overlapping outcomes.
-    # No point forecast or uncertainty interval is modified.
-    currency_learning = _calibrate_currency_probability(
-        standalone.get("CURRENCY_DERIVED") or {}, prior_records, as_of=weight_evidence_as_of
+    # Apply model-specific probability calibration from each model's own
+    # matured, horizon-spaced outcomes. Insufficient evidence leaves raw
+    # probabilities unchanged. No median, variance or interval is modified.
+    probability_calibrations: dict[str, dict[str, Any]] = {}
+    for model_id, model_forecast in standalone.items():
+        probability_calibrations[model_id] = _calibrate_model_probability(
+            model_forecast, prior_records, model_id,
+            as_of=weight_evidence_as_of,
+        )
+    currency_learning = probability_calibrations.get(
+        "CURRENCY_DERIVED",
+        {"status": "not_applied", "reason": "currency_model_output_missing"},
     )
 
     # Keep raw macro inputs outside the forecast payload. Persist them only
@@ -865,6 +873,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             supplementary["BMA"] = _combine_distributions(bma_inputs, bma_weights, spot)
             supplementary["BMA"]["diagnostics"]["method"] = "bayesian_posterior_model_probability_from_prequential_log_score"
             supplementary["BMA"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_independent_observations_per_model":MIN_WEIGHT_OBSERVATIONS})
+            probability_calibrations["BMA"] = _calibrate_model_probability(
+                supplementary["BMA"], prior_records, "BMA",
+                as_of=weight_evidence_as_of,
+            )
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
         try:
@@ -872,11 +884,23 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             supplementary["AFC"] = _combine_distributions(bma_inputs, afc_weights, spot)
             supplementary["AFC"]["diagnostics"]["method"] = "exponentially_time_weighted_brier_skill"
             supplementary["AFC"]["diagnostics"].update({"weight_evidence":"matured_prior_forecasts_only","minimum_observations_per_model":MIN_WEIGHT_OBSERVATIONS,"half_life_days":AFC_HALF_LIFE_DAYS})
+            probability_calibrations["AFC"] = _calibrate_model_probability(
+                supplementary["AFC"], prior_records, "AFC",
+                as_of=weight_evidence_as_of,
+            )
         except Exception as exc:
             supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
     else:
         supplementary["BMA"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
         supplementary["AFC"] = {"status": "unavailable", "reason": "no_usable_component_distributions"}
+        probability_calibrations["BMA"] = _calibrate_model_probability(
+            supplementary["BMA"], prior_records, "BMA",
+            as_of=weight_evidence_as_of,
+        )
+        probability_calibrations["AFC"] = _calibrate_model_probability(
+            supplementary["AFC"], prior_records, "AFC",
+            as_of=weight_evidence_as_of,
+        )
 
     # Freeze the cycle only after standalone and supplementary forecasts are complete.
     issued = _now()
@@ -903,6 +927,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "standalone_models": standalone,
         "supplementary_models": supplementary,
         "currency_learning": currency_learning,
+        "probability_calibrations": probability_calibrations,
         "incumbent_displayed_forecast": incumbent,
         "model_registry": MODEL_IDS,
         "intelligence": metadata.get("intelligence", {"status": "not_attached"}),

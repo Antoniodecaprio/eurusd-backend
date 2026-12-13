@@ -312,6 +312,12 @@ def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight()
     assert abs(result["spread_percentage_points"] - 1.4) < 1e-12
     assert result["forecast_weight"] == 0.0
     assert result["aggregation"] == "arithmetic monthly mean for both source series"
+    assert result["availability_rule"] == (
+        "observation_month_plus_one_calendar_month_plus_15_days"
+    )
+    assert result["observation_count"] == 2
+    assert result["observations"][0]["available_at"] == "2026-11-15T00:00:00+00:00"
+    assert result["observations"][1]["available_at"] == "2026-12-15T00:00:00+00:00"
 
     unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
     assert unmatched["status"] == "awaiting_common_observation_month"

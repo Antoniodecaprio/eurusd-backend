@@ -4,7 +4,7 @@ import pandas as pd
 from unittest.mock import patch
 
 from v6.outcome_backtest import (
-    _actual_event, _score, _volatility_scaled_barriers,
+    _actual_event, _score, _volatility_scaled_barriers, _cusum_event_origins,
     walk_forward_outcome_validation,
 )
 
@@ -148,6 +148,74 @@ class OutcomeBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(first_original["target_pips"], first_changed["target_pips"], places=12)
         self.assertAlmostEqual(first_original["adverse_pips"], first_changed["adverse_pips"], places=12)
         self.assertEqual(first_original["probabilities"], first_changed["probabilities"])
+
+
+    def test_cusum_events_are_volatility_adaptive_and_horizon_spaced(self):
+        rng = np.random.default_rng(101)
+        returns = rng.normal(0.0, 0.0006, 1600)
+        returns[800:] = rng.normal(0.0, 0.0011, 800)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        origins, diagnostics = _cusum_event_origins(
+            prices, min_train=300, horizon_bars=48,
+            volatility_lookback=168, threshold_multiplier=0.75,
+        )
+
+        self.assertGreater(diagnostics["candidate_event_count"], 0)
+        self.assertGreater(len(origins), 0)
+        self.assertEqual(diagnostics["horizon_spaced_event_count"], len(origins))
+        self.assertTrue(diagnostics["no_forward_fill_or_future_volatility"])
+        self.assertTrue(all(
+            later - earlier >= 48 for earlier, later in zip(origins, origins[1:])
+        ))
+
+    def test_cusum_event_origins_do_not_change_when_future_prices_change(self):
+        rng = np.random.default_rng(202)
+        returns = rng.normal(0.0, 0.00055, 1400)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        changed = prices.copy()
+        changed[600:] *= np.exp(np.linspace(0.0, 0.15, len(changed) - 600))
+
+        kwargs = dict(
+            min_train=300, horizon_bars=24,
+            volatility_lookback=168, threshold_multiplier=0.8,
+        )
+        original, _ = _cusum_event_origins(prices, **kwargs)
+        altered, _ = _cusum_event_origins(changed, **kwargs)
+        original_prefix = [origin for origin in original if origin < 600]
+        altered_prefix = [origin for origin in altered if origin < 600]
+        self.assertEqual(original_prefix, altered_prefix)
+
+    def test_cusum_sampling_is_reported_in_walk_forward_outcome_validation(self):
+        rng = np.random.default_rng(303)
+        returns = rng.normal(0.0, 0.00065, 1400)
+        prices = 1.10 * np.exp(np.cumsum(returns))
+        frame = pd.DataFrame(
+            {"close": prices},
+            index=pd.date_range("2024-01-01", periods=len(prices), freq="h", tz="UTC"),
+        )
+        with patch(
+            "v6.outcome_backtest.fit_ou",
+            return_value={"model": "random_walk"},
+        ), patch(
+            "v6.outcome_backtest.outcome_probabilities",
+            return_value={"probabilities": {"buy": 0.40, "sell": 0.35, "hold": 0.25}},
+        ):
+            result = walk_forward_outcome_validation(
+                frame, "H1", horizon_bars=24, min_train=300,
+                max_origins=25, simulations=1000, seed=13,
+                barrier_mode="volatility_scaled",
+                origin_sampling="cusum",
+                cusum_threshold_multiplier=0.8,
+                cusum_volatility_lookback=168,
+            )
+
+        self.assertEqual(result["origin_sampling"], "cusum")
+        self.assertGreater(
+            result["sampling_diagnostics"]["candidate_event_count"], 0
+        )
+        self.assertGreater(len(result["scored_forecasts"]), 0)
+        self.assertIn("cusum", result["method"])
+        self.assertTrue(result["sampling_diagnostics"]["no_forward_fill_or_future_volatility"])
 
 
 if __name__ == "__main__":

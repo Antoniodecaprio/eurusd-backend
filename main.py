@@ -36,6 +36,7 @@ from macro_math import (
     forecast_macro_from_history,
 )
 from functools import lru_cache
+from concurrent.futures import Future
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -77,6 +78,9 @@ SPREAD_PIPS = 1.5 / 10000.0
 _PROBABILITY_CACHE = {}
 _PROBABILITY_CACHE_LOCK = threading.Lock()
 _PROBABILITY_CACHE_MAX_ITEMS = 6
+# Identical concurrent requests share one in-flight calculation per process.
+# This prevents duplicate nested-CV training on the memory-constrained Render worker.
+_PROBABILITY_INFLIGHT = {}
 _ADVANCED_FEATURE_CACHE = {}
 _ADVANCED_FEATURE_CACHE_LOCK = threading.Lock()
 _ADVANCED_FEATURE_CACHE_MAX_ITEMS = 3
@@ -158,20 +162,40 @@ def _probability_cache_key(df_train, features, x_live, forecast_days):
 
 
 def run_probability_engine_cached(df_train, features, x_live, outer_folds, forecast_days):
-    """Reuse exact-input model results; never reuse across changed candle data."""
+    """Cache exact-input results and coalesce identical concurrent calculations."""
     key = _probability_cache_key(df_train, features, x_live, forecast_days)
     with _PROBABILITY_CACHE_LOCK:
         cached = _PROBABILITY_CACHE.get(key)
         if cached is not None:
             return copy.deepcopy(cached), True
 
-    result = run_probability_engine(df_train, features, x_live, outer_folds)
-    with _PROBABILITY_CACHE_LOCK:
-        _PROBABILITY_CACHE[key] = copy.deepcopy(result)
-        while len(_PROBABILITY_CACHE) > _PROBABILITY_CACHE_MAX_ITEMS:
-            oldest_key = next(iter(_PROBABILITY_CACHE))
-            _PROBABILITY_CACHE.pop(oldest_key, None)
-    return result, False
+        pending = _PROBABILITY_INFLIGHT.get(key)
+        is_owner = pending is None
+        if is_owner:
+            pending = Future()
+            _PROBABILITY_INFLIGHT[key] = pending
+
+    if not is_owner:
+        # A concurrent request waits for the one calculation already in progress.
+        # Exceptions are propagated to every waiter; no fallback forecast is made.
+        return copy.deepcopy(pending.result()), True
+
+    try:
+        result = run_probability_engine(df_train, features, x_live, outer_folds)
+        cached_result = copy.deepcopy(result)
+        with _PROBABILITY_CACHE_LOCK:
+            _PROBABILITY_CACHE[key] = cached_result
+            while len(_PROBABILITY_CACHE) > _PROBABILITY_CACHE_MAX_ITEMS:
+                oldest_key = next(iter(_PROBABILITY_CACHE))
+                _PROBABILITY_CACHE.pop(oldest_key, None)
+            _PROBABILITY_INFLIGHT.pop(key, None)
+        pending.set_result(cached_result)
+        return result, False
+    except BaseException as exc:
+        with _PROBABILITY_CACHE_LOCK:
+            _PROBABILITY_INFLIGHT.pop(key, None)
+        pending.set_exception(exc)
+        raise
 
 def short_term_feature_columns(dxy_available: bool, macro_features: list[str] | None = None) -> list[str]:
     """Return model inputs; DXY is included only when its feed passed quality checks."""

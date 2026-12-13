@@ -6,6 +6,7 @@ from v6.currency_intelligence import (
     build_currency_features, _robust_cross_section, _parse_biquote,
     CurrencyIntelligenceError, _model_factories, CURRENCY_VALIDATION_ORIGIN_BUDGET,
     CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
+    _latest_aligned_pair_source_observations,
 )
 
 
@@ -78,6 +79,63 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         parsed = _parse_biquote("EURGBP", payload)
         self.assertEqual(parsed.index[0], pd.Timestamp("2025-01-01T00:00:00Z"))
         self.assertEqual(len(parsed), 120)
+
+
+    def test_latest_pair_source_snapshot_requires_exact_primary_candle_timestamp(self):
+        origin = self.index[-1]
+        histories = {
+            "EURGBP": pd.Series([0.85, 0.851], index=[self.index[-2], origin]),
+            "USDJPY": pd.Series([149.1], index=[origin + pd.Timedelta(hours=1)]),
+            "EURJPY": pd.Series([162.2], index=[origin.tz_localize(None)]),
+        }
+        observations, providers = _latest_aligned_pair_source_observations(
+            histories,
+            origin,
+            {
+                "EURGBP": {
+                    "provider": "BiQuote",
+                    "provider_family": "biquote",
+                    "independence_status": "unverified",
+                },
+                "USDJPY": {"provider": "Twelve Data"},
+                "EURJPY": {"provider": "Twelve Data"},
+            },
+        )
+
+        self.assertEqual(
+            set(observations),
+            {
+                "FX:EURGBP:latest_aligned_completed_bar",
+                "FX:EURJPY:latest_aligned_completed_bar",
+            },
+        )
+        self.assertEqual(
+            observations["FX:EURGBP:latest_aligned_completed_bar"][0]["value"],
+            0.851,
+        )
+        self.assertEqual(
+            observations["FX:EURJPY:latest_aligned_completed_bar"][0]["observed_at"],
+            origin.isoformat(),
+        )
+        self.assertIn(
+            "per_observation_upstream_lineage_unverified",
+            providers["FX:EURGBP:latest_aligned_completed_bar"],
+        )
+
+    def test_latest_pair_source_snapshot_does_not_claim_independent_provider_for_archive_only_pair(self):
+        origin = self.index[-1]
+        histories = {
+            "EURGBP": pd.Series([0.85], index=[origin]),
+        }
+        observations, providers = _latest_aligned_pair_source_observations(
+            histories, origin, {}
+        )
+        self.assertIn("FX:EURGBP:latest_aligned_completed_bar", observations)
+        self.assertIn("unknown", providers["FX:EURGBP:latest_aligned_completed_bar"])
+        self.assertIn(
+            "per_observation_upstream_lineage_unverified",
+            providers["FX:EURGBP:latest_aligned_completed_bar"],
+        )
 
 
 if __name__ == "__main__":

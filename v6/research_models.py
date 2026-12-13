@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from math import erf, exp, isfinite, log, pi, sqrt
 import os
+import warnings
 from typing import Any
 from time import perf_counter
 from datetime import datetime, timezone
@@ -472,10 +473,52 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
     }
 
 
-ARIMA_CANDIDATE_ORDERS = (
-    (0, 1, 1), (1, 1, 0), (1, 1, 1),
-    (2, 1, 0), (0, 1, 2), (1, 0, 1),
+ARIMA_CANDIDATE_PQ = (
+    (0, 1), (1, 0), (1, 1),
+    (2, 0), (0, 2), (2, 1),
 )
+
+
+def _select_arima_differencing_order(sample: np.ndarray) -> tuple[int, dict[str, Any]]:
+    """Choose d from stationarity tests; reserve AICc for p/q selection."""
+    try:
+        from statsmodels.tsa.stattools import adfuller, kpss
+        values = np.asarray(sample, dtype=float)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _, adf_level_p, *_ = adfuller(values, regression="c", autolag="AIC")
+            _, kpss_level_p, *_ = kpss(values, regression="c", nlags="auto")
+        if not np.isfinite(adf_level_p) or not np.isfinite(kpss_level_p):
+            raise ValueError("stationarity_test_non_finite")
+        levels_stationary = bool(adf_level_p < 0.05 and kpss_level_p >= 0.05)
+        differencing_order = 0 if levels_stationary else 1
+        diagnostics: dict[str, Any] = {
+            "status": "available",
+            "method": "ADF_KPSS_joint_level_stationarity_rule",
+            "significance_level": 0.05,
+            "adf_level_p_value": float(adf_level_p),
+            "kpss_level_p_value": float(kpss_level_p),
+            "level_stationarity_supported": levels_stationary,
+            "chosen_differencing_order": differencing_order,
+        }
+        if differencing_order == 1 and len(values) > 30:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                _, adf_diff_p, *_ = adfuller(np.diff(values), regression="c", autolag="AIC")
+                _, kpss_diff_p, *_ = kpss(np.diff(values), regression="c", nlags="auto")
+            diagnostics.update({
+                "adf_first_difference_p_value": float(adf_diff_p),
+                "kpss_first_difference_p_value": float(kpss_diff_p),
+                "first_difference_stationarity_supported": bool(adf_diff_p < 0.05 and kpss_diff_p >= 0.05),
+            })
+        return differencing_order, diagnostics
+    except Exception as exc:
+        return 1, {
+            "status": "fallback_first_difference",
+            "method": "conservative_first_difference_on_stationarity_test_failure",
+            "reason": type(exc).__name__,
+            "chosen_differencing_order": 1,
+        }
 
 
 def _arima_heavy_tail_distribution(
@@ -617,9 +660,11 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         from statsmodels.tsa.arima.model import ARIMA
         from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 
+        differencing_order, differencing_diagnostics = _select_arima_differencing_order(sample)
+        candidate_orders = tuple((p, differencing_order, q) for p, q in ARIMA_CANDIDATE_PQ)
         candidates = []
         failures = 0
-        for p, d, q in ARIMA_CANDIDATE_ORDERS:
+        for p, d, q in candidate_orders:
             trend = "c" if d == 0 else "n"
             try:
                 fitted_candidate = ARIMA(
@@ -793,9 +838,10 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "order": list(order),
             "selection_criterion": "AICc",
             "selected_aicc": float(aicc),
-            "candidate_orders_searched": len(ARIMA_CANDIDATE_ORDERS),
-            "candidate_orders": [list(item) for item in ARIMA_CANDIDATE_ORDERS],
-            "candidate_search_profile": "compact_parsimonious_aicc_grid_v1",
+            "candidate_orders_searched": len(candidate_orders),
+            "candidate_orders": [list(item) for item in candidate_orders],
+            "candidate_search_profile": "compact_parsimonious_aicc_grid_fixed_d_v2",
+            "differencing_selection": differencing_diagnostics,
             "converged_candidates": len(candidates),
             "failed_or_nonconverged_candidates": failures,
             "training_observations": int(len(sample)),

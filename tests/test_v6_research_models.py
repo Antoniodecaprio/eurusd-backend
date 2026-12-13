@@ -7,7 +7,7 @@ import numpy as np
 from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
-    _msm_expectation, ARIMA_CANDIDATE_ORDERS,
+    _msm_expectation, ARIMA_CANDIDATE_PQ, _select_arima_differencing_order,
 )
 
 
@@ -188,10 +188,24 @@ class ResearchModelTests(unittest.TestCase):
         np.testing.assert_allclose(actual[3], reference[3], rtol=1e-9, atol=1e-10)
 
     def test_arima_candidate_grid_is_bounded_and_explicit(self):
-        self.assertEqual(len(ARIMA_CANDIDATE_ORDERS), 6)
-        self.assertEqual(len(set(ARIMA_CANDIDATE_ORDERS)), 6)
-        self.assertIn((1, 1, 1), ARIMA_CANDIDATE_ORDERS)
-        self.assertIn((1, 0, 1), ARIMA_CANDIDATE_ORDERS)
+        self.assertEqual(len(ARIMA_CANDIDATE_PQ), 6)
+        self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 6)
+        self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
+        self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
+
+    def test_arima_differencing_is_selected_before_aicc_order_search(self):
+        from unittest.mock import patch
+        with patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.01, 1, 100, {}, 0.0)), \\
+             patch("statsmodels.tsa.stattools.kpss", return_value=(0.0, 0.10, 2, {})):
+            d, diagnostics = _select_arima_differencing_order(np.arange(120, dtype=float))
+        self.assertEqual(d, 0)
+        self.assertTrue(diagnostics["level_stationarity_supported"])
+
+        with patch("statsmodels.tsa.stattools.adfuller", return_value=(0.0, 0.40, 1, 100, {}, 0.0)), \\
+             patch("statsmodels.tsa.stattools.kpss", return_value=(0.2, 0.01, 2, {})):
+            d, diagnostics = _select_arima_differencing_order(np.arange(120, dtype=float))
+        self.assertEqual(d, 1)
+        self.assertFalse(diagnostics["level_stationarity_supported"])
 
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)

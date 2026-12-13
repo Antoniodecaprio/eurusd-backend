@@ -272,3 +272,21 @@ def test_timezone_naive_consensus_timestamp_is_not_assumed_to_be_utc():
     assert result["reliable_surprise"] is False
 
 
+
+
+def test_fred_context_registers_comparable_rate_and_broad_usd_factors():
+    from v6.macro_live import FRED_CONTEXT_SERIES
+
+    expected = {
+        "us_2y_treasury_yield": ("DGS2", "daily"),
+        "us_10y_treasury_yield": ("DGS10", "daily"),
+        "euro_area_10y_government_yield": ("IRLTLT01EZM156N", "monthly"),
+        "us_3m_treasury_bill": ("TB3MS", "monthly"),
+        "euro_area_3m_interbank_rate": ("IR3TIB01EZM156N", "monthly"),
+        "us_effective_federal_funds_rate": ("DFF", "daily"),
+        "broad_usd_trade_weighted_index": ("DTWEXBGS", "daily"),
+    }
+    for name, (series_id, frequency) in expected.items():
+        assert FRED_CONTEXT_SERIES[name]["series_id"] == series_id
+        assert FRED_CONTEXT_SERIES[name]["frequency"] == frequency
+        assert FRED_CONTEXT_SERIES[name]["units"]

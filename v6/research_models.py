@@ -1101,6 +1101,25 @@ def _fred_observations(series_id: str, api_key: str) -> pd.Series:
     _FRED_CACHE[key] = (perf_counter(), series.copy())
     return series.copy()
 
+def _macro_monthly_alignment(
+    us_cpi: pd.Series, eu_cpi: pd.Series, fx: pd.Series
+) -> pd.DataFrame:
+    """Align macro price indices conservatively to the following observation month.
+
+    CPI/HICP month-M values are not generally public until month M+1. A
+    one-observation-month lag is a conservative release-timing proxy; it does
+    not reconstruct ALFRED first-release or revision vintages.
+    """
+    us_monthly = us_cpi.resample("MS").last().shift(1)
+    euro_monthly = eu_cpi.resample("MS").last().shift(1)
+    fx_monthly = fx.resample("MS").mean()
+    monthly = pd.concat(
+        {"us_cpi": us_monthly, "eu_cpi": euro_monthly, "fx": fx_monthly},
+        axis=1,
+    ).dropna()
+    return monthly[(monthly > 0).all(axis=1)]
+
+
 def fit_macro_fair_value(prices: Any, horizon_bars: int,
                          timeframe: str = "H1") -> dict[str, Any]:
     """PPP-style macro fair value with an estimated error-correction speed.
@@ -1127,13 +1146,7 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
         # Do not stringify HTTP/client exceptions: their URLs may contain the API key.
         raise ValueError(f"macro_data_fetch_failed:{type(exc).__name__}") from exc
 
-    monthly = pd.concat(
-        {
-            "us_cpi": us_cpi.resample("MS").last(),
-            "eu_cpi": eu_cpi.resample("MS").last(),
-            "fx": fx.resample("MS").mean(),
-        }, axis=1,
-    ).dropna()
+    monthly = _macro_monthly_alignment(us_cpi, eu_cpi, fx)
     monthly = monthly[(monthly > 0).all(axis=1)]
     if len(monthly) < 60:
         raise ValueError("macro_insufficient_overlapping_monthly_observations")
@@ -1182,9 +1195,13 @@ def fit_macro_fair_value(prices: Any, horizon_bars: int,
             "half_life_months": half_life_months,
             "error_correction_supported": bool(0 < phi < 1),
             "macro_sources": ["FRED:CPIAUCSL", "FRED:CP0000EZ19M086NEST", "FRED:DEXUSEU"],
+            "cpi_availability_alignment": "one_observation_month_lag_proxy",
+            "historical_revision_vintage_status": "current_revised_series_not_ALFRED_first_release_vintages",
             "assumptions": [
                 "PPP-style relative price-level anchor; not a tradable target.",
                 "Short-horizon correction uses an estimated monthly gap persistence.",
+                "CPI/HICP observation months are lagged one month as a conservative release-timing proxy.",
+                "FRED current historical values are revised series, not ALFRED first-release vintages.",
                 "No interest-rate differential is included in this first implementation.",
             ],
         },

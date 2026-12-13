@@ -24,6 +24,27 @@ def synthetic_prices(n=900, seed=7):
     return 1.08 * np.exp(np.cumsum(returns))
 
 
+def test_macro_monthly_alignment_lags_cpi_by_one_observation_month():
+    import pandas as pd
+    from v6.research_models import _macro_monthly_alignment
+
+    dates = pd.to_datetime(
+        ["2026-01-01", "2026-02-01", "2026-03-01"], utc=True
+    )
+    us_cpi = pd.Series([100.0, 101.0, 102.0], index=dates)
+    euro_cpi = pd.Series([110.0, 111.0, 112.0], index=dates)
+    fx_dates = pd.date_range("2026-01-01", periods=90, freq="D", tz="UTC")
+    fx = pd.Series([1.08] * len(fx_dates), index=fx_dates)
+
+    aligned = _macro_monthly_alignment(us_cpi, euro_cpi, fx)
+    february = aligned.loc[pd.Timestamp("2026-02-01", tz="UTC")]
+    march = aligned.loc[pd.Timestamp("2026-03-01", tz="UTC")]
+    assert february["us_cpi"] == 100.0
+    assert february["eu_cpi"] == 110.0
+    assert march["us_cpi"] == 101.0
+    assert march["eu_cpi"] == 111.0
+
+
 class ResearchModelTests(unittest.TestCase):
     def test_arena_msm_uses_bounded_fit_profile(self):
         quick = {"status": "available", "median": 1.08, "diagnostics": {}}

@@ -4,7 +4,7 @@ import pandas as pd
 from unittest.mock import patch
 
 from v6.outcome_backtest import (
-    _actual_event, _score, _volatility_scaled_barriers, _cusum_event_origins,
+    _actual_event, _actual_event_ohlc, _score, _volatility_scaled_barriers, _cusum_event_origins,
     walk_forward_outcome_validation,
 )
 
@@ -216,6 +216,105 @@ class OutcomeBacktestTests(unittest.TestCase):
         self.assertGreater(len(result["scored_forecasts"]), 0)
         self.assertIn("cusum", result["method"])
         self.assertTrue(result["sampling_diagnostics"]["no_forward_fill_or_future_volatility"])
+
+
+    def test_ohlc_first_touch_labels_gap_and_single_barrier_crosses(self):
+        # A gap through a barrier is observed at the open before intrabar range.
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([[1.1012, 1.1020, 1.0980, 1.1005]]),
+                1.1010, 1.0990,
+            ),
+            "buy",
+        )
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([[1.0988, 1.1020, 1.0980, 1.1005]]),
+                1.1010, 1.0990,
+            ),
+            "sell",
+        )
+        # When the open is between barriers, the first single-sided OHLC touch wins.
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([[1.1000, 1.1012, 1.0995, 1.1005]]),
+                1.1010, 1.0990,
+            ),
+            "buy",
+        )
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([[1.1000, 1.1005, 1.0988, 1.0995]]),
+                1.1010, 1.0990,
+            ),
+            "sell",
+        )
+
+    def test_ohlc_same_bar_dual_touch_is_explicitly_ambiguous(self):
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([[1.1000, 1.1012, 1.0988, 1.1001]]),
+                1.1010, 1.0990,
+            ),
+            "ambiguous",
+        )
+
+    def test_ohlc_time_barrier_without_horizontal_touch_is_hold(self):
+        self.assertEqual(
+            _actual_event_ohlc(
+                np.array([
+                    [1.1000, 1.1005, 1.0995, 1.1001],
+                    [1.1001, 1.1007, 1.0994, 1.1002],
+                ]),
+                1.1010, 1.0990,
+            ),
+            "hold",
+        )
+
+    def test_ohlc_ambiguous_events_are_excluded_from_probability_scoring(self):
+        rng = np.random.default_rng(707)
+        n = 1000
+        returns = rng.normal(0.0, 0.0006, n)
+        close = 1.10 * np.exp(np.cumsum(returns))
+        open_price = np.concatenate(([close[0]], close[:-1]))
+        high = np.maximum(open_price, close) + 0.0010
+        low = np.minimum(open_price, close) - 0.0010
+        frame = pd.DataFrame(
+            {"open": open_price, "high": high, "low": low, "close": close},
+            index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
+        )
+        result = walk_forward_outcome_validation(
+            frame, "H1", horizon_bars=12,
+            target_pips=5.0, adverse_pips=5.0,
+            min_train=300, max_origins=20, simulations=1000,
+            event_price_mode="ohlc_ambiguous_excluded",
+        )
+
+        self.assertEqual(result["event_price_mode"], "ohlc_ambiguous_excluded")
+        self.assertEqual(
+            result["ambiguous_event_policy"],
+            "same_bar_dual_horizontal_touch_excluded_from_scoring",
+        )
+        self.assertEqual(
+            result["ambiguous_event_count"], result["origins_evaluated"]
+        )
+        self.assertEqual(result["scoring"]["n"], 0)
+        self.assertEqual(result["scored_forecasts"], [])
+
+    def test_ohlc_event_mode_rejects_missing_intrabar_data(self):
+        rng = np.random.default_rng(808)
+        close = 1.10 * np.exp(np.cumsum(rng.normal(0, 0.0005, 500)))
+        frame = pd.DataFrame(
+            {"close": close},
+            index=pd.date_range("2024-01-01", periods=len(close), freq="h", tz="UTC"),
+        )
+        with self.assertRaisesRegex(
+            Exception, "ohlc_event_mode_requires_open_high_low"
+        ):
+            walk_forward_outcome_validation(
+                frame, "H1", horizon_bars=12, min_train=300,
+                event_price_mode="ohlc_ambiguous_excluded",
+            )
 
 
 if __name__ == "__main__":

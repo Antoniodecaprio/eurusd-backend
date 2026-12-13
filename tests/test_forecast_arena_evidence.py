@@ -540,5 +540,117 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(pit, 0.5, places=12)
 
 
+    def _regime_records(self, n=50):
+        rows = []
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for i in range(n):
+            high_regime = i < n // 2
+            q_high = 0.95 if high_regime else 0.05
+            # A is useful in the high-volatility state; B is useful in low-volatility.
+            actual_up = 1
+            if high_regime:
+                p_a, p_b = 0.90, 0.10
+                ll_a, ll_b = -0.10, -2.30
+            else:
+                p_a, p_b = 0.10, 0.90
+                ll_a, ll_b = -2.30, -0.10
+            issued = start + timedelta(hours=72 * i)
+            rows.append({
+                "issued_at": issued.isoformat(),
+                "payload": {
+                    "standalone_models": {
+                        "MSM": {
+                            "status": "available",
+                            "diagnostics": {
+                                "states": [
+                                    {
+                                        "volatility_log_per_bar": 0.0004,
+                                        "filtered_probability": 1.0 - q_high,
+                                    },
+                                    {
+                                        "volatility_log_per_bar": 0.0012,
+                                        "filtered_probability": q_high,
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                },
+                "outcome": {
+                    "status": "scored",
+                    "models": {
+                        "A": {
+                            "status": "scored",
+                            "probability_up": p_a,
+                            "actual_up": actual_up,
+                            "log_predictive_score": ll_a,
+                        },
+                        "B": {
+                            "status": "scored",
+                            "probability_up": p_b,
+                            "actual_up": actual_up,
+                            "log_predictive_score": ll_b,
+                        },
+                    },
+                },
+            })
+        return rows
+
+    def test_soft_regime_weights_change_with_current_msm_state_probability(self):
+        records = self._regime_records()
+        high_weights, high_diag = _regime_aware_weights(
+            records, ["A", "B"], "BMA",
+            current_high_volatility_probability=0.99,
+            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+        )
+        low_weights, low_diag = _regime_aware_weights(
+            records, ["A", "B"], "BMA",
+            current_high_volatility_probability=0.01,
+            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+        )
+
+        self.assertGreater(high_weights["A"], high_weights["B"])
+        self.assertGreater(low_weights["B"], low_weights["A"])
+        self.assertEqual(high_diag["status"], "applied")
+        self.assertEqual(low_diag["status"], "applied")
+        self.assertGreaterEqual(high_diag["effective_high_regime_observations"], 20)
+        self.assertGreaterEqual(low_diag["effective_low_regime_observations"], 20)
+
+    def test_regime_weighting_falls_back_to_global_when_current_msm_is_missing(self):
+        records = self._regime_records()
+        global_weights = _historical_weights(
+            records, ["A", "B"], "BMA",
+            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+        )
+        weights, diagnostics = _regime_aware_weights(
+            records, ["A", "B"], "BMA",
+            current_high_volatility_probability=None,
+            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(weights, global_weights)
+        self.assertEqual(diagnostics["status"], "global_fallback")
+        self.assertEqual(
+            diagnostics["reason"],
+            "current_msm_high_volatility_probability_unavailable",
+        )
+
+    def test_regime_weighting_partially_pools_sparse_regime_evidence(self):
+        records = self._regime_records(n=24)
+        weights, diagnostics = _regime_aware_weights(
+            records, ["A", "B"], "AFC",
+            current_high_volatility_probability=0.90,
+            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+            pooling_strength=30.0,
+        )
+        self.assertEqual(diagnostics["status"], "applied")
+        # Regime-local weights are blended with global weights; neither weight
+        # may collapse to exactly zero under sparse regime information.
+        self.assertGreater(weights["A"], 0.0)
+        self.assertGreater(weights["B"], 0.0)
+        self.assertGreater(
+            diagnostics["high_regime"]["shrinkage_toward_regime_estimate"], 0.0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

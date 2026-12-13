@@ -115,5 +115,66 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         self.assertEqual(result["diagnostics"]["weights"], {"A": 1.0})
 
 
+    def test_bma_preserves_mixture_quantiles_and_component_event_probabilities(self):
+        from math import log
+
+        distributions = {
+            "LOW": {
+                "status": "available",
+                "median": 0.8,
+                "mean_log_price": log(0.8),
+                "variance_log_price": 0.0004,
+                "probability_up": 0.05,
+            },
+            "HIGH": {
+                "status": "available",
+                "median": 1.2,
+                "mean_log_price": log(1.2),
+                "variance_log_price": 0.0004,
+                "probability_up": 0.90,
+            },
+        }
+        result = _combine_distributions(
+            distributions, {"LOW": 0.8, "HIGH": 0.2}, 1.0
+        )
+
+        # Event probability is the exact weighted average of component
+        # probabilities, rather than a CDF from a collapsed Gaussian.
+        self.assertAlmostEqual(result["probability_up"], 0.22, places=12)
+        self.assertAlmostEqual(result["probability_down"], 0.78, places=12)
+
+        # The mixture median stays in the dominant low-price component.
+        # A moment-matched single Gaussian would place it near 0.87.
+        self.assertLess(result["median"], 0.81)
+        self.assertGreater(result["interval_90"]["upper"], 1.19)
+        self.assertEqual(
+            result["diagnostics"]["distribution_aggregation"],
+            "weighted_mixture_of_component_gaussian_log_price_distributions",
+        )
+        self.assertEqual(
+            len(result["diagnostics"]["predictive_components"]), 2
+        )
+
+    def test_mixture_log_predictive_density_uses_all_components(self):
+        from math import log
+        from v6.forecast_arena import _mixture_log_predictive_density
+
+        components = [
+            {
+                "weight": 0.75,
+                "mean_log_price": log(0.8),
+                "variance_log_price": 0.0004,
+            },
+            {
+                "weight": 0.25,
+                "mean_log_price": log(1.2),
+                "variance_log_price": 0.0004,
+            },
+        ]
+        score = _mixture_log_predictive_density(log(0.8), components)
+        self.assertIsNotNone(score)
+        self.assertTrue(np.isfinite(score))
+
+
 if __name__ == "__main__":
     unittest.main()

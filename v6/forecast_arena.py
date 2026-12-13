@@ -539,18 +539,43 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
     }
 
 
-def _calibrate_currency_probability(
-    forecast: dict[str, Any], records: list[dict[str, Any]],
+def _calibrate_model_probability(
+    forecast: dict[str, Any],
+    records: list[dict[str, Any]],
+    model_id: str,
     as_of: datetime | None = None,
+    *,
+    minimum_effective_observations: int = 20,
 ) -> dict[str, Any]:
-    """Reliability-bin recalibration from prior, non-overlapping matured outcomes.
+    """Calibrate one model from its own prior, matured, horizon-spaced outcomes.
 
-    This is deliberately conservative: fewer than 20 effective outcomes leaves
-    the raw model probability untouched. Calibration never changes the median,
-    interval, or any other model.
+    This is probability-only local reliability calibration with a Beta(2,2)
+    prior and shrinkage toward the raw probability. It does not change the
+    model's predictive median, variance, or intervals. Evidence from another
+    model is never borrowed.
     """
+    name = str(model_id).strip().upper()
+    if not name:
+        return {"status": "not_applied", "reason": "model_id_missing", "n": 0}
     if forecast.get("status") != "available":
-        return {"status": "not_applied", "reason": "currency_forecast_unavailable", "n": 0}
+        return {
+            "status": "not_applied",
+            "reason": f"{name.lower()}_forecast_unavailable",
+            "model_id": name,
+            "effective_observations": 0,
+        }
+    try:
+        raw_probability = float(forecast.get("probability_up"))
+    except (TypeError, ValueError, OverflowError):
+        raw_probability = float("nan")
+    if not np.isfinite(raw_probability) or not 0.0 <= raw_probability <= 1.0:
+        return {
+            "status": "not_applied",
+            "reason": f"{name.lower()}_probability_invalid",
+            "model_id": name,
+            "effective_observations": 0,
+        }
+
     cutoff = as_of or _now()
     rows = []
     for record in records:
@@ -561,73 +586,114 @@ def _calibrate_currency_probability(
         if issued >= cutoff:
             continue
         outcome = record.get("outcome") or {}
-        item = (outcome.get("models") or {}).get("CURRENCY_DERIVED") or {}
+        item = (outcome.get("models") or {}).get(name) or {}
         if outcome.get("status") != "scored" or item.get("status") != "scored":
             continue
         try:
-            p = float(item["probability_up"])
-            y = int(item["actual_up"])
-        except (KeyError, TypeError, ValueError):
+            probability = float(item["probability_up"])
+            actual = int(item["actual_up"])
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if np.isfinite(p) and 0 <= p <= 1 and y in (0, 1):
-            rows.append((issued, p, y))
+        if (
+            np.isfinite(probability)
+            and 0.0 <= probability <= 1.0
+            and actual in (0, 1)
+        ):
+            rows.append((issued, probability, actual))
+
     rows.sort(key=lambda row: row[0])
     independent = []
     last_issued = None
     for row in rows:
-        if last_issued is None or row[0] - last_issued >= timedelta(hours=HORIZON_HOURS):
+        if (
+            last_issued is None
+            or row[0] - last_issued >= timedelta(hours=HORIZON_HOURS)
+        ):
             independent.append(row)
             last_issued = row[0]
-    raw = float(np.clip(forecast.get("probability_up", 0.5), 0.001, 0.999))
-    if len(independent) < 20:
+
+    raw = float(np.clip(raw_probability, 0.001, 0.999))
+    minimum_n = max(20, int(minimum_effective_observations))
+    if len(independent) < minimum_n:
         return {
             "status": "not_applied",
-            "reason": "need_20_effectively_independent_matured_currency_outcomes",
+            "reason": "insufficient_effectively_independent_matured_outcomes",
+            "model_id": name,
             "effective_observations": len(independent),
+            "minimum_effective_observations": minimum_n,
             "raw_probability_up": raw,
             "calibrated_probability_up": raw,
             "reflection": {
                 "status": "collecting_evidence",
                 "effective_matured_outcomes": len(independent),
-                "minimum_for_probability_calibration": 20,
+                "minimum_for_probability_calibration": minimum_n,
             },
         }
-    # Use the nearest 20%-wide probability neighbourhood, with a Beta(2,2)
-    # prior to prevent extreme calibration from small local samples.
-    neighbourhood = [row for row in independent if abs(row[1] - raw) <= 0.20]
+
+    neighbourhood = [
+        row for row in independent if abs(row[1] - raw) <= 0.20
+    ]
     if len(neighbourhood) < 8:
-        neighbourhood = sorted(independent, key=lambda row: abs(row[1] - raw))[:min(20, len(independent))]
+        neighbourhood = sorted(
+            independent, key=lambda row: abs(row[1] - raw)
+        )[:min(20, len(independent))]
+
     wins = sum(row[2] for row in neighbourhood)
-    n = len(neighbourhood)
-    brier = float(np.mean([(row[1] - row[2]) ** 2 for row in independent]))
-    directional_accuracy = float(np.mean([(row[1] >= 0.5) == bool(row[2]) for row in independent]))
-    empirical = (wins + 2.0) / (n + 4.0)
-    evidence_fraction = n / (n + 20.0)
-    calibrated = float(np.clip((1.0 - evidence_fraction) * raw + evidence_fraction * empirical, 0.001, 0.999))
+    local_n = len(neighbourhood)
+    # Beta(2,2) supplies two prior successes and failures. Shrinkage prevents
+    # small local probability neighbourhoods from producing extreme outputs.
+    empirical_frequency = (wins + 2.0) / (local_n + 4.0)
+    evidence_fraction = local_n / (local_n + 20.0)
+    calibrated = float(np.clip(
+        (1.0 - evidence_fraction) * raw
+        + evidence_fraction * empirical_frequency,
+        0.001, 0.999,
+    ))
+
+    historical_brier = float(np.mean([
+        (row[1] - row[2]) ** 2 for row in independent
+    ]))
+    directional_accuracy = float(np.mean([
+        (row[1] >= 0.5) == bool(row[2]) for row in independent
+    ]))
+
     forecast["probability_up"] = calibrated
     forecast["probability_down"] = 1.0 - calibrated
     diagnostics = forecast.setdefault("diagnostics", {})
     diagnostics["probability_calibration"] = {
-        "method": "shrunk_local_reliability_calibration_beta_2_2",
+        "method": "model_specific_shrunk_local_reliability_calibration_beta_2_2",
         "status": "applied",
+        "model_id": name,
         "effective_matured_outcomes": len(independent),
-        "local_neighbourhood_n": n,
-        "local_empirical_frequency": empirical,
+        "local_neighbourhood_n": local_n,
+        "local_empirical_frequency": empirical_frequency,
         "raw_probability_up": raw,
         "calibrated_probability_up": calibrated,
         "evidence_fraction": evidence_fraction,
         "median_and_intervals_changed": False,
+        "evidence_source": f"matured_outcomes.models.{name}",
         "reflection": {
             "status": "evaluated",
             "effective_matured_outcomes": len(independent),
-            "historical_brier_score": brier,
+            "historical_brier_score": historical_brier,
             "historical_directional_accuracy": directional_accuracy,
-            "local_neighbourhood_n": n,
+            "local_neighbourhood_n": local_n,
             "learning_rule": "probability_only_shrunk_reliability_calibration",
             "automatic_model_promotion": False,
         },
     }
     return diagnostics["probability_calibration"]
+
+
+def _calibrate_currency_probability(
+    forecast: dict[str, Any],
+    records: list[dict[str, Any]],
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible currency-model wrapper around generic calibration."""
+    return _calibrate_model_probability(
+        forecast, records, "CURRENCY_DERIVED", as_of=as_of
+    )
 
 
 

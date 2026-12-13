@@ -639,7 +639,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         weights, diagnostics = _regime_aware_weights(
             records, ["A", "B"], "AFC",
             current_high_volatility_probability=0.90,
-            as_of=datetime(2025, 7, 1, tzinfo=timezone.utc),
+            as_of=datetime(2026, 1, 1, tzinfo=timezone.utc),
             pooling_strength=30.0,
         )
         self.assertEqual(diagnostics["status"], "applied")

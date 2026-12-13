@@ -334,7 +334,7 @@ def walk_forward_outcome_validation(
         origins = origins[::int(np.ceil(len(origins) / max_origins))]
     rows, baseline_rows, rejects = [], [], {}
     ambiguous_event_count = 0
-    baseline_ambiguous_event_count = 0
+    baseline_ambiguous_event_origins: set[int] = set()
     for j, origin in enumerate(origins):
         train = close[:origin]
         ref = float(close[origin - 1])
@@ -413,7 +413,7 @@ def walk_forward_outcome_validation(
                     )
                 )
                 if past_actual == "ambiguous":
-                    baseline_ambiguous_event_count += 1
+                    baseline_ambiguous_event_origins.add(int(past_origin))
                     continue
                 prior_events.append(past_actual)
             if len(prior_events) >= 20:
@@ -464,7 +464,7 @@ def walk_forward_outcome_validation(
         "origin_sampling": origin_sampling,
         "event_price_mode": event_price_mode,
         "ambiguous_event_count": ambiguous_event_count,
-        "baseline_ambiguous_event_count": baseline_ambiguous_event_count,
+        "baseline_ambiguous_event_count": len(baseline_ambiguous_event_origins),
         "ambiguous_event_policy": (
             "same_bar_dual_horizontal_touch_excluded_from_scoring"
             if event_price_mode == "ohlc_ambiguous_excluded"

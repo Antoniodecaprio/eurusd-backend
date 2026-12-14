@@ -624,6 +624,7 @@ def walk_forward_tar_validation(
                 if forecast.get("status") != "available":
                     raise ValueError("arima_forecast_unavailable")
                 arima_row = {
+                    "origin_index": int(origin),
                     "actual_log": actual_log,
                     "median_log": log(float(forecast["median"])),
                     "mean_log": float(forecast["mean_log_price"]),

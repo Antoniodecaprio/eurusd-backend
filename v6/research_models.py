@@ -1283,9 +1283,9 @@ def run_new_models(prices: Any, horizon_bars: int,
         return model_id, result
 
     try:
-        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "240")))
+        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "60")))
     except (TypeError, ValueError):
-        timeout_seconds = 240.0
+        timeout_seconds = 60.0
     results = {}
     execution_started_at = {}
     submitted_at = {name: datetime.now(timezone.utc) for name in runners}

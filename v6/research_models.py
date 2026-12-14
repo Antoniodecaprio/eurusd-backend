@@ -130,8 +130,8 @@ def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarr
     return float(scales.sum()), np.exp(log_alpha), gamma, xi_sum
 
 
-def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
-            n_starts: int = 8, random_seed: int = 2026,
+def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 80,
+            n_starts: int = 3, random_seed: int = 2026,
             cancel_event: Event | None = None) -> dict[str, Any]:
     """Fit a two-state Gaussian Markov-switching return model robustly.
 
@@ -140,7 +140,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     serial dependence induced by persistent regimes.
     """
     x = _valid_log_prices(prices)
-    returns = np.diff(x)[-2500:]
+    returns = np.diff(x)[-1500:]
     if len(returns) < 150:
         raise ValueError("msm_insufficient_returns")
     if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
@@ -299,7 +299,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     # The predictive law is a Gaussian mixture over future regime paths,
     # not generally one Gaussian. Simulate that mixture to obtain quantiles
     # and directional probabilities without imposing a normal shape.
-    simulation_count = 20000
+    simulation_count = 8000
     simulation_rng = np.random.default_rng(random_seed + 1)
     simulated_states = simulation_rng.choice(2, size=simulation_count, p=filtered)
     simulated_cumulative = np.zeros(simulation_count, dtype=float)
@@ -367,7 +367,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
         "probability_down": float(np.mean(simulated_cumulative < 0.0)),
     })
     result["diagnostics"].update({
-        "predictive_distribution": "20k_path_monte_carlo_gaussian_markov_mixture",
+        "predictive_distribution": "8k_path_monte_carlo_gaussian_markov_mixture",
         "simulation_paths": simulation_count,
         "simulation_seed": random_seed + 1,
         "moment_matched_gaussian_is_not_used_for_reported_quantiles_or_directional_probability": True,
@@ -483,7 +483,7 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
 
 
 ARIMA_CANDIDATE_PQ = ((0, 1), (1, 0), (1, 1), (2, 0))
-ARIMA_MAXITER = 40
+ARIMA_MAXITER = 25
 
 
 def _select_arima_differencing_order(sample: np.ndarray) -> tuple[int, dict[str, Any]]:
@@ -663,7 +663,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
     x = _valid_log_prices(prices)
     if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
         raise ValueError("arima_invalid_horizon")
-    sample = x[-1800:]
+    sample = x[-1200:]
     try:
         from statsmodels.tsa.arima.model import ARIMA
         from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
@@ -1237,11 +1237,11 @@ def run_new_models(prices: Any, horizon_bars: int,
     if runners.get("MSM") is fit_msm:
         def arena_msm(values, horizon):
             result = fit_msm(
-                values, horizon, max_iter=150, n_starts=5,
+                values, horizon, max_iter=80, n_starts=3,
                 cancel_event=cancel_events["MSM"],
             )
             if isinstance(result, dict):
-                result.setdefault("diagnostics", {})["fit_profile"] = "arena_5_starts_150_iterations"
+                result.setdefault("diagnostics", {})["fit_profile"] = "arena_3_starts_80_iterations"
             return result
         runners["MSM"] = arena_msm
     if focus_profile == "expanded_diagnostics":

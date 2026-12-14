@@ -23,9 +23,9 @@ import numpy as np
 import pandas as pd
 import requests
 
-CURRENCY_VALIDATION_ORIGIN_BUDGET = 4
-CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 45
-CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_four_origin_v2"
+CURRENCY_VALIDATION_ORIGIN_BUDGET = 3
+CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 18
+CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_three_origin_v3"
 
 logger = logging.getLogger("eurusd_v6.currency_intelligence")
 
@@ -408,7 +408,7 @@ def fetch_currency_inputs(
     pair_metadata: dict[str, Any] = {}
     errors: dict[str, str] = {}
     pairs = (*EUR_PAIRS, *USD_PAIRS)
-    pool = ThreadPoolExecutor(max_workers=min(5, len(pairs)), thread_name_prefix="currency-pair")
+    pool = ThreadPoolExecutor(max_workers=len(pairs), thread_name_prefix="currency-pair")
     futures = {pool.submit(fetch_pair_history, pair, tf): pair for pair in pairs}
     done, pending = wait(futures, timeout=CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS)
     for future in done:
@@ -447,7 +447,7 @@ def fetch_currency_inputs(
         "source_independence_status": "not_assumed",
         "source_independence_note": "Cross-pair prices are correlated market observations, not independent confirmations.",
         "pair_fetch_timeout_seconds": CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS,
-        "pair_fetch_concurrency": min(5, len(pairs)),
+        "pair_fetch_concurrency": len(pairs),
         "persistent_history": {
             "write": archive_write, "read": archive_read,
             "archive_augmented_pairs": sorted(set(archived) - set(pair_metadata)),

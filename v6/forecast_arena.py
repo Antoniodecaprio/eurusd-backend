@@ -19,8 +19,7 @@ from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
-    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED",
-    "RANDOM_WALK", "EQUAL_WEIGHT", "BMA", "AFC",
+    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC",
 ]
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6

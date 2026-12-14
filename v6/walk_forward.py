@@ -367,6 +367,11 @@ def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     )) - np.exp(actual)) * 10000.0
     event = np.asarray([r["event_up"] for r in records], dtype=float)
     probability = np.clip(np.asarray([r["probability_up"] for r in records]), 1e-8, 1 - 1e-8)
+    historical_prevalence = np.clip(
+        np.asarray([r["training_up_prevalence"] for r in records], dtype=float),
+        1e-8, 1.0 - 1e-8,
+    )
+    prevalence_brier = float(np.mean((historical_prevalence - event) ** 2))
     result: dict[str, Any] = {
         "status": "evaluated",
         "n": int(len(records)),
@@ -378,6 +383,15 @@ def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_price_rmse_pips": float(np.sqrt(np.mean(mean_price_errors ** 2))),
         "directional_accuracy": float(np.mean((probability >= 0.5) == event)),
         "brier_score": float(np.mean((probability - event) ** 2)),
+        "historical_prevalence_brier_score": prevalence_brier,
+        "brier_skill_vs_historical_prevalence": (
+            float(1.0 - np.mean((probability - event) ** 2) / prevalence_brier)
+            if prevalence_brier > 0.0 else None
+        ),
+        "historical_prevalence_log_loss": float(-np.mean(
+            event * np.log(historical_prevalence)
+            + (1.0-event) * np.log(1.0-historical_prevalence)
+        )),
         "log_loss": float(-np.mean(event * np.log(probability) + (1-event) * np.log(1-probability))),
         "observed_up_frequency": float(event.mean()),
         "mean_probability_up": float(probability.mean()),
@@ -514,6 +528,8 @@ def walk_forward_tar_validation(
             spot_log = float(train_logs[-1])
             actual_price = float(prices[origin + horizon - 1])
             event_up = float(actual_log > spot_log)
+            historical_horizon_returns = train_logs[horizon:] - train_logs[:-horizon]
+            training_up_prevalence = float(np.mean(historical_horizon_returns > 0.0))
             row_by_model: dict[str, dict[str, Any]] = {}
 
             # Ex-ante volatility class: compare current 24-bar realised volatility
@@ -548,6 +564,7 @@ def walk_forward_tar_validation(
                     "variance_log": float(forecast["variance_log_price"]),
                     "probability_up": float(forecast["probability_up"]),
                     "event_up": event_up,
+                    "training_up_prevalence": training_up_prevalence,
                     "quantiles": {key: float(spot_log + float(value)) for key, value in qmap.items()},
                     "threshold": float(diagnostics["threshold_lagged_return"]),
                     "coefficients": [[float(c["intercept"]), float(c["lag_coefficient"])] for c in diagnostics["regime_coefficients"]],
@@ -579,6 +596,7 @@ def walk_forward_tar_validation(
                 rw_row = {
                     "origin_index": int(origin), "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
                     "variance_log": variance, "probability_up": 0.5, "event_up": event_up,
+                    "training_up_prevalence": training_up_prevalence,
                     "quantiles": qmap,
                 }
                 for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
@@ -604,6 +622,7 @@ def walk_forward_tar_validation(
                     "variance_log": float(forecast["variance_log_price"]),
                     "probability_up": float(forecast["probability_up"]),
                     "event_up": event_up,
+                    "training_up_prevalence": training_up_prevalence,
                     "quantiles": {},
                 }
                 for level, interval in (("50", forecast["interval_50"]), ("90", forecast["interval_90"])):
@@ -635,6 +654,7 @@ def walk_forward_tar_validation(
                     "variance_log": float(forecast["variance_log_price"]),
                     "probability_up": float(forecast["probability_up"]),
                     "event_up": event_up,
+                    "training_up_prevalence": training_up_prevalence,
                     "quantiles": {},
                 }
                 for level, interval in (("50", forecast["interval_50"]), ("90", forecast["interval_90"])):
@@ -665,6 +685,7 @@ def walk_forward_tar_validation(
                     model: {
                         "median_log": float(row["median_log"]),
                         "probability_up": float(row["probability_up"]),
+                        "training_up_prevalence": float(row["training_up_prevalence"]),
                     }
                     for model, row in row_by_model.items()
                 },
@@ -712,6 +733,31 @@ def walk_forward_tar_validation(
         for model_name in names:
             model_metrics[model_name]["failed_origins"] = int(len(origins) - len(records[model_name]))
             model_metrics[model_name]["failure_reasons"] = failures[model_name]
+        # Three chronological evaluation segments expose whether pooled scores hide drift.
+        chronological_segments: dict[str, Any] = {}
+        segment_size = max(1, int(np.ceil(len(origins) / 3)))
+        for segment_number in range(3):
+            segment_origins = origins[
+                segment_number * segment_size:min(len(origins), (segment_number + 1) * segment_size)
+            ]
+            if not segment_origins:
+                continue
+            segment_start, segment_end = int(segment_origins[0]), int(segment_origins[-1])
+            segment_rows = {}
+            for model_name in names:
+                subset = [
+                    row for row in records[model_name]
+                    if segment_start <= int(row["origin_index"]) <= segment_end
+                ]
+                segment_rows[model_name] = _tar_validation_metrics(subset)
+                segment_rows[model_name]["failed_origins"] = int(len(segment_origins) - len(subset))
+            chronological_segments[f"period_{segment_number + 1}"] = {
+                "first_origin": timestamps[segment_start].isoformat(),
+                "last_origin": timestamps[segment_end].isoformat(),
+                "origins_attempted": int(len(segment_origins)),
+                "models": segment_rows,
+            }
+
         # Regime-conditioned summaries are reported only where each model actually forecast.
         regime_metrics = {
             model: {regime: _tar_validation_metrics(rows) for regime, rows in groups.items()}
@@ -752,6 +798,7 @@ def walk_forward_tar_validation(
             "models": model_metrics,
             "paired_comparisons_vs_random_walk": comparisons,
             "performance_by_ex_ante_volatility_regime": regime_metrics,
+            "chronological_period_metrics": chronological_segments,
             "tar_parameter_stability": stability,
             "origin_audit": audit,
             "failure_counts": failures,

@@ -69,6 +69,9 @@ class TarWalkForwardTests(unittest.TestCase):
         self.assertIn("interval_score_90", row["models"]["tar_setar"])
         self.assertIn("low", row["performance_by_ex_ante_volatility_regime"]["tar_setar"])
         self.assertEqual(row["tar_parameter_stability"]["threshold"]["n_successful_origins"], 20)
+        self.assertEqual(len(row["chronological_period_metrics"]), 3)
+        self.assertIn("historical_prevalence_brier_score", row["models"]["tar_setar"])
+        self.assertIn("brier_skill_vs_historical_prevalence", row["models"]["tar_setar"])
 
     @patch("v6.walk_forward.fit_arima", side_effect=fake_distribution)
     @patch("v6.walk_forward.fit_msm", side_effect=fake_distribution)
@@ -99,6 +102,10 @@ class TarWalkForwardTests(unittest.TestCase):
         second = walk_forward_tar_validation(altered, **kwargs)["horizons"]["4"]["origin_audit"][0]
         self.assertEqual(first["origin"], second["origin"])
         self.assertEqual(first["model_forecasts"], second["model_forecasts"])
+        self.assertEqual(
+            first["model_forecasts"]["tar_setar"]["training_up_prevalence"],
+            second["model_forecasts"]["tar_setar"]["training_up_prevalence"],
+        )
 
     def test_rejects_duplicate_timestamps_and_invalid_sample_limit(self):
         frame = make_frame()

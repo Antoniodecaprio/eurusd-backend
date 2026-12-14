@@ -154,3 +154,22 @@ def test_validation_coverage_marks_partial_outer_folds_incomplete():
     }
     assert complete["complete"] is True
     assert complete["status"] == "complete"
+
+
+def test_base_learner_imputes_partial_optional_features_with_fold_local_pipeline():
+    idx = pd.date_range("2026-01-01", periods=160, freq="h", tz="UTC")
+    x = np.linspace(-1.0, 1.0, 160)
+    frame = pd.DataFrame({"x": x, "optional": np.sin(x)}, index=idx)
+    frame.loc[::5, "optional"] = np.nan
+    y = (x > 0).astype(int)
+    X_test = pd.DataFrame({"x": [0.2, -0.3], "optional": [np.nan, 0.1]})
+
+    predictions, fitted = pe._fit_predict_bank(
+        frame, y, X_test, {"logistic": lambda: LogisticRegression(max_iter=500)}
+    )
+
+    assert "logistic" in predictions
+    assert "logistic" in fitted
+    assert np.isfinite(predictions["logistic"]).all()
+    assert ((predictions["logistic"] > 0.0) &
+            (predictions["logistic"] < 1.0)).all()

@@ -130,6 +130,37 @@ def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarr
     return float(scales.sum()), np.exp(log_alpha), gamma, xi_sum
 
 
+
+def _msm_predictive_moments(initial: np.ndarray, means: np.ndarray,
+                            variances: np.ndarray, transition: np.ndarray,
+                            horizon_bars: int) -> tuple[float, float]:
+    """Exact cumulative-return mean and variance for a Markov-additive model."""
+    state_probability = np.asarray(initial, dtype=float).copy()
+    state_first = np.zeros(2, dtype=float)
+    state_second = np.zeros(2, dtype=float)
+    for _step in range(int(horizon_bars)):
+        next_probability = np.zeros(2, dtype=float)
+        next_first = np.zeros(2, dtype=float)
+        next_second = np.zeros(2, dtype=float)
+        for i in range(2):
+            for j in range(2):
+                next_probability[j] += state_probability[i] * transition[i, j]
+                mu, var = float(means[j]), float(variances[j])
+                next_first[j] += transition[i, j] * (
+                    state_first[i] + state_probability[i] * mu
+                )
+                next_second[j] += transition[i, j] * (
+                    state_second[i] + 2.0 * mu * state_first[i]
+                    + state_probability[i] * (mu * mu + var)
+                )
+        state_probability, state_first, state_second = (
+            next_probability, next_first, next_second
+        )
+    expected = float(state_first.sum())
+    variance = float(state_second.sum() - expected * expected)
+    return expected, variance
+
+
 def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             n_starts: int = 8, random_seed: int = 2026,
             cancel_event: Event | None = None) -> dict[str, Any]:
@@ -265,34 +296,10 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("msm_cancelled_after_model_timeout")
 
-    # Exact first two moments of cumulative future return under the fitted
-    # Markov-additive Gaussian model. This includes covariance from regime
-    # persistence, which a sum of independent per-step variances omits.
-    state_probability = filtered.copy()
-    state_first = np.zeros(2, dtype=float)
-    state_second = np.zeros(2, dtype=float)
-    for _step in range(int(horizon_bars)):
-        next_probability = np.zeros(2, dtype=float)
-        next_first = np.zeros(2, dtype=float)
-        next_second = np.zeros(2, dtype=float)
-        for i in range(2):
-            for j in range(2):
-                weight = state_probability[i] * transition[i, j]
-                mu, var = float(means[j]), float(variances[j])
-                next_probability[j] += weight
-                next_first[j] += transition[i, j] * (
-                    state_first[i] + state_probability[i] * mu
-                )
-                next_second[j] += transition[i, j] * (
-                    state_second[i] + 2.0*mu*state_first[i]
-                    + state_probability[i]*(mu*mu+var)
-                )
-        state_probability, state_first, state_second = (
-            next_probability, next_first, next_second
-        )
-
-    expected_cumulative = float(state_first.sum())
-    forecast_variance = float(state_second.sum() - expected_cumulative**2)
+    # Exact moments are computed independently of the Monte Carlo quantiles.
+    expected_cumulative, forecast_variance = _msm_predictive_moments(
+        filtered, means, variances, transition, int(horizon_bars)
+    )
     if not np.isfinite(forecast_variance) or forecast_variance <= 0:
         raise ValueError("msm_predictive_variance_invalid")
 
@@ -1236,12 +1243,12 @@ def run_new_models(prices: Any, horizon_bars: int,
     cancel_events = {name: Event() for name in runners}
     if runners.get("MSM") is fit_msm:
         def arena_msm(values, horizon):
+            # Preserve the full estimator workload in Arena execution.
             result = fit_msm(
-                values, horizon, max_iter=150, n_starts=5,
-                cancel_event=cancel_events["MSM"],
+                values, horizon, cancel_event=cancel_events["MSM"],
             )
             if isinstance(result, dict):
-                result.setdefault("diagnostics", {})["fit_profile"] = "arena_5_starts_150_iterations"
+                result.setdefault("diagnostics", {})["fit_profile"] = "full_8_starts_300_iterations"
             return result
         runners["MSM"] = arena_msm
     if focus_profile == "expanded_diagnostics":

@@ -318,8 +318,8 @@ class ResearchModelTests(unittest.TestCase):
         # Exact finite-support reference enumerates all residual paths.
         threshold = 0.0
         fits = [
-            (np.array([0.0, 0.0]), np.array([-0.2, 0.2]), 0.08),
-            (np.array([0.0, 0.0]), np.array([-0.4, 0.4]), 0.32),
+            (np.array([0.0, 0.0]), np.array([-0.2, 0.0, 0.2]), 0.08),
+            (np.array([0.0, 0.0]), np.array([-0.4, 0.0, 0.4]), 0.32),
         ]
         current = 0.1
         paths = []

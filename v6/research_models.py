@@ -1138,6 +1138,157 @@ def backtest_arima_rolling_origin(
     }
 
 
+def backtest_msm_rolling_origin(
+    prices: Any, horizon_bars: int = 72, *, max_origins: int = 6,
+    min_train: int = 600, step_bars: int | None = None,
+    random_seed: int = 2026,
+) -> dict[str, Any]:
+    """Opt-in expanding-window MSM vs zero-drift random-walk evaluation.
+
+    Every MSM fit sees only observations strictly before its forecast origin.
+    Origins are non-overlapping by default. The full production MSM fit
+    workload and simulation count are retained at every origin.
+    """
+    values = np.asarray(prices, dtype=float)
+    values = values[np.isfinite(values) & (values > 0)]
+    horizon, count, minimum = int(horizon_bars), int(max_origins), int(min_train)
+    step = int(step_bars if step_bars is not None else horizon)
+    if horizon < 1 or horizon > 1000:
+        raise ValueError("msm_rolling_backtest_invalid_horizon")
+    if count < 2 or count > 20:
+        raise ValueError("msm_rolling_backtest_invalid_origin_count")
+    if minimum < 150 or step < horizon:
+        raise ValueError("msm_rolling_backtest_invalid_training_or_step")
+    last_origin = len(values) - horizon
+    first_origin = last_origin - (count - 1) * step
+    if first_origin < minimum:
+        raise ValueError(
+            f"msm_rolling_backtest_insufficient_history: need_at_least_{minimum + (count-1)*step + horizon}, got_{len(values)}"
+        )
+
+    rows, failures = [], []
+    for origin_number, origin in enumerate(range(first_origin, last_origin + 1, step)):
+        train = values[:origin]
+        spot, actual = float(train[-1]), float(values[origin + horizon - 1])
+        try:
+            forecast = fit_msm(train, horizon, random_seed=int(random_seed))
+            if forecast.get("status") != "available":
+                raise ValueError("msm_forecast_unavailable")
+            diagnostics = forecast.get("diagnostics", {})
+            states = diagnostics.get("states", [])
+            transition = np.asarray(diagnostics.get("transition_matrix"), dtype=float)
+            if len(states) != 2 or transition.shape != (2, 2):
+                raise ValueError("msm_regime_diagnostics_missing")
+            # Match regimes by volatility, not by arbitrary state label.
+            order = np.argsort([float(state["volatility_log_per_bar"]) for state in states])
+            ordered_states = [states[int(i)] for i in order]
+            ordered_transition = transition[np.ix_(order, order)]
+            median = float(forecast["median"])
+            lower = float(forecast["interval_90"]["lower"])
+            upper = float(forecast["interval_90"]["upper"])
+            low_vol, high_vol = (
+                float(ordered_states[0]["volatility_log_per_bar"]),
+                float(ordered_states[1]["volatility_log_per_bar"]),
+            )
+            rows.append({
+                "origin_index": int(origin),
+                "training_observations": int(len(train)),
+                "reference_price": spot,
+                "actual_price": actual,
+                "msm_median": median,
+                "msm_absolute_error": abs(median - actual),
+                "msm_squared_error": (median - actual) ** 2,
+                "msm_direction_correct": bool((median >= spot) == (actual >= spot)),
+                "msm_90_interval_covered": bool(lower <= actual <= upper),
+                "random_walk_forecast": spot,
+                "random_walk_absolute_error": abs(spot - actual),
+                "random_walk_squared_error": (spot - actual) ** 2,
+                "random_walk_direction_correct": bool((spot >= spot) == (actual >= spot)),
+                "low_volatility": low_vol,
+                "high_volatility": high_vol,
+                "high_to_low_volatility_ratio": high_vol / max(low_vol, 1e-15),
+                "high_volatility_occupancy": float(ordered_states[1]["long_run_occupancy"]),
+                "low_regime_persistence": float(ordered_transition[0, 0]),
+                "high_regime_persistence": float(ordered_transition[1, 1]),
+                "log_likelihood": float(diagnostics["log_likelihood"]),
+                "iterations": int(diagnostics["iterations"]),
+                "successful_initializations": int(diagnostics["successful_initializations"]),
+            })
+        except Exception as exc:
+            failures.append({
+                "origin_index": int(origin),
+                "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
+            })
+
+    if not rows:
+        return {
+            "status": "unavailable", "reason": "no_successful_msm_origins",
+            "requested_origins": count, "successful_origins": 0,
+            "failures": failures, "observations": [],
+        }
+
+    def metrics(prefix: str) -> dict[str, float]:
+        errors = np.asarray([row[f"{prefix}_absolute_error"] for row in rows], dtype=float)
+        squared = np.asarray([row[f"{prefix}_squared_error"] for row in rows], dtype=float)
+        return {
+            "mae": float(np.mean(errors)),
+            "rmse": float(np.sqrt(np.mean(squared))),
+            "directional_accuracy": float(np.mean([row[f"{prefix}_direction_correct"] for row in rows])),
+        }
+
+    def stability(key: str) -> dict[str, float]:
+        values_for_key = np.asarray([row[key] for row in rows], dtype=float)
+        mean = float(np.mean(values_for_key))
+        return {
+            "mean": mean,
+            "minimum": float(np.min(values_for_key)),
+            "maximum": float(np.max(values_for_key)),
+            "coefficient_of_variation": (
+                float(np.std(values_for_key, ddof=1) / abs(mean))
+                if len(values_for_key) > 1 and abs(mean) > 1e-15 else 0.0
+            ),
+        }
+
+    msm_metrics, baseline_metrics = metrics("msm"), metrics("random_walk")
+    msm_metrics["interval_90_coverage"] = float(np.mean([
+        row["msm_90_interval_covered"] for row in rows
+    ]))
+    return {
+        "status": "available",
+        "method": "expanding_window_rolling_origin",
+        "target": f"close_{horizon}_bars_after_origin",
+        "horizon_bars": horizon,
+        "requested_origins": count,
+        "successful_origins": len(rows),
+        "failed_origins": len(failures),
+        "origins_non_overlapping": bool(step >= horizon),
+        "msm": msm_metrics,
+        "random_walk_baseline": baseline_metrics,
+        "msm_mae_skill_vs_random_walk": (
+            float(1.0 - msm_metrics["mae"] / baseline_metrics["mae"])
+            if baseline_metrics["mae"] > 0 else None
+        ),
+        "regime_stability": {
+            "high_to_low_volatility_ratio": stability("high_to_low_volatility_ratio"),
+            "high_volatility_occupancy": stability("high_volatility_occupancy"),
+            "low_regime_persistence": stability("low_regime_persistence"),
+            "high_regime_persistence": stability("high_regime_persistence"),
+        },
+        "failures": failures,
+        "observations": rows,
+        "workload": {
+            "fit_iterations": 300,
+            "initialization_starts": 8,
+            "simulation_paths_per_origin": 20000,
+            "training_observations_per_fit": "all available up to the estimator's existing 2500-return window",
+        },
+        "interpretation": (
+            "Research diagnostic only. A small number of origins is descriptive, not proof of superiority. "
+            "No model promotion or forecast-weight changes are made."
+        ),
+    }
+
+
 # Cache validated observations briefly; never let a process retain stale macro data indefinitely.
 # Values are (monotonic fetch time, immutable-by-copy pandas Series).
 _FRED_CACHE: dict[str, tuple[float, pd.Series]] = {}

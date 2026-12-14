@@ -66,6 +66,36 @@ def _ols(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return beta, residuals
 
 
+def _return_tail_diagnostics(returns: Any) -> dict[str, Any]:
+    """Describe empirical one-bar tails and extreme moves without changing model fit."""
+    values = np.asarray(returns, dtype=float).reshape(-1)
+    values = values[np.isfinite(values)]
+    if len(values) < 20:
+        raise ValueError("tail_diagnostics_insufficient_returns")
+    center = float(np.mean(values))
+    scale = float(np.std(values, ddof=1))
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError("tail_diagnostics_zero_variance")
+    standardized = (values - center) / scale
+    absolute = np.abs(standardized)
+    centered = values - center
+    m2 = float(np.mean(centered ** 2))
+    excess_kurtosis = float(np.mean(centered ** 4) / (m2 * m2) - 3.0) if m2 > 0 else 0.0
+    return {
+        "observations": int(len(values)),
+        "return_mean": center,
+        "return_sample_std": scale,
+        "skewness": float(np.mean(centered ** 3) / (m2 ** 1.5)) if m2 > 0 else 0.0,
+        "excess_kurtosis": excess_kurtosis,
+        "absolute_return_p99_in_sigma": float(np.quantile(absolute, 0.99)),
+        "absolute_return_p995_in_sigma": float(np.quantile(absolute, 0.995)),
+        "maximum_absolute_return_in_sigma": float(np.max(absolute)),
+        "exceedance_rate_over_3sigma": float(np.mean(absolute > 3.0)),
+        "exceedance_rate_over_5sigma": float(np.mean(absolute > 5.0)),
+        "interpretation": "descriptive_in_sample_unconditional_return_tail_diagnostics_not_a_tail_model_or_jump_probability",
+    }
+
+
 def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarray,
                     transition: np.ndarray, initial: np.ndarray,
                     variance_floor: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -350,6 +380,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             "initialization_diagnostics": start_summaries,
             "predictive_variance_method": "markov_additive_state_conditional_first_second_moment_recursion_includes_regime_persistence_covariance",
             "expectation_method": "scaled_two_state_log_forward_backward_with_vectorized_transition_statistics",
+            "return_tail_diagnostics": _return_tail_diagnostics(returns),
             "interpretation": "two-state Gaussian Markov regime model; states are statistical regimes, not causal market labels",
             "limitations": [
                 "Two states are a hypothesis; model order must be compared out of sample.",

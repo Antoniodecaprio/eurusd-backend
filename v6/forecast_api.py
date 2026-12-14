@@ -17,7 +17,7 @@ from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adap
 from .outcome_probabilities import outcome_probabilities
 from .walk_forward import walk_forward_validation
 from .outcome_backtest import walk_forward_outcome_validation
-from .research_models import backtest_arima_rolling_origin
+from .research_models import backtest_arima_rolling_origin, backtest_msm_rolling_origin
 
 logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
@@ -204,6 +204,38 @@ def currency_derived_forecast(
     except Exception as exc:
         logger.exception("Currency-derived research forecast failed")
         raise HTTPException(status_code=502, detail=f"Currency research failure: {type(exc).__name__}") from exc
+
+
+
+@router.get("/v6/research/msm-rolling-backtest")
+def msm_rolling_backtest(
+    horizon_bars: int = Query(72, ge=1, le=240),
+    origins: int = Query(8, ge=2, le=8),
+):
+    """Opt-in full-workload MSM vs random-walk evaluation on completed H1 candles."""
+    try:
+        minimum_candles = 2501 + origins * horizon_bars
+        candles, metadata = fetch_timeframe("H1", minimum_candles=minimum_candles)
+        frame = candles.copy().sort_index()
+        prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+        prices = prices[np.isfinite(prices) & (prices > 0)]
+        result = backtest_msm_rolling_origin(
+            prices, horizon_bars=horizon_bars, max_origins=origins,
+            min_train=2501, step_bars=horizon_bars,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "timeframe": "H1",
+            "candle_count": int(len(prices)),
+            "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+        }
+        result["trading_enabled"] = False
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)[:240]) from exc
+    except Exception as exc:
+        logger.exception("MSM rolling-origin research failed")
+        raise HTTPException(status_code=502, detail=f"MSM research failure: {type(exc).__name__}") from exc
 
 
 @router.get("/v6/research/arima-rolling-backtest")

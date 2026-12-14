@@ -20,6 +20,7 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, mean_abso
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
+from distribution_forecast import fit_predict_quantiles, evaluate_quantiles
 
 logger = logging.getLogger(__name__)
 EPS = 1e-6
@@ -80,6 +81,11 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
         model_started = time.perf_counter()
         try:
             model = factory()
+            if not hasattr(model, "named_steps"):
+                model = make_pipeline(
+                    SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+                    model,
+                )
             model.fit(X_train, y_train)
             predictions[name] = _safe_probability(model, X_test)
             fitted[name] = model
@@ -116,9 +122,12 @@ def _fit_magnitude_decomposition(train, features):
         # Log-pip target stabilizes the heavy right tail of FX move sizes.
         transformed = np.log1p(y_pips)
         if mode == "hist_gradient_boosting":
-            model = HistGradientBoostingRegressor(
-                max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
-                l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+            model = make_pipeline(
+                SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+                HistGradientBoostingRegressor(
+                    max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+                    l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+                ),
             )
             try:
                 model.fit(train.loc[mask, features], transformed)
@@ -590,6 +599,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
     signed_return_actual, signed_return_predicted, signed_return_baseline = [], [], []
     magnitude_model_diagnostics = []
+    distribution_actual = []
+    distribution_forecasts = {str(q): [] for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
+    distribution_baselines = {str(q): [] for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
+    distribution_fold_diagnostics = []
     fold_scores = []
     legacy_fold_scores = []
     fold_estimator_modes = []
@@ -680,6 +693,28 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         mag_test_signed = test["target_log_return"].to_numpy(dtype=float)
         if not np.isfinite(mag_test_signed).all():
             raise ValueError("Magnitude validation targets contain non-finite values.")
+        try:
+            distribution_fit = fit_predict_quantiles(train, features, test[features])
+            distribution_actual.extend(mag_test_signed.tolist())
+            for quantile_key in distribution_forecasts:
+                distribution_forecasts[quantile_key].extend(
+                    distribution_fit["quantiles"][quantile_key].tolist()
+                )
+                distribution_baselines[quantile_key].extend(
+                    [distribution_fit["baseline"][quantile_key]] * len(mag_test_signed)
+                )
+            distribution_fold_diagnostics.append({
+                "fold": int(fold_number), "status": "evaluated",
+                "training_samples": distribution_fit["training_samples"],
+                "validation_samples": int(len(mag_test_signed)),
+            })
+        except Exception as distribution_exc:
+            distribution_fold_diagnostics.append({
+                "fold": int(fold_number), "status": "unavailable",
+                "reason": str(distribution_exc)[:180],
+            })
+            logger.warning("Quantile distribution challenger skipped for fold %d: %s",
+                           fold_number, distribution_exc)
         magnitude_models, magnitude_diagnostics = _fit_magnitude_decomposition(train, features)
         up_mag, down_mag = _predict_magnitude_decomposition(magnitude_models, test[features])
         p_for_magnitude = np.asarray(p_test, dtype=float)
@@ -777,6 +812,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         ),
     }
 
+    distribution_validation = evaluate_quantiles(
+        distribution_actual,
+        {key: np.asarray(value, dtype=float) for key, value in distribution_forecasts.items()},
+        {key: np.asarray(value, dtype=float) for key, value in distribution_baselines.items()},
+    ) if distribution_actual else {"status": "not_evaluable", "sample_count": 0}
+    distribution_validation["fold_diagnostics"] = distribution_fold_diagnostics
+    comparison["return_distribution_challenger"] = distribution_validation
+
     # Final live model: all training labels have matured by construction.
     final_oof_started = time.perf_counter()
     final_inner = _base_oof(df_train, features, factories)
@@ -820,8 +863,13 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
-    # Refit magnitude learner on all matured origins for the live horizon.
+    # Refit magnitude and quantile distribution challengers on all matured origins.
     magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
+    live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
+    live_quantiles = {
+        key: float(live_distribution["quantiles"][key][0])
+        for key in live_distribution["quantiles"]
+    }
     live_up_mag, live_down_mag = _predict_magnitude_decomposition(magnitude_live_models, x_live[features])
     expected_abs_return = float(p_live*live_up_mag[0] + (1.0-p_live)*live_down_mag[0])
     expected_signed_return = float(p_live*live_up_mag[0] - (1.0-p_live)*live_down_mag[0])
@@ -885,6 +933,15 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "baseline_accuracy": float(np.mean((b_arr >= 0.5) == y_arr)),
         "expected_absolute_return": expected_abs_return,
         "expected_signed_return": expected_signed_return,
+        "return_distribution": {
+            "status": "available",
+            "method": live_distribution["method"],
+            "target": "72h_log_return",
+            "units": "log_return",
+            "quantiles": live_quantiles,
+            "training_samples": live_distribution["training_samples"],
+            "validation": distribution_validation,
+        },
         "magnitude_validation_mae": magnitude_mae,
         "magnitude_baseline_mae": magnitude_baseline_mae,
         "magnitude_skill_score": magnitude_skill,

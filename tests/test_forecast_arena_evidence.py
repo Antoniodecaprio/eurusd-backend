@@ -10,7 +10,7 @@ from v6.forecast_arena import (
     _forecast_log_predictive_score, _calibrate_model_probability,
     _forecast_cdf_at_log_price, _regime_aware_weights,
     _persist_source_series_snapshots, _pinball_loss_pips,
-    _forecast_quantile_points,
+    _forecast_quantile_points, _build_reference_challengers,
 )
 
 
@@ -33,6 +33,56 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
                 },
             })
         return rows
+
+    def test_reference_challengers_keep_random_walk_separate_and_pool_disagreement(self):
+        from math import log
+
+        components = {
+            "UP_MODEL": {
+                "status": "available", "median": 1.12,
+                "mean_log_price": log(1.12), "variance_log_price": 0.0004,
+                "probability_up": 0.80,
+            },
+            "DOWN_MODEL": {
+                "status": "available", "median": 1.08,
+                "mean_log_price": log(1.08), "variance_log_price": 0.0004,
+                "probability_up": 0.20,
+            },
+        }
+        incumbent = {
+            "reference_price": 1.10,
+            "model": "random_walk",
+            "forecasts": [{
+                "horizon_bars": 72, "median": 1.10,
+                "forecast_log_sigma": 0.01,
+                "probability_above_reference": 0.50,
+                "probability_below_reference": 0.50,
+                "interval_50": {"lower": 1.09, "upper": 1.11},
+                "interval_90": {"lower": 1.08, "upper": 1.12},
+            }],
+        }
+
+        result = _build_reference_challengers(components, incumbent, 1.10)
+        self.assertEqual(set(result), {"RANDOM_WALK", "EQUAL_WEIGHT"})
+        self.assertEqual(
+            result["RANDOM_WALK"]["diagnostics"]["role"],
+            "benchmark_not_directional_consensus_member",
+        )
+        equal = result["EQUAL_WEIGHT"]
+        self.assertEqual(equal["status"], "available")
+        self.assertEqual(equal["diagnostics"]["weights"], {
+            "UP_MODEL": 0.5, "DOWN_MODEL": 0.5,
+        })
+        self.assertAlmostEqual(equal["probability_up"], 0.5, places=8)
+        self.assertFalse(equal["diagnostics"]["consensus_gate"])
+        self.assertEqual(equal["diagnostics"]["component_count"], 2)
+        self.assertGreater(equal["interval_90"]["upper"], 1.12)
+        self.assertLess(equal["interval_90"]["lower"], 1.08)
+
+    def test_reference_challenger_handles_unavailable_random_walk_and_empty_pool(self):
+        result = _build_reference_challengers({}, {}, 1.10)
+        self.assertEqual(result["RANDOM_WALK"]["status"], "unavailable")
+        self.assertEqual(result["EQUAL_WEIGHT"]["status"], "unavailable")
 
     def test_no_evidence_uses_equal_priors(self):
         weights = _historical_weights([], ["A", "B"], "BMA", as_of=self.as_of)

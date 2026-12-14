@@ -537,6 +537,7 @@ def walk_forward_tar_validation(
                 if not isinstance(qmap, dict) or not all(k in qmap for k in ("q05", "q25", "q50", "q75", "q95")):
                     raise ValueError("tar_forecast_missing_quantiles")
                 tar_row = self_record = {
+                    "origin_index": int(origin),
                     "actual_log": actual_log,
                     "median_log": float(log(float(forecast["median"]))),
                     "mean_log": float(forecast["mean_log_price"]),
@@ -572,7 +573,7 @@ def walk_forward_tar_validation(
                         "q50": 0.0, "q75": 0.6744897501960817, "q95": 1.6448536269514722}
                 qmap = {key: spot_log + z * sd for key, z in zmap.items()}
                 rw_row = {
-                    "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
+                    "origin_index": int(origin), "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
                     "variance_log": variance, "probability_up": 0.5, "event_up": event_up,
                     "quantiles": qmap,
                 }
@@ -592,6 +593,7 @@ def walk_forward_tar_validation(
                 if forecast.get("status") != "available" or not forecast.get("diagnostics", {}).get("converged"):
                     raise ValueError("msm_fit_not_converged")
                 msm_row = {
+                    "origin_index": int(origin),
                     "actual_log": actual_log,
                     "median_log": log(float(forecast["median"])),
                     "mean_log": float(forecast["mean_log_price"]),
@@ -650,35 +652,57 @@ def walk_forward_tar_validation(
             audit.append({
                 "origin": timestamps[origin].isoformat(),
                 "target": timestamps[origin + horizon - 1].isoformat(),
+                "origin_index": int(origin),
                 "training_observations": int(origin),
                 "ex_ante_volatility_regime": regime,
                 "successful_models": sorted(row_by_model),
+                "model_forecasts": {
+                    model: {
+                        "median_log": float(row["median_log"]),
+                        "probability_up": float(row["probability_up"]),
+                    }
+                    for model, row in row_by_model.items()
+                },
             })
 
         model_metrics = {name: _tar_validation_metrics(rows) for name, rows in records.items()}
         # Common-origin paired comparisons: each challenger is compared only where
         # both it and the random-walk baseline produced valid distributions.
         comparisons: dict[str, Any] = {}
+        row_maps = {
+            model: {int(row["origin_index"]): row for row in model_rows}
+            for model, model_rows in records.items()
+        }
         for candidate in ("tar_setar", "msm", "arima"):
-            paired = []
-            for origin in audit:
-                if candidate not in origin["successful_models"] or "random_walk" not in origin["successful_models"]:
-                    continue
-                # Locate rows by the origin's stable timestamp; no future data enters fitting.
-                index = next(i for i, item in enumerate(audit) if item["origin"] == origin["origin"])
-                # Store rows by ordered successful origin below for transparent paired metrics.
-                paired.append(index)
-            # Build paired records directly from the audit-order record arrays.
-            candidate_rows = records[candidate]
-            baseline_rows = records["random_walk"]
-            # A candidate-specific common set is reconstructed from per-origin audit flags.
-            common_indices = [i for i, item in enumerate(audit)
-                              if candidate in item["successful_models"] and "random_walk" in item["successful_models"]]
-            # Row arrays are appended only on success; use the forecast origin carried in audit.
-            # Refit-free lookup maps are populated from the aligned origin keys below.
-            comparisons[candidate] = {"common_origin_count": len(common_indices)}
-        # Use explicit origin keyed records for paired comparisons and chronological summaries.
-        # This second pass uses stored records annotated with origin timestamp.
+            common_indices = sorted(
+                set(row_maps[candidate]).intersection(row_maps["random_walk"])
+            )
+            candidate_common = [row_maps[candidate][idx] for idx in common_indices]
+            baseline_common = [row_maps["random_walk"][idx] for idx in common_indices]
+            comparison: dict[str, Any] = {
+                "common_origin_count": int(len(common_indices)),
+                "candidate": _tar_validation_metrics(candidate_common),
+                "random_walk": _tar_validation_metrics(baseline_common),
+                "paired_loss_improvement": {},
+            }
+            paired_specs = (
+                ("mae_pips", lambda row: abs((exp(row["median_log"]) - exp(row["actual_log"])) * 10000.0)),
+                ("brier_score", lambda row: (row["probability_up"] - row["event_up"]) ** 2),
+                ("interval_score_90", lambda row: (
+                    (row["upper_90_log"] - row["lower_90_log"])
+                    + 20.0 * max(row["lower_90_log"] - row["actual_log"], 0.0)
+                    + 20.0 * max(row["actual_log"] - row["upper_90_log"], 0.0)
+                )),
+            )
+            for metric, loss_fn in paired_specs:
+                base_loss = np.asarray([loss_fn(row) for row in baseline_common], dtype=float)
+                candidate_loss = np.asarray([loss_fn(row) for row in candidate_common], dtype=float)
+                comparison["paired_loss_improvement"][metric] = _paired_block_bootstrap_ci(
+                    base_loss, candidate_loss,
+                    seed=int(random_seed) + horizon + (0 if candidate == "tar_setar" else 100 if candidate == "msm" else 200),
+                    replicates=int(bootstrap_replicates),
+                )
+            comparisons[candidate] = comparison
         for model_name in names:
             model_metrics[model_name]["failed_origins"] = int(len(origins) - len(records[model_name]))
             model_metrics[model_name]["failure_reasons"] = failures[model_name]

@@ -1115,7 +1115,7 @@ def backtest_arima_rolling_origin(
 
     return {
         "status": "available",
-        "method": "expanding_window_rolling_origin",
+        "method": "rolling_origin_non_overlapping_horizon",
         "target": f"close_{horizon}_bars_after_origin",
         "horizon_bars": horizon,
         "requested_origins": count,
@@ -1139,15 +1139,16 @@ def backtest_arima_rolling_origin(
 
 
 def backtest_msm_rolling_origin(
-    prices: Any, horizon_bars: int = 72, *, max_origins: int = 6,
-    min_train: int = 600, step_bars: int | None = None,
+    prices: Any, horizon_bars: int = 72, *, max_origins: int = 8,
+    min_train: int = 2501, step_bars: int | None = None,
     random_seed: int = 2026,
 ) -> dict[str, Any]:
-    """Opt-in expanding-window MSM vs zero-drift random-walk evaluation.
+    """Opt-in rolling-origin MSM vs zero-drift random-walk evaluation.
 
     Every MSM fit sees only observations strictly before its forecast origin.
-    Origins are non-overlapping by default. The full production MSM fit
-    workload and simulation count are retained at every origin.
+    Origins are non-overlapping by default. The default minimum training prefix
+    supplies the estimator's full existing 2500-return window at every origin.
+    Full production fit workload and simulation count are retained per origin.
     """
     values = np.asarray(prices, dtype=float)
     values = values[np.isfinite(values) & (values > 0)]
@@ -1280,7 +1281,7 @@ def backtest_msm_rolling_origin(
             "fit_iterations": 300,
             "initialization_starts": 8,
             "simulation_paths_per_origin": 20000,
-            "training_observations_per_fit": "all available up to the estimator's existing 2500-return window",
+            "training_observations_per_fit": "at least 2501 prices; estimator uses its existing 2500-return window",
         },
         "interpretation": (
             "Research diagnostic only. A small number of origins is descriptive, not proof of superiority. "

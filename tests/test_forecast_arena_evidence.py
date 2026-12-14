@@ -68,6 +68,13 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             result["RANDOM_WALK"]["diagnostics"]["role"],
             "benchmark_not_directional_consensus_member",
         )
+        # A zero-drift random walk must be centred exactly on spot, not inherit
+        # the incumbent model's median or directional probability.
+        self.assertAlmostEqual(result["RANDOM_WALK"]["median"], 1.10, places=12)
+        self.assertAlmostEqual(result["RANDOM_WALK"]["probability_up"], 0.5, places=12)
+        self.assertAlmostEqual(result["RANDOM_WALK"]["probability_down"], 0.5, places=12)
+        self.assertEqual(result["RANDOM_WALK"]["diagnostics"]["drift_log_price"], 0.0)
+        self.assertAlmostEqual(result["RANDOM_WALK"]["variance_log_price"], 0.0001, places=12)
         equal = result["EQUAL_WEIGHT"]
         self.assertEqual(equal["status"], "available")
         self.assertEqual(equal["diagnostics"]["weights"], {

@@ -1283,13 +1283,18 @@ def run_new_models(prices: Any, horizon_bars: int,
         return model_id, result
 
     try:
-        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
+        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "240")))
     except (TypeError, ValueError):
-        timeout_seconds = 180.0
+        timeout_seconds = 240.0
     results = {}
     execution_started_at = {}
     submitted_at = {name: datetime.now(timezone.utc) for name in runners}
-    pool = ThreadPoolExecutor(max_workers=min(2, len(runners)), thread_name_prefix="eurusd-model")
+    # All registered candidates must begin within the same cycle window.
+    # A two-worker queue allowed slow MSM/ARIMA fits to consume the shared
+    # deadline before macro/currency candidates even started, falsely marking
+    # queued models as timed out. The Arena runs on a background cron worker,
+    # so isolate each model in its own thread and apply the common deadline.
+    pool = ThreadPoolExecutor(max_workers=len(runners), thread_name_prefix="eurusd-model")
     futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
     done, pending = wait(futures, timeout=timeout_seconds)
     for future in done:

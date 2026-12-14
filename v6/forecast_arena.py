@@ -1410,12 +1410,17 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         {"status": "not_applied", "reason": "currency_model_output_missing"},
     )
 
-    # Keep raw macro inputs outside the forecast payload. Persist them only
-    # after the immutable forecast vintage is safely committed.
+    # Persist the exact source inputs before committing the forecast vintage.
+    # The manifest below links each series to its immutable snapshot ID. If a
+    # source snapshot cannot be saved, the failure remains explicit in the
+    # forecast record; it is never silently treated as complete provenance.
     macro_raw = (standalone.get("MACRO_FAIR_VALUE") or {}).pop("_source_observations", {})
     currency_model = standalone.get("CURRENCY_DERIVED") or {}
     currency_raw = currency_model.pop("_source_observations", {})
     currency_source_providers = currency_model.pop("_source_observation_providers", {})
+    source_series_persistence = _persist_source_series_snapshots(
+        macro_raw, currency_raw, currency_source_providers
+    )
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
     # blend until matured history supports online weights.
@@ -1521,6 +1526,17 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             frame, metadata, standalone, issued,
             list(macro_raw), list(currency_raw)
         ),
+        "source_snapshot_manifest": {
+            "status": source_series_persistence["source_series_memory_status"],
+            "macro_status": source_series_persistence["macro_source_series_memory_status"],
+            "macro_snapshot_ids": source_series_persistence["macro_source_series_snapshot_ids"],
+            "currency_status": source_series_persistence["currency_source_series_memory_status"],
+            "currency_snapshot_ids": source_series_persistence["currency_source_series_snapshot_ids"],
+            "all_snapshot_ids": source_series_persistence["source_series_snapshot_ids"],
+            "errors": source_series_persistence["source_series_errors"],
+            "persisted_before_forecast_record": True,
+            "vintage_policy": "immutable_content_addressed_source_snapshots",
+        },
         "horizon_hours": HORIZON_HOURS,
         "refresh_interval_hours": REFRESH_HOURS,
         "reference_price": spot,
@@ -1554,10 +1570,6 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     }
     store = ArenaStore()
     store.insert(record)
-
-    source_series_persistence = _persist_source_series_snapshots(
-        macro_raw, currency_raw, currency_source_providers
-    )
 
     return {
         "status": "recorded",

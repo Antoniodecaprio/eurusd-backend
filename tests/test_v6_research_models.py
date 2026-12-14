@@ -89,6 +89,41 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("timeout", results["MSM"]["reason"])
         self.assertEqual(results["ARIMA"]["status"], "available")
 
+    def test_all_arena_candidates_start_before_any_candidate_finishes(self):
+        from threading import Barrier
+
+        gate = Barrier(4)
+        def concurrent_model(prices, horizon):
+            gate.wait(timeout=3)
+            return {"status": "available", "median": 1.08, "diagnostics": {}}
+
+        def macro_runner(*args, **kwargs):
+            gate.wait(timeout=3)
+            return {"status": "available", "median": 1.08, "diagnostics": {}}
+
+        with patch(
+            "v6.research_models.BASE_MODEL_RUNNERS",
+            {
+                "MSM": concurrent_model,
+                "TAR_SETAR": concurrent_model,
+                "ARIMA": concurrent_model,
+            },
+        ), patch(
+            "v6.research_models.fit_macro_fair_value",
+            side_effect=macro_runner,
+        ):
+            results = run_new_models(synthetic_prices(), 72)
+
+        self.assertEqual(
+            {name: item["status"] for name, item in results.items()},
+            {
+                "MSM": "available",
+                "TAR_SETAR": "available",
+                "ARIMA": "available",
+                "MACRO_FAIR_VALUE": "available",
+            },
+        )
+
     def test_currency_model_is_registered_without_changing_existing_models(self):
         from unittest.mock import patch
         def quick_model(prices, horizon):

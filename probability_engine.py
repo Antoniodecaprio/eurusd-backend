@@ -479,6 +479,21 @@ def _drift_gate(X_train, x_live):
     return float(np.exp(-max(0.0, drift - 2.5) / 2.0)), drift
 
 
+def _simple_vote_fallback_is_eligible(stack_mode, simple_metrics, simple_fold_scores):
+    """Allow a soft-vote fallback only with repeatable OOS improvement."""
+    fold_scores = np.asarray(simple_fold_scores, dtype=float)
+    fold_win_rate = float(np.mean(fold_scores > 0.0)) if fold_scores.size else 0.0
+    return bool(
+        stack_mode == "constant_prior_fallback"
+        and simple_metrics.get("brier_skill_score") is not None
+        and simple_metrics["brier_skill_score"] > 0.0
+        and simple_metrics.get("log_loss") is not None
+        and simple_metrics.get("baseline_log_loss") is not None
+        and simple_metrics["log_loss"] < simple_metrics["baseline_log_loss"]
+        and fold_win_rate >= 0.60
+    )
+
+
 def _metric_bundle(y_true, probabilities, baseline_probabilities, n_bins=10):
     """Return proper scores and diagnostics without fabricating unevaluable zeros."""
     y_raw = np.asarray(y_true, dtype=float).reshape(-1)
@@ -884,14 +899,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         float(np.mean(np.asarray(simple_fold_scores, dtype=float) > 0.0))
         if simple_fold_scores else 0.0
     )
-    simple_vote_fallback_eligible = bool(
-        stack["mode"] == "constant_prior_fallback"
-        and simple_metrics.get("brier_skill_score") is not None
-        and simple_metrics["brier_skill_score"] > 0.0
-        and simple_metrics.get("log_loss") is not None
-        and simple_metrics.get("baseline_log_loss") is not None
-        and simple_metrics["log_loss"] < simple_metrics["baseline_log_loss"]
-        and simple_fold_win_rate >= 0.60
+    simple_vote_fallback_eligible = _simple_vote_fallback_is_eligible(
+        stack["mode"], simple_metrics, simple_fold_scores
     )
     p_live = (
         simple_average_live if simple_vote_fallback_eligible

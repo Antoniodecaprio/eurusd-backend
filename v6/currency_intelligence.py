@@ -23,9 +23,9 @@ import numpy as np
 import pandas as pd
 import requests
 
-CURRENCY_VALIDATION_ORIGIN_BUDGET = 3
+CURRENCY_VALIDATION_ORIGIN_BUDGET = 4
 CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 18
-CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_three_origin_v3"
+CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_four_origin_v3"
 
 logger = logging.getLogger("eurusd_v6.currency_intelligence")
 

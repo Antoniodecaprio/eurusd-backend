@@ -411,7 +411,7 @@ def _tar_setar_predictive_paths(
         residual_values = np.asarray(residuals, dtype=float)
         residual_values = residual_values[np.isfinite(residual_values)]
         if (beta_values.shape != (2,) or not np.all(np.isfinite(beta_values))
-                or len(residual_values) < 3):
+                or len(residual_values) < 2):
             raise ValueError("tar_invalid_regime_distribution")
         coefficients.append(beta_values)
         residual_pools.append(residual_values)

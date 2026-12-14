@@ -19,7 +19,8 @@ from .probabilistic_forecast import build_forecast
 from .research_models import run_new_models
 
 MODEL_IDS = [
-    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC",
+    "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED",
+    "RANDOM_WALK", "EQUAL_WEIGHT", "BMA", "AFC",
 ]
 HORIZON_HOURS = 72
 REFRESH_HOURS = 6
@@ -835,6 +836,66 @@ def _mixture_log_predictive_density(
     peak = max(terms)
     return float(peak + log(sum(np.exp(value - peak) for value in terms)))
 
+def _build_reference_challengers(
+    component_distributions: dict[str, dict[str, Any]],
+    incumbent_forecast: dict[str, Any],
+    spot: float,
+) -> dict[str, dict[str, Any]]:
+    """Build explicit neutral and equal-weight challengers without consensus gating.
+
+    RANDOM_WALK is a zero-drift benchmark and is deliberately excluded from
+    the specialist pool. EQUAL_WEIGHT is a transparent mixture of every
+    available standalone specialist distribution; disagreement is retained
+    in the mixture rather than used to suppress a forecast.
+    """
+    challengers: dict[str, dict[str, Any]] = {}
+    try:
+        random_walk = _distribution_from_existing(incumbent_forecast)
+        random_walk["diagnostics"] = {
+            **(random_walk.get("diagnostics") or {}),
+            "method": "zero_drift_random_walk_benchmark",
+            "role": "benchmark_not_directional_consensus_member",
+            "weight_evidence": "none_required",
+        }
+        challengers["RANDOM_WALK"] = random_walk
+    except Exception as exc:
+        challengers["RANDOM_WALK"] = {
+            "status": "unavailable",
+            "reason": f"random_walk_benchmark_unavailable:{type(exc).__name__}",
+        }
+
+    usable = {
+        name: value for name, value in (component_distributions or {}).items()
+        if isinstance(value, dict)
+        and value.get("status") == "available"
+        and value.get("median") is not None
+        and value.get("variance_log_price") is not None
+    }
+    if not usable:
+        challengers["EQUAL_WEIGHT"] = {
+            "status": "unavailable",
+            "reason": "no_usable_standalone_component_distributions",
+        }
+        return challengers
+
+    weight = 1.0 / len(usable)
+    equal_weights = {name: weight for name in usable}
+    pooled = _combine_distributions(usable, equal_weights, spot)
+    pooled["diagnostics"].update({
+        "method": "equal_weight_linear_pool",
+        "weight_evidence": "fixed_equal_weights_no_fitted_parameters",
+        "weights": equal_weights,
+        "component_count": len(usable),
+        "consensus_gate": False,
+        "disagreement_policy": (
+            "all_available_component_distributions_are_retained_in_the_mixture"
+        ),
+        "role": "transparent_distribution_combination_benchmark",
+    })
+    challengers["EQUAL_WEIGHT"] = pooled
+    return challengers
+
+
 def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
     # De-overlap the 72-hour target windows before reporting effective sample size.
     ordered = []
@@ -1440,7 +1501,9 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                 value["variance_log_price"] = float(sd ** 2)
                 bma_inputs[name] = value
 
-    supplementary: dict[str, dict[str, Any]] = {}
+    supplementary: dict[str, dict[str, Any]] = _build_reference_challengers(
+        bma_inputs, incumbent, spot
+    )
     component_names = list(bma_inputs)
     current_high_volatility_probability = _high_volatility_state_probability(
         standalone.get("MSM")

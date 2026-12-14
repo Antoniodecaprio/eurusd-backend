@@ -167,7 +167,7 @@ def walk_forward_validation(
         origins = list(range(min_train, len(logs) - horizon + 1, horizon))
         if len(origins) > max_origins:
             stride = int(np.ceil(len(origins) / max_origins))
-            origins = origins[::stride]
+            origins = [origins[i] for i in np.linspace(0, len(origins) - 1, int(max_origins), dtype=int)]
         records = {name: [] for name in ("random_walk", "drift", "ou")}
         ou_rejections: dict[str, int] = {}
         common_ou_records: list[dict[str, float]] = []
@@ -411,6 +411,7 @@ def _paired_block_bootstrap_ci(
     *,
     seed: int,
     replicates: int = 2000,
+    minimum_block_length: int = 1,
 ) -> dict[str, Any]:
     """Circular moving-block CI for paired loss improvement (baseline - candidate)."""
     base = np.asarray(baseline_losses, dtype=float)
@@ -421,7 +422,7 @@ def _paired_block_bootstrap_ci(
     if n < 8 or not np.all(np.isfinite(base)) or not np.all(np.isfinite(candidate)):
         return {"status": "insufficient_sample", "n": int(n), "ci_95": None}
     differences = base - candidate
-    block = max(2, int(np.ceil(np.sqrt(n))))
+    block = max(2, int(np.ceil(np.sqrt(n))), int(minimum_block_length))
     rng = np.random.default_rng(int(seed))
     samples = np.empty(int(replicates), dtype=float)
     blocks_needed = int(np.ceil(n / block))
@@ -448,6 +449,7 @@ def walk_forward_tar_validation(
     horizons: Sequence[int] | None = None,
     min_train: int = 600,
     max_origins: int = 40,
+    origin_step_bars: int | None = None,
     random_seed: int = 2026,
     simulation_count: int = 20000,
     bootstrap_replicates: int = 2000,
@@ -488,7 +490,10 @@ def walk_forward_tar_validation(
 
     results: dict[str, Any] = {}
     for horizon in selected:
-        origins = list(range(int(min_train), len(logs) - horizon + 1, horizon))
+        origin_step = int(horizon if origin_step_bars is None else origin_step_bars)
+        if origin_step < 1 or origin_step > 500:
+            raise ValueError("invalid_tar_validation_origin_step")
+        origins = list(range(int(min_train), len(logs) - horizon + 1, origin_step))
         if len(origins) > int(max_origins):
             stride = int(np.ceil(len(origins) / int(max_origins)))
             origins = origins[::stride]
@@ -702,6 +707,7 @@ def walk_forward_tar_validation(
                     base_loss, candidate_loss,
                     seed=int(random_seed) + horizon + (0 if candidate == "tar_setar" else 100 if candidate == "msm" else 200),
                     replicates=int(bootstrap_replicates),
+                    minimum_block_length=int(np.ceil(horizon / origin_step)),
                 )
             comparisons[candidate] = comparison
         for model_name in names:
@@ -741,6 +747,8 @@ def walk_forward_tar_validation(
         }
         results[str(horizon)] = {
             "horizon_bars": int(horizon),
+            "origin_step_bars": int(origin_step),
+            "target_overlap_possible": bool(origin_step < horizon),
             "origins_attempted": len(origins),
             "models": model_metrics,
             "paired_comparisons_vs_random_walk": comparisons,
@@ -764,6 +772,7 @@ def walk_forward_tar_validation(
         "training_information": "Each model receives only prices strictly before its forecast origin.",
         "minimum_training_observations": int(min_train),
         "max_origins": int(max_origins),
+        "origin_step_bars": "horizon_spaced_by_default; configurable for block-bootstrap evaluation",
         "horizons": results,
         "data_points": int(len(logs)),
         "first_timestamp": timestamps[0].isoformat(),

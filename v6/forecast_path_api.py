@@ -424,6 +424,81 @@ def get_walk_forward_model_validation(
         ) from exc
 
 
+
+
+@router.get("/v6/walk-forward-tar-validation")
+def get_walk_forward_tar_validation(
+    timeframe: str = Query("H1"),
+    horizon_bars: int = Query(72, ge=1, le=168),
+    minimum_training_candles: int = Query(600, ge=300, le=5000),
+    max_origins: int = Query(100, ge=8, le=120),
+    origin_step_bars: int = Query(24, ge=1, le=168),
+    simulation_count: int = Query(20000, ge=1000, le=500000),
+    bootstrap_replicates: int = Query(2000, ge=500, le=20000),
+    seed: int = Query(2026, ge=0, le=2147483647),
+):
+    """Run opt-in TAR/SETAR vs RW/MSM/ARIMA chronological research validation."""
+    tf = timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise HTTPException(status_code=422, detail="unsupported_timeframe")
+    required = minimum_training_candles + (max_origins - 1) * origin_step_bars + horizon_bars
+    if required > 5000:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "reason": "requested_validation_window_exceeds_provider_history_limit",
+                "required_candles": required,
+                "provider_history_limit": 5000,
+            },
+        )
+    try:
+        candles, metadata = fetch_timeframe(tf, minimum_candles=required)
+        quality = metadata.get("quality", {})
+        if quality.get("ready") is False or quality.get("stale") is True:
+            raise ForecastModelError("market_data_quality_gate_failed")
+        from .walk_forward import walk_forward_tar_validation
+
+        result = walk_forward_tar_validation(
+            candles,
+            tf,
+            horizons=[horizon_bars],
+            min_train=minimum_training_candles,
+            max_origins=max_origins,
+            origin_step_bars=origin_step_bars,
+            random_seed=seed,
+            simulation_count=simulation_count,
+            bootstrap_replicates=bootstrap_replicates,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "quality": quality,
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "limitations": metadata.get("limitations", []),
+        }
+        result["comparison_policy"] = {
+            "models": ["tar_setar", "random_walk", "msm", "arima"],
+            "same_origin_policy": "All models receive the same training prefix and are evaluated against the same future close; failed fits remain excluded only from that model and paired comparisons use common successful origins.",
+            "origin_spacing": "Configurable; overlapping target windows are handled with a moving-block bootstrap whose minimum block length covers the overlap factor.",
+            "winner_selection": "None. This endpoint reports evidence and does not promote models.",
+        }
+        result["trading_enabled"] = False
+        return result
+    except ForecastModelError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "model_validation_unavailable",
+            "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("TAR/SETAR walk-forward validation failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"TAR/SETAR walk-forward validation failure: {type(exc).__name__}",
+        ) from exc
+
+
 @router.get("/v6/walk-forward-path-backtest")
 def get_walk_forward_path_backtest(
     timeframe: str = Query("H1"),

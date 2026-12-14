@@ -1851,8 +1851,8 @@ def get_short_term_forecast(req: ShortTermRequest):
                     and latest_dxy_age <= pd.Timedelta('2h')
                 )
 
-                if not dxy_available:
-                    df = df_eur.copy()
+                # Keep any time-aligned DXY history even below the strict feed-quality
+                # threshold. The model can use partial history with fold-local imputation.
 
             except Exception:
                 df = df_eur.copy()
@@ -1889,7 +1889,8 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['ret_1h'] = df['Clean_Close'].pct_change(1)
         df['ret_24h'] = df['Clean_Close'].pct_change(24)
 
-        if dxy_available:
+        dxy_has_observations = "Close_DXY" in df and bool(df["Close_DXY"].notna().any())
+        if dxy_has_observations:
             df['Clean_DXY'] = df['Close_DXY'].ewm(
                 span=10,
                 adjust=False,
@@ -1913,11 +1914,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             if not np.isfinite(latest_dxy_features).all():
                 dxy_available = False
 
-        if not dxy_available:
+        if not dxy_has_observations:
             # Missing DXY is unavailable information, not a measured zero move.
-            # Keep it missing and exclude these columns from EUR/USD-only training.
             df['dxy_ret_1h'] = np.nan
             df['dxy_corr'] = np.nan
+        dxy_feature_available = bool(
+            df['dxy_ret_1h'].notna().sum() >= max(24, int(len(df) * 0.05))
+        )
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
@@ -1954,14 +1957,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         current_z = _finite_last("z_score")
         adx_is_rising = bool(df["adx_rising"].iloc[-1])
 
-        if current_z is None:
-            raise ValueError("Latest H1 z-score is unavailable.")
-
-        # Preserve the latest completed H1 ATR for entry levels and TP/SL.
+        # Z-score and ATR support tactical context and entry construction;
+        # their absence must not erase an otherwise valid probabilistic forecast.
         atr_latest = df['atr'].iloc[-1]
-        if pd.isna(atr_latest) or not np.isfinite(float(atr_latest)) or float(atr_latest) <= 0:
-            raise ValueError("Latest completed H1 ATR is unavailable or invalid.")
-        current_atr = float(atr_latest)
+        current_atr = (
+            float(atr_latest) if pd.notna(atr_latest)
+            and np.isfinite(float(atr_latest)) and float(atr_latest) > 0 else None
+        )
 
         # Compare the completed H1 candle close with the indicative BiQuote
         # snapshot as a price-sanity check only. Provider independence and
@@ -1971,7 +1973,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         feed_discrepancy_pips = None
         feed_tolerance_pips = max(
             5.0,
-            float(current_atr) * 10000.0,
+            float(current_atr) * 10000.0 if current_atr is not None else 5.0,
             (3.0 * float(biquote_quote.get("spread_pips", 0.0) or 0.0))
             if biquote_quote.get("available") else 0.0,
         )
@@ -2055,14 +2057,14 @@ def get_short_term_forecast(req: ShortTermRequest):
                 for column in candidate_macro_features:
                     coverage = float(df[column].notna().mean())
                     latest_value = df[column].iloc[-1]
-                    selected = bool(pd.notna(latest_value) and np.isfinite(float(latest_value)) and coverage >= 0.50)
+                    selected = bool(coverage >= 0.15 and df[column].notna().any())
                     audit_row = {
                         "feature": column,
                         "coverage": coverage,
                         "latest_value": float(latest_value) if pd.notna(latest_value) and np.isfinite(float(latest_value)) else None,
                         "selected_for_model": selected,
                         "reason": "selected" if selected else (
-                            "latest_value_unavailable" if pd.isna(latest_value) else "coverage_below_50_percent"
+                            "no_historical_observations" if not df[column].notna().any() else "coverage_below_15_percent"
                         ),
                     }
                     macro_feature_audit["candidate_features"].append(audit_row)
@@ -2084,19 +2086,34 @@ def get_short_term_forecast(req: ShortTermRequest):
             for column in advanced_frame.columns:
                 df[column] = advanced_frame[column]
             advanced_features = list(advanced_frame.columns)
-            if not pd.notna(df[advanced_features].iloc[-1]).all():
-                raise ValueError("Advanced model live feature vector is incomplete.")
+            # Advanced models are optional experts. Missing or failed advanced
+            # outputs must not block a forecast supported by completed EUR/USD OHLC.
         except Exception as advanced_exc:
-            logger.exception("Required advanced feature models failed")
-            raise ValueError(f"Advanced volatility/regime/factor models failed: {advanced_exc}") from advanced_exc
+            logger.warning("Advanced feature models unavailable; using core OHLC features: %s", advanced_exc)
+            advanced_feature_diagnostics = {
+                "status": "unavailable_optional", "reason": str(advanced_exc)[:180], "models": {}
+            }
+            advanced_features = []
 
-        features = short_term_feature_columns(dxy_available, macro_features) + advanced_features
+        features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+        # Retain partially observed optional inputs. Each fold fits its own imputer;
+        # missingness indicators let the model distinguish absence from a zero value.
+        features = [
+            name for name in features
+            if name in df and int(df[name].notna().sum()) >= max(25, int(len(df) * 0.05))
+        ]
+        missingness_features = []
+        for name in list(features):
+            missing_name = f"{name}__missing"
+            if df[name].isna().any():
+                df[missing_name] = df[name].isna().astype(float)
+                missingness_features.append(missing_name)
+        features.extend(missingness_features)
+        if not features:
+            raise ValueError("No usable model features remain after source coverage checks.")
 
         X_live = df[features].iloc[-1:].copy()
-        if X_live.isna().any().any() or not np.isfinite(X_live).all().all():
-            raise ValueError("Live feature vector contains missing or non-finite values.")
-
-        df_train = df.dropna(subset=features + ['target']).copy()
+        df_train = df.dropna(subset=['target']).copy()
 
         # Runtime lineage audit: each reported source is tied to the actual
         # model-input columns, rather than merely listing providers configured
@@ -2225,7 +2242,8 @@ def get_short_term_forecast(req: ShortTermRequest):
         # absolute price movement. ATR is retained for structure/stop sizing,
         # not misused as a sqrt-time forecast of expected movement.
         expected_move = current_price * float(probability_metrics["expected_absolute_return"])
-        if (validation_pass and feed_consistency and biquote_quote.get("available")
+        if (validation_pass and current_atr is not None and current_z is not None
+                and feed_consistency and biquote_quote.get("available")
                 and market_regime != "Unknown" and calendar_available
                 and not blocking_window_active
                 and expected_move > max(SPREAD_PIPS, 3.0 * live_spread_price)):
@@ -2240,9 +2258,9 @@ def get_short_term_forecast(req: ShortTermRequest):
                 signal = "HOLD"
 
         if signal == "SELL":
-            if current_trend == 1 or current_z < -2.5: signal = "HOLD"
+            if current_trend == 1 or (current_z is not None and current_z < -2.5): signal = "HOLD"
         elif signal == "BUY":
-            if current_trend == -1 or current_z > 2.5: signal = "HOLD"
+            if current_trend == -1 or (current_z is not None and current_z > 2.5): signal = "HOLD"
 
         # BiQuote is indicative only and its upstream lineage is unverified.
         # Keep the statistical forecast intact, but fail closed for actionable
@@ -2372,6 +2390,19 @@ def get_short_term_forecast(req: ShortTermRequest):
             "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),
+            "return_distribution": probability_metrics.get("return_distribution"),
+            "distribution_validation": (probability_metrics.get("return_distribution") or {}).get("validation"),
+            "distribution_quantile_price_levels": {
+                key: round(current_price * float(np.exp(value)), 6)
+                for key, value in ((probability_metrics.get("return_distribution") or {}).get("quantiles") or {}).items()
+                if value is not None and np.isfinite(float(value))
+            },
+            "probability_strength": (
+                "high_model_probability_not_independently_validated"
+                if p_up_pure >= 0.70 or p_up_pure <= 0.30 else
+                "moderate_model_probability" if p_up_pure >= 0.60 or p_up_pure <= 0.40 else
+                "near_neutral_model_probability"
+            ),
             "expected_absolute_move_pips": current_price * float(probability_metrics["expected_absolute_return"]) * 10000.0,
             "expected_signed_move_pips": current_price * float(probability_metrics["expected_signed_return"]) * 10000.0,
             "magnitude_validation_mae": probability_metrics.get("magnitude_validation_mae"),
@@ -2537,6 +2568,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "biquote_quote": {"available": False, "source": "BiQuote"},
             "execution_price_warning": "No verified executable quote. Confirm prices in MT5 demo.",
             "raw_probability_up": None, "probability_calibration": "unavailable",
+            "return_distribution": {"status": "unavailable", "reason": "forecast_calculation_failed"},
+            "distribution_validation": {"status": "not_evaluable", "sample_count": 0},
+            "distribution_quantile_price_levels": {},
+            "probability_strength": "unavailable",
             "calibration_oof_sample_count": 0,
             "calibrated_validation_brier_score": None,
             "calibrated_validation_log_loss": None,

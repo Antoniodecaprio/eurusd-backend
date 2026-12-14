@@ -77,7 +77,7 @@ def evaluate_quantiles(actual, forecasts, baseline):
     for q in QUANTILES:
         key = str(q)
         pred = np.asarray(forecasts[key], dtype=float).reshape(-1)[valid_y]
-        base = np.full(len(y), float(baseline[key]))
+        base_values = np.asarray(baseline[key], dtype=float).reshape(-1)\n        base = (np.full(len(y), float(base_values)) if base_values.size == 1\n                else base_values[valid_y])
         valid = np.isfinite(pred)
         if not valid.any():
             continue

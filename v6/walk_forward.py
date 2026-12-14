@@ -167,7 +167,7 @@ def walk_forward_validation(
         origins = list(range(min_train, len(logs) - horizon + 1, horizon))
         if len(origins) > max_origins:
             stride = int(np.ceil(len(origins) / max_origins))
-            origins = [origins[i] for i in np.linspace(0, len(origins) - 1, int(max_origins), dtype=int)]
+            origins = origins[::stride]
         records = {name: [] for name in ("random_walk", "drift", "ou")}
         ou_rejections: dict[str, int] = {}
         common_ou_records: list[dict[str, float]] = []
@@ -495,8 +495,7 @@ def walk_forward_tar_validation(
             raise ValueError("invalid_tar_validation_origin_step")
         origins = list(range(int(min_train), len(logs) - horizon + 1, origin_step))
         if len(origins) > int(max_origins):
-            stride = int(np.ceil(len(origins) / int(max_origins)))
-            origins = origins[::stride]
+            origins = [origins[i] for i in np.linspace(0, len(origins) - 1, int(max_origins), dtype=int)]
         names = ("tar_setar", "random_walk", "msm", "arima")
         records: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
         failures: dict[str, dict[str, int]] = {name: {} for name in names}

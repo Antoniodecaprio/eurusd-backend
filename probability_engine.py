@@ -595,7 +595,7 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
 def run_probability_engine(df_train, features, x_live, outer_folds):
     """Return leakage-resistant OOF scores and a live multi-layer probability."""
     factories = _base_factories()
-    y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
+    y_oof, pred_oof, legacy_oof, simple_oof, base_oof, baseline_oof = [], [], [], [], [], []
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
     signed_return_actual, signed_return_predicted, signed_return_baseline = [], [], []
     magnitude_model_diagnostics = []
@@ -605,6 +605,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     distribution_fold_diagnostics = []
     fold_scores = []
     legacy_fold_scores = []
+    simple_fold_scores = []
     fold_estimator_modes = []
     fold_learner_sets = []
     fold_diagnostics = []
@@ -671,6 +672,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             stack = _fit_stack_and_calibrator(inner, names)
             stack = _fit_full_stack(inner, names, stack)
         p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
+        # Equal-weight soft voting is retained as a transparent challenger to
+        # the deeper stack. It is evaluated on exactly the same outer-fold rows.
+        simple_p_test = np.mean(
+            np.column_stack([bank_test[name] for name in names]), axis=1
+        )
         p_test, _, _ = _apply_gated_calibration(
             p_test, stack, train[features].to_numpy(dtype=float),
             test[features].to_numpy(dtype=float)
@@ -750,11 +756,14 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
 
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
+        simple_fold = _metric_bundle(y_test, simple_p_test, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
         legacy_fold_scores.append(float(old_fold["brier_skill_score"]))
+        simple_fold_scores.append(float(simple_fold["brier_skill_score"]))
         y_oof.extend(y_test.tolist())
         pred_oof.extend(np.asarray(p_test).tolist())
         legacy_oof.extend(np.asarray(legacy_p).tolist())
+        simple_oof.extend(np.asarray(simple_p_test).tolist())
         baseline_oof.extend(baseline.tolist())
         base_oof.extend([calibration_status] * len(y_test))
 
@@ -774,9 +783,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     y_arr = np.asarray(y_oof, dtype=int)
     p_arr = np.asarray(pred_oof, dtype=float)
     legacy_arr = np.asarray(legacy_oof, dtype=float)
+    simple_arr = np.asarray(simple_oof, dtype=float)
     b_arr = np.asarray(baseline_oof, dtype=float)
     new_metrics = _metric_bundle(y_arr, p_arr, b_arr)
     legacy_metrics = _metric_bundle(y_arr, legacy_arr, b_arr)
+    simple_metrics = _metric_bundle(y_arr, simple_arr, b_arr)
     model_brier = new_metrics["brier_score"]
     baseline_brier = new_metrics["baseline_brier_score"]
     model_logloss = new_metrics["log_loss"]
@@ -791,6 +802,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "validation_fold_count": coverage["evaluated_fold_count"],
         "validation_fold_diagnostics": fold_diagnostics,
         "legacy_50_50_xgb_rf": legacy_metrics,
+        "simple_equal_weight_soft_vote": simple_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
             legacy_metrics["brier_score"] - new_metrics["brier_score"]
@@ -806,6 +818,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             legacy_metrics["log_loss"] - new_metrics["log_loss"]
         ),
         "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
+        "fold_bss_simple_soft_vote": [float(v) for v in simple_fold_scores],
         "fold_bss_new": [float(v) for v in fold_scores],
         "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
             y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
@@ -863,6 +876,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         x_live.to_numpy(dtype=float)
     )
     p_live = float(calibrated_live[0])
+    simple_average_live = float(np.mean([final_bank[name][0] for name in names]))
     # Refit magnitude and quantile distribution challengers on all matured origins.
     magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
     live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
@@ -896,6 +910,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     return {
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
+        "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
+        "simple_average_validation_brier_score": simple_metrics["brier_score"],
+        "simple_average_validation_brier_skill_score": simple_metrics["brier_skill_score"],
+        "simple_average_validation_log_loss": simple_metrics["log_loss"],
         "xgb_probability": p_xgb,
         "rf_probability": p_rf,
         "model_disagreement": learner_disagreement,

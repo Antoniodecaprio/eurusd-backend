@@ -360,11 +360,9 @@ def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     actual = np.asarray([r["actual_log"] for r in records], dtype=float)
     median = np.asarray([r["median_log"] for r in records], dtype=float)
     mean_log = np.asarray([r["mean_log"] for r in records], dtype=float)
-    errors = median - actual
+    median_errors = median - actual
+    mean_log_errors = mean_log - actual
     price_errors = (np.exp(median) - np.exp(actual)) * 10000.0
-    mean_price_errors = (np.exp(mean_log + 0.5 * np.asarray(
-        [r["variance_log"] for r in records], dtype=float
-    )) - np.exp(actual)) * 10000.0
     event = np.asarray([r["event_up"] for r in records], dtype=float)
     probability = np.clip(np.asarray([r["probability_up"] for r in records]), 1e-8, 1 - 1e-8)
     historical_prevalence = np.clip(
@@ -375,12 +373,10 @@ def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "evaluated",
         "n": int(len(records)),
-        "mae_log": float(np.mean(np.abs(errors))),
-        "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
+        "mae_log": float(np.mean(np.abs(median_errors))),
+        "rmse_log": float(np.sqrt(np.mean(mean_log_errors ** 2))),
         "mae_pips": float(np.mean(np.abs(price_errors))),
         "rmse_pips": float(np.sqrt(np.mean(price_errors ** 2))),
-        "mean_price_mae_pips": float(np.mean(np.abs(mean_price_errors))),
-        "mean_price_rmse_pips": float(np.sqrt(np.mean(mean_price_errors ** 2))),
         "directional_accuracy": float(np.mean((probability >= 0.5) == event)),
         "brier_score": float(np.mean((probability - event) ** 2)),
         "historical_prevalence_brier_score": prevalence_brier,
@@ -395,6 +391,7 @@ def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "log_loss": float(-np.mean(event * np.log(probability) + (1-event) * np.log(1-probability))),
         "observed_up_frequency": float(event.mean()),
         "mean_probability_up": float(probability.mean()),
+        "point_forecast_note": "Median log-price is used for MAE and median-price RMSE; conditional mean log-price is used for log-price RMSE. No arithmetic mean-price estimate is manufactured for Student-t log-price forecasts.",
     }
     for level in ("50", "90"):
         covered = np.asarray([r[f"covered_{level}"] for r in records], dtype=float)
@@ -501,6 +498,10 @@ def walk_forward_tar_validation(
     selected = sorted(set(int(h) for h in (horizons or defaults[tf])))
     if not selected or any(h < 1 or h > 500 for h in selected):
         raise ValueError("invalid_tar_validation_horizons")
+    if any(h >= int(min_train) for h in selected):
+        raise ValueError("horizon_must_be_less_than_minimum_training_window")
+    if len(logs) <= int(min_train) + max(selected) - 1:
+        raise ValueError("insufficient_history_for_tar_walk_forward_horizon")
 
     results: dict[str, Any] = {}
     for horizon in selected:

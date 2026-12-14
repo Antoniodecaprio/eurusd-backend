@@ -432,6 +432,47 @@ class ResearchModelTests(unittest.TestCase):
             result["probability_up"] + result["probability_down"], 1.0, places=10
         )
 
+
+    def test_msm_rolling_backtest_uses_non_overlapping_origins_and_random_walk(self):
+        from v6.research_models import backtest_msm_rolling_origin
+        prices = synthetic_prices(n=900, seed=31)
+        def fake_fit(train, horizon, random_seed=2026):
+            spot = float(train[-1])
+            return {
+                "status": "available",
+                "median": spot * 1.0002,
+                "interval_90": {"lower": spot * 0.995, "upper": spot * 1.005},
+                "diagnostics": {
+                    "states": [
+                        {"volatility_log_per_bar": 0.0004, "long_run_occupancy": 0.8},
+                        {"volatility_log_per_bar": 0.0012, "long_run_occupancy": 0.2},
+                    ],
+                    "transition_matrix": [[0.96, 0.04], [0.12, 0.88]],
+                    "log_likelihood": 120.0,
+                    "iterations": 300,
+                    "successful_initializations": 8,
+                },
+            }
+        with patch("v6.research_models.fit_msm", side_effect=fake_fit) as fit:
+            result = backtest_msm_rolling_origin(
+                prices, horizon_bars=24, max_origins=3, min_train=600
+            )
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["successful_origins"], 3)
+        self.assertTrue(result["origins_non_overlapping"])
+        self.assertEqual(fit.call_count, 3)
+        self.assertEqual(result["workload"]["fit_iterations"], 300)
+        self.assertEqual(result["workload"]["initialization_starts"], 8)
+        self.assertEqual(result["workload"]["simulation_paths_per_origin"], 20000)
+        self.assertAlmostEqual(
+            result["regime_stability"]["high_to_low_volatility_ratio"]["mean"], 3.0
+        )
+        self.assertIn("msm_mae_skill_vs_random_walk", result)
+        self.assertEqual(
+            result["regime_stability"]["high_regime_persistence"]["mean"], 0.88
+        )
+
+
     def test_arima_rolling_backtest_uses_non_overlapping_origins_and_baseline(self):
         prices = synthetic_prices(n=1000)
         def fake_arima(train, horizon):

@@ -120,3 +120,37 @@ def test_vectorized_moving_block_bootstrap_matches_reference_loop():
     assert actual["high"] == pytest.approx(np.quantile(expected, 0.975))
     assert actual["probability_new_better"] == pytest.approx(np.mean(expected > 0))
     assert actual["mean_brier_improvement"] == pytest.approx(np.mean(expected))
+
+
+
+def test_expanding_purged_folds_reports_single_class_after_purge():
+    idx = pd.date_range("2026-01-01", periods=350, freq="h", tz="UTC")
+    target = np.concatenate([np.zeros(300, dtype=int), np.ones(50, dtype=int)])
+    frame = pd.DataFrame({
+        "target": target,
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+    diagnostics = []
+
+    folds = pe._expanding_purged_folds(
+        frame, n_folds=3, min_train=100, min_test=25,
+        diagnostics=diagnostics,
+    )
+
+    assert folds == []
+    assert any(item["reason"] == "single_class_after_purge" for item in diagnostics)
+    assert all(item["status"] == "skipped" for item in diagnostics)
+
+
+def test_validation_coverage_marks_partial_outer_folds_incomplete():
+    partial = pe._validation_coverage(evaluated_count=4, expected_count=5)
+    complete = pe._validation_coverage(evaluated_count=5, expected_count=5)
+
+    assert partial == {
+        "complete": False,
+        "status": "partial",
+        "evaluated_fold_count": 4,
+        "expected_fold_count": 5,
+    }
+    assert complete["complete"] is True
+    assert complete["status"] == "complete"

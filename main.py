@@ -2202,6 +2202,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             and fold_bss_mean > 0.0
             and logloss_improvement is not None
             and logloss_improvement > 0.0
+            and probability_metrics.get("validation_complete", False)
+            and probability_metrics.get("validation_fold_count")
+                == probability_metrics.get("validation_expected_fold_count")
             and model_comparison.get("architecture_consistent", False)
             and probability_metrics.get("magnitude_skill_score") is not None
             and probability_metrics["magnitude_skill_score"] > 0.0
@@ -2432,6 +2435,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             "brier_skill_score": bss,
             "validation_sample_count": val_sample_count,
             "validation_fold_count": int(probability_metrics["validation_fold_count"]),
+            "validation_expected_fold_count": int(
+                probability_metrics["validation_expected_fold_count"]
+            ),
+            "validation_complete": bool(probability_metrics["validation_complete"]),
+            "validation_status": probability_metrics["validation_status"],
+            "validation_fold_diagnostics": probability_metrics["validation_fold_diagnostics"],
             "validation_folds_bss": [float(x) for x in fold_bss_list],
             "validation_folds_bss_mean": fold_bss_mean,
             "validation_folds_bss_std": fold_bss_std,

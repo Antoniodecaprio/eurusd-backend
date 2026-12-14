@@ -381,27 +381,99 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     })
     return result
 
-def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
-    """Two-regime SETAR on returns, with lagged return as threshold variable."""
+def _tar_setar_predictive_paths(
+    current_return: float,
+    threshold: float,
+    fits: list[tuple[np.ndarray, np.ndarray, float]],
+    horizon_bars: int,
+    *,
+    simulation_count: int = 20000,
+    random_seed: int = 2026,
+) -> np.ndarray:
+    """Simulate recursive SETAR cumulative returns with regime-specific residual bootstrap.
+
+    Every simulated return determines the next threshold regime. This propagates
+    nonlinear regime-transition uncertainty into the predictive distribution.
+    Fitted-parameter uncertainty is not included.
+    """
+    if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
+        raise ValueError("tar_invalid_horizon")
+    if int(simulation_count) < 1000 or int(simulation_count) > 500000:
+        raise ValueError("tar_invalid_simulation_count")
+    if not np.isfinite(float(current_return)) or not np.isfinite(float(threshold)):
+        raise ValueError("tar_non_finite_state")
+    if len(fits) != 2:
+        raise ValueError("tar_invalid_regime_fits")
+    residual_pools = []
+    coefficients = []
+    for beta, residuals, _sse in fits:
+        beta_values = np.asarray(beta, dtype=float)
+        residual_values = np.asarray(residuals, dtype=float)
+        residual_values = residual_values[np.isfinite(residual_values)]
+        if (beta_values.shape != (2,) or not np.all(np.isfinite(beta_values))
+                or len(residual_values) < 3):
+            raise ValueError("tar_invalid_regime_distribution")
+        coefficients.append(beta_values)
+        residual_pools.append(residual_values)
+    rng = np.random.default_rng(int(random_seed))
+    state = np.full(int(simulation_count), float(current_return), dtype=float)
+    cumulative = np.zeros(int(simulation_count), dtype=float)
+    for _step in range(int(horizon_bars)):
+        regimes = (state > float(threshold)).astype(int)
+        next_state = np.empty_like(state)
+        for regime in (0, 1):
+            indices = np.flatnonzero(regimes == regime)
+            if not len(indices):
+                continue
+            beta = coefficients[regime]
+            pool = residual_pools[regime]
+            sampled = pool[rng.integers(0, len(pool), size=len(indices))]
+            next_state[indices] = beta[0] + beta[1] * state[indices] + sampled
+        if not np.all(np.isfinite(next_state)):
+            raise ValueError("tar_predictive_simulation_non_finite")
+        cumulative += next_state
+        state = next_state
+    if not np.all(np.isfinite(cumulative)):
+        raise ValueError("tar_predictive_distribution_non_finite")
+    return cumulative
+
+
+def fit_tar_setar(
+    prices: Any,
+    horizon_bars: int,
+    *,
+    simulation_count: int = 20000,
+    random_seed: int = 2026,
+) -> dict[str, Any]:
+    """Two-regime SETAR with recursive, regime-aware residual-bootstrap forecasts."""
     x = _valid_log_prices(prices)
+    if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
+        raise ValueError("tar_invalid_horizon")
     returns = np.diff(x)[-3000:]
     lagged, target = returns[:-1], returns[1:]
     if len(target) < 150:
         raise ValueError("tar_insufficient_returns")
 
     best = None
-    # Search a modest set of interior thresholds; each regime must have support.
-    for threshold in np.quantile(lagged, np.linspace(0.25, 0.75, 11)):
+    threshold_candidates = np.quantile(lagged, np.linspace(0.25, 0.75, 11))
+    for threshold in threshold_candidates:
         masks = [lagged <= threshold, lagged > threshold]
         if min(int(mask.sum()) for mask in masks) < 35:
             continue
         fits = []
         total_sse = 0.0
-        for mask in masks:
-            beta, residuals = _ols(lagged[mask], target[mask])
-            sse = float(residuals @ residuals)
-            fits.append((beta, residuals, sse))
-            total_sse += sse
+        try:
+            for mask in masks:
+                beta, residuals = _ols(lagged[mask], target[mask])
+                if not np.all(np.isfinite(beta)) or not np.all(np.isfinite(residuals)):
+                    raise ValueError("tar_non_finite_regression")
+                sse = float(residuals @ residuals)
+                if not np.isfinite(sse):
+                    raise ValueError("tar_non_finite_sse")
+                fits.append((beta, residuals, sse))
+                total_sse += sse
+        except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+            continue
         if best is None or total_sse < best[0]:
             best = (total_sse, float(threshold), fits)
 
@@ -410,21 +482,19 @@ def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
 
     _, threshold, fits = best
     current_return = float(returns[-1])
-    expected_cumulative = 0.0
-    variance = 0.0
-    regime_trace = []
-    for _ in range(int(horizon_bars)):
-        regime = 0 if current_return <= threshold else 1
-        beta, residuals, _sse = fits[regime]
-        next_return = float(beta[0] + beta[1] * current_return)
-        regime_variance = max(float(np.var(residuals, ddof=2)), 1e-10)
-        expected_cumulative += next_return
-        variance += regime_variance
-        regime_trace.append(regime)
-        current_return = next_return
+    simulated_cumulative = _tar_setar_predictive_paths(
+        current_return, threshold, fits, int(horizon_bars),
+        simulation_count=int(simulation_count), random_seed=int(random_seed),
+    )
+    mean_cumulative = float(np.mean(simulated_cumulative))
+    variance = float(np.var(simulated_cumulative, ddof=1))
+    if not np.isfinite(variance) or variance <= 0.0:
+        raise ValueError("tar_predictive_variance_invalid")
 
-    return _distribution(
-        float(x[-1] + expected_cumulative), variance, exp(float(x[-1])),
+    quantiles = np.quantile(simulated_cumulative, [0.05, 0.25, 0.50, 0.75, 0.95])
+    spot = exp(float(x[-1]))
+    result = _distribution(
+        float(x[-1] + mean_cumulative), variance, spot,
         diagnostics={
             "threshold_lagged_return": threshold,
             "regime_coefficients": [
@@ -433,12 +503,38 @@ def fit_tar_setar(prices: Any, horizon_bars: int) -> dict[str, Any]:
                  "observations": int(len(item[1]))}
                 for item in fits
             ],
-            "forecast_regime_path": regime_trace[:24],
-            "regime_path_truncated": len(regime_trace) > 24,
+            "forecast_regime_path": [],
+            "regime_path_truncated": False,
             "threshold_search": "minimum in-sample SSE over 11 interior empirical quantiles",
+            "predictive_distribution_method": "recursive_regime_conditioned_empirical_residual_bootstrap",
+            "simulation_paths": int(simulation_count),
+            "simulation_seed": int(random_seed),
+            "parameter_uncertainty_included": False,
+            "residual_dependence_assumption": "iid_within_each_fitted_regime",
+            "limitations": [
+                "Fitted-parameter and threshold-selection uncertainty are not included.",
+                "Residuals are resampled independently within each regime.",
+                "Threshold and regime stability require rolling-origin assessment.",
+            ],
         },
     )
-
+    result.update({
+        "median": float(exp(float(x[-1]) + float(quantiles[2]))),
+        "interval_50": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[1]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[3]))),
+        },
+        "interval_90": {
+            "lower": float(exp(float(x[-1]) + float(quantiles[0]))),
+            "upper": float(exp(float(x[-1]) + float(quantiles[4]))),
+        },
+        "probability_up": float(np.mean(simulated_cumulative > 0.0)),
+        "probability_down": float(np.mean(simulated_cumulative < 0.0)),
+    })
+    result["diagnostics"]["predictive_variance_method"] = (
+        "sample_variance_of_recursive_regime_conditioned_predictive_paths"
+    )
+    return result
 
 def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, int]) -> dict[str, Any]:
     """Expensive, opt-in order-stability study; never runs in routine forecasts."""

@@ -8,6 +8,7 @@ from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
     _msm_expectation, ARIMA_CANDIDATE_PQ, _select_arima_differencing_order,
+    _tar_setar_predictive_paths,
 )
 
 
@@ -312,6 +313,54 @@ class ResearchModelTests(unittest.TestCase):
         self.assertGreater(result["median"], 0)
         self.assertAlmostEqual(result["probability_up"] + result["probability_down"], 1.0, places=6)
         self.assertEqual(len(result["diagnostics"]["states"]), 2)
+
+    def test_tar_recursive_paths_match_independent_two_step_enumeration(self):
+        # Exact finite-support reference enumerates all residual paths.
+        threshold = 0.0
+        fits = [
+            (np.array([0.0, 0.0]), np.array([-0.2, 0.2]), 0.08),
+            (np.array([0.0, 0.0]), np.array([-0.4, 0.4]), 0.32),
+        ]
+        current = 0.1
+        paths = []
+        for first_residual in fits[1][1]:
+            first = first_residual
+            first_regime = 0 if first <= threshold else 1
+            for second_residual in fits[first_regime][1]:
+                second = second_residual
+                paths.append(first + second)
+        reference = np.asarray(paths, dtype=float)
+        actual = _tar_setar_predictive_paths(
+            current, threshold, fits, 2, simulation_count=200000, random_seed=17
+        )
+        self.assertAlmostEqual(float(actual.mean()), float(reference.mean()), delta=0.004)
+        self.assertAlmostEqual(float(actual.var()), float(reference.var()), delta=0.008)
+        self.assertGreater(float(actual.var()), 0.0)
+
+    def test_tar_simulation_rejects_invalid_horizon_and_distribution(self):
+        fits = [
+            (np.array([0.0, 0.0]), np.array([-0.1, 0.1, 0.0]), 0.02),
+            (np.array([0.0, 0.0]), np.array([-0.2, 0.2, 0.0]), 0.08),
+        ]
+        with self.assertRaisesRegex(ValueError, "tar_invalid_horizon"):
+            _tar_setar_predictive_paths(0.1, 0.0, fits, 0)
+        invalid = [(np.array([np.nan, 0.0]), np.array([-0.1, 0.1, 0.0]), 0.02), fits[1]]
+        with self.assertRaisesRegex(ValueError, "tar_invalid_regime_distribution"):
+            _tar_setar_predictive_paths(0.1, 0.0, invalid, 2)
+
+    def test_tar_forecast_reports_recursive_uncertainty_diagnostics(self):
+        result = fit_tar_setar(synthetic_prices(), 24, simulation_count=5000, random_seed=31)
+        diagnostics = result["diagnostics"]
+        self.assertEqual(diagnostics["predictive_distribution_method"],
+                         "recursive_regime_conditioned_empirical_residual_bootstrap")
+        self.assertEqual(diagnostics["simulation_paths"], 5000)
+        self.assertFalse(diagnostics["parameter_uncertainty_included"])
+        self.assertTrue(0.0 <= result["probability_up"] <= 1.0)
+        self.assertTrue(0.0 <= result["probability_down"] <= 1.0)
+        self.assertLess(result["interval_90"]["lower"], result["interval_50"]["lower"])
+        self.assertLess(result["interval_50"]["lower"], result["median"])
+        self.assertLess(result["median"], result["interval_50"]["upper"])
+        self.assertLess(result["interval_50"]["upper"], result["interval_90"]["upper"])
 
     def test_tar_returns_valid_distribution(self):
         result = fit_tar_setar(synthetic_prices(), 24)

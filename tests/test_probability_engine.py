@@ -173,3 +173,24 @@ def test_base_learner_imputes_partial_optional_features_with_fold_local_pipeline
     assert np.isfinite(predictions["logistic"]).all()
     assert ((predictions["logistic"] > 0.0) &
             (predictions["logistic"] < 1.0)).all()
+
+
+def test_soft_vote_replaces_constant_prior_only_after_repeated_oos_improvement():
+    good = {
+        "brier_skill_score": 0.08,
+        "log_loss": 0.68,
+        "baseline_log_loss": 0.70,
+    }
+    assert pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", good, [0.12, 0.03, -0.01, 0.08, 0.02]
+    )
+    assert not pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", good, [0.12, -0.03, -0.01, 0.08, 0.02]
+    )
+    assert not pe._simple_vote_fallback_is_eligible(
+        "multi_layer_stack", good, [0.12, 0.03, 0.01, 0.08, 0.02]
+    )
+    weak = {**good, "brier_skill_score": -0.01}
+    assert not pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", weak, [0.12, 0.03, 0.01, 0.08, 0.02]
+    )

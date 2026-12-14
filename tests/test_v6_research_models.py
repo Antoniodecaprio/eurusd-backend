@@ -53,7 +53,7 @@ class ResearchModelTests(unittest.TestCase):
              patch("v6.research_models.fit_macro_fair_value", return_value=quick):
             run_new_models(synthetic_prices(), 72)
         fit.assert_called_once()
-        self.assertEqual(fit.call_args.kwargs["max_iter"], 80)
+        self.assertEqual(fit.call_args.kwargs["max_iter"], 150)
         self.assertEqual(fit.call_args.kwargs["n_starts"], 5)
         self.assertIsNotNone(fit.call_args.kwargs["cancel_event"])
 
@@ -308,7 +308,7 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("differencing_selection", diagnostics)
         self.assertEqual(diagnostics["candidate_orders_searched"], len(ARIMA_CANDIDATE_PQ))
         self.assertEqual(diagnostics["candidate_search_profile"], "four_specification_aicc_grid_fixed_d_v3")
-        self.assertEqual(diagnostics["candidate_maxiter"], 25)
+        self.assertEqual(diagnostics["candidate_maxiter"], 40)
         self.assertEqual(len(diagnostics["candidate_fit_summaries"]), 4)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
         self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})

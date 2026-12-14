@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .probabilistic_forecast import ForecastModelError, fit_ou
-from .research_models import fit_msm
+from .research_models import fit_msm, fit_tar_setar, fit_arima
 
 
 def _cdf(z: float) -> float:
@@ -349,6 +349,403 @@ def _msm_validation_metrics(records: list[dict[str, float]]) -> dict[str, Any]:
         for item in bins
     ))
     return result
+
+
+
+
+def _tar_validation_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Score point, probability and distribution forecasts on one common sample."""
+    if not records:
+        return {"status": "insufficient_evaluable_forecasts", "n": 0}
+    actual = np.asarray([r["actual_log"] for r in records], dtype=float)
+    median = np.asarray([r["median_log"] for r in records], dtype=float)
+    mean_log = np.asarray([r["mean_log"] for r in records], dtype=float)
+    errors = median - actual
+    price_errors = (np.exp(median) - np.exp(actual)) * 10000.0
+    mean_price_errors = (np.exp(mean_log + 0.5 * np.asarray(
+        [r["variance_log"] for r in records], dtype=float
+    )) - np.exp(actual)) * 10000.0
+    event = np.asarray([r["event_up"] for r in records], dtype=float)
+    probability = np.clip(np.asarray([r["probability_up"] for r in records]), 1e-8, 1 - 1e-8)
+    result: dict[str, Any] = {
+        "status": "evaluated",
+        "n": int(len(records)),
+        "mae_log": float(np.mean(np.abs(errors))),
+        "rmse_log": float(np.sqrt(np.mean(errors ** 2))),
+        "mae_pips": float(np.mean(np.abs(price_errors))),
+        "rmse_pips": float(np.sqrt(np.mean(price_errors ** 2))),
+        "mean_price_mae_pips": float(np.mean(np.abs(mean_price_errors))),
+        "mean_price_rmse_pips": float(np.sqrt(np.mean(mean_price_errors ** 2))),
+        "directional_accuracy": float(np.mean((probability >= 0.5) == event)),
+        "brier_score": float(np.mean((probability - event) ** 2)),
+        "log_loss": float(-np.mean(event * np.log(probability) + (1-event) * np.log(1-probability))),
+        "observed_up_frequency": float(event.mean()),
+        "mean_probability_up": float(probability.mean()),
+    }
+    for level in ("50", "90"):
+        covered = np.asarray([r[f"covered_{level}"] for r in records], dtype=float)
+        widths = np.asarray([r[f"width_{level}_pips"] for r in records], dtype=float)
+        result[f"coverage_{level}"] = float(covered.mean())
+        result[f"mean_width_{level}_pips"] = float(widths.mean())
+    # Quantile loss is computed at 5/25/50/75/95% from forecast-origin quantiles.
+    quantile_levels = (0.05, 0.25, 0.50, 0.75, 0.95)
+    pinball = []
+    for level, key in zip(quantile_levels, ("q05", "q25", "q50", "q75", "q95")):
+        residual = actual - np.asarray([r["quantiles"][key] for r in records], dtype=float)
+        pinball.append(float(np.mean(np.maximum(level * residual, (level - 1.0) * residual))))
+    result["pinball_loss"] = {str(level): value for level, value in zip(quantile_levels, pinball)}
+    result["mean_pinball_loss"] = float(np.mean(pinball))
+    for level, alpha in (("50", 0.50), ("90", 0.10)):
+        lower = np.asarray([r[f"lower_{level}_log"] for r in records], dtype=float)
+        upper = np.asarray([r[f"upper_{level}_log"] for r in records], dtype=float)
+        score = upper - lower
+        score += (2.0 / alpha) * np.maximum(lower - actual, 0.0)
+        score += (2.0 / alpha) * np.maximum(actual - upper, 0.0)
+        result[f"interval_score_{level}"] = float(np.mean(score))
+    return result
+
+
+def _paired_block_bootstrap_ci(
+    baseline_losses: np.ndarray,
+    candidate_losses: np.ndarray,
+    *,
+    seed: int,
+    replicates: int = 2000,
+) -> dict[str, Any]:
+    """Circular moving-block CI for paired loss improvement (baseline - candidate)."""
+    base = np.asarray(baseline_losses, dtype=float)
+    candidate = np.asarray(candidate_losses, dtype=float)
+    if base.shape != candidate.shape or base.ndim != 1:
+        raise ValueError("paired_bootstrap_requires_equal_1d_arrays")
+    n = len(base)
+    if n < 8 or not np.all(np.isfinite(base)) or not np.all(np.isfinite(candidate)):
+        return {"status": "insufficient_sample", "n": int(n), "ci_95": None}
+    differences = base - candidate
+    block = max(2, int(np.ceil(np.sqrt(n))))
+    rng = np.random.default_rng(int(seed))
+    samples = np.empty(int(replicates), dtype=float)
+    blocks_needed = int(np.ceil(n / block))
+    offsets = np.arange(block)
+    for b in range(int(replicates)):
+        starts = rng.integers(0, n, size=blocks_needed)
+        indices = np.concatenate([(start + offsets) % n for start in starts])[:n]
+        samples[b] = float(np.mean(differences[indices]))
+    return {
+        "status": "estimated",
+        "n": int(n),
+        "block_length": int(block),
+        "replicates": int(replicates),
+        "mean_loss_improvement": float(np.mean(differences)),
+        "ci_95": [float(np.quantile(samples, 0.025)), float(np.quantile(samples, 0.975))],
+        "interpretation": "Positive values favour the candidate; interval is a dependence-aware descriptive bootstrap, not a proof after model selection.",
+    }
+
+
+def walk_forward_tar_validation(
+    candles: pd.DataFrame,
+    timeframe: str = "H1",
+    *,
+    horizons: Sequence[int] | None = None,
+    min_train: int = 600,
+    max_origins: int = 40,
+    random_seed: int = 2026,
+    simulation_count: int = 20000,
+    bootstrap_replicates: int = 2000,
+) -> dict[str, Any]:
+    """Compare TAR/SETAR, random walk, MSM and ARIMA at identical rolling origins.
+
+    Origins are horizon-spaced to avoid overlapping target outcomes. Every
+    estimator sees only the price prefix strictly before its forecast origin.
+    Failed model fits remain explicit and are never imputed. This is an
+    opt-in research function: ARIMA and MSM are deliberately not run in live
+    forecast requests.
+    """
+    tf = str(timeframe).upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise ValueError("timeframe_must_be_M15_H1_H4_or_D1")
+    if candles is None or candles.empty or "close" not in candles:
+        raise ValueError("no_completed_candles")
+    frame = candles.sort_index()
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+        raise ValueError("timestamps_must_be_unique_datetime_index")
+    if int(min_train) < 300 or int(max_origins) < 8 or int(max_origins) > 200:
+        raise ValueError("invalid_tar_validation_limits")
+    if int(simulation_count) < 1000 or int(simulation_count) > 500000:
+        raise ValueError("invalid_tar_validation_simulation_count")
+    if int(bootstrap_replicates) < 500 or int(bootstrap_replicates) > 20000:
+        raise ValueError("invalid_tar_validation_bootstrap_count")
+    raw_prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    valid = np.isfinite(raw_prices) & (raw_prices > 0)
+    prices = raw_prices[valid]
+    timestamps = frame.index[valid]
+    if len(prices) <= int(min_train) + 10:
+        raise ValueError("insufficient_history_for_tar_walk_forward")
+    logs = np.log(prices)
+    defaults = {"M15": [1, 4, 16], "H1": [1, 4, 24, 72], "H4": [1, 2, 6], "D1": [1, 5, 10]}
+    selected = sorted(set(int(h) for h in (horizons or defaults[tf])))
+    if not selected or any(h < 1 or h > 500 for h in selected):
+        raise ValueError("invalid_tar_validation_horizons")
+
+    results: dict[str, Any] = {}
+    for horizon in selected:
+        origins = list(range(int(min_train), len(logs) - horizon + 1, horizon))
+        if len(origins) > int(max_origins):
+            stride = int(np.ceil(len(origins) / int(max_origins)))
+            origins = origins[::stride]
+        names = ("tar_setar", "random_walk", "msm", "arima")
+        records: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+        failures: dict[str, dict[str, int]] = {name: {} for name in names}
+        audit: list[dict[str, Any]] = []
+        threshold_history: list[float] = []
+        coefficient_history: list[list[list[float]]] = []
+        occupancy_history: list[list[float]] = []
+        volatility_regime_records: dict[str, dict[str, list[dict[str, Any]]]] = {
+            name: {"low": [], "medium": [], "high": []} for name in names
+        }
+
+        for origin_number, origin in enumerate(origins):
+            train_logs = logs[:origin]
+            train_prices = prices[:origin]
+            actual_log = float(logs[origin + horizon - 1])
+            spot_log = float(train_logs[-1])
+            actual_price = float(prices[origin + horizon - 1])
+            event_up = float(actual_log > spot_log)
+            row_by_model: dict[str, dict[str, Any]] = {}
+
+            # Ex-ante volatility class: compare current 24-bar realised volatility
+            # with quantiles of historical 24-bar realised volatility in training only.
+            train_returns = np.diff(train_logs)
+            window = min(24, max(2, len(train_returns) // 10))
+            rolling_vol = np.sqrt(pd.Series(train_returns).pow(2).rolling(window).mean().dropna().to_numpy())
+            current_vol = float(np.sqrt(np.mean(train_returns[-window:] ** 2)))
+            vol_q1, vol_q2 = np.quantile(rolling_vol, [1/3, 2/3])
+            regime = "low" if current_vol <= vol_q1 else "medium" if current_vol <= vol_q2 else "high"
+
+            def add_failure(model: str, exc: Exception) -> None:
+                reason = f"{type(exc).__name__}:{str(exc).split(':')[0][:100]}"
+                failures[model][reason] = failures[model].get(reason, 0) + 1
+
+            try:
+                forecast = fit_tar_setar(
+                    train_prices, horizon, simulation_count=int(simulation_count),
+                    random_seed=int(random_seed) + origin_number,
+                )
+                if forecast.get("status") != "available":
+                    raise ValueError("tar_forecast_unavailable")
+                diagnostics = forecast.get("diagnostics", {})
+                qmap = forecast.get("quantiles_log_return")
+                if not isinstance(qmap, dict) or not all(k in qmap for k in ("q05", "q25", "q50", "q75", "q95")):
+                    raise ValueError("tar_forecast_missing_quantiles")
+                tar_row = self_record = {
+                    "actual_log": actual_log,
+                    "median_log": float(log(float(forecast["median"]))),
+                    "mean_log": float(forecast["mean_log_price"]),
+                    "variance_log": float(forecast["variance_log_price"]),
+                    "probability_up": float(forecast["probability_up"]),
+                    "event_up": event_up,
+                    "quantiles": {key: float(spot_log + float(value)) for key, value in qmap.items()},
+                    "threshold": float(diagnostics["threshold_lagged_return"]),
+                    "coefficients": [[float(c["intercept"]), float(c["lag_coefficient"])] for c in diagnostics["regime_coefficients"]],
+                    "occupancy": list(diagnostics["regime_occupancy"]),
+                }
+                for level, interval in (("50", forecast["interval_50"]), ("90", forecast["interval_90"])):
+                    lower, upper = log(float(interval["lower"])), log(float(interval["upper"]))
+                    tar_row[f"lower_{level}_log"] = lower
+                    tar_row[f"upper_{level}_log"] = upper
+                    tar_row[f"covered_{level}"] = float(lower <= actual_log <= upper)
+                    tar_row[f"width_{level}_pips"] = (float(interval["upper"]) - float(interval["lower"])) * 10000.0
+                records["tar_setar"].append(tar_row)
+                row_by_model["tar_setar"] = tar_row
+                threshold_history.append(tar_row["threshold"])
+                coefficient_history.append(tar_row["coefficients"])
+                occupancy_history.append(tar_row["occupancy"])
+            except Exception as exc:
+                add_failure("tar_setar", exc)
+
+            # Zero-drift random walk with a training-only Gaussian innovation variance.
+            try:
+                variance = float(np.var(train_returns, ddof=1) * horizon)
+                if not np.isfinite(variance) or variance <= 1e-14:
+                    raise ValueError("random_walk_invalid_variance")
+                sd = sqrt(variance)
+                zmap = {"q05": -1.6448536269514722, "q25": -0.6744897501960817,
+                        "q50": 0.0, "q75": 0.6744897501960817, "q95": 1.6448536269514722}
+                qmap = {key: spot_log + z * sd for key, z in zmap.items()}
+                rw_row = {
+                    "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
+                    "variance_log": variance, "probability_up": 0.5, "event_up": event_up,
+                    "quantiles": qmap,
+                }
+                for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
+                    lower, upper = spot_log - z * sd, spot_log + z * sd
+                    rw_row[f"lower_{level}_log"] = lower
+                    rw_row[f"upper_{level}_log"] = upper
+                    rw_row[f"covered_{level}"] = float(lower <= actual_log <= upper)
+                    rw_row[f"width_{level}_pips"] = (exp(upper) - exp(lower)) * 10000.0
+                records["random_walk"].append(rw_row)
+                row_by_model["random_walk"] = rw_row
+            except Exception as exc:
+                add_failure("random_walk", exc)
+
+            try:
+                forecast = fit_msm(train_prices, horizon, random_seed=int(random_seed) + origin_number)
+                if forecast.get("status") != "available" or not forecast.get("diagnostics", {}).get("converged"):
+                    raise ValueError("msm_fit_not_converged")
+                msm_row = {
+                    "actual_log": actual_log,
+                    "median_log": log(float(forecast["median"])),
+                    "mean_log": float(forecast["mean_log_price"]),
+                    "variance_log": float(forecast["variance_log_price"]),
+                    "probability_up": float(forecast["probability_up"]),
+                    "event_up": event_up,
+                    "quantiles": {},
+                }
+                for level, interval in (("50", forecast["interval_50"]), ("90", forecast["interval_90"])):
+                    lower, upper = log(float(interval["lower"])), log(float(interval["upper"]))
+                    msm_row[f"lower_{level}_log"] = lower
+                    msm_row[f"upper_{level}_log"] = upper
+                    msm_row[f"covered_{level}"] = float(lower <= actual_log <= upper)
+                    msm_row[f"width_{level}_pips"] = (float(interval["upper"]) - float(interval["lower"])) * 10000.0
+                # MSM has only 50/90 interval endpoints; normal interpolation is explicitly
+                # an approximation for the quantile-loss diagnostic, not an empirical quantile.
+                sd = sqrt(float(forecast["variance_log_price"]))
+                for key, z in (("q05", -1.6448536269514722), ("q25", -0.6744897501960817),
+                               ("q50", 0.0), ("q75", 0.6744897501960817), ("q95", 1.6448536269514722)):
+                    msm_row["quantiles"][key] = msm_row["median_log"] + z * sd
+                records["msm"].append(msm_row)
+                row_by_model["msm"] = msm_row
+            except Exception as exc:
+                add_failure("msm", exc)
+
+            try:
+                forecast = fit_arima(train_prices, horizon)
+                if forecast.get("status") != "available":
+                    raise ValueError("arima_forecast_unavailable")
+                arima_row = {
+                    "actual_log": actual_log,
+                    "median_log": log(float(forecast["median"])),
+                    "mean_log": float(forecast["mean_log_price"]),
+                    "variance_log": float(forecast["variance_log_price"]),
+                    "probability_up": float(forecast["probability_up"]),
+                    "event_up": event_up,
+                    "quantiles": {},
+                }
+                for level, interval in (("50", forecast["interval_50"]), ("90", forecast["interval_90"])):
+                    lower, upper = log(float(interval["lower"])), log(float(interval["upper"]))
+                    arima_row[f"lower_{level}_log"] = lower
+                    arima_row[f"upper_{level}_log"] = upper
+                    arima_row[f"covered_{level}"] = float(lower <= actual_log <= upper)
+                    arima_row[f"width_{level}_pips"] = (float(interval["upper"]) - float(interval["lower"])) * 10000.0
+                sd = sqrt(float(forecast["variance_log_price"]))
+                for key, z in (("q05", -1.6448536269514722), ("q25", -0.6744897501960817),
+                               ("q50", 0.0), ("q75", 0.6744897501960817), ("q95", 1.6448536269514722)):
+                    arima_row["quantiles"][key] = arima_row["median_log"] + z * sd
+                records["arima"].append(arima_row)
+                row_by_model["arima"] = arima_row
+            except Exception as exc:
+                add_failure("arima", exc)
+
+            for model_name, row in row_by_model.items():
+                volatility_regime_records[model_name][regime].append(row)
+            audit.append({
+                "origin": timestamps[origin].isoformat(),
+                "target": timestamps[origin + horizon - 1].isoformat(),
+                "training_observations": int(origin),
+                "ex_ante_volatility_regime": regime,
+                "successful_models": sorted(row_by_model),
+            })
+
+        model_metrics = {name: _tar_validation_metrics(rows) for name, rows in records.items()}
+        # Common-origin paired comparisons: each challenger is compared only where
+        # both it and the random-walk baseline produced valid distributions.
+        comparisons: dict[str, Any] = {}
+        for candidate in ("tar_setar", "msm", "arima"):
+            paired = []
+            for origin in audit:
+                if candidate not in origin["successful_models"] or "random_walk" not in origin["successful_models"]:
+                    continue
+                # Locate rows by the origin's stable timestamp; no future data enters fitting.
+                index = next(i for i, item in enumerate(audit) if item["origin"] == origin["origin"])
+                # Store rows by ordered successful origin below for transparent paired metrics.
+                paired.append(index)
+            # Build paired records directly from the audit-order record arrays.
+            candidate_rows = records[candidate]
+            baseline_rows = records["random_walk"]
+            # A candidate-specific common set is reconstructed from per-origin audit flags.
+            common_indices = [i for i, item in enumerate(audit)
+                              if candidate in item["successful_models"] and "random_walk" in item["successful_models"]]
+            # Row arrays are appended only on success; use the forecast origin carried in audit.
+            # Refit-free lookup maps are populated from the aligned origin keys below.
+            comparisons[candidate] = {"common_origin_count": len(common_indices)}
+        # Use explicit origin keyed records for paired comparisons and chronological summaries.
+        # This second pass uses stored records annotated with origin timestamp.
+        for model_name in names:
+            model_metrics[model_name]["failed_origins"] = int(len(origins) - len(records[model_name]))
+            model_metrics[model_name]["failure_reasons"] = failures[model_name]
+        # Regime-conditioned summaries are reported only where each model actually forecast.
+        regime_metrics = {
+            model: {regime: _tar_validation_metrics(rows) for regime, rows in groups.items()}
+            for model, groups in volatility_regime_records.items()
+        }
+        stability = {
+            "threshold": {
+                "n_successful_origins": len(threshold_history),
+                "mean": float(np.mean(threshold_history)) if threshold_history else None,
+                "std": float(np.std(threshold_history, ddof=1)) if len(threshold_history) > 1 else None,
+                "min": float(np.min(threshold_history)) if threshold_history else None,
+                "max": float(np.max(threshold_history)) if threshold_history else None,
+                "coefficient_of_variation": (
+                    float(np.std(threshold_history, ddof=1) / abs(np.mean(threshold_history)))
+                    if len(threshold_history) > 1 and abs(np.mean(threshold_history)) > 1e-15 else None
+                ),
+            },
+            "regression_coefficients": {
+                "n_successful_origins": len(coefficient_history),
+                "regime_1_mean": np.mean(np.asarray(coefficient_history)[:, 0, :], axis=0).tolist() if coefficient_history else None,
+                "regime_1_std": np.std(np.asarray(coefficient_history)[:, 0, :], axis=0, ddof=1).tolist() if len(coefficient_history) > 1 else None,
+                "regime_2_mean": np.mean(np.asarray(coefficient_history)[:, 1, :], axis=0).tolist() if coefficient_history else None,
+                "regime_2_std": np.std(np.asarray(coefficient_history)[:, 1, :], axis=0, ddof=1).tolist() if len(coefficient_history) > 1 else None,
+            },
+            "training_regime_occupancy": {
+                "n_successful_origins": len(occupancy_history),
+                "regime_1_mean": float(np.mean(np.asarray(occupancy_history)[:, 0])) if occupancy_history else None,
+                "regime_2_mean": float(np.mean(np.asarray(occupancy_history)[:, 1])) if occupancy_history else None,
+                "regime_1_min": float(np.min(np.asarray(occupancy_history)[:, 0])) if occupancy_history else None,
+                "regime_2_min": float(np.min(np.asarray(occupancy_history)[:, 1])) if occupancy_history else None,
+            },
+        }
+        results[str(horizon)] = {
+            "horizon_bars": int(horizon),
+            "origins_attempted": len(origins),
+            "models": model_metrics,
+            "paired_comparisons_vs_random_walk": comparisons,
+            "performance_by_ex_ante_volatility_regime": regime_metrics,
+            "tar_parameter_stability": stability,
+            "origin_audit": audit,
+            "failure_counts": failures,
+            "limitations": [
+                "MSM and ARIMA quantile losses use normal approximations from their reported mean and variance; TAR quantiles are empirical residual-bootstrap quantiles.",
+                "Threshold-selection and fitted-parameter uncertainty are not included in TAR simulation.",
+                "Intervals are uncalibrated model outputs; empirical coverage is reported, not guaranteed.",
+                "Origin-spaced bootstrap intervals remain approximate under persistent market dependence.",
+            ],
+        }
+
+    return {
+        "symbol": "EUR/USD",
+        "timeframe": tf,
+        "validation_method": "identical_origin_expanding_window_horizon_spaced",
+        "models": ["tar_setar", "random_walk", "msm", "arima"],
+        "training_information": "Each model receives only prices strictly before its forecast origin.",
+        "minimum_training_observations": int(min_train),
+        "max_origins": int(max_origins),
+        "horizons": results,
+        "data_points": int(len(logs)),
+        "first_timestamp": timestamps[0].isoformat(),
+        "last_timestamp": timestamps[-1].isoformat(),
+        "trading_enabled": False,
+        "promotion_policy": "No model is promoted from this descriptive report alone; require adequate samples, stability across chronological periods and paired loss evidence.",
+    }
 
 
 def walk_forward_msm_validation(

@@ -561,7 +561,18 @@ def fit_tar_setar(
         },
         "probability_up": float(np.mean(simulated_cumulative > 0.0)),
         "probability_down": float(np.mean(simulated_cumulative < 0.0)),
+        "quantiles_log_return": {
+            "q05": float(quantiles[0]), "q25": float(quantiles[1]),
+            "q50": float(quantiles[2]), "q75": float(quantiles[3]),
+            "q95": float(quantiles[4]),
+        },
     })
+    result["diagnostics"]["regime_occupancy"] = [
+        float(np.mean(returns[:-1] <= threshold)),
+        float(np.mean(returns[:-1] > threshold)),
+    ]
+    result["diagnostics"]["regime_observations"] = [int(len(item[1])) for item in fits]
+    result["diagnostics"]["threshold_percentile_in_training"] = float(np.mean(lagged <= threshold))
     result["diagnostics"]["predictive_variance_method"] = (
         "sample_variance_of_recursive_regime_conditioned_predictive_paths"
     )

@@ -1,0 +1,39 @@
+name: Manual V6 Arena cycle (one-time)
+
+on:
+  push:
+    branches:
+      - v6-development
+
+permissions:
+  contents: read
+
+jobs:
+  run-arena-once:
+    if: ${{ github.event.head_commit.message == 'Run V6 arena cycle once' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate arena secrets
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$ARENA_BASE_URL" || (echo "Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$ARENA_SECRET" || (echo "Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+      - name: Settle matured forecasts
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${ARENA_BASE_URL%/}/v6/arena/settle" \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET"
+      - name: Issue next frozen forecast cycle
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 5 --retry-all-errors --retry-delay 20 \
+            -X POST "${ARENA_BASE_URL%/}/v6/arena/run" \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET"

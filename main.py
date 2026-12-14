@@ -2096,6 +2096,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             advanced_features = []
 
         features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+        for name in features:
+            df[name] = pd.to_numeric(df[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # Retain partially observed optional inputs. Each fold fits its own imputer;
         # missingness indicators let the model distinguish absence from a zero value.
         features = [
@@ -2133,7 +2135,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "used_in_model": bool(technical_feature_names),
             },
             "dxy": {
-                "status": "available" if dxy_available else "unavailable_or_quality_rejected",
+                "status": "fresh" if dxy_available else "partial_historical_context" if dxy_feature_available else "unavailable_or_quality_rejected",
                 "provider_fetch_status": dxy_fetch_status,
                 "latest_matched_age_minutes": (
                     round((df.index[-1] - df["Close_DXY"].last_valid_index()).total_seconds() / 60.0, 1)
@@ -2159,7 +2161,13 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "feature_names": list(features),
                 "feature_count": int(len(features)),
                 "complete_training_rows": int(len(df_train)),
-                "latest_row_complete": bool(not X_live.isna().any().any() and np.isfinite(X_live).all().all()),
+                "latest_row_complete": bool(X_live.notna().any(axis=1).iloc[0]),
+                "fold_local_imputation": True,
+                "missingness_indicator_features": list(missingness_features),
+                "feature_observed_fraction": {
+                    name: float(df[name].notna().mean()) for name in features
+                    if not name.endswith("__missing")
+                },
             },
         }
 

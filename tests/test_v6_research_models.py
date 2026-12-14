@@ -46,16 +46,44 @@ def test_macro_monthly_alignment_lags_cpi_by_one_observation_month():
 
 
 class ResearchModelTests(unittest.TestCase):
-    def test_arena_msm_uses_bounded_fit_profile(self):
+    def test_arena_msm_preserves_full_fit_workload(self):
         quick = {"status": "available", "median": 1.08, "diagnostics": {}}
         with patch("v6.research_models.fit_msm", return_value=quick) as fit, \
              patch("v6.research_models.BASE_MODEL_RUNNERS", {"MSM": fit, "ARIMA": lambda p, h: quick}), \
              patch("v6.research_models.fit_macro_fair_value", return_value=quick):
             run_new_models(synthetic_prices(), 72)
         fit.assert_called_once()
-        self.assertEqual(fit.call_args.kwargs["max_iter"], 150)
-        self.assertEqual(fit.call_args.kwargs["n_starts"], 5)
+        self.assertNotIn("max_iter", fit.call_args.kwargs)
+        self.assertNotIn("n_starts", fit.call_args.kwargs)
         self.assertIsNotNone(fit.call_args.kwargs["cancel_event"])
+
+    def test_msm_predictive_moments_match_brute_force_path_enumeration(self):
+        from itertools import product
+        from v6.research_models import _msm_predictive_moments
+
+        initial = np.array([0.37, 0.63])
+        means = np.array([-0.00012, 0.00021])
+        variances = np.array([1.7e-7, 8.2e-7])
+        transition = np.array([[0.91, 0.09], [0.16, 0.84]])
+        horizon = 5
+
+        expected = 0.0
+        second_moment = 0.0
+        for path in product(range(2), repeat=horizon):
+            probability = initial[path[0]]
+            for step in range(1, horizon):
+                probability *= transition[path[step - 1], path[step]]
+            path_mean = float(sum(means[state] for state in path))
+            path_variance = float(sum(variances[state] for state in path))
+            expected += probability * path_mean
+            second_moment += probability * (path_variance + path_mean ** 2)
+
+        reference_variance = second_moment - expected ** 2
+        actual_mean, actual_variance = _msm_predictive_moments(
+            initial, means, variances, transition, horizon
+        )
+        self.assertAlmostEqual(actual_mean, expected, places=14)
+        self.assertAlmostEqual(actual_variance, reference_variance, places=14)
 
     def test_run_new_models_starts_arima_without_waiting_for_msm(self):
         arima_started = Event()

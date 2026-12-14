@@ -52,36 +52,36 @@ class TarWalkForwardTests(unittest.TestCase):
         self, _tar, _msm, _arima
     ):
         result = walk_forward_tar_validation(
-            make_frame(), horizons=[4], min_train=300, max_origins=8,
+            make_frame(), horizons=[4], min_train=300, max_origins=20,
             simulation_count=1000, bootstrap_replicates=500,
         )
         row = result["horizons"]["4"]
-        self.assertEqual(row["origins_attempted"], 8)
+        self.assertEqual(row["origins_attempted"], 20)
         for name in ("tar_setar", "random_walk", "msm", "arima"):
-            self.assertEqual(row["models"][name]["n"], 8)
+            self.assertEqual(row["models"][name]["n"], 20)
             self.assertEqual(row["models"][name]["failed_origins"], 0)
-        self.assertEqual(row["paired_comparisons_vs_random_walk"]["tar_setar"]["common_origin_count"], 8)
+        self.assertEqual(row["paired_comparisons_vs_random_walk"]["tar_setar"]["common_origin_count"], 20)
         self.assertEqual(
             row["paired_comparisons_vs_random_walk"]["tar_setar"]["paired_loss_improvement"]["mae_pips"]["n"],
-            8,
+            20,
         )
         self.assertIn("pinball_loss", row["models"]["tar_setar"])
         self.assertIn("interval_score_90", row["models"]["tar_setar"])
         self.assertIn("low", row["performance_by_ex_ante_volatility_regime"]["tar_setar"])
-        self.assertEqual(row["tar_parameter_stability"]["threshold"]["n_successful_origins"], 8)
+        self.assertEqual(row["tar_parameter_stability"]["threshold"]["n_successful_origins"], 20)
 
     @patch("v6.walk_forward.fit_arima", side_effect=fake_distribution)
     @patch("v6.walk_forward.fit_msm", side_effect=fake_distribution)
     @patch("v6.walk_forward.fit_tar_setar", side_effect=ValueError("tar_fit_failed"))
     def test_failed_tar_origins_are_reported_and_not_imputed(self, _tar, _msm, _arima):
         result = walk_forward_tar_validation(
-            make_frame(), horizons=[4], min_train=300, max_origins=8,
+            make_frame(), horizons=[4], min_train=300, max_origins=20,
             simulation_count=1000, bootstrap_replicates=500,
         )
         row = result["horizons"]["4"]
         self.assertEqual(row["models"]["tar_setar"]["n"], 0)
-        self.assertEqual(row["models"]["tar_setar"]["failed_origins"], 8)
-        self.assertEqual(sum(row["failure_counts"]["tar_setar"].values()), 8)
+        self.assertEqual(row["models"]["tar_setar"]["failed_origins"], 20)
+        self.assertEqual(sum(row["failure_counts"]["tar_setar"].values()), 20)
         self.assertEqual(row["paired_comparisons_vs_random_walk"]["tar_setar"]["common_origin_count"], 0)
 
     @patch("v6.walk_forward.fit_arima", side_effect=fake_distribution)
@@ -92,7 +92,7 @@ class TarWalkForwardTests(unittest.TestCase):
         altered = frame.copy()
         altered.iloc[300:, altered.columns.get_loc("close")] *= 1.04
         kwargs = dict(
-            timeframe="H1", horizons=[4], min_train=300, max_origins=8,
+            timeframe="H1", horizons=[4], min_train=300, max_origins=20,
             simulation_count=1000, bootstrap_replicates=500,
         )
         first = walk_forward_tar_validation(frame, **kwargs)["horizons"]["4"]["origin_audit"][0]
@@ -104,7 +104,7 @@ class TarWalkForwardTests(unittest.TestCase):
         frame = make_frame()
         frame.index = [frame.index[0]] * len(frame)
         with self.assertRaisesRegex(ValueError, "timestamps_must_be_unique"):
-            walk_forward_tar_validation(frame, min_train=300, max_origins=8)
+            walk_forward_tar_validation(frame, min_train=300, max_origins=20)
         with self.assertRaisesRegex(ValueError, "invalid_tar_validation_limits"):
             walk_forward_tar_validation(make_frame(), min_train=300, max_origins=4)
 

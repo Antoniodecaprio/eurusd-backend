@@ -890,7 +890,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         p_raw, stack, df_train[features].to_numpy(dtype=float),
         x_live.to_numpy(dtype=float)
     )
-    simple_average_live = float(np.mean([final_bank[name][0] for name in names]))
+    simple_live_names = [name for name in names if name in final_bank]
+    if not simple_live_names:
+        raise ValueError("No base learners remain available for the live soft-vote forecast.")
+    simple_average_live = float(np.mean([final_bank[name][0] for name in simple_live_names]))
     # Do not default to a historical-prevalence point forecast merely because
     # the deep stack cannot be fitted. Permit the transparent soft vote only
     # when its own same-origin OOS evidence beats the fold-specific benchmark,
@@ -899,8 +902,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         float(np.mean(np.asarray(simple_fold_scores, dtype=float) > 0.0))
         if simple_fold_scores else 0.0
     )
-    simple_vote_fallback_eligible = _simple_vote_fallback_is_eligible(
-        stack["mode"], simple_metrics, simple_fold_scores
+    simple_vote_fallback_eligible = bool(
+        len(simple_live_names) == len(names)
+        and _simple_vote_fallback_is_eligible(
+            stack["mode"], simple_metrics, simple_fold_scores
+        )
     )
     p_live = (
         simple_average_live if simple_vote_fallback_eligible
@@ -955,6 +961,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
         "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
+        "simple_average_model_names": list(simple_live_names),
         "simple_average_validation_brier_score": simple_metrics["brier_score"],
         "simple_average_validation_brier_skill_score": simple_metrics["brier_skill_score"],
         "simple_average_validation_log_loss": simple_metrics["log_loss"],

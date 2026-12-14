@@ -2380,6 +2380,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "simple_average_validation_brier_score": probability_metrics.get("simple_average_validation_brier_score"),
             "simple_average_validation_brier_skill_score": probability_metrics.get("simple_average_validation_brier_skill_score"),
             "simple_average_validation_log_loss": probability_metrics.get("simple_average_validation_log_loss"),
+            "simple_average_fallback_eligible": probability_metrics.get("simple_average_fallback_eligible", False),
+            "simple_average_fold_win_rate": probability_metrics.get("simple_average_fold_win_rate"),
             "probability_calibration": calibration_status,
             "probability_estimator_mode": probability_metrics["probability_estimator_mode"],
             "probability_is_fallback": bool(probability_metrics["probability_is_fallback"]),

@@ -912,11 +912,22 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     )
     # Refit magnitude and quantile distribution challengers on all matured origins.
     magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
-    live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
-    live_quantiles = {
-        key: float(live_distribution["quantiles"][key][0])
-        for key in live_distribution["quantiles"]
-    }
+    try:
+        live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
+        live_quantiles = {
+            key: float(live_distribution["quantiles"][key][0])
+            for key in live_distribution["quantiles"]
+        }
+        live_distribution_status = "available"
+        live_distribution_reason = None
+    except Exception as distribution_live_exc:
+        # Distribution is an optional challenger. Its failure must not erase a
+        # valid directional candidate from the core EUR/USD model.
+        logger.warning("Live quantile distribution unavailable: %s", distribution_live_exc)
+        live_distribution = {"method": "hist_gradient_boosting_quantile", "training_samples": 0}
+        live_quantiles = {}
+        live_distribution_status = "unavailable"
+        live_distribution_reason = str(distribution_live_exc)[:180]
     live_up_mag, live_down_mag = _predict_magnitude_decomposition(magnitude_live_models, x_live[features])
     expected_abs_return = float(p_live*live_up_mag[0] + (1.0-p_live)*live_down_mag[0])
     expected_signed_return = float(p_live*live_up_mag[0] - (1.0-p_live)*live_down_mag[0])
@@ -987,7 +998,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "expected_absolute_return": expected_abs_return,
         "expected_signed_return": expected_signed_return,
         "return_distribution": {
-            "status": "available",
+            "status": live_distribution_status,
+            "reason": live_distribution_reason,
             "method": live_distribution["method"],
             "target": "72h_log_return",
             "units": "log_return",

@@ -307,6 +307,31 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(d, 1)
         self.assertFalse(diagnostics["level_stationarity_supported"])
 
+    def test_msm_tail_diagnostics_detect_heavy_tails_and_abrupt_moves(self):
+        from v6.research_models import _return_tail_diagnostics
+        rng = np.random.default_rng(441)
+        gaussian = rng.normal(0.0, 1.0, 20000)
+        heavy = rng.standard_t(df=3, size=20000)
+        gaussian_stats = _return_tail_diagnostics(gaussian)
+        heavy_stats = _return_tail_diagnostics(heavy)
+        self.assertGreater(heavy_stats["excess_kurtosis"], gaussian_stats["excess_kurtosis"])
+        self.assertGreater(
+            heavy_stats["exceedance_rate_over_3sigma"],
+            gaussian_stats["exceedance_rate_over_3sigma"],
+        )
+        shock = gaussian.copy()
+        shock[-1] = 12.0
+        shock_stats = _return_tail_diagnostics(shock)
+        self.assertGreater(shock_stats["maximum_absolute_return_in_sigma"], 8.0)
+        self.assertGreater(shock_stats["exceedance_rate_over_5sigma"], 0.0)
+
+    def test_msm_tail_diagnostics_reject_degenerate_or_short_samples(self):
+        from v6.research_models import _return_tail_diagnostics
+        with self.assertRaisesRegex(ValueError, "tail_diagnostics_insufficient_returns"):
+            _return_tail_diagnostics(np.arange(10, dtype=float))
+        with self.assertRaisesRegex(ValueError, "tail_diagnostics_zero_variance"):
+            _return_tail_diagnostics(np.ones(30, dtype=float))
+
     def test_msm_returns_valid_distribution(self):
         result = fit_msm(synthetic_prices(), 24)
         self.assertEqual(result["status"], "available")

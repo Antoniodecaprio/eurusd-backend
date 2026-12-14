@@ -431,7 +431,7 @@ def get_walk_forward_tar_validation(
     timeframe: str = Query("H1"),
     horizon_bars: int = Query(72, ge=1, le=168),
     minimum_training_candles: int = Query(600, ge=300, le=5000),
-    max_origins: int = Query(100, ge=8, le=120),
+    max_origins: int = Query(20, ge=8, le=40),
     origin_step_bars: int = Query(24, ge=1, le=168),
     simulation_count: int = Query(20000, ge=1000, le=500000),
     bootstrap_replicates: int = Query(2000, ge=500, le=20000),

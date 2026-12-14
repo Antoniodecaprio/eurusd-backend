@@ -69,6 +69,16 @@ class TarWalkForwardTests(unittest.TestCase):
         self.assertIn("interval_score_90", row["models"]["tar_setar"])
         self.assertIn("low", row["performance_by_ex_ante_volatility_regime"]["tar_setar"])
         self.assertEqual(row["tar_parameter_stability"]["threshold"]["n_successful_origins"], 20)
+        self.assertIn("threshold_percentile_in_training", row["tar_parameter_stability"])
+        self.assertIn("regime_observation_counts", row["tar_parameter_stability"])
+        self.assertEqual(
+            row["origin_audit"][0]["model_forecasts"]["tar_setar"]["training_prefix_observations"],
+            300,
+        )
+        self.assertEqual(
+            row["origin_audit"][0]["model_forecasts"]["arima"]["effective_model_input_observations"],
+            300,
+        )
         self.assertEqual(len(row["chronological_period_metrics"]), 3)
         self.assertIn("historical_prevalence_brier_score", row["models"]["tar_setar"])
         self.assertIn("brier_skill_vs_historical_prevalence", row["models"]["tar_setar"])

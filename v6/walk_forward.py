@@ -518,6 +518,8 @@ def walk_forward_tar_validation(
         threshold_history: list[float] = []
         coefficient_history: list[list[list[float]]] = []
         occupancy_history: list[list[float]] = []
+        threshold_percentile_history: list[float] = []
+        regime_observation_history: list[list[int]] = []
         volatility_regime_records: dict[str, dict[str, list[dict[str, Any]]]] = {
             name: {"low": [], "medium": [], "high": []} for name in names
         }
@@ -559,6 +561,8 @@ def walk_forward_tar_validation(
                     raise ValueError("tar_forecast_missing_quantiles")
                 tar_row = self_record = {
                     "origin_index": int(origin),
+                    "training_prefix_observations": int(len(train_prices)),
+                    "effective_model_input_observations": int(min(len(train_returns), 3000)),
                     "actual_log": actual_log,
                     "median_log": float(log(float(forecast["median"]))),
                     "mean_log": float(forecast["mean_log_price"]),
@@ -580,8 +584,10 @@ def walk_forward_tar_validation(
                 records["tar_setar"].append(tar_row)
                 row_by_model["tar_setar"] = tar_row
                 threshold_history.append(tar_row["threshold"])
+                threshold_percentile_history.append(float(diagnostics["threshold_percentile_in_training"]))
                 coefficient_history.append(tar_row["coefficients"])
                 occupancy_history.append(tar_row["occupancy"])
+                regime_observation_history.append([int(v) for v in diagnostics["regime_observations"]])
             except Exception as exc:
                 add_failure("tar_setar", exc)
 
@@ -595,7 +601,9 @@ def walk_forward_tar_validation(
                         "q50": 0.0, "q75": 0.6744897501960817, "q95": 1.6448536269514722}
                 qmap = {key: spot_log + z * sd for key, z in zmap.items()}
                 rw_row = {
-                    "origin_index": int(origin), "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
+                    "origin_index": int(origin), "training_prefix_observations": int(len(train_prices)),
+                    "effective_model_input_observations": int(len(train_prices)),
+                    "actual_log": actual_log, "median_log": spot_log, "mean_log": spot_log,
                     "variance_log": variance, "probability_up": 0.5, "event_up": event_up,
                     "training_up_prevalence": training_up_prevalence,
                     "quantiles": qmap,
@@ -617,6 +625,8 @@ def walk_forward_tar_validation(
                     raise ValueError("msm_fit_not_converged")
                 msm_row = {
                     "origin_index": int(origin),
+                    "training_prefix_observations": int(len(train_prices)),
+                    "effective_model_input_observations": int(min(len(train_returns), 2500)),
                     "actual_log": actual_log,
                     "median_log": log(float(forecast["median"])),
                     "mean_log": float(forecast["mean_log_price"]),
@@ -649,6 +659,8 @@ def walk_forward_tar_validation(
                     raise ValueError("arima_forecast_unavailable")
                 arima_row = {
                     "origin_index": int(origin),
+                    "training_prefix_observations": int(len(train_prices)),
+                    "effective_model_input_observations": int(min(len(train_prices), 1800)),
                     "actual_log": actual_log,
                     "median_log": log(float(forecast["median"])),
                     "mean_log": float(forecast["mean_log_price"]),
@@ -686,6 +698,8 @@ def walk_forward_tar_validation(
                     model: {
                         "median_log": float(row["median_log"]),
                         "probability_up": float(row["probability_up"]),
+                        "training_prefix_observations": int(row["training_prefix_observations"]),
+                        "effective_model_input_observations": int(row["effective_model_input_observations"]),
                         "training_up_prevalence": float(row["training_up_prevalence"]),
                     }
                     for model, row in row_by_model.items()
@@ -776,6 +790,20 @@ def walk_forward_tar_validation(
                     if len(threshold_history) > 1 and abs(np.mean(threshold_history)) > 1e-15 else None
                 ),
             },
+            "threshold_percentile_in_training": {
+                "n_successful_origins": len(threshold_percentile_history),
+                "mean": float(np.mean(threshold_percentile_history)) if threshold_percentile_history else None,
+                "std": float(np.std(threshold_percentile_history, ddof=1)) if len(threshold_percentile_history) > 1 else None,
+                "min": float(np.min(threshold_percentile_history)) if threshold_percentile_history else None,
+                "max": float(np.max(threshold_percentile_history)) if threshold_percentile_history else None,
+            },
+            "regime_observation_counts": {
+                "n_successful_origins": len(regime_observation_history),
+                "regime_1_mean": float(np.mean(np.asarray(regime_observation_history)[:, 0])) if regime_observation_history else None,
+                "regime_2_mean": float(np.mean(np.asarray(regime_observation_history)[:, 1])) if regime_observation_history else None,
+                "regime_1_min": int(np.min(np.asarray(regime_observation_history)[:, 0])) if regime_observation_history else None,
+                "regime_2_min": int(np.min(np.asarray(regime_observation_history)[:, 1])) if regime_observation_history else None,
+            },
             "regression_coefficients": {
                 "n_successful_origins": len(coefficient_history),
                 "regime_1_mean": np.mean(np.asarray(coefficient_history)[:, 0, :], axis=0).tolist() if coefficient_history else None,
@@ -816,7 +844,13 @@ def walk_forward_tar_validation(
         "timeframe": tf,
         "validation_method": "identical_origin_expanding_window_horizon_spaced",
         "models": ["tar_setar", "random_walk", "msm", "arima"],
-        "training_information": "Each model receives only prices strictly before its forecast origin.",
+        "training_information": "Each model receives the identical expanding price prefix strictly before its forecast origin. Native model lookback caps remain unchanged and effective input sizes are recorded per forecast.",
+        "native_model_lookback_policy": {
+            "tar_setar": "up to 3000 one-bar returns",
+            "random_walk": "full available training prefix",
+            "msm": "up to 2500 one-bar returns",
+            "arima": "up to 1800 log-price observations",
+        },
         "minimum_training_observations": int(min_train),
         "max_origins": int(max_origins),
         "origin_step_bars": "horizon_spaced_by_default; configurable for block-bootstrap evaluation",

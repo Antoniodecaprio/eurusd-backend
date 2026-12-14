@@ -490,7 +490,7 @@ def _simple_vote_fallback_is_eligible(stack_mode, simple_metrics, simple_fold_sc
         and simple_metrics.get("log_loss") is not None
         and simple_metrics.get("baseline_log_loss") is not None
         and simple_metrics["log_loss"] < simple_metrics["baseline_log_loss"]
-        and fold_win_rate >= 0.60
+        and fold_win_rate >= 0.80
     )
 
 

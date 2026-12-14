@@ -8,7 +8,7 @@ from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
     _msm_expectation, ARIMA_CANDIDATE_PQ, _select_arima_differencing_order,
-    _tar_setar_predictive_paths,
+    _tar_setar_predictive_paths, _msm_conditional_innovation_diagnostics,
 )
 
 
@@ -528,3 +528,32 @@ class ResearchModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_msm_conditional_innovations_use_prior_filtered_state_and_transition():
+    returns = np.zeros(30, dtype=float)
+    returns[1] = 1.0
+    alpha = np.tile(np.array([0.7, 0.3]), (len(returns), 1))
+    means = np.array([0.0, 0.0])
+    variances = np.array([1.0, 4.0])
+    transition = np.array([[0.9, 0.1], [0.2, 0.8]])
+    result = _msm_conditional_innovation_diagnostics(
+        returns, alpha, means, variances, transition
+    )
+    predicted_state_probability = np.array([0.7, 0.3]) @ transition
+    expected_variance = predicted_state_probability @ variances
+    expected_first_innovation = 1.0 / np.sqrt(expected_variance)
+    assert result["observations"] == len(returns) - 1
+    assert np.isclose(result["standardized_innovation_mean"], expected_first_innovation / (len(returns) - 1))
+    assert result["method"].startswith("one_step_ahead_filtered_state_probabilities")
+    assert set(result["autocorrelation"]).issubset({"1", "2", "5", "10"})
+
+
+def test_msm_conditional_innovation_diagnostics_reject_invalid_filter_probabilities():
+    returns = np.zeros(30, dtype=float)
+    alpha = np.tile(np.array([0.7, 0.3]), (len(returns), 1))
+    alpha[4] = [0.8, 0.8]
+    with np.testing.assert_raises_regex(ValueError, "invalid_probabilities_or_parameters"):
+        _msm_conditional_innovation_diagnostics(
+            returns, alpha, [0.0, 0.0], [1.0, 2.0], [[0.9, 0.1], [0.2, 0.8]]
+        )

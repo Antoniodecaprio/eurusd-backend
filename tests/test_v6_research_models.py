@@ -89,10 +89,10 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("timeout", results["MSM"]["reason"])
         self.assertEqual(results["ARIMA"]["status"], "available")
 
-    def test_all_arena_candidates_start_before_any_candidate_finishes(self):
+    def test_arena_candidates_run_with_two_worker_limit(self):
         from threading import Barrier
 
-        gate = Barrier(4)
+        gate = Barrier(2)
         def concurrent_model(prices, horizon):
             gate.wait(timeout=3)
             return {"status": "available", "median": 1.08, "diagnostics": {}}

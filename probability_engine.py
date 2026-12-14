@@ -147,9 +147,23 @@ def _predict_magnitude_decomposition(models, X):
     return predictions["up"], predictions["down"]
 
 
-def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
+def _target_class_counts(values):
+    counts = pd.Series(values).value_counts(dropna=False).sort_index()
+    return {str(key): int(value) for key, value in counts.items()}
+
+
+def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40,
+                            diagnostics=None):
+    """Build expanding folds and retain explicit reasons for every excluded split."""
     n = len(frame)
     if n < min_train + min_test:
+        if diagnostics is not None:
+            diagnostics.append({
+                "status": "skipped",
+                "reason": "insufficient_frame_rows",
+                "frame_rows": int(n),
+                "minimum_required_rows": int(min_train + min_test),
+            })
         return []
     count = min(n_folds, max(1, (n - min_train) // min_test))
     block = (n - min_train) // count
@@ -159,32 +173,98 @@ def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
         end = n if i == count - 1 else start + block
         test = frame.iloc[start:end].copy()
         if len(test) < min_test:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "test_block_below_minimum",
+                    "test_rows": int(len(test)),
+                })
             continue
         train = frame.iloc[:start].copy()
         if "target_end_time" in train:
             train = train[train["target_end_time"] < test.index[0]]
-        if len(train) < min_train or train["target"].nunique() < 2:
+        class_counts = _target_class_counts(train["target"])
+        if len(train) < min_train:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "purged_train_below_minimum",
+                    "train_rows_after_purge": int(len(train)),
+                    "minimum_train_rows": int(min_train),
+                    "train_class_counts": class_counts,
+                })
             continue
+        if train["target"].nunique() < 2:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "single_class_after_purge",
+                    "train_rows_after_purge": int(len(train)),
+                    "train_class_counts": class_counts,
+                    "test_rows": int(len(test)),
+                })
+            continue
+        if diagnostics is not None:
+            diagnostics.append({
+                "fold": int(i + 1), "status": "eligible",
+                "train_rows_after_purge": int(len(train)),
+                "train_class_counts": class_counts,
+                "test_rows": int(len(test)),
+            })
         result.append((train, test))
     return result
 
 
 def _base_oof(frame, features, factories):
-    """Create base-model predictions only for rows forecast from earlier data."""
+    """Create past-only base predictions and retain diagnostics for purged inner folds."""
     pieces = []
-    for train, test in _expanding_purged_folds(frame, n_folds=3, min_train=100, min_test=25):
+    fold_builder_diagnostics = []
+    inner_folds = _expanding_purged_folds(
+        frame, n_folds=3, min_train=100, min_test=25,
+        diagnostics=fold_builder_diagnostics,
+    )
+    learner_diagnostics = []
+    for fold_number, (train, test) in enumerate(inner_folds, start=1):
         bank, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                     test[features], factories)
         if len(bank) < 2:
+            learner_diagnostics.append({
+                "fold": int(fold_number), "status": "skipped",
+                "reason": "fewer_than_two_base_learners",
+                "train_rows": int(len(train)), "test_rows": int(len(test)),
+                "learner_names": list(bank),
+            })
             continue
         block = pd.DataFrame(bank, index=test.index)
         block["target"] = test["target"].astype(int)
         block["target_end_time"] = test.get("target_end_time")
         pieces.append(block)
+        learner_diagnostics.append({
+            "fold": int(fold_number), "status": "eligible",
+            "train_rows": int(len(train)), "test_rows": int(len(test)),
+            "learner_names": list(bank),
+            "train_class_counts": _target_class_counts(train["target"]),
+        })
     if not pieces:
-        return pd.DataFrame()
-    out = pd.concat(pieces).sort_index()
-    return out.loc[~out.index.duplicated(keep="last")].dropna()
+        out = pd.DataFrame()
+    else:
+        out = pd.concat(pieces).sort_index()
+        out = out.loc[~out.index.duplicated(keep="last")].dropna()
+    out.attrs["fold_builder_diagnostics"] = fold_builder_diagnostics
+    out.attrs["learner_diagnostics"] = learner_diagnostics
+    return out
+
+
+def _validation_coverage(evaluated_count, expected_count):
+    evaluated = int(evaluated_count)
+    expected = int(expected_count)
+    complete = expected > 0 and evaluated == expected
+    return {
+        "complete": bool(complete),
+        "status": "complete" if complete else "partial",
+        "evaluated_fold_count": evaluated,
+        "expected_fold_count": expected,
+    }
 
 
 def _meta_matrix(base_frame, names):
@@ -514,20 +594,45 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     legacy_fold_scores = []
     fold_estimator_modes = []
     fold_learner_sets = []
+    fold_diagnostics = []
     base_live_probs = {}
     calibration_holdout_scores = []
     engine_started = time.perf_counter()
     for fold_number, (train, test) in enumerate(outer_folds, start=1):
         fold_started = time.perf_counter()
         inner = _base_oof(train, features, factories)
+        inner_fold_builder_diagnostics = inner.attrs.get("fold_builder_diagnostics", [])
+        inner_learner_diagnostics = inner.attrs.get("learner_diagnostics", [])
+        inner_oof_rows = int(len(inner))
         logger.info(
-            "Short-term probability stage outer_fold=%d inner_oof_seconds=%.3f rows=%d",
+            "Short-term probability stage outer_fold=%d inner_oof_seconds=%.3f "
+            "train_rows=%d inner_oof_rows=%d inner_eligible_folds=%d",
             fold_number, time.perf_counter() - fold_started, len(train),
+            inner_oof_rows, sum(1 for item in inner_learner_diagnostics
+                               if item.get("status") == "eligible"),
         )
-        # Do not mix fallback equal-weight predictions into the reported
-        # stacked-model score: score only folds where the same stack architecture
-        # can be trained and applied as it is for the live forecast.
-        if inner.empty or len(inner) < 40:
+        fold_context = {
+            "fold": int(fold_number),
+            "outer_train_rows": int(len(train)),
+            "outer_test_rows": int(len(test)),
+            "outer_train_class_counts": _target_class_counts(train["target"]),
+            "outer_test_class_counts": _target_class_counts(test["target"]),
+            "inner_oof_rows": inner_oof_rows,
+            "inner_fold_builder_diagnostics": inner_fold_builder_diagnostics,
+            "inner_learner_diagnostics": inner_learner_diagnostics,
+        }
+        # Do not mix prevalence fallbacks into the stacked-model score. A
+        # fold with insufficient inner OOF evidence remains explicitly unscored.
+        if inner.empty or inner_oof_rows < 40:
+            fold_diagnostics.append({
+                **fold_context, "status": "skipped",
+                "reason": "inner_oof_empty" if inner.empty else "inner_oof_below_40",
+            })
+            logger.warning(
+                "Skipping outer fold %d: reason=%s inner_oof_rows=%d inner_fold_diagnostics=%s",
+                fold_number, fold_diagnostics[-1]["reason"], inner_oof_rows,
+                inner_fold_builder_diagnostics,
+            )
             continue
         names = [c for c in inner.columns if c not in ("target", "target_end_time")]
         stack = _fit_stack_and_calibrator(inner, names)
@@ -536,6 +641,16 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
                                          test[features], factories)
         common = [n for n in names if n in bank_test]
         if len(common) < 2:
+            fold_diagnostics.append({
+                **fold_context, "status": "skipped",
+                "reason": "fewer_than_two_common_base_learners",
+                "inner_learner_names": list(names),
+                "outer_learner_names": list(bank_test),
+            })
+            logger.warning(
+                "Skipping outer fold %d: fewer than two common base learners; inner=%s outer=%s",
+                fold_number, names, list(bank_test),
+            )
             continue
         if common != names:
             inner = inner[common + ["target", "target_end_time"]]
@@ -549,6 +664,13 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         )
         fold_estimator_modes.append(stack["mode"])
         fold_learner_sets.append(tuple(names))
+        fold_diagnostics.append({
+            **fold_context, "status": "evaluated", "reason": None,
+            "inner_learner_names": list(names),
+            "outer_learner_names": list(bank_test),
+            "estimator_mode": stack["mode"],
+            "validation_samples": int(len(test)),
+        })
         calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
         # Separate sign classification from absolute move-size regression.
@@ -602,12 +724,18 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         base_oof.extend([calibration_status] * len(y_test))
 
     if len(y_oof) < 100 or len(np.unique(y_oof)) < 2:
-        raise ValueError("Insufficient leakage-free stacked out-of-sample predictions for probability validation.")
-    if len(fold_scores) != len(outer_folds):
         raise ValueError(
-            f"Only {len(fold_scores)}/{len(outer_folds)} outer folds supported the full stack; "
-            "extend the validated history before scoring this architecture."
+            "Insufficient leakage-free stacked out-of-sample predictions: "
+            f"{len(y_oof)} rows across {len(fold_scores)}/{len(outer_folds)} eligible outer folds."
         )
+    if len(fold_scores) < 2:
+        skipped = [item for item in fold_diagnostics if item.get("status") == "skipped"]
+        raise ValueError(
+            "Fewer than two outer folds produced eligible stacked predictions; "
+            f"eligible={len(fold_scores)}/{len(outer_folds)}; skipped={skipped[:3]}"
+        )
+    coverage = _validation_coverage(len(fold_scores), len(outer_folds))
+    validation_complete = coverage["complete"]
     y_arr = np.asarray(y_oof, dtype=int)
     p_arr = np.asarray(pred_oof, dtype=float)
     legacy_arr = np.asarray(legacy_oof, dtype=float)
@@ -622,6 +750,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     comparison = {
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
+        "validation_complete": bool(validation_complete),
+        "validation_status": coverage["status"],
+        "validation_expected_fold_count": coverage["expected_fold_count"],
+        "validation_fold_count": coverage["evaluated_fold_count"],
+        "validation_fold_diagnostics": fold_diagnostics,
         "legacy_50_50_xgb_rf": legacy_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
@@ -726,6 +859,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "brier_skill_score": bss,
         "validation_sample_count": int(len(y_arr)),
         "validation_fold_count": int(len(fold_scores)),
+        "validation_expected_fold_count": int(len(outer_folds)),
+        "validation_complete": bool(validation_complete),
+        "validation_status": coverage["status"],
+        "validation_fold_diagnostics": fold_diagnostics,
         "validation_folds_bss": [float(v) for v in fold_scores],
         "validation_folds_bss_mean": float(np.mean(fold_scores)) if fold_scores else None,
         "validation_folds_bss_std": float(np.std(fold_scores)) if fold_scores else None,

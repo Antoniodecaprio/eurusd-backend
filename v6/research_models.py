@@ -96,6 +96,46 @@ def _return_tail_diagnostics(returns: Any) -> dict[str, Any]:
     }
 
 
+def _msm_conditional_innovation_diagnostics(returns, filtered_probabilities, means, variances, transition):
+    """Assess one-step-ahead standardized innovations using filtered states only."""
+    values = np.asarray(returns, dtype=float).reshape(-1)
+    alpha = np.asarray(filtered_probabilities, dtype=float)
+    state_means = np.asarray(means, dtype=float).reshape(-1)
+    state_variances = np.asarray(variances, dtype=float).reshape(-1)
+    matrix = np.asarray(transition, dtype=float)
+    if (alpha.shape != (len(values), 2) or state_means.shape != (2,) or state_variances.shape != (2,) or matrix.shape != (2, 2) or len(values) < 21):
+        raise ValueError("msm_conditional_diagnostics_invalid_shapes_or_history")
+    if (not np.all(np.isfinite(values)) or not np.all(np.isfinite(alpha)) or not np.all(np.isfinite(state_means)) or not np.all(np.isfinite(state_variances)) or not np.all(np.isfinite(matrix)) or np.any(state_variances <= 0) or np.any(alpha < 0) or np.any(matrix < 0) or not np.allclose(alpha.sum(axis=1), 1.0, atol=1e-6) or not np.allclose(matrix.sum(axis=1), 1.0, atol=1e-6)):
+        raise ValueError("msm_conditional_diagnostics_invalid_probabilities_or_parameters")
+    predicted_probabilities = alpha[:-1] @ matrix
+    predictive_mean = predicted_probabilities @ state_means
+    predictive_second = predicted_probabilities @ (state_variances + state_means ** 2)
+    predictive_variance = np.maximum(predictive_second - predictive_mean ** 2, 1e-14)
+    innovations = (values[1:] - predictive_mean) / np.sqrt(predictive_variance)
+    if not np.all(np.isfinite(innovations)):
+        raise ValueError("msm_conditional_diagnostics_nonfinite_innovations")
+    centered = innovations - float(np.mean(innovations))
+    variance = float(np.mean(centered ** 2))
+    autocorrelations = {}
+    if variance > 0:
+        for lag in (1, 2, 5, 10):
+            if len(centered) > lag:
+                autocorrelations[str(lag)] = float(np.dot(centered[:-lag], centered[lag:]) / ((len(centered) - lag) * variance))
+    m2 = float(np.mean(centered ** 2))
+    return {
+        "observations": int(len(innovations)),
+        "standardized_innovation_mean": float(np.mean(innovations)),
+        "standardized_innovation_std": float(np.std(innovations, ddof=1)),
+        "standardized_innovation_skewness": float(np.mean(centered ** 3) / (m2 ** 1.5)) if m2 > 0 else 0.0,
+        "standardized_innovation_excess_kurtosis": float(np.mean(centered ** 4) / (m2 * m2) - 3.0) if m2 > 0 else 0.0,
+        "absolute_innovation_p99": float(np.quantile(np.abs(innovations), 0.99)),
+        "exceedance_rate_over_3": float(np.mean(np.abs(innovations) > 3.0)),
+        "exceedance_rate_over_5": float(np.mean(np.abs(innovations) > 5.0)),
+        "autocorrelation": autocorrelations,
+        "method": "one_step_ahead_filtered_state_probabilities_propagated_before_observing_next_return",
+        "interpretation": "conditional_in_sample_innovation_diagnostic_not_out_of_sample_calibration_or_a_tail_model",
+    }
+
 def _msm_expectation(returns: np.ndarray, means: np.ndarray, variances: np.ndarray,
                     transition: np.ndarray, initial: np.ndarray,
                     variance_floor: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -332,6 +372,9 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
     )
     if not np.isfinite(forecast_variance) or forecast_variance <= 0:
         raise ValueError("msm_predictive_variance_invalid")
+    conditional_innovation_diagnostics = _msm_conditional_innovation_diagnostics(
+        returns, best["alpha"], best["means"], best["variances"], best["transition"]
+    )
 
     # The predictive law is a Gaussian mixture over future regime paths,
     # not generally one Gaussian. Simulate that mixture to obtain quantiles
@@ -381,6 +424,7 @@ def fit_msm(prices: Any, horizon_bars: int, *, max_iter: int = 300,
             "predictive_variance_method": "markov_additive_state_conditional_first_second_moment_recursion_includes_regime_persistence_covariance",
             "expectation_method": "scaled_two_state_log_forward_backward_with_vectorized_transition_statistics",
             "return_tail_diagnostics": _return_tail_diagnostics(returns),
+            "conditional_innovation_diagnostics": conditional_innovation_diagnostics,
             "interpretation": "two-state Gaussian Markov regime model; states are statistical regimes, not causal market labels",
             "limitations": [
                 "Two states are a hypothesis; model order must be compared out of sample.",

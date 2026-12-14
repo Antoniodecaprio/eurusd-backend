@@ -849,12 +849,50 @@ def _build_reference_challengers(
     """
     challengers: dict[str, dict[str, Any]] = {}
     try:
-        random_walk = _distribution_from_existing(incumbent_forecast)
-        random_walk["diagnostics"] = {
-            **(random_walk.get("diagnostics") or {}),
-            "method": "zero_drift_random_walk_benchmark",
-            "role": "benchmark_not_directional_consensus_member",
-            "weight_evidence": "none_required",
+        rows = incumbent_forecast.get("forecasts", [])
+        row = next(
+            (item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS),
+            rows[-1] if rows else None,
+        )
+        if row is None:
+            raise ValueError("reference_volatility_unavailable")
+        sigma = float(row.get("forecast_log_sigma", 0.0))
+        if not np.isfinite(sigma) or sigma <= 0:
+            raise ValueError("reference_volatility_invalid")
+        from math import log
+        from statistics import NormalDist
+        centre = log(float(spot))
+        z50 = NormalDist().inv_cdf(0.75)
+        z90 = NormalDist().inv_cdf(0.95)
+        random_walk = {
+            "status": "available",
+            "median": float(spot),
+            "mean_log_price": centre,
+            "variance_log_price": float(sigma ** 2),
+            "interval_50": {
+                "lower": float(np.exp(centre - z50 * sigma)),
+                "upper": float(np.exp(centre + z50 * sigma)),
+            },
+            "interval_90": {
+                "lower": float(np.exp(centre - z90 * sigma)),
+                "upper": float(np.exp(centre + z90 * sigma)),
+            },
+            "probability_up": 0.5,
+            "probability_down": 0.5,
+            "reference_price": float(spot),
+            "diagnostics": {
+                "method": "zero_drift_random_walk_benchmark",
+                "role": "benchmark_not_directional_consensus_member",
+                "weight_evidence": "none_required",
+                "drift_log_price": 0.0,
+                "volatility_source": "incumbent_72h_forecast_log_sigma",
+                "predictive_components": [{
+                    "weight": 1.0,
+                    "mean_log_price": centre,
+                    "variance_log_price": float(sigma ** 2),
+                    "distribution_family": "gaussian",
+                }],
+            },
         }
         challengers["RANDOM_WALK"] = random_walk
     except Exception as exc:
@@ -1962,10 +2000,16 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
         payload = record.get("payload") or {}
         keys.update((payload.get("standalone_models") or {}).keys())
         keys.update((payload.get("supplementary_models") or {}).keys())
-    # Historical legacy OU/adaptive and selected-baseline labels are excluded
-    # from the six-system Arena leaderboard going forward.
+    # Keep specialist rankings separate from neutral reference benchmarks.
+    # The benchmark metrics remain visible so challengers can be compared on
+    # identical matured origins without entering the specialist registry.
+    benchmark_ids = {"RANDOM_WALK", "EQUAL_WEIGHT"}
+    benchmark_keys = keys.intersection(benchmark_ids)
     keys.intersection_update(MODEL_IDS)
     leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
+    benchmark_leaderboard = {
+        key: _metrics(records, key) for key in sorted(benchmark_keys)
+    }
     ranked = sorted(
         leaderboard.items(),
         key=lambda item: (
@@ -1977,6 +2021,8 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
     return {
         "window_days": days,
         "leaderboard": leaderboard,
+        "benchmark_leaderboard": benchmark_leaderboard,
+        "benchmark_policy": "RANDOM_WALK is a zero-drift benchmark; EQUAL_WEIGHT is a transparent mixture challenger. Neither is a specialist registry member or consensus gate.",
         "ranking": [{"rank": i + 1, "model": name, **metrics}
                     for i, (name, metrics) in enumerate(ranked)],
         "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",

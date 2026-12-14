@@ -875,8 +875,32 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         p_raw, stack, df_train[features].to_numpy(dtype=float),
         x_live.to_numpy(dtype=float)
     )
-    p_live = float(calibrated_live[0])
     simple_average_live = float(np.mean([final_bank[name][0] for name in names]))
+    # Do not default to a historical-prevalence point forecast merely because
+    # the deep stack cannot be fitted. Permit the transparent soft vote only
+    # when its own same-origin OOS evidence beats the fold-specific benchmark,
+    # improves log loss, and is positive in most chronological folds.
+    simple_fold_win_rate = (
+        float(np.mean(np.asarray(simple_fold_scores, dtype=float) > 0.0))
+        if simple_fold_scores else 0.0
+    )
+    simple_vote_fallback_eligible = bool(
+        stack["mode"] == "constant_prior_fallback"
+        and simple_metrics.get("brier_skill_score") is not None
+        and simple_metrics["brier_skill_score"] > 0.0
+        and simple_metrics.get("log_loss") is not None
+        and simple_metrics.get("baseline_log_loss") is not None
+        and simple_metrics["log_loss"] < simple_metrics["baseline_log_loss"]
+        and simple_fold_win_rate >= 0.60
+    )
+    p_live = (
+        simple_average_live if simple_vote_fallback_eligible
+        else float(calibrated_live[0])
+    )
+    probability_estimator_mode = (
+        "simple_equal_weight_soft_vote_fallback"
+        if simple_vote_fallback_eligible else stack["mode"]
+    )
     # Refit magnitude and quantile distribution challengers on all matured origins.
     magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
     live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
@@ -933,8 +957,10 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "validation_folds_bss_mean": float(np.mean(fold_scores)) if fold_scores else None,
         "validation_folds_bss_std": float(np.std(fold_scores)) if fold_scores else None,
         "probability_calibration": stack["calibration_status"],
-        "probability_estimator_mode": stack["mode"],
+        "probability_estimator_mode": probability_estimator_mode,
         "probability_is_fallback": stack["mode"] != "multi_layer_stack",
+        "simple_average_fallback_eligible": simple_vote_fallback_eligible,
+        "simple_average_fold_win_rate": simple_fold_win_rate,
         "calibration_oof_sample_count": int(len(final_inner)),
         "calibrated_validation_brier_score": stack.get("calibrated_validation_brier"),
         "calibrated_validation_log_loss": stack.get("calibrated_validation_log_loss"),

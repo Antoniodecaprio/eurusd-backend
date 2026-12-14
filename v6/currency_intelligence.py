@@ -24,7 +24,7 @@ import pandas as pd
 import requests
 
 CURRENCY_VALIDATION_ORIGIN_BUDGET = 4
-CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 18
+CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 45
 CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_four_origin_v3"
 
 logger = logging.getLogger("eurusd_v6.currency_intelligence")
@@ -408,7 +408,7 @@ def fetch_currency_inputs(
     pair_metadata: dict[str, Any] = {}
     errors: dict[str, str] = {}
     pairs = (*EUR_PAIRS, *USD_PAIRS)
-    pool = ThreadPoolExecutor(max_workers=len(pairs), thread_name_prefix="currency-pair")
+    pool = ThreadPoolExecutor(max_workers=min(5, len(pairs)), thread_name_prefix="currency-pair")
     futures = {pool.submit(fetch_pair_history, pair, tf): pair for pair in pairs}
     done, pending = wait(futures, timeout=CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS)
     for future in done:

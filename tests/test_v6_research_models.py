@@ -69,14 +69,15 @@ class ResearchModelTests(unittest.TestCase):
 
         expected = 0.0
         second_moment = 0.0
-        for path in product(range(2), repeat=horizon):
-            probability = initial[path[0]]
-            for step in range(1, horizon):
-                probability *= transition[path[step - 1], path[step]]
-            path_mean = float(sum(means[state] for state in path))
-            path_variance = float(sum(variances[state] for state in path))
-            expected += probability * path_mean
-            second_moment += probability * (path_variance + path_mean ** 2)
+        for previous_state in range(2):
+            for path in product(range(2), repeat=horizon):
+                probability = initial[previous_state] * transition[previous_state, path[0]]
+                for step in range(1, horizon):
+                    probability *= transition[path[step - 1], path[step]]
+                path_mean = float(sum(means[state] for state in path))
+                path_variance = float(sum(variances[state] for state in path))
+                expected += probability * path_mean
+                second_moment += probability * (path_variance + path_mean ** 2)
 
         reference_variance = second_moment - expected ** 2
         actual_mean, actual_variance = _msm_predictive_moments(

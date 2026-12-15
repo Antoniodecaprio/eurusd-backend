@@ -194,3 +194,35 @@ def test_soft_vote_replaces_constant_prior_only_after_repeated_oos_improvement()
     assert not pe._simple_vote_fallback_is_eligible(
         "constant_prior_fallback", weak, [0.12, 0.03, 0.01, 0.08, 0.02]
     )
+
+
+def test_natural_prior_meta_challenger_removes_class_balancing_from_meta_logistic():
+    rng = np.random.default_rng(20261215)
+    n = 720
+    index = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    # An intentionally imbalanced target with weak, noisy base probabilities.
+    target = (rng.random(n) < 0.25).astype(int)
+    frame = pd.DataFrame({
+        "xgb": np.clip(0.25 + rng.normal(0.0, 0.06, n), 0.01, 0.99),
+        "rf": np.clip(0.27 + rng.normal(0.0, 0.07, n), 0.01, 0.99),
+        "target": target,
+        "target_end_time": index + pd.Timedelta(hours=72),
+    }, index=index)
+
+    balanced = pe._crossfit_meta(frame, ["xgb", "rf"], meta_class_weight="balanced")
+    natural = pe._crossfit_meta(frame, ["xgb", "rf"], meta_class_weight=None)
+
+    assert balanced[0] is not None
+    assert natural[0] is not None
+    # The unweighted meta-logistic output should reflect the 25% class prior
+    # instead of artificially moving the positive class toward 50%.
+    assert float(np.mean(balanced[0][:, 0])) > float(np.mean(natural[0][:, 0]) + 0.10)
+
+    stack = {
+        "mode": "multi_layer_stack",
+        "l3": LogisticRegression().fit(np.array([[0.2, 0.3], [0.8, 0.7], [0.25, 0.4], [0.7, 0.8]]), [0, 1, 0, 1]),
+        "calibrator": None,
+        "calibration_gate": 0.0,
+    }
+    fitted = pe._fit_full_stack(frame, ["xgb", "rf"], stack, meta_class_weight=None)
+    assert fitted["l2_linear"].class_weight is None

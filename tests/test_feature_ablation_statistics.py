@@ -33,6 +33,9 @@ def test_paired_block_bootstrap_detects_a_reliable_proper_score_improvement():
     assert result["brier_improvement_ci_low"] > 0
     assert result["log_loss_improvement"] > 0
     assert result["log_loss_improvement_ci_low"] > 0
+    assert result["calibration_ece_improvement"] > 0
+    assert result["calibration_ece_improvement_ci_low"] > 0
+    assert result["calibration_bias_improvement_ci_low"] > 0
     assert result["fold_brier_win_count"] == 5
     assert result["source_screen_pass"] is True
     assert result["promotion_allowed"] is False

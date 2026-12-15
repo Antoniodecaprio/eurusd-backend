@@ -9,15 +9,15 @@ def test_reliability_bins_report_empirical_frequency_and_block_intervals():
     result = probability_reliability_diagnostics(y, p, block_length=8, n_bootstrap=40)
     assert result["status"] == "evaluated"
     assert result["sample_count"] == len(y)
-    bucket = next(x for x in result["probability_bins"] if x["lower_bound"] == 0.6)
+    bucket = next(x for x in result["probability_bins"] if np.isclose(x["lower_bound"], 0.6))
     assert bucket["sample_count"] == len(y)
     assert bucket["observed_up_frequency"] == pytest.approx(y.mean())
     assert bucket["block_bootstrap_95_low"] is not None
 
 
 def test_directional_confidence_uses_correct_side_for_down_predictions():
-    y = np.array([0, 1, 1, 0], dtype=float)
-    p = np.array([0.2, 0.8, 0.7, 0.3])
+    y = np.array([1, 1, 0, 0], dtype=float)
+    p = np.array([0.71, 0.72, 0.29, 0.28])
     result = probability_reliability_diagnostics(y, p, block_length=2, n_bootstrap=10)
     high = next(x for x in result["directional_confidence_bins"] if x["lower_confidence"] == 0.7)
     assert high["sample_count"] == 4

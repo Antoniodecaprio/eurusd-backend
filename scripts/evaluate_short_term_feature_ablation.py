@@ -116,21 +116,23 @@ def _build_dataset(raw: pd.DataFrame):
     frame["target"] = np.where(future_close.notna(), (future_close > frame["Close"]).astype(float), np.nan)
     frame["target_log_return"] = np.log(future_close / frame["Close"])
     frame = frame.replace([np.inf, -np.inf], np.nan)
+    base_raw_features = short_term_feature_columns(False, [])
+    extended_raw_features = base_raw_features + list(FEATURE_COLUMNS)
+    # Materialize missingness indicators before splitting train/live so both
+    # matrices share exactly the same column schema.
+    for name in extended_raw_features:
+        missing_name = f"{name}__missing"
+        if frame[name].isna().any():
+            frame[missing_name] = frame[name].isna().astype(float)
     train = frame.dropna(subset=["target"]).copy()
-    base_features = short_term_feature_columns(False, [])
-    extended_features = base_features + list(FEATURE_COLUMNS)
-
-    def add_missing_flags(names):
-        selected = list(names)
-        for name in list(names):
-            missing_name = f"{name}__missing"
-            if train[name].isna().any():
-                train[missing_name] = train[name].isna().astype(float)
-                selected.append(missing_name)
-        return selected
-
-    base_features = add_missing_flags(base_features)
-    extended_features = add_missing_flags(extended_features)
+    base_features = base_raw_features + [
+        f"{name}__missing" for name in base_raw_features
+        if f"{name}__missing" in frame.columns
+    ]
+    extended_features = extended_raw_features + [
+        f"{name}__missing" for name in extended_raw_features
+        if f"{name}__missing" in frame.columns
+    ]
     folds = purged_walk_forward_folds(train, n_folds=5, min_train=350, min_test=100)
     if len(folds) < 2:
         raise RuntimeError(f"Insufficient eligible purged folds: {len(folds)}")

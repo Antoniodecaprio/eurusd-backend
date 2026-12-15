@@ -3,9 +3,11 @@
 The V6 staging API exposes market-data readiness, timestamped research forecast
 paths and historical walk-forward diagnostics. It does not execute trades.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import logging
 import os
+import threading
+import time
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +25,48 @@ from v6.macro_live import router as macro_live_router
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
 
+_currency_scheduler_started = False
+_currency_scheduler_lock = threading.Lock()
+
+
+def _currency_forecast_scheduler() -> None:
+    """Refresh H1 currency research off the request path after each completed bar."""
+    from v6.forecast_api import refresh_currency_derived_forecast
+
+    secret = os.getenv("V6_CURRENCY_REFRESH_SECRET", "").strip()
+    if not secret:
+        logger.warning("Currency forecast scheduler not started: refresh secret missing")
+        return
+    while True:
+        try:
+            result = refresh_currency_derived_forecast(secret, "H1", 72)
+            logger.info(
+                "Scheduled currency forecast refresh status=%s",
+                result.get("status") if isinstance(result, dict) else "unknown",
+            )
+        except Exception:
+            logger.exception("Scheduled currency forecast refresh failed")
+        now = datetime.now(timezone.utc)
+        next_run = now.replace(minute=2, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += timedelta(hours=1)
+        time.sleep(max(1.0, (next_run - now).total_seconds()))
+
+
+def _start_currency_forecast_scheduler() -> None:
+    global _currency_scheduler_started
+    with _currency_scheduler_lock:
+        if _currency_scheduler_started:
+            return
+        _currency_scheduler_started = True
+    thread = threading.Thread(
+        target=_currency_forecast_scheduler,
+        name="v6-currency-forecast-scheduler",
+        daemon=True,
+    )
+    thread.start()
+
+
 app = FastAPI(
     title="EUR/USD Distribution Forecaster v6",
     version="6.0.0-dev",
@@ -38,6 +82,12 @@ app.include_router(adaptive_accuracy_router)
 app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
+
+
+@app.on_event("startup")
+def start_background_currency_scheduler() -> None:
+    _start_currency_forecast_scheduler()
+
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(

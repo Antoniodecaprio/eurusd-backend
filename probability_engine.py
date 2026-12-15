@@ -611,10 +611,17 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
     }
 
 
-def run_probability_engine(df_train, features, x_live, outer_folds):
-    """Return leakage-resistant OOF scores and a live multi-layer probability."""
+def run_probability_engine(
+    df_train, features, x_live, outer_folds, include_validation_predictions=False
+):
+    """Return leakage-resistant OOF scores and a live multi-layer probability.
+
+    Research scripts may request the aligned OOF arrays for paired evaluation.
+    They are omitted from the ordinary live API calculation.
+    """
     factories = _base_factories()
     y_oof, pred_oof, legacy_oof, simple_oof, base_oof, baseline_oof = [], [], [], [], [], []
+    validation_fold_ids = []
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
     signed_return_actual, signed_return_predicted, signed_return_baseline = [], [], []
     magnitude_model_diagnostics = []
@@ -781,6 +788,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         simple_fold_scores.append(float(simple_fold["brier_skill_score"]))
         y_oof.extend(y_test.tolist())
         pred_oof.extend(np.asarray(p_test).tolist())
+        validation_fold_ids.extend([int(fold_number)] * len(y_test))
         legacy_oof.extend(np.asarray(legacy_p).tolist())
         simple_oof.extend(np.asarray(simple_p_test).tolist())
         baseline_oof.extend(baseline.tolist())
@@ -970,7 +978,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     p_xgb = float(final_bank["xgb"][0]) if "xgb" in final_bank else None
     p_rf = float(final_bank["rf"][0]) if "rf" in final_bank else None
     learner_disagreement = abs(p_xgb-p_rf) if p_xgb is not None and p_rf is not None else None
-    return {
+    result = {
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
         "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
@@ -1041,3 +1049,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "signed_return_baseline_mae": signed_return_baseline_mae,
         "signed_return_skill_score": signed_return_skill,
     }
+    if include_validation_predictions:
+        result["research_validation_predictions"] = {
+            "y_true": y_arr.astype(int).tolist(),
+            "p_up": p_arr.astype(float).tolist(),
+            "baseline_probability": b_arr.astype(float).tolist(),
+            "fold_id": validation_fold_ids,
+        }
+    return result

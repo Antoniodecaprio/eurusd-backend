@@ -761,6 +761,7 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
         failures: dict[str, str] = {}
         persistence_failures: dict[str, str] = {}
         persisted_snapshot_ids: dict[str, str] = {}
+        snapshots_to_persist: dict[str, dict[str, Any]] = {}
         # Retrieve the independent FRED series concurrently. The previous
         # sequential loop could spend up to ~24 seconds per series on network
         # timeouts, delaying a currency forecast even though these are optional
@@ -809,28 +810,49 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                     "latest_value": rows[-1]["value"],
                     "observations": rows,
                 }
-                # Persist the complete retrieved series, not just the 24-row
-                # display tail. The snapshot is content-addressed and immutable.
+                # Build immutable snapshots here, then persist them concurrently
+                # below. Sequential Supabase writes were adding avoidable network
+                # latency once the ten independent FRED fetches had completed.
                 try:
                     from .intelligence.data_fabric import build_source_series_snapshot
-                    from .intelligence.store import IntelligenceStore
                     full_rows = [
                         {"observed_at": stamp.isoformat(), "value": float(value)}
                         for stamp, value in observations.items()
                     ]
-                    snapshot = build_source_series_snapshot(
+                    snapshots_to_persist[name] = build_source_series_snapshot(
                         f"FRED:{definition['series_id']}", full_rows,
                         provider="FRED", retrieved_at=retrieved.isoformat(),
                     )
-                    if IntelligenceStore().save_source_series_snapshot(snapshot):
-                        persisted_snapshot_ids[name] = snapshot["snapshot_id"]
-                    else:
-                        persistence_failures[name] = "supabase_insert_not_confirmed"
                 except Exception as persist_exc:
                     persistence_failures[name] = type(persist_exc).__name__
             except Exception as exc:
                 failures[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 output[name] = {**definition, "status": "failed", "error": failures[name], "observations": []}
+
+        if snapshots_to_persist:
+            from .intelligence.store import IntelligenceStore
+
+            def persist_one(name: str, snapshot: dict[str, Any]):
+                try:
+                    saved = IntelligenceStore().save_source_series_snapshot(snapshot)
+                    return name, snapshot["snapshot_id"] if saved else None, None
+                except Exception as exc:
+                    return name, None, type(exc).__name__
+
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(snapshots_to_persist)),
+                thread_name_prefix="fred-snapshot",
+            ) as executor:
+                futures = [
+                    executor.submit(persist_one, name, snapshot)
+                    for name, snapshot in snapshots_to_persist.items()
+                ]
+                for future in as_completed(futures):
+                    name, snapshot_id, error = future.result()
+                    if snapshot_id:
+                        persisted_snapshot_ids[name] = snapshot_id
+                    else:
+                        persistence_failures[name] = error or "supabase_insert_not_confirmed"
 
         derived_factors = {
             "us_minus_euro_10y_yield_spread": _matched_monthly_spread(raw_series.get("us_10y_treasury_yield"), raw_series.get("euro_area_10y_government_yield")),

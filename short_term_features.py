@@ -12,19 +12,32 @@ FEATURE_COLUMNS = [
     "utc_hour_sin", "utc_hour_cos", "utc_weekday_sin", "utc_weekday_cos",
 ]
 
-# Research-only candidates inspired by AFML's fractional differentiation and
-# entropy features, plus range-based volatility estimators from financial
-# time-series literature. They are not production model inputs unless a
-# source-matched, chronological ablation supports promotion.
+# Source-screened OHLC range-volatility inputs. These passed the
+# Twelve Data H1 paired, fold-purged comparison against the prior weighted
+# candidate (Brier/log-loss and calibration improved in all five folds).
+# They are included in the V4.4 candidate model, while the overall model
+# validation gate remains authoritative and currently does not pass.
+SCREENED_FEATURE_COLUMNS = [
+    "parkinson_vol_24",
+    "garman_klass_vol_24",
+    "rogers_satchell_vol_24",
+    "downside_vol_24",
+    "upside_vol_24",
+]
+
+# Remaining research-only candidates. They stay out of the directional model
+# until separate source-matched, chronological ablations support promotion.
 RESEARCH_FEATURE_COLUMNS = [
     "fracdiff_log_price_04_z72",
-    "sign_entropy_48", "sign_transition_rate_48",
-    "parkinson_vol_24", "garman_klass_vol_24", "rogers_satchell_vol_24",
-    "downside_vol_24", "upside_vol_24",
-    "efficiency_ratio_24", "efficiency_ratio_72",
-    "range_position_24", "range_position_72",
+    "sign_entropy_48",
+    "sign_transition_rate_48",
+    "efficiency_ratio_24",
+    "efficiency_ratio_72",
+    "range_position_24",
+    "range_position_72",
     "return_autocorr_24",
 ]
+ALL_CANDIDATE_FEATURE_COLUMNS = SCREENED_FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS
 
 
 def _rolling_regression(log_price: pd.Series, returns: pd.Series, window: int):
@@ -191,7 +204,10 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
         raw=True,
     )
 
-    out[FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS] = out[
-        FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS
-    ].replace([np.inf, -np.inf], np.nan)
+    all_feature_columns = (
+        FEATURE_COLUMNS + ALL_CANDIDATE_FEATURE_COLUMNS
+    )
+    out[all_feature_columns] = out[all_feature_columns].replace(
+        [np.inf, -np.inf], np.nan
+    )
     return out

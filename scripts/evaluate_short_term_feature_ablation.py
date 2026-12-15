@@ -381,6 +381,7 @@ def _summarize(result: dict) -> dict:
     return {
         "probability_up": result.get("probability_up"),
         "meta_class_weight": result.get("meta_class_weight"),
+        "base_class_weight": result.get("base_class_weight"),
         "validation_brier_score": result.get("validation_brier_score"),
         "baseline_brier_score": result.get("baseline_brier_score"),
         "brier_skill_score": result.get("brier_skill_score"),

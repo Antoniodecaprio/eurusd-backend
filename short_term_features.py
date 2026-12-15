@@ -1,5 +1,6 @@
 """Causal H1 EUR/USD return, volatility, regression and candle features."""
 from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 
@@ -10,6 +11,21 @@ FEATURE_COLUMNS = [
     "candle_close_location", "candle_body_fraction", "candle_wick_imbalance",
     "utc_hour_sin", "utc_hour_cos", "utc_weekday_sin", "utc_weekday_cos",
 ]
+
+# Research-only candidates inspired by AFML's fractional differentiation and
+# entropy features, plus range-based volatility estimators from financial
+# time-series literature. They are not production model inputs unless a
+# source-matched, chronological ablation supports promotion.
+RESEARCH_FEATURE_COLUMNS = [
+    "fracdiff_log_price_04_z72",
+    "sign_entropy_48", "sign_transition_rate_48",
+    "parkinson_vol_24", "garman_klass_vol_24", "rogers_satchell_vol_24",
+    "downside_vol_24", "upside_vol_24",
+    "efficiency_ratio_24", "efficiency_ratio_72",
+    "range_position_24", "range_position_72",
+    "return_autocorr_24",
+]
+
 
 def _rolling_regression(log_price: pd.Series, returns: pd.Series, window: int):
     x = np.arange(window, dtype=float)
@@ -24,6 +40,28 @@ def _rolling_regression(log_price: pd.Series, returns: pd.Series, window: int):
     vol = returns.rolling(window, min_periods=window).std()
     return (slope / vol.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan), r_squared
 
+
+def _fractional_difference_weights(d: float, window: int) -> np.ndarray:
+    weights = np.empty(window, dtype=float)
+    weights[0] = 1.0
+    for lag in range(1, window):
+        weights[lag] = -weights[lag - 1] * (d - lag + 1.0) / lag
+    return weights[::-1]
+
+
+def _binary_entropy(probability: pd.Series) -> pd.Series:
+    p = probability.clip(1e-12, 1.0 - 1e-12)
+    entropy = -(p * np.log(p) + (1.0 - p) * np.log(1.0 - p)) / np.log(2.0)
+    return entropy.where(probability.notna())
+
+
+def _range_position(close: pd.Series, high: pd.Series, low: pd.Series, window: int):
+    prior_high = high.shift(1).rolling(window, min_periods=window).max()
+    prior_low = low.shift(1).rolling(window, min_periods=window).min()
+    width = (prior_high - prior_low).replace(0.0, np.nan)
+    return ((close - prior_low) / width).clip(0.0, 1.0)
+
+
 def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     """All rolling windows are trailing and include only the current completed bar."""
     required = ("Open", "High", "Low", "Close")
@@ -33,6 +71,12 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.copy()
     for name in required:
         out[name] = pd.to_numeric(out[name], errors="coerce")
+    valid_ohlc = (
+        (out[required] > 0).all(axis=1)
+        & (out["High"] >= out[["Open", "Low", "Close"]].max(axis=1))
+        & (out["Low"] <= out[["Open", "High", "Close"]].min(axis=1))
+    )
+    out.loc[~valid_ohlc, list(required)] = np.nan
     close = out["Close"].where(out["Close"] > 0)
     log_price = np.log(close)
     returns = log_price.diff()
@@ -62,5 +106,66 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out["utc_hour_cos"] = np.cos(2.0 * np.pi * hour / 24.0)
     out["utc_weekday_sin"] = np.sin(2.0 * np.pi * weekday / 7.0)
     out["utc_weekday_cos"] = np.cos(2.0 * np.pi * weekday / 7.0)
-    out[FEATURE_COLUMNS] = out[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan)
+
+    # AFML-inspired fixed fractional differencing, computed only from trailing
+    # log prices. The rolling z-score is also strictly backward-looking.
+    frac_window = 96
+    frac_weights = _fractional_difference_weights(0.4, frac_window)
+    fracdiff = log_price.rolling(frac_window, min_periods=frac_window).apply(
+        lambda values: float(np.dot(values, frac_weights)), raw=True
+    )
+    frac_mean = fracdiff.rolling(72, min_periods=72).mean()
+    frac_std = fracdiff.rolling(72, min_periods=72).std()
+    out["fracdiff_log_price_04_z72"] = (
+        (fracdiff - frac_mean) / frac_std.replace(0.0, np.nan)
+    )
+
+    # Directional entropy and sign-transition rate measure choppiness, not
+    # order flow. Zeros are excluded from the positive/negative proportion.
+    positive = (returns > 0.0).astype(float).rolling(48, min_periods=48).sum()
+    nonzero = returns.ne(0.0).astype(float).rolling(48, min_periods=48).sum()
+    p_positive = (positive / nonzero.replace(0.0, np.nan)).where(nonzero > 0)
+    out["sign_entropy_48"] = _binary_entropy(p_positive)
+    sign = np.sign(returns)
+    out["sign_transition_rate_48"] = sign.rolling(48, min_periods=48).apply(
+        lambda values: float(np.mean(values[1:] != values[:-1])), raw=True
+    )
+
+    # Range-based volatility estimators use valid OHLC bars and are expressed
+    # as per-hour standard deviations, without annualization.
+    log_hl = np.log(out["High"] / out["Low"])
+    log_co = np.log(out["Close"] / out["Open"])
+    log_hc = np.log(out["High"] / out["Close"])
+    log_ho = np.log(out["High"] / out["Open"])
+    log_lc = np.log(out["Low"] / out["Close"])
+    log_lo = np.log(out["Low"] / out["Open"])
+    variance_estimators = {
+        "parkinson_vol_24": log_hl.pow(2) / (4.0 * np.log(2.0)),
+        "garman_klass_vol_24": 0.5 * log_hl.pow(2) - (2.0 * np.log(2.0) - 1.0) * log_co.pow(2),
+        "rogers_satchell_vol_24": log_hc * log_ho + log_lc * log_lo,
+    }
+    for name, variance in variance_estimators.items():
+        out[name] = variance.rolling(24, min_periods=24).mean().clip(lower=0.0).pow(0.5)
+    out["downside_vol_24"] = returns.clip(upper=0.0).pow(2).rolling(24, min_periods=24).mean().pow(0.5)
+    out["upside_vol_24"] = returns.clip(lower=0.0).pow(2).rolling(24, min_periods=24).mean().pow(0.5)
+
+    for window in (24, 72):
+        path_length = close.diff().abs().rolling(window, min_periods=window).sum()
+        out[f"efficiency_ratio_{window}"] = (
+            close.diff(window).abs() / path_length.replace(0.0, np.nan)
+        ).clip(0.0, 1.0)
+        out[f"range_position_{window}"] = _range_position(
+            close, out["High"], out["Low"], window
+        )
+    out["return_autocorr_24"] = returns.rolling(24, min_periods=24).apply(
+        lambda values: (
+            float(np.corrcoef(values[:-1], values[1:])[0, 1])
+            if np.std(values[:-1]) > 0.0 and np.std(values[1:]) > 0.0 else np.nan
+        ),
+        raw=True,
+    )
+
+    out[FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS] = out[
+        FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS
+    ].replace([np.inf, -np.inf], np.nan)
     return out

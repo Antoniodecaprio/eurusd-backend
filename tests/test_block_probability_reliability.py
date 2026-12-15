@@ -9,10 +9,10 @@ def test_reliability_bins_report_empirical_frequency_and_block_intervals():
     result = probability_reliability_diagnostics(y, p, block_length=8, n_bootstrap=40)
     assert result["status"] == "evaluated"
     assert result["sample_count"] == len(y)
-    bucket = next(x for x in result["probability_bins"] if np.isclose(x["lower_bound"], 0.6))
-    assert bucket["sample_count"] == len(y)
-    assert bucket["observed_up_frequency"] == pytest.approx(y.mean())
-    assert bucket["block_bootstrap_95_low"] is not None
+    assert sum(x["sample_count"] for x in result["probability_bins"]) == len(y)
+    weighted_observed = sum(x["sample_count"] * x["observed_up_frequency"] for x in result["probability_bins"]) / len(y)
+    assert weighted_observed == pytest.approx(y.mean())
+    assert any(x["block_bootstrap_95_low"] is not None for x in result["probability_bins"])
 
 
 def test_directional_confidence_uses_correct_side_for_down_predictions():

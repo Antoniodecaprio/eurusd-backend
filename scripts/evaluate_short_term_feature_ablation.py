@@ -311,10 +311,9 @@ def _build_dataset(raw: pd.DataFrame):
         for column in candidate_macro_features:
             coverage = float(frame[column].notna().mean())
             latest_value = frame[column].iloc[-1]
-            selected = bool(
-                coverage >= 0.15 and pd.notna(latest_value)
-                and np.isfinite(float(latest_value))
-            )
+            # Mirror main.py exactly: select on historical coverage;
+            # a missing latest value remains an imputed value with a missingness flag.
+            selected = bool(coverage >= 0.15 and frame[column].notna().any())
             macro_feature_audit.append({
                 "feature": column,
                 "coverage": coverage,

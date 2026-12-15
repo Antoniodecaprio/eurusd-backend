@@ -32,7 +32,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: short-term-feature-ablation
-          path: artifacts/short_term_feature_ablation.json
+          name: short-term-feature-group-ablation
+          path: artifacts/short_term_feature_group_ablation.json
           if-no-files-found: warn
           retention-days: 30

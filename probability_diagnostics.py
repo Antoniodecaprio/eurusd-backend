@@ -28,7 +28,7 @@ def probability_reliability_diagnostics(y_true, probability_up, block_length=72,
     valid = np.isfinite(y) & np.isfinite(p) & np.isin(y, [0.0, 1.0])
     y, p = y[valid], np.clip(p[valid], 0.0, 1.0)
     if len(y) == 0:
-        return {"status": "not_evaluable", "sample_count": 0, "bins": [], "confidence_bins": []}
+        return {"status": "not_evaluable", "sample_count": 0, "probability_bins": [], "directional_confidence_bins": []}
 
     rng = np.random.default_rng(seed)
     edges = np.linspace(0.0, 1.0, 11)

@@ -27,10 +27,14 @@ from main import (
     calculate_wilder_rsi,
     purged_walk_forward_folds,
     short_term_feature_columns,
+    fetch_dxy_hourly_cached,
+    fetch_rate_yield_history_cached,
+    build_advanced_features_cached,
 )
 from probability_engine import run_probability_engine
 from fetch_eurusd_research_data import fetch_eurusd_h1
 from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
+from macro_rates import build_rate_yield_feature_frame
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("short_term_feature_ablation")
@@ -118,7 +122,82 @@ def _download_hourly(provider: str = "auto") -> tuple[pd.DataFrame, dict]:
 
 
 def _build_dataset(raw: pd.DataFrame):
+    """Reconstruct the live V4.4 feature-availability path on the acquired H1 sample."""
     frame = raw.copy()
+    frame = frame[["Open", "High", "Low", "Close"]].rename(
+        columns={"Close": "Close_EUR"}
+    ).sort_index()
+    frame = frame[~frame.index.duplicated(keep="last")]
+    frame.index.name = "datetime"
+
+    # Match the live DXY as-of merge and freshness/coverage logic.
+    dxy_frame, dxy_fetch_status = fetch_dxy_hourly_cached()
+    dxy_available = False
+    dxy_feature_available = False
+    if not dxy_frame.empty:
+        try:
+            dxy_frame = dxy_frame[["Close"]].rename(
+                columns={"Close": "Close_DXY"}
+            ).sort_index()
+            dxy_frame.index = pd.to_datetime(dxy_frame.index, utc=True, errors="coerce")
+            dxy_frame = dxy_frame[~dxy_frame.index.isna()]
+            dxy_frame = dxy_frame[~dxy_frame.index.duplicated(keep="last")]
+            dxy_frame["Close_DXY"] = pd.to_numeric(
+                dxy_frame["Close_DXY"], errors="coerce"
+            )
+            dxy_frame = dxy_frame[
+                np.isfinite(dxy_frame["Close_DXY"]) & (dxy_frame["Close_DXY"] > 0)
+            ]
+            dxy_frame = dxy_frame.loc[
+                dxy_frame.index < pd.Timestamp.now(tz="UTC").floor("h")
+            ]
+            left = frame.reset_index().sort_values("datetime")
+            right = dxy_frame.reset_index().sort_values("datetime")
+            merged = pd.merge_asof(
+                left, right, on="datetime", direction="backward",
+                tolerance=pd.Timedelta("2h"),
+            )
+            frame = merged.set_index("datetime")
+            matched_count = int(frame["Close_DXY"].notna().sum())
+            minimum_matches = max(100, int(len(frame) * 0.30))
+            latest_dxy_time = frame["Close_DXY"].last_valid_index()
+            latest_dxy_age = (
+                frame.index[-1] - latest_dxy_time
+                if latest_dxy_time is not None else pd.Timedelta.max
+            )
+            dxy_available = bool(
+                matched_count >= minimum_matches
+                and latest_dxy_age <= pd.Timedelta("2h")
+            )
+        except Exception as exc:
+            logger.warning("Research DXY alignment failed; using EUR/USD-only parity: %s", exc)
+            frame = frame.drop(columns=["Close_DXY"], errors="ignore")
+            dxy_fetch_status = "alignment_failed"
+            dxy_available = False
+
+    frame["Close"] = frame["Close_EUR"]
+    dxy_has_observations = (
+        "Close_DXY" in frame and bool(frame["Close_DXY"].notna().any())
+    )
+    if dxy_has_observations:
+        frame["Clean_DXY"] = frame["Close_DXY"].ewm(
+            span=10, adjust=False, min_periods=10
+        ).mean()
+        frame["dxy_ret_1h"] = frame["Clean_DXY"].pct_change(
+            periods=1, fill_method=None
+        )
+        frame["dxy_corr"] = frame["ret_1h"].rolling(
+            window=24, min_periods=18
+        ).corr(frame["dxy_ret_1h"]) if "ret_1h" in frame else np.nan
+    else:
+        frame["dxy_ret_1h"] = np.nan
+        frame["dxy_corr"] = np.nan
+    dxy_feature_available = bool(
+        frame["dxy_ret_1h"].notna().sum() >= max(24, int(len(frame) * 0.05))
+    )
+
+    # Core causal technical, market-structure and research indicators mirror
+    # main.py. Features unavailable during warm-up stay NaN.
     frame["Clean_Close"] = frame["Close"].ewm(span=10, adjust=False).mean()
     frame["ret_1h"] = frame["Clean_Close"].pct_change(1)
     frame["ret_24h"] = frame["Clean_Close"].pct_change(24)
@@ -130,20 +209,32 @@ def _build_dataset(raw: pd.DataFrame):
         np.nan,
     )
     frame["std_50"] = frame["Clean_Close"].rolling(50).std()
-    frame["z_score"] = (frame["Clean_Close"] - frame["sma_50"]) / (frame["std_50"] + 1e-9)
+    frame["z_score"] = (
+        frame["Clean_Close"] - frame["sma_50"]
+    ) / (frame["std_50"] + 1e-9)
     frame["rsi"] = calculate_wilder_rsi(frame["Close"], period=14)
-    frame["rsi_extreme_low"] = (frame["rsi"] <= 5).astype(float).where(frame["rsi"].notna(), np.nan)
-    frame["rsi_extreme_high"] = (frame["rsi"] >= 95).astype(float).where(frame["rsi"].notna(), np.nan)
+    frame["rsi_extreme_low"] = (
+        (frame["rsi"] <= 5).astype(float).where(frame["rsi"].notna(), np.nan)
+    )
+    frame["rsi_extreme_high"] = (
+        (frame["rsi"] >= 95).astype(float).where(frame["rsi"].notna(), np.nan)
+    )
     frame["atr"] = calculate_true_wilder_atr(frame, window=14)
-    frame["adx"], frame["plus_di"], frame["minus_di"], frame["adx_rising"] = calculate_true_wilder_adx(frame)
+    frame["adx"], frame["plus_di"], frame["minus_di"], frame["adx_rising"] = (
+        calculate_true_wilder_adx(frame)
+    )
     frame["atr_pct"] = frame["atr"] / frame["Close"].replace(0, np.nan)
     frame["di_spread"] = (frame["plus_di"] - frame["minus_di"]) / 100.0
     ema12 = frame["Close"].ewm(span=12, adjust=False, min_periods=12).mean()
     ema26 = frame["Close"].ewm(span=26, adjust=False, min_periods=26).mean()
     frame["macd_pct"] = (ema12 - ema26) / frame["Close"].replace(0, np.nan)
-    frame["realized_vol_24"] = np.log(frame["Close"]).diff().rolling(24, min_periods=24).std()
+    frame["realized_vol_24"] = (
+        np.log(frame["Close"]).diff().rolling(24, min_periods=24).std()
+    )
     frame["range_size"] = frame["High"] - frame["Low"]
-    frame["range_mean"] = frame["range_size"].rolling(24, min_periods=24).mean()
+    frame["range_mean"] = frame["range_size"].rolling(
+        window=24, min_periods=24
+    ).mean()
     frame["range_spike"] = np.where(
         frame["range_mean"].notna(),
         (frame["range_size"] > frame["range_mean"] * 1.5).astype(float),
@@ -153,40 +244,135 @@ def _build_dataset(raw: pd.DataFrame):
     frame["prev_low"] = frame["Low"].shift(1)
     frame["bearish_sweep"] = np.where(
         frame["prev_high"].notna() & frame["range_spike"].notna(),
-        np.where((frame["High"] > frame["prev_high"]) & (frame["Close"] < frame["prev_high"]) & (frame["range_spike"] == 1), -1.0, 0.0),
+        np.where(
+            (frame["High"] > frame["prev_high"])
+            & (frame["Close"] < frame["prev_high"])
+            & (frame["range_spike"] == 1), -1.0, 0.0
+        ),
         np.nan,
     )
     frame["bullish_sweep"] = np.where(
         frame["prev_low"].notna() & frame["range_spike"].notna(),
-        np.where((frame["Low"] < frame["prev_low"]) & (frame["Close"] > frame["prev_low"]) & (frame["range_spike"] == 1), 1.0, 0.0),
+        np.where(
+            (frame["Low"] < frame["prev_low"])
+            & (frame["Close"] > frame["prev_low"])
+            & (frame["range_spike"] == 1), 1.0, 0.0
+        ),
         np.nan,
     )
     frame["net_sweep"] = frame["bullish_sweep"] + frame["bearish_sweep"]
     frame = _add_prior_swing_proximity_features(frame, window=5)
     frame = build_short_term_features(frame)
 
-    horizon = 72  # completed H1 bars, not 72 wall-clock hours
-    frame["target_end_time"] = frame.index.to_series().shift(-horizon)
-    future_close = frame["Close"].shift(-horizon)
-    frame["target"] = np.where(future_close.notna(), (future_close > frame["Close"]).astype(float), np.nan)
-    frame["target_log_return"] = np.log(future_close / frame["Close"])
-    frame = frame.replace([np.inf, -np.inf], np.nan)
-    base_raw_features = short_term_feature_columns(False, [])
-    extended_raw_features = base_raw_features + list(FEATURE_COLUMNS) + list(RESEARCH_FEATURE_COLUMNS)
-    # Materialize missingness indicators before splitting train/live so both
-    # matrices share exactly the same column schema.
-    for name in extended_raw_features:
+    # Recreate the live point-in-time policy-rate, yield and CPI feature join.
+    if not os.getenv("FRED_API_KEY"):
+        raise RuntimeError(
+            "FRED_API_KEY is required to reproduce the live short-term macro feature path."
+        )
+    rate_history = fetch_rate_yield_history_cached(
+        pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d-%H")
+    )
+    macro_features = []
+    macro_feature_audit = []
+    macro_cpi_vintage_mode = "unavailable"
+    if rate_history:
+        macro_frame = build_rate_yield_feature_frame(frame.index, rate_history)
+        macro_cpi_vintage_mode = macro_frame.attrs.get(
+            "taylor_cpi_vintage_mode", "unknown"
+        )
+        for column in macro_frame.columns:
+            frame[column] = macro_frame[column]
+        candidate_macro_features = [
+            "policy_rate_differential_us_euro_pp",
+            "policy_rate_differential_change_3m_pp",
+            "yield_differential_10y_us_euro_pp",
+            "inflation_differential_us_euro_pp",
+            "ex_post_real_policy_rate_differential_us_euro_pp",
+            "us_10y_minus_policy_rate_pp",
+            "euro_10y_minus_policy_rate_pp",
+            "taylor_rule_implied_rate_differential_us_euro_pp",
+            "taylor_rule_stance_gap_differential_us_euro_pp",
+        ]
+        for column in candidate_macro_features:
+            coverage = float(frame[column].notna().mean())
+            latest_value = frame[column].iloc[-1]
+            selected = bool(
+                coverage >= 0.15 and pd.notna(latest_value)
+                and np.isfinite(float(latest_value))
+            )
+            macro_feature_audit.append({
+                "feature": column,
+                "coverage": coverage,
+                "latest_value": (
+                    float(latest_value)
+                    if pd.notna(latest_value) and np.isfinite(float(latest_value))
+                    else None
+                ),
+                "selected_for_model": selected,
+            })
+            if selected:
+                macro_features.append(column)
+    else:
+        logger.warning("FRED rate/yield history unavailable; macro features omitted.")
+
+    # Same initial-500-bar advanced-model calibration and recursive output as
+    # the live endpoint. The function is causal after its historical calibration.
+    advanced_feature_status = "unavailable"
+    advanced_features = []
+    try:
+        advanced_frame, advanced_diagnostics = build_advanced_feature_frame(
+            frame[["Close"]]
+        )
+        for column in advanced_frame.columns:
+            frame[column] = advanced_frame[column]
+        advanced_features = list(advanced_frame.columns)
+        advanced_feature_status = advanced_diagnostics.get("status", "available")
+    except Exception as exc:
+        logger.warning("Advanced market-model features unavailable in research mirror: %s", exc)
+        advanced_diagnostics = {"status": "unavailable_optional", "reason": str(exc)[:180]}
+
+    # The production endpoint selects the same feature families and uses the
+    # same minimum coverage rule before adding fold-local missingness indicators.
+    features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+    for name in features:
+        if name not in frame.columns:
+            frame[name] = np.nan
+        frame[name] = pd.to_numeric(frame[name], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+    features = [
+        name for name in features
+        if int(frame[name].notna().sum()) >= max(25, int(len(frame) * 0.05))
+    ]
+    missingness_features = []
+    for name in list(features):
         missing_name = f"{name}__missing"
         if frame[name].isna().any():
             frame[missing_name] = frame[name].isna().astype(float)
+            missingness_features.append(missing_name)
+    base_features = features + missingness_features
+
+    horizon = 72  # completed H1 bars, not 72 wall-clock hours
+    frame["target_end_time"] = frame.index.to_series().shift(-horizon)
+    future_close = frame["Close"].shift(-horizon)
+    frame["target"] = np.where(
+        future_close.notna(), (future_close > frame["Close"]).astype(float), np.nan
+    )
+    frame["target_log_return"] = np.log(future_close / frame["Close"])
+    frame = frame.replace([np.inf, -np.inf], np.nan)
+
+    extended_raw_features = (
+        base_features + list(FEATURE_COLUMNS) + list(RESEARCH_FEATURE_COLUMNS)
+    )
+    for name in extended_raw_features:
+        missing_name = f"{name}__missing"
+        if name in frame and frame[name].isna().any() and missing_name not in frame:
+            frame[missing_name] = frame[name].isna().astype(float)
     train = frame.dropna(subset=["target"]).copy()
-    base_features = base_raw_features + [
-        f"{name}__missing" for name in base_raw_features
-        if f"{name}__missing" in frame.columns
-    ]
     extended_features = extended_raw_features + [
         f"{name}__missing" for name in extended_raw_features
         if f"{name}__missing" in frame.columns
+        and f"{name}__missing" not in base_features
     ]
     feature_groups = {
         "returns_volatility": FEATURE_COLUMNS[:7],
@@ -208,11 +394,29 @@ def _build_dataset(raw: pd.DataFrame):
         ],
         "combined_research_candidates": RESEARCH_FEATURE_COLUMNS,
     }
-    folds = purged_walk_forward_folds(train, n_folds=5, min_train=350, min_test=100)
+    folds = purged_walk_forward_folds(
+        train, n_folds=5, min_train=350, min_test=100
+    )
     if len(folds) < 2:
         raise RuntimeError(f"Insufficient eligible purged folds: {len(folds)}")
+    feature_metadata = {
+        "feature_parity": True,
+        "core_features": list(features),
+        "missingness_features": list(missingness_features),
+        "dxy_fetch_status": dxy_fetch_status,
+        "dxy_feature_available": bool(dxy_feature_available),
+        "macro_feature_names": list(macro_features),
+        "macro_feature_audit": macro_feature_audit,
+        "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
+        "advanced_feature_status": advanced_feature_status,
+        "advanced_feature_names": list(advanced_features),
+        "advanced_feature_diagnostics": advanced_diagnostics,
+        "feature_count_before_research_additions": int(len(base_features)),
+        "research_candidate_columns": list(FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS),
+        "promotion_allowed": False,
+    }
     live = frame.iloc[-1:]
-    return train, live, folds, base_features, feature_groups
+    return train, live, folds, base_features, feature_groups, feature_metadata
 
 
 def _expected_calibration_error(y_true, probability_up, n_bins: int = 5) -> float:
@@ -405,7 +609,7 @@ def main():
     parser.add_argument("--provider", choices=("auto", "twelve_data", "yahoo"), default="auto")
     args = parser.parse_args()
     raw, source_metadata = _download_hourly(args.provider)
-    train, live, folds, base_features, feature_groups = _build_dataset(raw)
+    train, live, folds, base_features, feature_groups, feature_metadata = _build_dataset(raw)
     logger.info(
         "Group ablation data rows=%d folds=%d first=%s last=%s base_features=%d",
         len(train), len(folds), train.index.min(), train.index.max(), len(base_features),
@@ -596,6 +800,7 @@ def main():
         "research_only": True,
         "provider": source_metadata.get("provider"),
         "source_metadata": source_metadata,
+        "feature_metadata": feature_metadata,
         "interval": "H1",
         "target": "EUR/USD close higher after 72 completed H1 bars",
         "data_rows": int(len(train)),

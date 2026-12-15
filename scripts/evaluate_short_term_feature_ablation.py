@@ -142,6 +142,8 @@ def _build_dataset(raw: pd.DataFrame):
             dxy_frame.index = pd.to_datetime(dxy_frame.index, utc=True, errors="coerce")
             dxy_frame = dxy_frame[~dxy_frame.index.isna()]
             dxy_frame = dxy_frame[~dxy_frame.index.duplicated(keep="last")]
+            # Match main.py: both sides of the as-of merge use datetime as key.
+            dxy_frame.index.name = "datetime"
             dxy_frame["Close_DXY"] = pd.to_numeric(
                 dxy_frame["Close_DXY"], errors="coerce"
             )

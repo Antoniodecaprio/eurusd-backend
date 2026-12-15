@@ -1576,13 +1576,19 @@ def _parse_fred_observations(payload: Any, series_id: str) -> pd.Series:
     return series
 
 
-def _fred_observations(series_id: str, api_key: str) -> pd.Series:
+_FRED_HTTP_LOCAL = threading.local()
+
+
+def _fred_observations(
+    series_id: str, api_key: str, observation_start: str = "1999-01-01"
+) -> pd.Series:
     series_id = str(series_id).strip().upper()
+    observation_start = str(observation_start).strip()
     if not series_id or not api_key.strip():
         raise ValueError("fred_request_missing_series_or_api_key")
-    # The response is independent of the key; avoid weak last-four-character
-    # cache identity and never retain the secret in cache keys or diagnostics.
-    key = series_id
+    # Keep the longer history for macro fair-value research, while allowing
+    # live context consumers to request a bounded recent window.
+    key = f"{series_id}:{observation_start}"
     cached = _FRED_CACHE.get(key)
     now = perf_counter()
     ttl = max(0.0, min(float(os.getenv("FRED_CACHE_TTL_SECONDS", FRED_CACHE_TTL_SECONDS)), 86400.0))
@@ -1591,13 +1597,17 @@ def _fred_observations(series_id: str, api_key: str) -> pd.Series:
         if now - fetched_at < ttl:
             return cached_series.copy()
         _FRED_CACHE.pop(key, None)
-    response = requests.get(
+    session = getattr(_FRED_HTTP_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _FRED_HTTP_LOCAL.session = session
+    response = session.get(
         "https://api.stlouisfed.org/fred/series/observations",
         params={
             "series_id": series_id, "api_key": api_key, "file_type": "json",
-            "observation_start": "1999-01-01", "sort_order": "asc",
+            "observation_start": observation_start, "sort_order": "asc",
         },
-        timeout=(4, 20),
+        timeout=(3, 12),
     )
     response.raise_for_status()
     try:

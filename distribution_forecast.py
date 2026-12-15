@@ -149,3 +149,49 @@ def assess_distribution_quality(validation, min_sample_count=100, coverage_toler
         "nominal_interval": "Q05-Q95",
         "coverage_tolerance": float(coverage_tolerance),
     }
+
+
+def probability_up_from_quantiles(quantiles):
+    """Approximate P(return > 0) from a monotone terminal quantile curve.
+
+    This is a distribution/classifier coherence diagnostic only. It is not a
+    calibrated replacement for the independently evaluated directional model.
+    """
+    levels = np.asarray([0.05, 0.25, 0.50, 0.75, 0.95], dtype=float)
+    keys = ("0.05", "0.25", "0.5", "0.75", "0.95")
+    if not isinstance(quantiles, dict):
+        return {"status": "unavailable", "probability_up": None, "lower_bound": None,
+                "upper_bound": None, "method": "piecewise_linear_quantile_interpolation"}
+    try:
+        values = np.asarray([quantiles[key] for key in keys], dtype=float)
+    except (KeyError, TypeError, ValueError):
+        return {"status": "unavailable", "probability_up": None, "lower_bound": None,
+                "upper_bound": None, "method": "piecewise_linear_quantile_interpolation"}
+    if not np.isfinite(values).all():
+        return {"status": "unavailable", "probability_up": None, "lower_bound": None,
+                "upper_bound": None, "method": "piecewise_linear_quantile_interpolation"}
+    values = np.sort(values)
+    method = "piecewise_linear_quantile_interpolation"
+    if values[0] > 0.0:
+        return {"status": "lower_bound", "probability_up": None, "lower_bound": 0.95,
+                "upper_bound": None, "method": method}
+    if values[-1] < 0.0:
+        return {"status": "upper_bound", "probability_up": None, "lower_bound": None,
+                "upper_bound": 0.05, "method": method}
+    for index in range(len(levels) - 1):
+        lower_value, upper_value = values[index], values[index + 1]
+        if lower_value <= 0.0 <= upper_value:
+            if upper_value == lower_value:
+                continue
+            cdf_at_zero = levels[index] + (
+                (0.0 - lower_value) / (upper_value - lower_value)
+            ) * (levels[index + 1] - levels[index])
+            return {
+                "status": "interpolated",
+                "probability_up": float(np.clip(1.0 - cdf_at_zero, 0.0, 1.0)),
+                "lower_bound": None,
+                "upper_bound": None,
+                "method": method,
+            }
+    return {"status": "degenerate", "probability_up": None, "lower_bound": None,
+            "upper_bound": None, "method": method}

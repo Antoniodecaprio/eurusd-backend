@@ -26,29 +26,69 @@ from main import (
     short_term_feature_columns,
 )
 from probability_engine import run_probability_engine
+from fetch_eurusd_research_data import fetch_eurusd_h1
 from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("short_term_feature_ablation")
 
 
-def _download_hourly() -> pd.DataFrame:
-    frame = yf.download(
-        "EURUSD=X", period="730d", interval="1h",
-        auto_adjust=False, progress=False, threads=False,
-    )
-    if frame is None or frame.empty:
-        raise RuntimeError("Yahoo Finance returned no EURUSD=X hourly history.")
-    if isinstance(frame.columns, pd.MultiIndex):
-        frame.columns = frame.columns.get_level_values(0)
-    frame.columns = [str(column).title() for column in frame.columns]
+def _download_hourly(provider: str = "auto") -> tuple[pd.DataFrame, dict]:
+    """Acquire completed H1 candles; prefer the same provider as the live model."""
+    selected = provider
+    if selected == "auto":
+        selected = "twelve_data" if (
+            os.getenv("TWELVE_DATA_KEY") or os.getenv("TWELVE_DATA_API_KEY")
+        ) else "yahoo"
+
+    if selected == "twelve_data":
+        if not (os.getenv("TWELVE_DATA_KEY") or os.getenv("TWELVE_DATA_API_KEY")):
+            raise RuntimeError("Twelve Data source requested but TWELVE_DATA_KEY is missing.")
+        output = Path("artifacts/short_term_ablation_source_h1.csv")
+        metadata = fetch_eurusd_h1(output=output, outputsize=2500)
+        downloaded = pd.read_csv(output)
+        if "timestamp" not in downloaded:
+            raise RuntimeError("Twelve Data acquisition omitted its UTC timestamp field.")
+        downloaded["timestamp"] = pd.to_datetime(
+            downloaded["timestamp"], utc=True, errors="coerce"
+        )
+        frame = downloaded.set_index("timestamp").rename(
+            columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"}
+        )
+        frame = frame[["Open", "High", "Low", "Close"]]
+        frame = frame.loc[frame.index < pd.Timestamp.now(tz="UTC").floor("h")]
+        source_metadata = {
+            **metadata,
+            "source_match": True,
+            "source_role": "same_provider_as_live_short_term_engine",
+        }
+    elif selected == "yahoo":
+        frame = yf.download(
+            "EURUSD=X", period="730d", interval="1h",
+            auto_adjust=False, progress=False, threads=False,
+        )
+        if frame is None or frame.empty:
+            raise RuntimeError("Yahoo Finance returned no EURUSD=X hourly history.")
+        if isinstance(frame.columns, pd.MultiIndex):
+            frame.columns = frame.columns.get_level_values(0)
+        frame.columns = [str(column).title() for column in frame.columns]
+        required = ["Open", "High", "Low", "Close"]
+        if any(column not in frame for column in required):
+            raise RuntimeError("Yahoo Finance hourly response is missing OHLC columns.")
+        frame = frame[required].copy()
+        frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
+        frame = frame[~frame.index.isna()].sort_index()
+        frame = frame[~frame.index.duplicated(keep="last")]
+        source_metadata = {
+            "provider": "Yahoo Finance EURUSD=X",
+            "interval": "H1",
+            "source_match": False,
+            "source_role": "independent_research_proxy_only",
+        }
+    else:
+        raise ValueError("provider must be auto, twelve_data, or yahoo")
+
     required = ["Open", "High", "Low", "Close"]
-    if any(column not in frame for column in required):
-        raise RuntimeError("Yahoo Finance hourly response is missing OHLC columns.")
-    frame = frame[required].copy()
-    frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
-    frame = frame[~frame.index.isna()].sort_index()
-    frame = frame[~frame.index.duplicated(keep="last")]
     for column in required:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     valid = (
@@ -57,15 +97,21 @@ def _download_hourly() -> pd.DataFrame:
         & (frame["High"] >= frame[["Open", "Close", "Low"]].max(axis=1))
         & (frame["Low"] <= frame[["Open", "Close", "High"]].min(axis=1))
     )
-    frame = frame.loc[valid]
-    # Yahoo candle timestamps mark the opening of the hour. Do not use a
-    # currently-forming bar as either a feature origin or a live row.
+    frame = frame.loc[valid].sort_index()
+    # Both providers timestamp the start of the H1 candle; only completed bars
+    # may become feature origins or live evaluation rows.
     frame = frame.loc[frame.index < pd.Timestamp.now(tz="UTC").floor("h")]
     if len(frame) < 1500:
         raise RuntimeError(f"Only {len(frame)} valid completed H1 candles; need at least 1500.")
-    # Match the production short-term training window instead of letting the
-    # research source silently dominate through a much longer history.
-    return frame.tail(2500).copy()
+    frame = frame.tail(2500).copy()
+    source_metadata.update({
+        "valid_completed_h1_candles": int(len(frame)),
+        "first_candle_open_utc": frame.index.min().isoformat(),
+        "last_candle_open_utc": frame.index.max().isoformat(),
+        "source_gap_count": int((frame.index.to_series().diff() > pd.Timedelta(hours=1)).sum()),
+        "research_history_window": "last 2500 valid completed H1 candles",
+    })
+    return frame, source_metadata
 
 
 def _build_dataset(raw: pd.DataFrame):
@@ -190,14 +236,18 @@ def _summarize(result: dict) -> dict:
 
 
 def main():
-    raw = _download_hourly()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provider", choices=("auto", "twelve_data", "yahoo"), default="auto")
+    args = parser.parse_args()
+    raw, source_metadata = _download_hourly(args.provider)
     train, live, folds, base_features, feature_groups = _build_dataset(raw)
     logger.info(
         "Group ablation data rows=%d folds=%d first=%s last=%s base_features=%d",
         len(train), len(folds), train.index.min(), train.index.max(), len(base_features),
     )
     baseline = run_probability_engine(
-        train, base_features, live[base_features].copy(), folds
+        train, base_features, live[base_features].copy(), folds,
+        include_validation_predictions=True,
     )
     baseline_summary = _summarize(baseline)
     results = {}
@@ -210,7 +260,8 @@ def main():
         )
         logger.info("Running feature group %s with %d features", group_name, len(features))
         candidate = run_probability_engine(
-            train, features, live[features].copy(), folds
+            train, features, live[features].copy(), folds,
+            include_validation_predictions=True,
         )
         summary = _summarize(candidate)
         results[group_name] = {
@@ -238,7 +289,8 @@ def main():
         }
     result = {
         "research_only": True,
-        "provider": "Yahoo Finance EURUSD=X",
+        "provider": source_metadata.get("provider"),
+        "source_metadata": source_metadata,
         "interval": "H1",
         "target": "EUR/USD close higher after 72 completed H1 bars",
         "data_rows": int(len(train)),
@@ -253,7 +305,7 @@ def main():
             "same_chronological_origins": True,
             "purged_72_bar_target_windows": True,
             "promotion_allowed": False,
-            "note": "Yahoo proxy is a portability and feature-ablation check only. AFML-inspired fractional-difference/entropy and OHLC range-volatility groups are research candidates only. No group is promoted by this script. Production promotion requires Twelve Data evaluation and a later untouched holdout.",
+            "note": "Candidate selection is research-only. Brier score must fall (Brier skill must rise), paired moving-block uncertainty must support improvement, log loss must not deteriorate, and gains must be consistent across folds. Even a passing Twelve Data screen is not sufficient for live promotion until a later locked holdout passes.",
         },
     }
     output = Path("artifacts/short_term_feature_group_ablation.json")

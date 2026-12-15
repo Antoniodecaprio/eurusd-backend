@@ -107,16 +107,28 @@ def _download_hourly(provider: str = "auto") -> tuple[pd.DataFrame, dict]:
     frame = frame.loc[valid].sort_index()
     # Both providers timestamp the start of the H1 candle; only completed bars
     # may become feature origins or live evaluation rows.
-    frame = frame.loc[frame.index < pd.Timestamp.now(tz="UTC").floor("h")]
+    now_utc = pd.Timestamp.now(tz="UTC")
+    frame = frame.loc[frame.index < now_utc.floor("h")]
     if len(frame) < 1500:
         raise RuntimeError(f"Only {len(frame)} valid completed H1 candles; need at least 1500.")
     frame = frame.tail(2500).copy()
+    latest_candle_age_minutes = (
+        now_utc - pd.Timestamp(frame.index[-1])
+    ).total_seconds() / 60.0
+    # Same freshness guard as validate_hourly_ohlc in the live short-term API.
+    if not np.isfinite(latest_candle_age_minutes) or not 45.0 <= latest_candle_age_minutes <= 135.0:
+        raise RuntimeError(
+            "Latest completed H1 candle fails live freshness policy "
+            f"({latest_candle_age_minutes:.1f} minutes old; expected 45-135)."
+        )
     source_metadata.update({
         "valid_completed_h1_candles": int(len(frame)),
         "first_candle_open_utc": frame.index.min().isoformat(),
         "last_candle_open_utc": frame.index.max().isoformat(),
+        "candle_age_minutes": round(float(latest_candle_age_minutes), 1),
         "source_gap_count": int((frame.index.to_series().diff() > pd.Timedelta(hours=1)).sum()),
         "research_history_window": "last 2500 valid completed H1 candles",
+        "live_candle_freshness_policy_minutes": [45, 135],
     })
     return frame, source_metadata
 

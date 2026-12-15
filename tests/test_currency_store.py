@@ -73,6 +73,38 @@ class CurrencyStoreTests(unittest.TestCase):
         self.assertEqual(meta["pages_read"], 1)
         self.assertEqual(len(histories["EURGBP"]), 1)
 
+    @patch("v6.currency_store.requests.get")
+    def test_archive_reads_report_bounded_concurrency(self, get):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = []
+        get.return_value = response
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            histories, meta = load_currency_histories(
+                ["EURGBP", "EURJPY", "EURCHF", "EURUSD", "USDJPY"],
+                "H1", start_at="2026-01-01T00:00:00Z",
+                end_at="2026-01-02T00:00:00Z", max_workers=20,
+            )
+        self.assertEqual(histories, {})
+        self.assertEqual(meta["read_concurrency"], 4)
+        self.assertEqual(meta["pages_read"], 5)
+        self.assertEqual(get.call_count, 5)
+
+    def test_archive_rejects_inverted_time_window(self):
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            with self.assertRaisesRegex(ValueError, "archive_window_start_after_end"):
+                load_currency_histories(
+                    ["EURGBP"], "H1",
+                    start_at="2026-01-02T00:00:00Z",
+                    end_at="2026-01-01T00:00:00Z",
+                )
+
     @patch("v6.currency_store.requests.post")
     def test_archive_upserts_observations_with_provenance(self, post):
         response = Mock()

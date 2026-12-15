@@ -438,7 +438,7 @@ def fetch_currency_inputs(
             if len(getattr(candles, "index", [])) else None,
             end_at=getattr(candles, "index", pd.DatetimeIndex([])).max()
             if len(getattr(candles, "index", [])) else None,
-            max_rows_per_pair=max(1000, len(candles) + 100),
+            max_rows_per_pair=max(1000, len(candles) + 100) if candles is not None else 3000,
         )
     except Exception as exc:
         archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}

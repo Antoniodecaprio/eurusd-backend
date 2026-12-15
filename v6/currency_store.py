@@ -41,16 +41,18 @@ def persist_currency_histories(
     histories: dict[str, pd.Series],
     metadata: dict[str, dict[str, Any]],
     timeframe: str,
+    *,
+    max_workers: int = 4,
 ) -> dict[str, Any]:
-    """Idempotently upsert observed closes; never fabricate missing timestamps."""
+    """Idempotently upsert histories with bounded concurrency; archive remains best-effort."""
     config = _config()
     if not config:
         return {"status": "not_configured", "persisted_rows": 0}
     url, key = config
-    total = 0
-    errors: dict[str, str] = {}
     captured_at = datetime.now(timezone.utc).isoformat()
-    for pair, series in histories.items():
+
+    def write_pair(item: tuple[str, pd.Series]) -> tuple[str, int, str | None]:
+        pair, series = item
         meta = metadata.get(pair, {})
         provider = str(meta.get("provider", "unknown"))[:80]
         provider_source = str(meta.get("provider_source", "unknown"))[:160]
@@ -61,41 +63,46 @@ def persist_currency_histories(
             if not pd.notna(value) or float(value) <= 0:
                 continue
             ts = pd.Timestamp(stamp)
-            if ts.tzinfo is None:
-                ts = ts.tz_localize("UTC")
-            else:
-                ts = ts.tz_convert("UTC")
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
             rows.append({
-                "pair": pair,
-                "timeframe": timeframe.upper(),
-                "observed_at": ts.isoformat(),
-                "close": float(value),
-                "provider": provider,
-                "provider_source": provider_source,
-                "provider_family": family,
-                "captured_at": captured_at,
+                "pair": pair, "timeframe": timeframe.upper(),
+                "observed_at": ts.isoformat(), "close": float(value),
+                "provider": provider, "provider_source": provider_source,
+                "provider_family": family, "captured_at": captured_at,
             })
+        persisted = 0
         try:
             for offset in range(0, len(rows), UPSERT_CHUNK):
+                chunk = rows[offset:offset + UPSERT_CHUNK]
                 response = requests.post(
                     f"{url}/rest/v1/{TABLE}",
                     params={"on_conflict": "pair,timeframe,observed_at,provider_family"},
-                    headers=_headers(key, write=True),
-                    json=rows[offset:offset + UPSERT_CHUNK],
-                    timeout=(3, 12),
+                    headers=_headers(key, write=True), json=chunk, timeout=(3, 12),
                 )
                 response.raise_for_status()
-                total += len(rows[offset:offset + UPSERT_CHUNK])
+                persisted += len(chunk)
+            return pair, persisted, None
         except Exception as exc:
-            errors[pair] = type(exc).__name__
             logger.warning("Currency archive write failed for %s: %s", pair, type(exc).__name__)
+            return pair, persisted, type(exc).__name__
+
+    workers = max(1, min(int(max_workers), 4, len(histories) or 1))
+    total = 0
+    errors: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="currency-archive-write") as pool:
+        futures = [pool.submit(write_pair, item) for item in histories.items()]
+        for future in as_completed(futures):
+            pair, persisted, error = future.result()
+            total += persisted
+            if error:
+                errors[pair] = error
     return {
         "status": "partial" if errors else "available",
         "persisted_rows": total,
         "pair_write_errors": errors,
+        "write_concurrency": workers,
         "table": TABLE,
     }
-
 
 def load_currency_histories(
     pairs: list[str], timeframe: str, *,

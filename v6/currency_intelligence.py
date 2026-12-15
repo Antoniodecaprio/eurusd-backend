@@ -16,6 +16,7 @@ from io import StringIO
 from math import erf, sqrt
 import logging
 import os
+import time
 from typing import Any
 from threading import Event
 
@@ -405,10 +406,13 @@ def fetch_currency_inputs(
         raise ValueError("currency_timeframe_unsupported")
     if cancel_event is not None and cancel_event.is_set():
         raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
+    pipeline_started = time.perf_counter()
+    stage_timings_ms: dict[str, float] = {}
     histories: dict[str, pd.Series] = {}
     pair_metadata: dict[str, Any] = {}
     errors: dict[str, str] = {}
     pairs = (*EUR_PAIRS, *USD_PAIRS)
+    pair_fetch_started = time.perf_counter()
     pool = ThreadPoolExecutor(max_workers=min(5, len(pairs)), thread_name_prefix="currency-pair")
     futures = {pool.submit(fetch_pair_history, pair, tf): pair for pair in pairs}
     done, pending = wait(futures, timeout=CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS)
@@ -423,14 +427,18 @@ def fetch_currency_inputs(
         errors[pair] = f"pair_fetch_timeout_after_{CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS}_seconds"
         future.cancel()
     pool.shutdown(wait=False, cancel_futures=True)
+    stage_timings_ms["pair_fetch_wait"] = round((time.perf_counter() - pair_fetch_started) * 1000, 2)
     if cancel_event is not None and cancel_event.is_set():
         raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
 
     from .currency_store import load_currency_histories, merge_currency_histories, persist_currency_histories
+    archive_write_started = time.perf_counter()
     try:
         archive_write = persist_currency_histories(histories, pair_metadata, tf)
     except Exception as exc:
         archive_write = {"status": "degraded", "error": type(exc).__name__}
+    stage_timings_ms["archive_write"] = round((time.perf_counter() - archive_write_started) * 1000, 2)
+    archive_read_started = time.perf_counter()
     try:
         archived, archive_read = load_currency_histories(
             list(pairs), tf,
@@ -442,10 +450,16 @@ def fetch_currency_inputs(
         )
     except Exception as exc:
         archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}
+    stage_timings_ms["archive_read"] = round((time.perf_counter() - archive_read_started) * 1000, 2)
+    merge_started = time.perf_counter()
     histories = merge_currency_histories(histories, archived)
+    stage_timings_ms["archive_merge"] = round((time.perf_counter() - merge_started) * 1000, 2)
     if cancel_event is not None and cancel_event.is_set():
         raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
+    reference_started = time.perf_counter()
     reference, reference_metadata = fetch_reference_context()
+    stage_timings_ms["reference_context"] = round((time.perf_counter() - reference_started) * 1000, 2)
+    stage_timings_ms["total_collection_and_processing"] = round((time.perf_counter() - pipeline_started) * 1000, 2)
     return histories, {
         "requested_pairs": list(pairs),
         "pair_metadata": pair_metadata,
@@ -455,7 +469,8 @@ def fetch_currency_inputs(
         "source_independence_status": "not_assumed",
         "source_independence_note": "Cross-pair prices are correlated market observations, not independent confirmations.",
         "pair_fetch_timeout_seconds": CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS,
-        "pair_fetch_concurrency": len(pairs),
+        "pair_fetch_concurrency": min(5, len(pairs)),
+        "stage_timings_ms": stage_timings_ms,
         "persistent_history": {
             "write": archive_write, "read": archive_read,
             "archive_augmented_pairs": sorted(set(archived) - set(pair_metadata)),
@@ -886,14 +901,19 @@ def fit_currency_derived_forecast(
     if tf not in INTERVALS or int(horizon_bars) < 1 or int(horizon_bars) > 240:
         return {"status": "unavailable", "reason": "unsupported_currency_model_horizon",
                 "diagnostics": {}}
+    stage_timings_ms: dict[str, float] = {}
+    model_started = time.perf_counter()
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
+        collection_started = time.perf_counter()
         histories, source_meta, reference, reference_meta = fetch_currency_inputs(
             tf, cancel_event=cancel_event, candles=candles
         )
+        stage_timings_ms["collection_and_archive"] = round((time.perf_counter() - collection_started) * 1000, 2)
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
+        feature_started = time.perf_counter()
         features, feature_meta = build_currency_features(
             candles, histories, reference, timeframe=tf,
             include_fractional_features=include_fractional_features,
@@ -933,6 +953,7 @@ def fit_currency_derived_forecast(
                 raise CurrencyIntelligenceError(
                     "rate_spread_ablation_feature_origins_not_aligned"
                 )
+        stage_timings_ms["feature_engineering"] = round((time.perf_counter() - feature_started) * 1000, 2)
         close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
         close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
         close = close.where(np.isfinite(close) & (close > 0))
@@ -981,6 +1002,7 @@ def fit_currency_derived_forecast(
             offsets = np.linspace(0, len(candidate_rows) - 1, CURRENCY_VALIDATION_ORIGIN_BUDGET).round().astype(int)
             candidate_rows = candidate_rows[np.unique(offsets)]
         last_origin_position = -10**12
+        validation_started = time.perf_counter()
         for row_index in candidate_rows:
             if cancel_event is not None and cancel_event.is_set():
                 raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
@@ -1053,6 +1075,7 @@ def fit_currency_derived_forecast(
             validation_origins.append(features.index[row_index].isoformat())
             last_origin_position = origin_position
 
+        stage_timings_ms["walk_forward_validation"] = round((time.perf_counter() - validation_started) * 1000, 2)
         # Validation lists can contain NaN for a failed candidate. Preserve a
         # common origin set for fair model-vs-baseline comparison.
         actual = np.asarray(validation_actual, dtype=float)
@@ -1250,6 +1273,7 @@ def fit_currency_derived_forecast(
             shrinkage = 0.20
             promotion_state = "validation_pending_or_no_skill_vs_random_walk"
 
+        final_fit_started = time.perf_counter()
         final_predictions: dict[str, float] = {}
         final_models: dict[str, Any] = {}
         x_current = features.iloc[-1].to_numpy(dtype=float).reshape(1, -1)
@@ -1261,6 +1285,7 @@ def fit_currency_derived_forecast(
                 _fit_predict(model, x_train_all, y_train_all, x_current)[0]
             )
             final_models[name] = model
+        stage_timings_ms["final_model_fits"] = round((time.perf_counter() - final_fit_started) * 1000, 2)
         blended = float(sum(weights[name] * final_predictions[name] for name in model_names))
         expected_log_return = blended * shrinkage
 
@@ -1388,6 +1413,11 @@ def fit_currency_derived_forecast(
             "diagnostics": {
                 "model_family": "currency_strength_supervised_walk_forward_ensemble",
                 "trading_enabled": False,
+                "stage_timings_ms": {
+                    **stage_timings_ms,
+                    "total_until_failure": round((time.perf_counter() - model_started) * 1000, 2),
+                },
+                "pair_sources": locals().get("source_meta", {}),
             },
         }
 

@@ -106,6 +106,45 @@ class CurrencyStoreTests(unittest.TestCase):
                 )
 
     @patch("v6.currency_store.requests.post")
+    def test_archive_writes_are_bounded_and_concurrent(self, post):
+        import threading
+        import time
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def delayed_post(*args, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            response = Mock()
+            response.raise_for_status.return_value = None
+            return response
+
+        post.side_effect = delayed_post
+        stamp = pd.Timestamp("2026-01-01T00:00:00Z")
+        histories = {
+            pair: pd.Series([0.85], index=[stamp])
+            for pair in ("EURGBP", "EURJPY", "EURCHF", "EURAUD", "USDJPY")
+        }
+        metadata = {pair: {"provider": "test", "provider_source": "test",
+                           "provider_family": "test"} for pair in histories}
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            result = persist_currency_histories(histories, metadata, "H1", max_workers=20)
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(result["write_concurrency"], 4)
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, 4)
+        self.assertEqual(result["persisted_rows"], 5)
+
+    @patch("v6.currency_store.requests.post")
     def test_archive_upserts_observations_with_provenance(self, post):
         response = Mock()
         response.raise_for_status.return_value = None

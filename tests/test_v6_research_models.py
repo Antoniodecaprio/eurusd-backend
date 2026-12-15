@@ -9,6 +9,7 @@ from v6.research_models import (
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
     _msm_expectation, ARIMA_CANDIDATE_PQ, _select_arima_differencing_order,
     _tar_setar_predictive_paths, _msm_conditional_innovation_diagnostics,
+    _msm_expectation_python, _msm_expectation_numba_kernel, _MSM_NUMBA_AVAILABLE,
 )
 
 
@@ -338,6 +339,38 @@ class ResearchModelTests(unittest.TestCase):
         self.assertGreater(result["median"], 0)
         self.assertAlmostEqual(result["probability_up"] + result["probability_down"], 1.0, places=6)
         self.assertEqual(len(result["diagnostics"]["states"]), 2)
+        diagnostics = result["diagnostics"]
+        self.assertEqual(
+            diagnostics["expectation_backend"],
+            "numba_nopython" if _MSM_NUMBA_AVAILABLE else "python_reference_fallback",
+        )
+        self.assertGreater(diagnostics["expectation_evaluations"], 0)
+        self.assertGreater(diagnostics["expectation_seconds"], 0.0)
+        self.assertGreater(diagnostics["fit_seconds"], diagnostics["expectation_seconds"])
+        self.assertEqual(diagnostics["estimation_return_observations"], 899)
+
+    def test_msm_numba_expectation_matches_python_reference_on_full_window(self):
+        if not _MSM_NUMBA_AVAILABLE:
+            self.skipTest("Numba is not installed in this environment")
+        returns = np.diff(np.log(synthetic_prices(n=2501, seed=314)))
+        means = np.array([-0.00002, 0.00003])
+        variances = np.array([2.5e-7, 1.8e-6])
+        transition = np.array([[0.93, 0.07], [0.11, 0.89]])
+        initial = np.array([0.4, 0.6])
+        floor = 1e-12
+
+        accelerated = _msm_expectation(
+            returns, means, variances, transition, initial, floor
+        )
+        reference = _msm_expectation_python(
+            returns, means, variances, transition, initial, floor
+        )
+
+        self.assertAlmostEqual(accelerated[0], reference[0], places=8)
+        np.testing.assert_allclose(accelerated[1], reference[1], rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(accelerated[2], reference[2], rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(accelerated[3], reference[3], rtol=1e-9, atol=1e-10)
+        self.assertTrue(_msm_expectation_numba_kernel.nopython_signatures)
 
     def test_tar_recursive_paths_match_independent_two_step_enumeration(self):
         # Exact finite-support reference enumerates all residual paths.

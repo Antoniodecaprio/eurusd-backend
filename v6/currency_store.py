@@ -214,3 +214,68 @@ def merge_currency_histories(
         series = pd.concat(parts).sort_index()
         merged[pair] = series[~series.index.duplicated(keep="last")].rename(pair)
     return merged
+
+
+FORECAST_CACHE_TABLE = "v6_currency_forecast_cache"
+
+
+def save_currency_forecast(
+    forecast: dict[str, Any], *, timeframe: str, horizon_bars: int,
+    fractional_features: bool = False, rate_spread_ablation: bool = False,
+    candle_close_at: str | None = None,
+) -> dict[str, Any]:
+    """Persist the latest completed research forecast for instant read-path serving."""
+    config = _config()
+    if not config:
+        return {"status": "not_configured"}
+    url, key = config
+    payload = {
+        "timeframe": timeframe.upper(),
+        "horizon_bars": int(horizon_bars),
+        "fractional_features": bool(fractional_features),
+        "rate_spread_ablation": bool(rate_spread_ablation),
+        "forecast": forecast,
+        "validation_summary": (forecast.get("diagnostics") or {}).get("candidate_validation"),
+        "candle_close_at": candle_close_at,
+        "issued_at": datetime.now(timezone.utc).isoformat(),
+    }
+    response = requests.post(
+        f"{url}/rest/v1/{FORECAST_CACHE_TABLE}",
+        params={"on_conflict": "timeframe,horizon_bars,fractional_features,rate_spread_ablation"},
+        headers={
+            **_headers(key, write=True),
+            "Prefer": "resolution=merge-duplicates,return=representation",
+        },
+        json=payload,
+        timeout=(3, 12),
+    )
+    response.raise_for_status()
+    return {"status": "persisted", "rows": len(response.json()) if response.content else 1}
+
+
+def load_currency_forecast(
+    *, timeframe: str, horizon_bars: int,
+    fractional_features: bool = False, rate_spread_ablation: bool = False,
+) -> dict[str, Any] | None:
+    """Read the last good forecast; never run training on the API request path."""
+    config = _config()
+    if not config:
+        return None
+    url, key = config
+    response = requests.get(
+        f"{url}/rest/v1/{FORECAST_CACHE_TABLE}",
+        params={
+            "select": "forecast,issued_at,candle_close_at,validation_summary",
+            "timeframe": f"eq.{timeframe.upper()}",
+            "horizon_bars": f"eq.{int(horizon_bars)}",
+            "fractional_features": f"eq.{str(bool(fractional_features)).lower()}",
+            "rate_spread_ablation": f"eq.{str(bool(rate_spread_ablation)).lower()}",
+            "order": "issued_at.desc",
+            "limit": "1",
+        },
+        headers=_headers(key),
+        timeout=(2, 5),
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if isinstance(rows, list) and rows else None

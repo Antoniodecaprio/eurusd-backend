@@ -3,6 +3,7 @@ import pandas as pd
 
 from distribution_forecast import (
     QUANTILES,
+    assess_distribution_quality,
     evaluate_quantiles,
     fit_predict_quantiles,
 )
@@ -55,3 +56,37 @@ def test_quantile_evaluation_compares_against_fold_specific_training_baseline():
     assert 0.0 <= result["central_90_interval_coverage"] <= 1.0
     assert result["central_90_interval_mean_width"] >= 0.0
     assert np.isfinite(result["mean_pinball_loss"])
+
+
+def test_distribution_quality_refuses_underperforming_undercovered_nominal_fan():
+    result = assess_distribution_quality({
+        "status": "evaluated",
+        "sample_count": 1957,
+        "mean_pinball_skill_score": -0.10,
+        "central_90_interval_coverage": 0.62,
+    })
+    assert result["status"] == "not_validated"
+    assert "quantile_model_does_not_beat_training_quantile_baseline" in result["issues"]
+    assert "nominal_90_interval_undercoverage" in result["issues"]
+
+
+def test_distribution_quality_requires_positive_skill_and_near_nominal_coverage():
+    result = assess_distribution_quality({
+        "status": "evaluated",
+        "sample_count": 300,
+        "mean_pinball_skill_score": 0.04,
+        "central_90_interval_coverage": 0.89,
+    })
+    assert result["status"] == "candidate"
+    assert result["issues"] == []
+
+
+def test_distribution_quality_marks_small_sample_unvalidated():
+    result = assess_distribution_quality({
+        "status": "evaluated",
+        "sample_count": 30,
+        "mean_pinball_skill_score": 0.10,
+        "central_90_interval_coverage": 0.90,
+    })
+    assert result["status"] == "not_validated"
+    assert "insufficient_matured_oos_sample" in result["issues"]

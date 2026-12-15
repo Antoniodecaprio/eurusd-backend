@@ -1357,6 +1357,11 @@ def fit_currency_derived_forecast(
             "validation_origin_budget": CURRENCY_VALIDATION_ORIGIN_BUDGET,
             "model_fit_profile": CURRENCY_MODEL_FIT_PROFILE,
             "pair_fetch_timeout_seconds": CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS,
+                "stage_timings_ms": {
+                    **(source_meta.get("stage_timings_ms") or {}),
+                    **stage_timings_ms,
+                    "total_model_execution": round((time.perf_counter() - model_started) * 1000, 2),
+                },
                 "validation_origin_count": int(len(validation_origins)),
                 "random_walk_baseline_rmse": baseline_rmse,
                 "candidate_validation": metrics,

@@ -353,9 +353,6 @@ def _build_dataset(raw: pd.DataFrame):
 
     # The production endpoint selects the same feature families and uses the
     # same minimum coverage rule before adding fold-local missingness indicators.
-    screened_feature_names = [
-        name for name in SCREENED_FEATURE_COLUMNS if name in features
-    ]
     features = (
         short_term_feature_columns(dxy_feature_available, macro_features)
         + advanced_features
@@ -370,6 +367,9 @@ def _build_dataset(raw: pd.DataFrame):
     features = [
         name for name in features
         if int(frame[name].notna().sum()) >= max(25, int(len(frame) * 0.05))
+    ]
+    screened_feature_names = [
+        name for name in SCREENED_FEATURE_COLUMNS if name in features
     ]
     missingness_features = []
     for name in list(features):
@@ -428,8 +428,8 @@ def _build_dataset(raw: pd.DataFrame):
     feature_metadata = {
         "feature_selection_rules_mirrored": True,
         "feature_scope": (
-            "live_V4.4_core_plus_available_DXY_FRED_and_advanced_features"
-            "_plus_research_candidates"
+            "live_V4.4_core_plus_available_DXY_FRED_advanced_and_screened_OHLC_volatility"
+            "_plus_remaining_research_candidates"
         ),
         "source_snapshot_note": (
             "Twelve Data EUR/USD, Yahoo DXY and FRED/ALFRED are fetched during this "
@@ -829,7 +829,7 @@ def main():
 
     natural_meta_feature_groups = {}
     natural_meta_feature_comparisons = {}
-    for group_name in ("candle_and_time", "afml_fractional_entropy", "ohlc_range_volatility"):
+    for group_name in ("candle_and_time", "afml_fractional_entropy"):
         group_columns = feature_groups[group_name]
         features = list(base_features) + list(group_columns)
         features.extend(
@@ -893,7 +893,7 @@ def main():
 
     natural_base_meta_feature_groups = {}
     natural_base_meta_feature_comparisons = {}
-    for group_name in ("candle_and_time", "afml_fractional_entropy", "ohlc_range_volatility"):
+    for group_name in ("candle_and_time", "afml_fractional_entropy"):
         group_columns = feature_groups[group_name]
         features = list(base_features) + list(group_columns)
         features.extend(

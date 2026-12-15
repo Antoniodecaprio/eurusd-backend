@@ -124,8 +124,8 @@ def test_fred_context_fetches_and_labels_each_series(monkeypatch):
     monkeypatch.setenv("FRED_API_KEY", "test-secret")
     calls = []
 
-    def fake_observations(series_id, api_key):
-        calls.append((series_id, api_key))
+    def fake_observations(series_id, api_key, observation_start='1999-01-01'):
+        calls.append((series_id, api_key, observation_start))
         return pd.Series(
             [100.0, 101.0],
             index=pd.to_datetime(["2026-09-01", "2026-10-01"], utc=True),
@@ -157,7 +157,7 @@ def test_fred_context_reports_partial_failure_without_hiding_valid_series(monkey
 
     monkeypatch.setenv("FRED_API_KEY", "test-secret")
 
-    def fake_observations(series_id, api_key):
+    def fake_observations(series_id, api_key, observation_start='1999-01-01'):
         if series_id == "DEXUSEU":
             raise ValueError("fred_api_error:DEXUSEU:code_400")
         return pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))

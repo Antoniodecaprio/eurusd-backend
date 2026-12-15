@@ -176,6 +176,10 @@ def _build_dataset(raw: pd.DataFrame):
             dxy_available = False
 
     frame["Close"] = frame["Close_EUR"]
+    # Build EUR/USD return inputs before calculating the live DXY correlation.
+    frame["Clean_Close"] = frame["Close"].ewm(span=10, adjust=False).mean()
+    frame["ret_1h"] = frame["Clean_Close"].pct_change(1)
+    frame["ret_24h"] = frame["Clean_Close"].pct_change(24)
     dxy_has_observations = (
         "Close_DXY" in frame and bool(frame["Close_DXY"].notna().any())
     )
@@ -198,9 +202,6 @@ def _build_dataset(raw: pd.DataFrame):
 
     # Core causal technical, market-structure and research indicators mirror
     # main.py. Features unavailable during warm-up stay NaN.
-    frame["Clean_Close"] = frame["Close"].ewm(span=10, adjust=False).mean()
-    frame["ret_1h"] = frame["Clean_Close"].pct_change(1)
-    frame["ret_24h"] = frame["Clean_Close"].pct_change(24)
     frame["sma_50"] = frame["Clean_Close"].rolling(50).mean()
     frame["dist_sma"] = (frame["Clean_Close"] - frame["sma_50"]) / frame["sma_50"]
     frame["trend_direction"] = np.where(
@@ -319,17 +320,20 @@ def _build_dataset(raw: pd.DataFrame):
     # the live endpoint. The function is causal after its historical calibration.
     advanced_feature_status = "unavailable"
     advanced_features = []
+    advanced_diagnostics = {"status": "unavailable_optional", "models": {}}
     try:
-        advanced_frame, advanced_diagnostics = build_advanced_feature_frame(
-            frame[["Close"]]
+        advanced_frame, advanced_diagnostics, advanced_cache_hit = (
+            build_advanced_features_cached(frame[["Close"]])
         )
         for column in advanced_frame.columns:
             frame[column] = advanced_frame[column]
         advanced_features = list(advanced_frame.columns)
-        advanced_feature_status = advanced_diagnostics.get("status", "available")
+        advanced_feature_status = "available"
     except Exception as exc:
         logger.warning("Advanced market-model features unavailable in research mirror: %s", exc)
-        advanced_diagnostics = {"status": "unavailable_optional", "reason": str(exc)[:180]}
+        advanced_diagnostics = {
+            "status": "unavailable_optional", "reason": str(exc)[:180], "models": {}
+        }
 
     # The production endpoint selects the same feature families and uses the
     # same minimum coverage rule before adding fold-local missingness indicators.

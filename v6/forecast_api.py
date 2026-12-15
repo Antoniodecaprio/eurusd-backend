@@ -244,12 +244,26 @@ def refresh_currency_derived_forecast(
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
+        refresh_started = __import__("time").perf_counter()
         candles, metadata = fetch_timeframe(tf, minimum_candles=900)
+        market_fetch_ms = round((__import__("time").perf_counter() - refresh_started) * 1000, 2)
+        from .currency_store import load_currency_forecast, save_currency_forecast
+        cached = load_currency_forecast(timeframe=tf, horizon_bars=horizon_bars)
+        latest_close = metadata.get("quality", {}).get("last_candle_close_utc")
+        if cached and cached.get("candle_close_at") == latest_close:
+            return {
+                "status": "unchanged",
+                "reason": "latest_completed_candle_already_forecast",
+                "issued_at": cached.get("issued_at"),
+                "candle_close_at": latest_close,
+                "trading_enabled": False,
+            }
         from .currency_intelligence import fit_currency_derived_forecast
-        from .currency_store import save_currency_forecast
+        fit_started = __import__("time").perf_counter()
         result = fit_currency_derived_forecast(
             candles, horizon_bars=horizon_bars, timeframe=tf,
         )
+        fit_ms = round((__import__("time").perf_counter() - fit_started) * 1000, 2)
         result["data"] = {
             "source": metadata.get("source"),
             "timeframe": tf,
@@ -266,18 +280,28 @@ def refresh_currency_derived_forecast(
                 "diagnostics": result.get("diagnostics", {}),
                 "trading_enabled": False,
             }
+        persist_started = __import__("time").perf_counter()
         saved = save_currency_forecast(
             result, timeframe=tf, horizon_bars=horizon_bars,
-            candle_close_at=metadata.get("quality", {}).get("last_candle_close_utc"),
+            candle_close_at=latest_close,
         )
+        persist_ms = round((__import__("time").perf_counter() - persist_started) * 1000, 2)
         result.pop("_source_observations", None)
         result.pop("_source_observation_providers", None)
+        refresh_timings = {
+            "market_data_fetch_ms": market_fetch_ms,
+            "model_fit_and_validation_ms": fit_ms,
+            "forecast_persistence_ms": persist_ms,
+            "total_refresh_ms": round((__import__("time").perf_counter() - refresh_started) * 1000, 2),
+        }
+        result.setdefault("diagnostics", {})["refresh_stage_timings_ms"] = refresh_timings
         return {
             "status": "refreshed" if saved.get("status") == "persisted" else "computed_not_persisted",
             "persistence": saved,
             "issued_at": datetime.now(timezone.utc).isoformat(),
             "diagnostics": result.get("diagnostics", {}),
             "forecast": result,
+            "refresh_stage_timings_ms": refresh_timings,
             "trading_enabled": False,
         }
     except Exception as exc:

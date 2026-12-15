@@ -348,7 +348,8 @@ def _fit_stack_and_calibrator(base_oof, names):
         # Low-sample fallback with both classes: regularized linear stack only.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
         l2.fit(X, y)
-        return {"mode": "single_layer_fallback", "l2": l2, "l3": None,                "calibrator": None, "calibration_gate": 0.0,
+        return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
+                "calibrator": None, "calibration_gate": 0.0,
                 "calibration_status": "insufficient_crossfit_history"}
 
     l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
@@ -697,7 +698,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             test[features].to_numpy(dtype=float)
         )
         fold_estimator_modes.append(stack["mode"])
-        fold_learner_sets.append(tuple(names))        fold_diagnostics.append({
+        fold_learner_sets.append(tuple(names))
+        fold_diagnostics.append({
             **fold_context, "status": "evaluated", "reason": None,
             "inner_learner_names": list(names),
             "outer_learner_names": list(bank_test),

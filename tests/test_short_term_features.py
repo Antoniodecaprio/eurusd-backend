@@ -1,6 +1,9 @@
 import numpy as np
 import pandas as pd
-from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
+from short_term_features import (
+    FEATURE_COLUMNS, SCREENED_FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS,
+    ALL_CANDIDATE_FEATURE_COLUMNS, build_short_term_features,
+)
 
 def _ohlc(n=240):
     index = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
@@ -37,19 +40,22 @@ def test_candle_shape_features_respect_bounds():
             (out["candle_wick_imbalance"].dropna() <= 1)).all()
 
 
-def test_afml_and_ohlc_research_candidates_are_causal_and_not_live_inputs():
+def test_screened_ohlc_and_remaining_afml_candidates_are_causal():
     frame = _ohlc(420)
     original = build_short_term_features(frame)
-    assert set(RESEARCH_FEATURE_COLUMNS).issubset(original.columns)
+    assert set(ALL_CANDIDATE_FEATURE_COLUMNS).issubset(original.columns)
+    assert set(SCREENED_FEATURE_COLUMNS).isdisjoint(RESEARCH_FEATURE_COLUMNS)
     assert not set(RESEARCH_FEATURE_COLUMNS).intersection(FEATURE_COLUMNS)
+    assert original.loc[original.index[240]:, SCREENED_FEATURE_COLUMNS].notna().all().all()
     assert original.loc[original.index[240]:, RESEARCH_FEATURE_COLUMNS].notna().all().all()
 
     changed = frame.copy()
     changed.loc[changed.index[300]:, ["Open", "High", "Low", "Close"]] *= 1.02
     revised = build_short_term_features(changed)
+    causal_columns = SCREENED_FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS
     np.testing.assert_allclose(
-        original.loc[:frame.index[299], RESEARCH_FEATURE_COLUMNS].to_numpy(),
-        revised.loc[:frame.index[299], RESEARCH_FEATURE_COLUMNS].to_numpy(),
+        original.loc[:frame.index[299], causal_columns].to_numpy(),
+        revised.loc[:frame.index[299], causal_columns].to_numpy(),
         equal_nan=True,
     )
 

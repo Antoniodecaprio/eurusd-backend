@@ -79,16 +79,27 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out.loc[~valid_ohlc, list(required)] = np.nan
     close = out["Close"].where(out["Close"] > 0)
     log_price = np.log(close)
-    returns = log_price.diff()
+    if not isinstance(out.index, pd.DatetimeIndex):
+        raise ValueError("Short-term H1 features require a DatetimeIndex.")
+    timestamps = pd.DatetimeIndex(pd.to_datetime(out.index, utc=True, errors="coerce"))
+    hourly_steps = pd.Series(timestamps, index=out.index).diff()
+    consecutive_h1 = hourly_steps.eq(pd.Timedelta(hours=1))
+    returns = log_price.diff().where(consecutive_h1)
     for horizon in (3, 6, 12, 72):
-        out[f"log_ret_{horizon}h"] = log_price.diff(horizon)
+        contiguous_window = consecutive_h1.rolling(
+            horizon, min_periods=horizon
+        ).sum().eq(horizon)
+        out[f"log_ret_{horizon}h"] = log_price.diff(horizon).where(contiguous_window)
     for window in (6, 24, 72):
         out[f"realized_vol_{window}h"] = returns.rolling(window, min_periods=window).std()
     out["volatility_ratio_6_72"] = out["realized_vol_6h"] / out["realized_vol_72h"].replace(0.0, np.nan)
     for window in (24, 72):
         slope, r_squared = _rolling_regression(log_price, returns, window)
-        out[f"reg_slope_{window}_norm"] = slope
-        out[f"reg_r2_{window}"] = r_squared
+        contiguous_window = consecutive_h1.rolling(
+            window - 1, min_periods=window - 1
+        ).sum().eq(window - 1)
+        out[f"reg_slope_{window}_norm"] = slope.where(contiguous_window)
+        out[f"reg_r2_{window}"] = r_squared.where(contiguous_window)
     candle_range = (out["High"] - out["Low"]).where(
         (out["High"] > 0) & (out["Low"] > 0) & (out["High"] >= out["Low"])
     )
@@ -99,7 +110,6 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out["candle_close_location"] = ((out["Close"] - out["Low"]) / valid_range).clip(0.0, 1.0)
     out["candle_body_fraction"] = (body / valid_range).clip(0.0, 1.0)
     out["candle_wick_imbalance"] = ((upper_wick - lower_wick) / valid_range).clip(-1.0, 1.0)
-    timestamps = pd.DatetimeIndex(pd.to_datetime(out.index, utc=True, errors="coerce"))
     hour = pd.Series(timestamps.hour, index=out.index, dtype=float)
     weekday = pd.Series(timestamps.dayofweek, index=out.index, dtype=float)
     out["utc_hour_sin"] = np.sin(2.0 * np.pi * hour / 24.0)
@@ -114,6 +124,10 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     fracdiff = log_price.rolling(frac_window, min_periods=frac_window).apply(
         lambda values: float(np.dot(values, frac_weights)), raw=True
     )
+    frac_contiguous = consecutive_h1.rolling(
+        frac_window - 1, min_periods=frac_window - 1
+    ).sum().eq(frac_window - 1)
+    fracdiff = fracdiff.where(frac_contiguous)
     frac_mean = fracdiff.rolling(72, min_periods=72).mean()
     frac_std = fracdiff.rolling(72, min_periods=72).std()
     out["fracdiff_log_price_04_z72"] = (
@@ -150,9 +164,12 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out["upside_vol_24"] = returns.clip(lower=0.0).pow(2).rolling(24, min_periods=24).mean().pow(0.5)
 
     for window in (24, 72):
-        path_length = close.diff().abs().rolling(window, min_periods=window).sum()
+        path_length = returns.abs().rolling(window, min_periods=window).sum()
+        net_move = log_price.diff(window).where(
+            consecutive_h1.rolling(window, min_periods=window).sum().eq(window)
+        )
         out[f"efficiency_ratio_{window}"] = (
-            close.diff(window).abs() / path_length.replace(0.0, np.nan)
+            net_move.abs() / path_length.replace(0.0, np.nan)
         ).clip(0.0, 1.0)
         out[f"range_position_{window}"] = _range_position(
             close, out["High"], out["Low"], window

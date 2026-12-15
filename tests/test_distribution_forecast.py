@@ -6,6 +6,7 @@ from distribution_forecast import (
     assess_distribution_quality,
     evaluate_quantiles,
     fit_predict_quantiles,
+    probability_up_from_quantiles,
 )
 
 
@@ -90,3 +91,40 @@ def test_distribution_quality_marks_small_sample_unvalidated():
     })
     assert result["status"] == "not_validated"
     assert "insufficient_matured_oos_sample" in result["issues"]
+
+
+def test_quantile_implied_probability_interpolates_zero_crossing():
+    result = probability_up_from_quantiles({
+        "0.05": -0.02, "0.25": -0.01, "0.5": 0.01,
+        "0.75": 0.02, "0.95": 0.03,
+    })
+    assert result["status"] == "interpolated"
+    assert result["probability_up"] == 0.625
+    assert result["lower_bound"] is None
+    assert result["upper_bound"] is None
+
+
+def test_quantile_implied_probability_reports_tail_bounds_not_false_point_estimates():
+    all_positive = probability_up_from_quantiles({
+        "0.05": 0.001, "0.25": 0.002, "0.5": 0.003,
+        "0.75": 0.004, "0.95": 0.005,
+    })
+    all_negative = probability_up_from_quantiles({
+        "0.05": -0.005, "0.25": -0.004, "0.5": -0.003,
+        "0.75": -0.002, "0.95": -0.001,
+    })
+    assert all_positive["status"] == "lower_bound"
+    assert all_positive["lower_bound"] == 0.95
+    assert all_positive["probability_up"] is None
+    assert all_negative["status"] == "upper_bound"
+    assert all_negative["upper_bound"] == 0.05
+    assert all_negative["probability_up"] is None
+
+
+def test_quantile_implied_probability_requires_all_finite_quantiles():
+    result = probability_up_from_quantiles({
+        "0.05": -0.01, "0.25": -0.005, "0.5": float("nan"),
+        "0.75": 0.005, "0.95": 0.01,
+    })
+    assert result["status"] == "unavailable"
+    assert result["probability_up"] is None

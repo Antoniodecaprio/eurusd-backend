@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from math import erf, exp, isfinite, log, pi, sqrt
 import os
+import threading
 import warnings
 from typing import Any
 from threading import Event

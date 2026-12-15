@@ -66,3 +66,18 @@ def test_fan_path_rejects_insufficient_or_invalid_market_history():
     prices = _prices()
     with pytest.raises(ValueError, match="positive"):
         build_conditional_fan_path(prices, 0.0, _quantiles(), 0.0)
+def test_fan_bootstrap_does_not_bridge_missing_hourly_candles():
+    prices = _prices()
+    full = build_conditional_fan_path(
+        prices, prices.iloc[-1], _quantiles(), 0.001,
+        horizon_bars=72, simulations=300, seed=19,
+    )
+    gapped_prices = prices.drop(prices.index[400])
+    gapped = build_conditional_fan_path(
+        gapped_prices, gapped_prices.iloc[-1], _quantiles(), 0.001,
+        horizon_bars=72, simulations=300, seed=19,
+    )
+    assert gapped["volatility_matching"]["eligible_block_count"] < (
+        full["volatility_matching"]["eligible_block_count"]
+    )
+    assert len(gapped["path"]) == 72

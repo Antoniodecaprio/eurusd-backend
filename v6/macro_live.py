@@ -761,9 +761,38 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
         failures: dict[str, str] = {}
         persistence_failures: dict[str, str] = {}
         persisted_snapshot_ids: dict[str, str] = {}
+        # Retrieve the independent FRED series concurrently. The previous
+        # sequential loop could spend up to ~24 seconds per series on network
+        # timeouts, delaying a currency forecast even though these are optional
+        # slow-context features. Keep per-series validation and failure handling.
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def fetch_one_fred(name: str, definition: dict[str, Any]):
+            try:
+                return name, _fred_observations(definition["series_id"], api_key), None
+            except Exception as exc:
+                return name, None, exc
+
+        fetched: dict[str, tuple[pd.Series | None, Exception | None]] = {}
+        with ThreadPoolExecutor(
+            max_workers=min(10, len(FRED_CONTEXT_SERIES)),
+            thread_name_prefix="fred-context",
+        ) as executor:
+            futures = [
+                executor.submit(fetch_one_fred, name, definition)
+                for name, definition in FRED_CONTEXT_SERIES.items()
+            ]
+            for future in as_completed(futures):
+                name, observations, error = future.result()
+                fetched[name] = (observations, error)
+
         for name, definition in FRED_CONTEXT_SERIES.items():
             try:
-                observations = _fred_observations(definition["series_id"], api_key)
+                observations, fetch_error = fetched.get(name, (None, RuntimeError("fred_fetch_missing")))
+                if fetch_error is not None:
+                    raise fetch_error
+                if observations is None:
+                    raise ValueError("fred_series_empty")
                 raw_series[name] = observations.copy()
                 tail = observations.tail(24)
                 rows = [

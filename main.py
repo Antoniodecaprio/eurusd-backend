@@ -2401,6 +2401,14 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_models": advanced_feature_diagnostics,
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
+            "short_term_feature_context": {
+                name: (
+                    float(df[name].iloc[-1])
+                    if name in df and pd.notna(df[name].iloc[-1])
+                    and np.isfinite(float(df[name].iloc[-1])) else None
+                )
+                for name in SHORT_TERM_FEATURE_COLUMNS
+            },
             "macro_feature_names": macro_features,
             "macro_feature_audit": macro_feature_audit,
             "source_to_forecast_audit": source_to_forecast_audit,

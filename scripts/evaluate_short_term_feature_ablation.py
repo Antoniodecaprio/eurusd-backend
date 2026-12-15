@@ -483,6 +483,71 @@ def main():
         }
         natural_meta_feature_comparisons[group_name] = paired
 
+    # Remove class weighting from both the base logistic/tree estimators and
+    # the meta logistic layers. This checks whether remaining probability
+    # distortion originates inside the base learner bank.
+    natural_base_meta_baseline = run_probability_engine(
+        train, base_features, live[base_features].copy(), folds,
+        include_validation_predictions=True,
+        meta_class_weight=None, base_class_weight=None,
+    )
+    natural_base_meta_summary = _summarize(natural_base_meta_baseline)
+    natural_base_meta_comparison = _paired_block_bootstrap_improvement(
+        natural_meta_baseline, natural_base_meta_baseline,
+        familywise_alpha=0.05 / 4.0, seed=20261380,
+    )
+    natural_base_meta_comparison["beats_prevalence_benchmark"] = bool(
+        (natural_base_meta_summary.get("brier_skill_score") or 0.0) > 0.0
+        and natural_base_meta_summary.get("validation_log_loss", float("inf"))
+        < natural_base_meta_summary.get("baseline_log_loss", float("-inf"))
+    )
+    natural_base_meta_comparison["source_screen_pass"] = bool(
+        natural_base_meta_comparison.get("source_screen_pass")
+        and natural_base_meta_comparison["beats_prevalence_benchmark"]
+    )
+
+    natural_base_meta_feature_groups = {}
+    natural_base_meta_feature_comparisons = {}
+    for group_name in ("candle_and_time", "afml_fractional_entropy", "ohlc_range_volatility"):
+        group_columns = feature_groups[group_name]
+        features = list(base_features) + list(group_columns)
+        features.extend(
+            f"{name}__missing" for name in group_columns
+            if f"{name}__missing" in train.columns
+        )
+        logger.info("Running natural base + meta-prior challenger for %s", group_name)
+        candidate = run_probability_engine(
+            train, features, live[features].copy(), folds,
+            include_validation_predictions=True,
+            meta_class_weight=None, base_class_weight=None,
+        )
+        summary = _summarize(candidate)
+        paired = _paired_block_bootstrap_improvement(
+            natural_base_meta_baseline, candidate,
+            familywise_alpha=0.05 / 4.0,
+            seed=20261390 + len(natural_base_meta_feature_groups),
+        )
+        beats_prevalence = bool(
+            (summary.get("brier_skill_score") or 0.0) > 0.0
+            and summary.get("validation_log_loss", float("inf"))
+            < summary.get("baseline_log_loss", float("-inf"))
+        )
+        paired["beats_prevalence_benchmark"] = beats_prevalence
+        paired["source_screen_pass"] = bool(
+            paired.get("source_screen_pass") and beats_prevalence
+        )
+        paired["brier_skill_change_vs_unweighted_base_meta"] = (
+            summary.get("brier_skill_score") - natural_base_meta_summary.get("brier_skill_score")
+        )
+        paired["log_loss_improvement_vs_unweighted_base_meta"] = (
+            natural_base_meta_summary.get("validation_log_loss") - summary.get("validation_log_loss")
+        )
+        natural_base_meta_feature_groups[group_name] = {
+            "feature_count": len(features),
+            "summary": summary,
+        }
+        natural_base_meta_feature_comparisons[group_name] = paired
+
     results = {}
     comparisons = {}
     for group_name, group_columns in feature_groups.items():
@@ -543,6 +608,12 @@ def main():
             "comparison_vs_balanced_meta_stack": natural_meta_comparison,
             "feature_groups": natural_meta_feature_groups,
             "comparisons_vs_natural_prior_meta_stack": natural_meta_feature_comparisons,
+        },
+        "natural_prior_base_and_meta_stack": {
+            "summary": natural_base_meta_summary,
+            "comparison_vs_natural_meta_stack": natural_base_meta_comparison,
+            "feature_groups": natural_base_meta_feature_groups,
+            "comparisons_vs_natural_base_meta_stack": natural_base_meta_feature_comparisons,
         },
         "feature_groups": results,
         "comparisons_vs_baseline": comparisons,

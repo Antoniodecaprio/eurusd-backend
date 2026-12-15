@@ -38,7 +38,8 @@ def _safe_probability(model, X):
     return np.clip(p[:, classes.index(1)], EPS, 1.0 - EPS)
 
 
-def _base_factories():
+def _base_factories(base_class_weight="balanced"):
+    """Build the base learner bank with an explicit class-weight challenger."""
     factories = {
         "xgb": lambda: XGBClassifier(
             n_estimators=40, max_depth=2, learning_rate=0.035,
@@ -48,12 +49,12 @@ def _base_factories():
         ),
         "rf": lambda: RandomForestClassifier(
             n_estimators=55, max_depth=4, min_samples_leaf=5,
-            max_features="sqrt", class_weight="balanced_subsample",
+            max_features="sqrt", class_weight=("balanced_subsample" if base_class_weight == "balanced" else base_class_weight),
             random_state=42, n_jobs=1,
         ),
         "extra_trees": lambda: ExtraTreesClassifier(
             n_estimators=55, max_depth=5, min_samples_leaf=5,
-            max_features="sqrt", class_weight="balanced",
+            max_features="sqrt", class_weight=base_class_weight,
             random_state=43, n_jobs=1,
         ),
         "hist_gradient": lambda: HistGradientBoostingClassifier(
@@ -63,7 +64,7 @@ def _base_factories():
         "logistic": lambda: make_pipeline(
             SimpleImputer(strategy="median"),
             StandardScaler(),
-            LogisticRegression(C=0.15, class_weight="balanced",
+            LogisticRegression(C=0.15, class_weight=base_class_weight,
                                max_iter=1000, solver="lbfgs"),
         ),
     }
@@ -620,13 +621,14 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
 def run_probability_engine(
     df_train, features, x_live, outer_folds, include_validation_predictions=False,
     meta_class_weight="balanced",
+    base_class_weight="balanced",
 ):
     """Return leakage-resistant OOF scores and a live multi-layer probability.
 
     Research scripts may request the aligned OOF arrays for paired evaluation.
     They are omitted from the ordinary live API calculation.
     """
-    factories = _base_factories()
+    factories = _base_factories(base_class_weight=base_class_weight)
     y_oof, pred_oof, legacy_oof, simple_oof, base_oof, baseline_oof = [], [], [], [], [], []
     validation_fold_ids = []
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
@@ -989,6 +991,7 @@ def run_probability_engine(
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
         "meta_class_weight": meta_class_weight,
+        "base_class_weight": base_class_weight,
         "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
         "simple_average_model_names": list(simple_live_names),
         "simple_average_validation_brier_score": simple_metrics["brier_score"],

@@ -93,6 +93,55 @@ class CurrencyStoreTests(unittest.TestCase):
         self.assertEqual(meta["pages_read"], 5)
         self.assertEqual(get.call_count, 5)
 
+    @patch("v6.currency_store.requests.get")
+    @patch("v6.currency_store.requests.post")
+    def test_persisted_forecast_cache_preserves_distribution_quantiles(self, post, get):
+        from v6.currency_store import save_currency_forecast, load_currency_forecast
+        saved_response = Mock()
+        saved_response.raise_for_status.return_value = None
+        saved_response.json.return_value = [{"timeframe": "H1"}]
+        saved_response.content = b"[{}]"
+        post.return_value = saved_response
+        forecast = {
+            "status": "available",
+            "median": 1.075,
+            "interval_50": {"lower": 1.069, "upper": 1.081},
+            "interval_90": {"lower": 1.061, "upper": 1.089},
+            "probability_up": 0.57,
+            "probability_down": 0.43,
+            "diagnostics": {
+                "promotion_state": "validation_pending_or_no_skill_vs_random_walk",
+                "candidate_validation": {"regularized_linear": {"n": 4, "skill_vs_random_walk": 0.0}},
+            },
+        }
+        cached_row = {
+            "forecast": forecast,
+            "issued_at": "2026-12-15T02:00:00+00:00",
+            "candle_close_at": "2026-12-15T01:00:00+00:00",
+            "validation_summary": forecast["diagnostics"]["candidate_validation"],
+        }
+        loaded_response = Mock()
+        loaded_response.raise_for_status.return_value = None
+        loaded_response.json.return_value = [cached_row]
+        get.return_value = loaded_response
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            persisted = save_currency_forecast(
+                forecast, timeframe="H1", horizon_bars=72,
+                candle_close_at=cached_row["candle_close_at"],
+            )
+            loaded = load_currency_forecast(timeframe="H1", horizon_bars=72)
+        self.assertEqual(persisted["status"], "persisted")
+        self.assertEqual(loaded["forecast"]["interval_50"], forecast["interval_50"])
+        self.assertEqual(loaded["forecast"]["interval_90"], forecast["interval_90"])
+        self.assertEqual(loaded["forecast"]["probability_up"], forecast["probability_up"])
+        self.assertEqual(
+            loaded["forecast"]["diagnostics"]["promotion_state"],
+            "validation_pending_or_no_skill_vs_random_walk",
+        )
+
     def test_archive_rejects_inverted_time_window(self):
         with patch.dict(os.environ, {
             "SUPABASE_URL": "https://example.supabase.co",

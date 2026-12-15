@@ -11,11 +11,11 @@ def test_paired_block_bootstrap_detects_a_reliable_proper_score_improvement():
     baseline = {
         "research_validation_predictions": {
             "y_true": y.tolist(),
-            "p_up": np.full(len(y), 0.5).tolist(),
+            "p_up": np.full(len(y), 0.4).tolist(),
             "fold_id": fold_id.tolist(),
         }
     }
-    candidate_probability = np.where(y == 1, 0.9, 0.1)
+    candidate_probability = np.where(y == 1, 0.99, 0.01)
     candidate = {
         "research_validation_predictions": {
             "y_true": y.tolist(),

@@ -215,6 +215,23 @@ def _build_dataset(raw: pd.DataFrame):
     return train, live, folds, base_features, feature_groups
 
 
+def _expected_calibration_error(y_true, probability_up, n_bins: int = 5) -> float:
+    y = np.asarray(y_true, dtype=float)
+    p = np.clip(np.asarray(probability_up, dtype=float), 0.0, 1.0)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    total = max(1, len(y))
+    error = 0.0
+    for index in range(n_bins):
+        mask = (p >= edges[index]) & (
+            (p < edges[index + 1]) if index < n_bins - 1 else (p <= edges[index + 1])
+        )
+        if mask.any():
+            error += float(mask.sum()) / total * abs(
+                float(y[mask].mean()) - float(p[mask].mean())
+            )
+    return float(error)
+
+
 def _paired_block_bootstrap_improvement(
     baseline: dict, candidate: dict, *, block_length: int = 72,
     n_bootstrap: int = 1500, seed: int = 20261215, familywise_alpha: float = 0.05,
@@ -261,12 +278,20 @@ def _paired_block_bootstrap_improvement(
     new_logloss = -(y * np.log(new_p) + (1 - y) * np.log(1 - new_p))
     observed_brier_improvement = float(np.mean(old_brier - new_brier))
     observed_logloss_improvement = float(np.mean(old_logloss - new_logloss))
+    old_ece = _expected_calibration_error(y, old_p)
+    new_ece = _expected_calibration_error(y, new_p)
+    calibration_ece_improvement = float(old_ece - new_ece)
+    old_mean_probability_gap = abs(float(np.mean(old_p) - np.mean(y)))
+    new_mean_probability_gap = abs(float(np.mean(new_p) - np.mean(y)))
+    calibration_bias_improvement = float(old_mean_probability_gap - new_mean_probability_gap)
     fold_brier_improvements = [
         float(np.mean(old_brier[idx] - new_brier[idx])) for idx in fold_indices
     ]
     rng = np.random.default_rng(seed)
     boot_brier = np.empty(n_bootstrap, dtype=float)
     boot_logloss = np.empty(n_bootstrap, dtype=float)
+    boot_ece_improvement = np.empty(n_bootstrap, dtype=float)
+    boot_calibration_bias_improvement = np.empty(n_bootstrap, dtype=float)
     for replicate in range(n_bootstrap):
         sampled = []
         for indices in fold_indices:
@@ -284,6 +309,17 @@ def _paired_block_bootstrap_improvement(
         boot_logloss[replicate] = float(np.mean(
             old_logloss[sample_idx] - new_logloss[sample_idx]
         ))
+        sample_y = y[sample_idx]
+        sample_old_p = old_p[sample_idx]
+        sample_new_p = new_p[sample_idx]
+        boot_ece_improvement[replicate] = (
+            _expected_calibration_error(sample_y, sample_old_p)
+            - _expected_calibration_error(sample_y, sample_new_p)
+        )
+        boot_calibration_bias_improvement[replicate] = (
+            abs(float(np.mean(sample_old_p) - np.mean(sample_y)))
+            - abs(float(np.mean(sample_new_p) - np.mean(sample_y)))
+        )
 
     alpha = min(0.25, max(1e-4, float(familywise_alpha)))
     brier_low, brier_high = np.quantile(
@@ -291,6 +327,12 @@ def _paired_block_bootstrap_improvement(
     )
     logloss_low, logloss_high = np.quantile(
         boot_logloss, [alpha / 2.0, 1.0 - alpha / 2.0]
+    )
+    ece_low, ece_high = np.quantile(
+        boot_ece_improvement, [alpha / 2.0, 1.0 - alpha / 2.0]
+    )
+    bias_low, bias_high = np.quantile(
+        boot_calibration_bias_improvement, [alpha / 2.0, 1.0 - alpha / 2.0]
     )
     fold_win_rate = float(np.mean(np.asarray(fold_brier_improvements) > 0.0))
     return {
@@ -310,12 +352,22 @@ def _paired_block_bootstrap_improvement(
         "log_loss_improvement_ci_low": float(logloss_low),
         "log_loss_improvement_ci_high": float(logloss_high),
         "probability_log_loss_improvement_positive": float(np.mean(boot_logloss > 0.0)),
+        "baseline_expected_calibration_error_5_bins": old_ece,
+        "candidate_expected_calibration_error_5_bins": new_ece,
+        "calibration_ece_improvement": calibration_ece_improvement,
+        "calibration_ece_improvement_ci_low": float(ece_low),
+        "calibration_ece_improvement_ci_high": float(ece_high),
+        "calibration_bias_improvement": calibration_bias_improvement,
+        "calibration_bias_improvement_ci_low": float(bias_low),
+        "calibration_bias_improvement_ci_high": float(bias_high),
         "fold_brier_improvements": fold_brier_improvements,
         "fold_brier_win_count": int(sum(value > 0.0 for value in fold_brier_improvements)),
         "fold_brier_win_rate": fold_win_rate,
         "source_screen_pass": bool(
             float(brier_low) > 0.0
             and float(logloss_low) > 0.0
+            and float(ece_low) >= -0.005
+            and float(bias_low) >= -0.005
             and fold_win_rate >= 0.80
         ),
         "promotion_allowed": False,

@@ -28,7 +28,7 @@ BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/"
 BLS_CPI_SCHEDULE_URL = "https://blsmon1.bls.gov/schedule/news_release/cpi.htm"
 BLS_CPI_SCHEDULE_FALLBACK_URL = "https://www.bls.gov/schedule/news_release/cpi.htm"
 CALENDAR_TTL = timedelta(minutes=15)
-FRED_CONTEXT_TTL = timedelta(minutes=15)
+FRED_CONTEXT_TTL = timedelta(hours=6)
 FRED_CONTEXT_LOCK = threading.Lock()
 BLS_TTL = timedelta(hours=12)
 BLS_SCHEDULE_TTL = timedelta(hours=24)

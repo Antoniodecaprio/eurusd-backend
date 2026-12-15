@@ -21,6 +21,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 from distribution_forecast import fit_predict_quantiles, evaluate_quantiles
+from probability_diagnostics import probability_reliability_diagnostics
 
 logger = logging.getLogger(__name__)
 EPS = 1e-6
@@ -347,8 +348,7 @@ def _fit_stack_and_calibrator(base_oof, names):
         # Low-sample fallback with both classes: regularized linear stack only.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
         l2.fit(X, y)
-        return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
-                "calibrator": None, "calibration_gate": 0.0,
+        return {"mode": "single_layer_fallback", "l2": l2, "l3": None,                "calibrator": None, "calibration_gate": 0.0,
                 "calibration_status": "insufficient_crossfit_history"}
 
     l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
@@ -697,8 +697,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             test[features].to_numpy(dtype=float)
         )
         fold_estimator_modes.append(stack["mode"])
-        fold_learner_sets.append(tuple(names))
-        fold_diagnostics.append({
+        fold_learner_sets.append(tuple(names))        fold_diagnostics.append({
             **fold_context, "status": "evaluated", "reason": None,
             "inner_learner_names": list(names),
             "outer_learner_names": list(bank_test),
@@ -803,6 +802,9 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     new_metrics = _metric_bundle(y_arr, p_arr, b_arr)
     legacy_metrics = _metric_bundle(y_arr, legacy_arr, b_arr)
     simple_metrics = _metric_bundle(y_arr, simple_arr, b_arr)
+    probability_reliability = probability_reliability_diagnostics(
+        y_arr, p_arr, block_length=72, n_bootstrap=400
+    )
     model_brier = new_metrics["brier_score"]
     baseline_brier = new_metrics["baseline_brier_score"]
     model_logloss = new_metrics["log_loss"]
@@ -969,6 +971,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "rf_probability": p_rf,
         "model_disagreement": learner_disagreement,
         "model_comparison": comparison,
+        "probability_reliability": probability_reliability,
         "validation_brier_score": model_brier,
         "baseline_brier_score": baseline_brier,
         "validation_log_loss": model_logloss,

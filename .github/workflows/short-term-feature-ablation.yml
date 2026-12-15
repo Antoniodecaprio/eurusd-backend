@@ -2,6 +2,13 @@ name: Short-term feature ablation (research only)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/v44-partial-fold-diagnostics
+    paths:
+      - "short_term_features.py"
+      - "scripts/evaluate_short_term_feature_ablation.py"
+      - ".github/workflows/short-term-feature-ablation.yml"
 
 permissions:
   contents: read

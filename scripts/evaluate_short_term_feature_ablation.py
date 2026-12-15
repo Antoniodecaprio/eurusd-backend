@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -212,6 +213,114 @@ def _build_dataset(raw: pd.DataFrame):
     return train, live, folds, base_features, feature_groups
 
 
+def _paired_block_bootstrap_improvement(
+    baseline: dict, candidate: dict, *, block_length: int = 72,
+    n_bootstrap: int = 1500, seed: int = 20261215, familywise_alpha: float = 0.05,
+) -> dict:
+    """Paired OOS Brier/log-loss improvement, resampling blocks within each fold."""
+    old = baseline.get("research_validation_predictions") or {}
+    new = candidate.get("research_validation_predictions") or {}
+    y = np.asarray(old.get("y_true", []), dtype=int)
+    old_p = np.asarray(old.get("p_up", []), dtype=float)
+    new_y = np.asarray(new.get("y_true", []), dtype=int)
+    new_p = np.asarray(new.get("p_up", []), dtype=float)
+    fold_ids = np.asarray(old.get("fold_id", []), dtype=int)
+    new_fold_ids = np.asarray(new.get("fold_id", []), dtype=int)
+    if (len(y) < block_length * 2 or len(y) != len(old_p)
+            or len(y) != len(new_y) or len(y) != len(new_p)
+            or len(y) != len(fold_ids) or not np.array_equal(y, new_y)
+            or not np.array_equal(fold_ids, new_fold_ids)):
+        return {
+            "status": "not_evaluable",
+            "reason": "paired_oos_origins_mismatch_or_insufficient_for_block_bootstrap",
+            "sample_count": int(len(y)),
+        }
+    valid = (
+        np.isfinite(old_p) & np.isfinite(new_p)
+        & np.isin(y, [0, 1])
+    )
+    y, old_p, new_p, fold_ids = (
+        y[valid], np.clip(old_p[valid], 1e-6, 1 - 1e-6),
+        np.clip(new_p[valid], 1e-6, 1 - 1e-6), fold_ids[valid],
+    )
+    fold_indices = [np.flatnonzero(fold_ids == fold) for fold in np.unique(fold_ids)]
+    if len(fold_indices) < 2 or any(len(indices) < block_length for indices in fold_indices):
+        return {
+            "status": "not_evaluable",
+            "reason": "one_or_more_validation_folds_too_short_for_72_bar_blocks",
+            "sample_count": int(len(y)),
+            "fold_count": int(len(fold_indices)),
+        }
+
+    # Positive values mean the candidate reduced the proper scoring loss.
+    old_brier = np.square(y - old_p)
+    new_brier = np.square(y - new_p)
+    old_logloss = -(y * np.log(old_p) + (1 - y) * np.log(1 - old_p))
+    new_logloss = -(y * np.log(new_p) + (1 - y) * np.log(1 - new_p))
+    observed_brier_improvement = float(np.mean(old_brier - new_brier))
+    observed_logloss_improvement = float(np.mean(old_logloss - new_logloss))
+    fold_brier_improvements = [
+        float(np.mean(old_brier[idx] - new_brier[idx])) for idx in fold_indices
+    ]
+    rng = np.random.default_rng(seed)
+    boot_brier = np.empty(n_bootstrap, dtype=float)
+    boot_logloss = np.empty(n_bootstrap, dtype=float)
+    for replicate in range(n_bootstrap):
+        sampled = []
+        for indices in fold_indices:
+            count = len(indices)
+            starts = np.arange(0, count - block_length + 1)
+            block_count = int(np.ceil(count / block_length))
+            selected_starts = rng.choice(starts, size=block_count, replace=True)
+            offsets = np.arange(block_length, dtype=int)
+            local = (selected_starts[:, None] + offsets[None, :]).reshape(-1)[:count]
+            sampled.extend(indices[local].tolist())
+        sample_idx = np.asarray(sampled, dtype=int)
+        boot_brier[replicate] = float(np.mean(
+            old_brier[sample_idx] - new_brier[sample_idx]
+        ))
+        boot_logloss[replicate] = float(np.mean(
+            old_logloss[sample_idx] - new_logloss[sample_idx]
+        ))
+
+    alpha = min(0.25, max(1e-4, float(familywise_alpha)))
+    brier_low, brier_high = np.quantile(
+        boot_brier, [alpha / 2.0, 1.0 - alpha / 2.0]
+    )
+    logloss_low, logloss_high = np.quantile(
+        boot_logloss, [alpha / 2.0, 1.0 - alpha / 2.0]
+    )
+    fold_win_rate = float(np.mean(np.asarray(fold_brier_improvements) > 0.0))
+    return {
+        "status": "evaluated",
+        "comparison": "baseline_model_minus_candidate_model",
+        "positive_value_means_candidate_is_better": True,
+        "sample_count": int(len(y)),
+        "fold_count": int(len(fold_indices)),
+        "block_length_h1_bars": int(block_length),
+        "bootstrap_replicates": int(n_bootstrap),
+        "familywise_alpha": alpha,
+        "brier_improvement": observed_brier_improvement,
+        "brier_improvement_ci_low": float(brier_low),
+        "brier_improvement_ci_high": float(brier_high),
+        "probability_brier_improvement_positive": float(np.mean(boot_brier > 0.0)),
+        "log_loss_improvement": observed_logloss_improvement,
+        "log_loss_improvement_ci_low": float(logloss_low),
+        "log_loss_improvement_ci_high": float(logloss_high),
+        "probability_log_loss_improvement_positive": float(np.mean(boot_logloss > 0.0)),
+        "fold_brier_improvements": fold_brier_improvements,
+        "fold_brier_win_count": int(sum(value > 0.0 for value in fold_brier_improvements)),
+        "fold_brier_win_rate": fold_win_rate,
+        "source_screen_pass": bool(
+            float(brier_low) > 0.0
+            and float(logloss_low) > 0.0
+            and fold_win_rate >= 0.80
+        ),
+        "promotion_allowed": False,
+        "promotion_note": "A successful source screen still requires a later locked chronological holdout.",
+    }
+
+
 def _summarize(result: dict) -> dict:
     distribution = result.get("return_distribution") or {}
     validation = distribution.get("validation") or {}
@@ -272,6 +381,11 @@ def main():
         candidate_bss = summary.get("brier_skill_score")
         base_logloss = baseline_summary.get("validation_log_loss")
         candidate_logloss = summary.get("validation_log_loss")
+        paired = _paired_block_bootstrap_improvement(
+            baseline, candidate,
+            familywise_alpha=0.05 / max(1, len(feature_groups)),
+            seed=20261215 + len(comparisons),
+        )
         comparisons[group_name] = {
             "brier_skill_change": candidate_bss - base_bss
             if candidate_bss is not None and base_bss is not None else None,
@@ -284,6 +398,7 @@ def main():
                     baseline.get("validation_folds_bss", []),
                 )
             ],
+            "paired_block_bootstrap": paired,
             "same_fold_origins": True,
             "promotion_allowed": False,
         }

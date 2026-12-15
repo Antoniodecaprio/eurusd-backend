@@ -2196,6 +2196,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             outer_folds=folds,
             forecast_days=req.forecast_days,
         )
+        # Quantile regression is fitted to the selected request horizon; expose
+        # that exact target rather than the former hard-coded 72-hour label.
+        return_distribution_meta = probability_metrics.get("return_distribution")
+        if isinstance(return_distribution_meta, dict):
+            return_distribution_meta["target"] = f"{periods_ahead}h_log_return"
+            return_distribution_meta["horizon_bars"] = int(periods_ahead)
         p_up_pure = float(probability_metrics["probability_up"])
         p_up_raw = float(probability_metrics["raw_probability_up"])
         # Construct a time-evolving short-term fan from completed H1 return

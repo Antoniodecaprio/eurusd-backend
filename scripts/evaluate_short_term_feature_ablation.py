@@ -33,7 +33,10 @@ from main import (
 )
 from probability_engine import run_probability_engine
 from fetch_eurusd_research_data import fetch_eurusd_h1
-from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
+from short_term_features import (
+    FEATURE_COLUMNS, SCREENED_FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS,
+    build_short_term_features,
+)
 from macro_rates import build_rate_yield_feature_frame
 
 logging.basicConfig(level=logging.INFO)
@@ -350,7 +353,14 @@ def _build_dataset(raw: pd.DataFrame):
 
     # The production endpoint selects the same feature families and uses the
     # same minimum coverage rule before adding fold-local missingness indicators.
-    features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+    screened_feature_names = [
+        name for name in SCREENED_FEATURE_COLUMNS if name in features
+    ]
+    features = (
+        short_term_feature_columns(dxy_feature_available, macro_features)
+        + advanced_features
+        + list(SCREENED_FEATURE_COLUMNS)
+    )
     for name in features:
         if name not in frame.columns:
             frame[name] = np.nan
@@ -369,6 +379,9 @@ def _build_dataset(raw: pd.DataFrame):
             missingness_features.append(missing_name)
     base_features = features + missingness_features
 
+    # Preserve the fully constructed live-feature matrix so each app horizon
+    # receives its own target labels and target-window purge.
+    feature_frame = frame.copy()
     horizon = 72  # completed H1 bars, not 72 wall-clock hours
     frame["target_end_time"] = frame.index.to_series().shift(-horizon)
     future_close = frame["Close"].shift(-horizon)
@@ -400,10 +413,6 @@ def _build_dataset(raw: pd.DataFrame):
             "fracdiff_log_price_04_z72", "sign_entropy_48",
             "sign_transition_rate_48",
         ],
-        "ohlc_range_volatility": [
-            "parkinson_vol_24", "garman_klass_vol_24",
-            "rogers_satchell_vol_24", "downside_vol_24", "upside_vol_24",
-        ],
         "trend_efficiency_and_autocorrelation": [
             "efficiency_ratio_24", "efficiency_ratio_72",
             "range_position_24", "range_position_72",
@@ -428,6 +437,7 @@ def _build_dataset(raw: pd.DataFrame):
             "rules, but are not a byte-identical snapshot of a prior production request."
         ),
         "core_features": list(features),
+        "screened_feature_columns": list(screened_feature_names),
         "missingness_features": list(missingness_features),
         "dxy_fetch_status": dxy_fetch_status,
         "dxy_feature_available": bool(dxy_feature_available),
@@ -449,7 +459,143 @@ def _build_dataset(raw: pd.DataFrame):
         "promotion_allowed": False,
     }
     live = frame.iloc[-1:]
-    return train, live, folds, base_features, feature_groups, feature_metadata
+    return train, live, folds, base_features, feature_groups, feature_metadata, feature_frame
+
+
+def _build_horizon_dataset(feature_frame: pd.DataFrame, horizon_bars: int):
+    """Create horizon-specific labels and purged chronological folds."""
+    if horizon_bars not in (24, 48, 72, 120, 168):
+        raise ValueError("Horizon must be one of 24, 48, 72, 120 or 168 H1 bars.")
+    frame = feature_frame.copy()
+    future_close = pd.to_numeric(frame["Close"], errors="coerce").shift(-horizon_bars)
+    frame["target_end_time"] = frame.index.to_series().shift(-horizon_bars)
+    frame["target"] = np.where(
+        future_close.notna(),
+        (future_close > pd.to_numeric(frame["Close"], errors="coerce")).astype(float),
+        np.nan,
+    )
+    frame["target_log_return"] = np.log(
+        future_close / pd.to_numeric(frame["Close"], errors="coerce")
+    )
+    frame = frame.replace([np.inf, -np.inf], np.nan)
+    train = frame.dropna(subset=["target"]).copy()
+    folds = purged_walk_forward_folds(
+        train, n_folds=5, min_train=350, min_test=max(100, horizon_bars)
+    )
+    if len(folds) < 2:
+        raise RuntimeError(
+            f"Insufficient eligible purged folds for {horizon_bars} H1-bar horizon."
+        )
+    return train, folds
+
+
+def _summarize_horizon_result(result: dict, train: pd.DataFrame, horizon_bars: int) -> dict:
+    distribution = result.get("return_distribution") or {}
+    validation = distribution.get("validation") or {}
+    predictions = result.get("research_validation_predictions") or {}
+    oos_probability = np.asarray(predictions.get("p_up", []), dtype=float)
+    return {
+        "horizon_days": int(horizon_bars // 24),
+        "horizon_bars": int(horizon_bars),
+        "training_rows": int(len(train)),
+        "training_up_rate": float(train["target"].mean()),
+        "validation_sample_count": int(result.get("validation_sample_count") or len(oos_probability)),
+        "validation_fold_count": int(result.get("validation_fold_count") or 0),
+        "validation_brier_score": result.get("validation_brier_score"),
+        "prevalence_benchmark_brier": result.get("baseline_brier_score"),
+        "brier_skill_score": result.get("brier_skill_score"),
+        "validation_log_loss": result.get("validation_log_loss"),
+        "prevalence_benchmark_log_loss": result.get("baseline_log_loss"),
+        "validation_accuracy": result.get("validation_accuracy"),
+        "oos_mean_probability_up": (
+            float(np.mean(oos_probability)) if len(oos_probability) else None
+        ),
+        "oos_up_frequency": (
+            float(np.mean(predictions.get("y_true", [])))
+            if predictions.get("y_true") else None
+        ),
+        "fold_brier_skill_mean": result.get("validation_folds_bss_mean"),
+        "fold_brier_skill_std": result.get("validation_folds_bss_std"),
+        "probability_reliability": result.get("probability_reliability"),
+        "distribution_pinball_skill": validation.get("mean_pinball_skill_score"),
+        "distribution_q05_q95_coverage": validation.get("central_90_interval_coverage"),
+        "meta_class_weight": result.get("meta_class_weight"),
+        "base_class_weight": result.get("base_class_weight"),
+        "beats_prevalence_benchmark": bool(
+            (result.get("brier_skill_score") or 0.0) > 0.0
+            and result.get("validation_log_loss", float("inf"))
+            < result.get("baseline_log_loss", float("-inf"))
+        ),
+    }
+
+
+def evaluate_horizon_matrix(feature_frame, features):
+    """Compare balanced and natural-prior meta stacks at every app horizon."""
+    matrix = {}
+    for horizon_days in (1, 2, 3, 5, 7):
+        horizon_bars = horizon_days * 24
+        train, folds = _build_horizon_dataset(feature_frame, horizon_bars)
+        live = feature_frame.iloc[-1:][features].copy()
+        logger.info(
+            "Evaluating horizon=%dd (%d H1 bars), train_rows=%d folds=%d",
+            horizon_days, horizon_bars, len(train), len(folds),
+        )
+        balanced = run_probability_engine(
+            train, features, live, folds, include_validation_predictions=True,
+        )
+        natural_meta = run_probability_engine(
+            train, features, live, folds,
+            include_validation_predictions=True, meta_class_weight=None,
+        )
+        balanced_summary = _summarize_horizon_result(
+            balanced, train, horizon_bars
+        )
+        natural_summary = _summarize_horizon_result(
+            natural_meta, train, horizon_bars
+        )
+        paired = _paired_block_bootstrap_improvement(
+            balanced,
+            natural_meta,
+            block_length=horizon_bars,
+            n_bootstrap=1500,
+            familywise_alpha=0.05 / 5.0,
+            seed=20261400 + horizon_days,
+        )
+        paired["natural_meta_beats_prevalence"] = natural_summary[
+            "beats_prevalence_benchmark"
+        ]
+        paired["source_screen_pass"] = bool(
+            paired.get("source_screen_pass")
+            and natural_summary["beats_prevalence_benchmark"]
+        )
+        matrix[str(horizon_days)] = {
+            "balanced_stack": balanced_summary,
+            "natural_prior_meta_stack": natural_summary,
+            "paired_natural_meta_vs_balanced": paired,
+            "promotion_allowed": False,
+            "target_definition": (
+                f"EUR/USD completed H1 close higher after {horizon_bars} "
+                "completed H1 bars"
+            ),
+            "purge_bars": int(horizon_bars),
+            "outcome": (
+                "natural_prior_model_improves_relative_to_balanced_but_still_fails_prevalence"
+                if paired.get("source_screen_pass") is False
+                and natural_summary["beats_prevalence_benchmark"] is False
+                else "research_only_no_model_promotion"
+            ),
+        }
+    return {
+        "horizons_days": [1, 2, 3, 5, 7],
+        "horizons_bars": [24, 48, 72, 120, 168],
+        "comparison": "balanced_vs_natural_prior_meta_stack",
+        "source_matched": True,
+        "same_feature_snapshot": True,
+        "each_horizon_has_independent_labels_and_purge": True,
+        "locked_holdout_available": False,
+        "promotion_allowed": False,
+        "results": matrix,
+    }
 
 
 def _expected_calibration_error(y_true, probability_up, n_bins: int = 5) -> float:
@@ -642,7 +788,7 @@ def main():
     parser.add_argument("--provider", choices=("auto", "twelve_data", "yahoo"), default="auto")
     args = parser.parse_args()
     raw, source_metadata = _download_hourly(args.provider)
-    train, live, folds, base_features, feature_groups, feature_metadata = _build_dataset(raw)
+    train, live, folds, base_features, feature_groups, feature_metadata, feature_frame = _build_dataset(raw)
     logger.info(
         "Group ablation data rows=%d folds=%d first=%s last=%s base_features=%d",
         len(train), len(folds), train.index.min(), train.index.max(), len(base_features),
@@ -652,6 +798,7 @@ def main():
         include_validation_predictions=True,
     )
     baseline_summary = _summarize(baseline)
+    horizon_matrix = evaluate_horizon_matrix(feature_frame, base_features)
     # Challenge the balanced meta-stack with natural-prior logistic meta layers.
     # Base estimators are unchanged so this isolates the effect of balancing
     # class weights in the probability-combination layers.
@@ -834,6 +981,7 @@ def main():
         "provider": source_metadata.get("provider"),
         "source_metadata": source_metadata,
         "feature_metadata": feature_metadata,
+        "horizon_matrix": horizon_matrix,
         "interval": "H1",
         "target": "EUR/USD close higher after 72 completed H1 bars",
         "data_rows": int(len(train)),

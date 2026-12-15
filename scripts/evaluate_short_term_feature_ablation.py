@@ -139,11 +139,17 @@ def _build_dataset(raw: pd.DataFrame):
         f"{name}__missing" for name in extended_raw_features
         if f"{name}__missing" in frame.columns
     ]
+    feature_groups = {
+        "returns_volatility": FEATURE_COLUMNS[:7],
+        "rolling_regression": FEATURE_COLUMNS[7:11],
+        "candle_and_time": FEATURE_COLUMNS[11:],
+        "combined_all_new": FEATURE_COLUMNS,
+    }
     folds = purged_walk_forward_folds(train, n_folds=5, min_train=350, min_test=100)
     if len(folds) < 2:
         raise RuntimeError(f"Insufficient eligible purged folds: {len(folds)}")
     live = frame.iloc[-1:]
-    return train, live, folds, base_features, extended_features
+    return train, live, folds, base_features, feature_groups
 
 
 def _summarize(result: dict) -> dict:
@@ -171,18 +177,51 @@ def _summarize(result: dict) -> dict:
 
 def main():
     raw = _download_hourly()
-    train, live, folds, base_features, extended_features = _build_dataset(raw)
+    train, live, folds, base_features, feature_groups = _build_dataset(raw)
     logger.info(
-        "Ablation data rows=%d folds=%d first=%s last=%s base_features=%d extended_features=%d",
-        len(train), len(folds), train.index.min(), train.index.max(),
-        len(base_features), len(extended_features),
+        "Group ablation data rows=%d folds=%d first=%s last=%s base_features=%d",
+        len(train), len(folds), train.index.min(), train.index.max(), len(base_features),
     )
     baseline = run_probability_engine(
         train, base_features, live[base_features].copy(), folds
     )
-    enhanced = run_probability_engine(
-        train, extended_features, live[extended_features].copy(), folds
-    )
+    baseline_summary = _summarize(baseline)
+    results = {}
+    comparisons = {}
+    for group_name, group_columns in feature_groups.items():
+        features = list(base_features) + list(group_columns)
+        features.extend(
+            f"{name}__missing" for name in group_columns
+            if f"{name}__missing" in train.columns
+        )
+        logger.info("Running feature group %s with %d features", group_name, len(features))
+        candidate = run_probability_engine(
+            train, features, live[features].copy(), folds
+        )
+        summary = _summarize(candidate)
+        results[group_name] = {
+            "feature_count": len(features),
+            "summary": summary,
+        }
+        base_bss = baseline_summary.get("brier_skill_score")
+        candidate_bss = summary.get("brier_skill_score")
+        base_logloss = baseline_summary.get("validation_log_loss")
+        candidate_logloss = summary.get("validation_log_loss")
+        comparisons[group_name] = {
+            "brier_skill_change": candidate_bss - base_bss
+            if candidate_bss is not None and base_bss is not None else None,
+            "log_loss_change": candidate_logloss - base_logloss
+            if candidate_logloss is not None and base_logloss is not None else None,
+            "fold_bss_changes": [
+                float(new - old)
+                for new, old in zip(
+                    candidate.get("validation_folds_bss", []),
+                    baseline.get("validation_folds_bss", []),
+                )
+            ],
+            "same_fold_origins": True,
+            "promotion_allowed": False,
+        }
     result = {
         "research_only": True,
         "provider": "Yahoo Finance EURUSD=X",
@@ -193,31 +232,17 @@ def main():
         "last_origin_utc": train.index.max().isoformat(),
         "fold_count": int(len(folds)),
         "baseline_feature_count": len(base_features),
-        "enhanced_feature_count": len(extended_features),
-        "baseline": _summarize(baseline),
-        "enhanced": _summarize(enhanced),
-        "comparison": {
-            "brier_skill_change": (
-                enhanced.get("brier_skill_score") - baseline.get("brier_skill_score")
-                if enhanced.get("brier_skill_score") is not None and baseline.get("brier_skill_score") is not None else None
-            ),
-            "log_loss_change": (
-                enhanced.get("validation_log_loss") - baseline.get("validation_log_loss")
-                if enhanced.get("validation_log_loss") is not None and baseline.get("validation_log_loss") is not None else None
-            ),
-            "fold_bss_changes": [
-                float(new - old)
-                for new, old in zip(
-                    enhanced.get("validation_folds_bss", []),
-                    baseline.get("validation_folds_bss", []),
-                )
-            ],
-            "same_fold_origins": True,
+        "baseline": baseline_summary,
+        "feature_groups": results,
+        "comparisons_vs_baseline": comparisons,
+        "governance": {
+            "same_chronological_origins": True,
+            "purged_72_bar_target_windows": True,
             "promotion_allowed": False,
-            "note": "Yahoo proxy results are a portability/ablation check only; production promotion requires the Twelve Data source and a later untouched holdout.",
+            "note": "Yahoo proxy is a portability and feature-ablation check only. No group is promoted by this script. Production promotion requires Twelve Data evaluation and a later untouched holdout.",
         },
     }
-    output = Path("artifacts/short_term_feature_ablation.json")
+    output = Path("artifacts/short_term_feature_group_ablation.json")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2, allow_nan=False))
     print(json.dumps(result, indent=2, allow_nan=False))

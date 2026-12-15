@@ -20,7 +20,7 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, mean_abso
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
-from distribution_forecast import fit_predict_quantiles, evaluate_quantiles
+from distribution_forecast import fit_predict_quantiles, evaluate_quantiles, assess_distribution_quality
 from probability_diagnostics import probability_reliability_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -850,6 +850,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         {key: np.asarray(value, dtype=float) for key, value in distribution_baselines.items()},
     ) if distribution_actual else {"status": "not_evaluable", "sample_count": 0}
     distribution_validation["fold_diagnostics"] = distribution_fold_diagnostics
+    distribution_quality = assess_distribution_quality(distribution_validation)
     comparison["return_distribution_challenger"] = distribution_validation
 
     # Final live model: all training labels have matured by construction.
@@ -1018,6 +1019,7 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             "quantiles": live_quantiles,
             "training_samples": live_distribution["training_samples"],
             "validation": distribution_validation,
+            "quality": distribution_quality,
         },
         "magnitude_validation_mae": magnitude_mae,
         "magnitude_baseline_mae": magnitude_baseline_mae,

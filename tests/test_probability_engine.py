@@ -234,8 +234,8 @@ def test_base_factory_class_weight_can_be_disabled_for_probability_research():
 
     assert balanced["rf"]().class_weight == "balanced_subsample"
     assert balanced["extra_trees"]().class_weight == "balanced"
-    assert balanced["logistic"]().named_steps["logistic"].class_weight == "balanced"
+    assert balanced["logistic"]().named_steps["logisticregression"].class_weight == "balanced"
 
     assert natural["rf"]().class_weight is None
     assert natural["extra_trees"]().class_weight is None
-    assert natural["logistic"]().named_steps["logistic"].class_weight is None
+    assert natural["logistic"]().named_steps["logisticregression"].class_weight is None

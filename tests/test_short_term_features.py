@@ -60,6 +60,5 @@ def test_h1_return_features_do_not_bridge_missing_hourly_candles():
     frame = frame.drop(gap_time)
     out = build_short_term_features(frame)
     next_time = frame.index[200]
-    following = frame.index[201:204]
-    assert out.loc[next_time:following[-1], "log_ret_3h"].isna().all()
-    assert pd.notna(out.loc[frame.index[204], "log_ret_3h"])
+    assert out.loc[frame.index[200:203], "log_ret_3h"].isna().all()
+    assert pd.notna(out.loc[frame.index[203], "log_ret_3h"])

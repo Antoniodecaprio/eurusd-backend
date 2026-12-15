@@ -497,7 +497,9 @@ def load_active_entry_setup():
         return None
 
 
-def is_entry_setup_fresh(setup, now_utc=None, max_candle_age_minutes=135):    """Fail closed for expired setups or setups based on stale/future H1 candles."""    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
+def is_entry_setup_fresh(setup, now_utc=None, max_candle_age_minutes=135):
+    """Fail closed for expired setups or setups based on stale/future H1 candles."""
+    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
         return False
     now = now_utc or datetime.datetime.now(datetime.timezone.utc)
     if now.tzinfo is None:
@@ -996,7 +998,9 @@ def log_forecast_to_csv(record):
             with open(JOURNAL_FILE, 'r') as f:
                 first_line = f.readline().strip()
                 existing_cols = first_line.split(',')
-                if existing_cols != list(record.keys()):                    header_ok = False        except Exception:
+                if existing_cols != list(record.keys()):
+                    header_ok = False
+        except Exception:
             header_ok = False
 
     if not header_ok:
@@ -1494,8 +1498,10 @@ def macro_flutter_response(payload: dict) -> dict:
                 elif isinstance(item, (int, float, np.number)):
                     valid = bool(np.isfinite(float(item)))
                     result[key] = float(item) if valid else 0.0
-                    result[key + "_available"] = valid                else:
-                    result[key] = item            return result
+                    result[key + "_available"] = valid
+                else:
+                    result[key] = item
+            return result
         if isinstance(value, list):
             return [adapt(item) for item in value]
         return value
@@ -1992,9 +1998,11 @@ def get_short_term_forecast(req: ShortTermRequest):
         df['range_size'] = df['High'] - df['Low']
         df['range_mean'] = df['range_size'].rolling(window=24).mean()
         df['range_spike'] = np.where(df['range_mean'].notna(), (df['range_size'] > (df['range_mean'] * 1.5)).astype(float), np.nan)
+
         df['prev_high'] = df['High'].shift(1)
         df['prev_low'] = df['Low'].shift(1)
-        df['bearish_sweep'] = np.where(df['prev_high'].notna() & df['range_spike'].notna(), np.where((df['High'] > df['prev_high']) & (df['Close'] < df['prev_high']) & (df['range_spike'] == 1), -1.0, 0.0), np.nan)        df['bullish_sweep'] = np.where(df['prev_low'].notna() & df['range_spike'].notna(), np.where((df['Low'] < df['prev_low']) & (df['Close'] > df['prev_low']) & (df['range_spike'] == 1), 1.0, 0.0), np.nan)
+        df['bearish_sweep'] = np.where(df['prev_high'].notna() & df['range_spike'].notna(), np.where((df['High'] > df['prev_high']) & (df['Close'] < df['prev_high']) & (df['range_spike'] == 1), -1.0, 0.0), np.nan)
+        df['bullish_sweep'] = np.where(df['prev_low'].notna() & df['range_spike'].notna(), np.where((df['Low'] < df['prev_low']) & (df['Close'] > df['prev_low']) & (df['range_spike'] == 1), 1.0, 0.0), np.nan)
         df['net_sweep'] = df['bullish_sweep'] + df['bearish_sweep']
 
         df = _add_prior_swing_proximity_features(df, window=5)
@@ -2493,8 +2501,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "signal": signal,
             "raw_signal": raw_signal,
             "horizon_conflict": horizon_conflict,
-            "mtf_trend": mtf_alignment,            "market_regime": market_regime,
-            "adx_value": current_adx,            "plus_di": current_plus_di,
+            "mtf_trend": mtf_alignment,
+            "market_regime": market_regime,
+            "adx_value": current_adx,
+            "plus_di": current_plus_di,
             "minus_di": current_minus_di,
             "adx_rising": adx_is_rising,
             "calendar_available": calendar_available,

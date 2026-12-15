@@ -28,7 +28,11 @@ import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from advanced_features import build_advanced_feature_frame
-from short_term_features import build_short_term_features, FEATURE_COLUMNS as SHORT_TERM_FEATURE_COLUMNS
+from short_term_features import (
+    build_short_term_features,
+    FEATURE_COLUMNS as SHORT_TERM_FEATURE_COLUMNS,
+    SCREENED_FEATURE_COLUMNS,
+)
 from short_term_fan import build_conditional_fan_path
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
@@ -2099,7 +2103,15 @@ def get_short_term_forecast(req: ShortTermRequest):
             }
             advanced_features = []
 
-        features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+        # The five OHLC range-volatility estimators passed the same-source,
+        # purged five-fold paired Brier/log-loss/calibration screen. They are
+        # included as candidate inputs; the overall validation gate remains
+        # unchanged and still controls whether any actionable signal is allowed.
+        features = (
+            short_term_feature_columns(dxy_feature_available, macro_features)
+            + advanced_features
+            + list(SCREENED_FEATURE_COLUMNS)
+        )
         for name in features:
             df[name] = pd.to_numeric(df[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # Retain partially observed optional inputs. Each fold fits its own imputer;
@@ -2453,6 +2465,22 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_models": advanced_feature_diagnostics,
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
+            "screened_feature_names": [
+                name for name in SCREENED_FEATURE_COLUMNS if name in features
+            ],
+            "screened_feature_context_role": (
+                "included_in_candidate_model_after_same_source_purged_ablation; "
+                "overall_forecast_validation_gate_still_controls_signal"
+            ),
+            "screened_feature_context": {
+                name: (
+                    float(df[name].iloc[-1])
+                    if name in df and pd.notna(df[name].iloc[-1])
+                    and np.isfinite(float(df[name].iloc[-1])) else None
+                )
+                for name in SCREENED_FEATURE_COLUMNS
+            },
+            "model_feature_count": int(len(features) + len(missingness_features)),
             "short_term_feature_context_role": "diagnostic_only_not_used_by_directional_model_pending_source_matched_ablation",
             "short_term_feature_context": {
                 name: (

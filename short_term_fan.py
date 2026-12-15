@@ -72,7 +72,7 @@ def build_conditional_fan_path(
     if len(finite_returns) < horizon_bars + block_length:
         raise ValueError("Insufficient consecutive finite hourly returns for block bootstrap.")
 
-    # Match candidate blocks to the latest completed 24-hour volatility state.
+    # Match candidate blocks to the latest completed 24-bar volatility state.
     rolling_vol = return_series.rolling(24, min_periods=24).std()
     current_vol = float(rolling_vol.iloc[-1]) if pd.notna(rolling_vol.iloc[-1]) else float("nan")
     if not np.isfinite(current_vol) or current_vol <= 0:
@@ -137,7 +137,7 @@ def build_conditional_fan_path(
     path = []
     for hour in range(horizon_bars):
         path.append({
-            "hours_ahead": int(hour + 1),
+            "bars_ahead": int(hour + 1),
             "q05": float(quantile_paths[0, hour]),
             "q25": float(quantile_paths[1, hour]),
             "q50": float(quantile_paths[2, hour]),
@@ -149,10 +149,10 @@ def build_conditional_fan_path(
         "method": "volatility_matched_moving_block_bootstrap_with_terminal_quantile_bridge",
         "horizon_bars": int(horizon_bars),
         "simulation_count": int(simulations),
-        "block_length_hours": int(block_length),
+        "block_length_bars": int(block_length),
         "volatility_matching": {
-            "reference_window_hours": 24,
-            "latest_realized_volatility": current_vol,
+            "reference_window_bars": 24,
+            "latest_realized_volatility_per_bar": current_vol,
             "eligible_block_count": int(len(eligible)),
             "selection": "nearest_40_percent_of_historical_24h_volatility_states",
         },

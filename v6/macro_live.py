@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
+import pandas as pd
 import requests
 from fastapi import APIRouter, Query
 
@@ -96,6 +97,15 @@ def _calendar_coverage_verified(
     )
 
 
+def _event_identity_time_mismatch(event_id: Any, event_time: datetime | None) -> bool:
+    """Detect provider IDs whose encoded UTC timestamp conflicts with event time."""
+    match = re.search(r"\.(\d{8})T(\d{4})$", str(event_id or ""))
+    if not match or event_time is None:
+        return False
+    encoded = f"{match.group(1)}T{match.group(2)}"
+    return event_time.astimezone(timezone.utc).strftime("%Y%m%dT%H%M") != encoded
+
+
 def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
     response = requests.get(
         CALENDAR_URL,
@@ -126,6 +136,7 @@ def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
 
     events: list[dict[str, Any]] = []
     invalid_event_times = 0
+    identity_time_mismatches = 0
     for raw in payload["events"]:
         if not isinstance(raw, dict):
             continue
@@ -143,6 +154,8 @@ def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
             event_time = _parse_utc(raw.get("time") or raw.get("datetime") or raw.get("date"))
         if event_time is None:
             invalid_event_times += 1
+        elif _event_identity_time_mismatch(raw.get("id"), event_time):
+            identity_time_mismatches += 1
         events.append({
             "id": str(raw.get("id") or ""),
             "title": str(raw.get("title") or "Economic event"),
@@ -166,11 +179,12 @@ def _fetch_calendar_uncached(days: int) -> dict[str, Any]:
         "server_time_utc": server_time.isoformat() if server_time else None,
         "coverage_start_utc": coverage_start.isoformat() if coverage_start else None,
         "coverage_end_utc": coverage_end.isoformat() if coverage_end else None,
-        "coverage_verified": coverage_verified and invalid_event_times == 0,
+        "coverage_verified": coverage_verified and invalid_event_times == 0 and identity_time_mismatches == 0,
         "requested_days": days,
         "provider_event_count": payload.get("count", len(events)),
         "event_count": len(events),
         "invalid_event_time_count": invalid_event_times,
+        "calendar_identity_time_mismatch_count": identity_time_mismatches,
         "events": events,
         "attribution": {
             "text": "Economic calendar by ShowMyTrades",

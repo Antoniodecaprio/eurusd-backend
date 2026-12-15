@@ -226,3 +226,16 @@ def test_natural_prior_meta_challenger_removes_class_balancing_from_meta_logisti
     }
     fitted = pe._fit_full_stack(frame, ["xgb", "rf"], stack, meta_class_weight=None)
     assert fitted["l2_linear"].class_weight is None
+
+
+def test_base_factory_class_weight_can_be_disabled_for_probability_research():
+    balanced = pe._base_factories()
+    natural = pe._base_factories(base_class_weight=None)
+
+    assert balanced["rf"]().class_weight == "balanced_subsample"
+    assert balanced["extra_trees"]().class_weight == "balanced"
+    assert balanced["logistic"]().named_steps["logistic"].class_weight == "balanced"
+
+    assert natural["rf"]().class_weight is None
+    assert natural["extra_trees"]().class_weight is None
+    assert natural["logistic"]().named_steps["logistic"].class_weight is None

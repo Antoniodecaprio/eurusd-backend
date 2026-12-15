@@ -29,6 +29,7 @@ from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from advanced_features import build_advanced_feature_frame
 from short_term_features import build_short_term_features, FEATURE_COLUMNS as SHORT_TERM_FEATURE_COLUMNS
+from short_term_fan import build_conditional_fan_path
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
@@ -2197,6 +2198,49 @@ def get_short_term_forecast(req: ShortTermRequest):
         )
         p_up_pure = float(probability_metrics["probability_up"])
         p_up_raw = float(probability_metrics["raw_probability_up"])
+        # Construct a time-evolving short-term fan from completed H1 return
+        # blocks, conditioned on the latest volatility state and anchored to
+        # the separately scored terminal quantile distribution.
+        short_term_fan_path = {
+            "status": "unavailable",
+            "reason": "terminal_quantile_distribution_unavailable",
+            "path": [],
+        }
+        try:
+            terminal_distribution = probability_metrics.get("return_distribution") or {}
+            terminal_quantiles = terminal_distribution.get("quantiles") or {}
+            if terminal_distribution.get("status") == "available":
+                short_term_fan_path = build_conditional_fan_path(
+                    close=df["Close"],
+                    current_price=current_price,
+                    terminal_quantiles=terminal_quantiles,
+                    expected_signed_return=float(
+                        probability_metrics.get("expected_signed_return")
+                    ),
+                    horizon_bars=periods_ahead,
+                    simulations=1000,
+                    block_length=6,
+                    seed=int(pd.Timestamp(df.index[-1]).value % (2**32)),
+                )
+                short_term_fan_path["distribution_quality"] = (
+                    terminal_distribution.get("quality") or {
+                        "status": "not_validated",
+                        "issues": ["distribution_quality_not_reported"],
+                    }
+                )
+            else:
+                short_term_fan_path["reason"] = (
+                    terminal_distribution.get("reason")
+                    or terminal_distribution.get("status")
+                    or "terminal_quantile_distribution_unavailable"
+                )
+        except Exception as fan_exc:
+            logger.warning("Short-term fan path unavailable: %s", fan_exc)
+            short_term_fan_path = {
+                "status": "unavailable",
+                "reason": str(fan_exc)[:180],
+                "path": [],
+            }
         p_up_xgb = probability_metrics.get("xgb_probability")
         p_up_rf = probability_metrics.get("rf_probability")
         model_disagreement = probability_metrics.get("model_disagreement")
@@ -2417,6 +2461,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "expected_absolute_return": probability_metrics.get("expected_absolute_return"),
             "expected_signed_return": probability_metrics.get("expected_signed_return"),
             "return_distribution": probability_metrics.get("return_distribution"),
+            "short_term_fan_path": short_term_fan_path,
             "distribution_validation": (probability_metrics.get("return_distribution") or {}).get("validation"),
             "distribution_quantile_price_levels": {
                 key: round(current_price * float(np.exp(value)), 6)

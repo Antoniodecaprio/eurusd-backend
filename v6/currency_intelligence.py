@@ -396,7 +396,8 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
 
 
 def fetch_currency_inputs(
-    timeframe: str, *, cancel_event: Event | None = None
+    timeframe: str, *, cancel_event: Event | None = None,
+    candles: pd.DataFrame | None = None,
 ) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
     """Fetch cross-pairs with a bounded wait and retain archived observations on provider delays."""
     tf = timeframe.strip().upper()
@@ -431,7 +432,14 @@ def fetch_currency_inputs(
     except Exception as exc:
         archive_write = {"status": "degraded", "error": type(exc).__name__}
     try:
-        archived, archive_read = load_currency_histories(list(pairs), tf)
+        archived, archive_read = load_currency_histories(
+            list(pairs), tf,
+            start_at=getattr(candles, "index", pd.DatetimeIndex([])).min()
+            if len(getattr(candles, "index", [])) else None,
+            end_at=getattr(candles, "index", pd.DatetimeIndex([])).max()
+            if len(getattr(candles, "index", [])) else None,
+            max_rows_per_pair=max(1000, len(candles) + 100),
+        )
     except Exception as exc:
         archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}
     histories = merge_currency_histories(histories, archived)
@@ -881,7 +889,9 @@ def fit_currency_derived_forecast(
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
-        histories, source_meta, reference, reference_meta = fetch_currency_inputs(tf, cancel_event=cancel_event)
+        histories, source_meta, reference, reference_meta = fetch_currency_inputs(
+            tf, cancel_event=cancel_event, candles=candles
+        )
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
         features, feature_meta = build_currency_features(

@@ -20,7 +20,10 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, mean_abso
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
-from distribution_forecast import fit_predict_quantiles, evaluate_quantiles, assess_distribution_quality
+from distribution_forecast import (
+    fit_predict_quantiles, evaluate_quantiles, assess_distribution_quality,
+    probability_up_from_quantiles,
+)
 from probability_diagnostics import probability_reliability_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -939,6 +942,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         live_quantiles = {}
         live_distribution_status = "unavailable"
         live_distribution_reason = str(distribution_live_exc)[:180]
+    distribution_probability = probability_up_from_quantiles(live_quantiles)
+    probability_distribution_gap = (
+        float(p_live) - float(distribution_probability["probability_up"])
+        if distribution_probability.get("probability_up") is not None else None
+    )
     live_up_mag, live_down_mag = _predict_magnitude_decomposition(magnitude_live_models, x_live[features])
     expected_abs_return = float(p_live*live_up_mag[0] + (1.0-p_live)*live_down_mag[0])
     expected_signed_return = float(p_live*live_up_mag[0] - (1.0-p_live)*live_down_mag[0])
@@ -1010,6 +1018,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "baseline_accuracy": float(np.mean((b_arr >= 0.5) == y_arr)),
         "expected_absolute_return": expected_abs_return,
         "expected_signed_return": expected_signed_return,
+        "distribution_implied_probability_up": distribution_probability,
+        "probability_distribution_gap": probability_distribution_gap,
         "return_distribution": {
             "status": live_distribution_status,
             "reason": live_distribution_reason,

@@ -28,6 +28,7 @@ import json
 from statsmodels.tsa.stattools import adfuller
 from probability_engine import run_probability_engine
 from advanced_features import build_advanced_feature_frame
+from short_term_features import build_short_term_features, FEATURE_COLUMNS as SHORT_TERM_FEATURE_COLUMNS
 from market_microstructure import analyze_market_structure
 from macro_data import SERIES_IDS
 from macro_rates import RATE_SERIES, build_rate_yield_context, build_rate_yield_feature_frame
@@ -497,8 +498,7 @@ def load_active_entry_setup():
 
 
 def is_entry_setup_fresh(setup, now_utc=None, max_candle_age_minutes=135):
-    """Fail closed for expired setups or setups based on stale/future H1 candles."""
-    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
+    """Fail closed for expired setups or setups based on stale/future H1 candles."""    if not isinstance(setup, dict) or setup.get("signal") not in ("BUY", "SELL"):
         return False
     now = now_utc or datetime.datetime.now(datetime.timezone.utc)
     if now.tzinfo is None:
@@ -997,8 +997,7 @@ def log_forecast_to_csv(record):
             with open(JOURNAL_FILE, 'r') as f:
                 first_line = f.readline().strip()
                 existing_cols = first_line.split(',')
-                if existing_cols != list(record.keys()):
-                    header_ok = False
+                if existing_cols != list(record.keys()):                    header_ok = False
         except Exception:
             header_ok = False
 
@@ -1497,8 +1496,7 @@ def macro_flutter_response(payload: dict) -> dict:
                 elif isinstance(item, (int, float, np.number)):
                     valid = bool(np.isfinite(float(item)))
                     result[key] = float(item) if valid else 0.0
-                    result[key + "_available"] = valid
-                else:
+                    result[key + "_available"] = valid                else:
                     result[key] = item
             return result
         if isinstance(value, list):
@@ -1924,13 +1922,13 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         df['sma_50'] = df['Clean_Close'].rolling(window=50).mean()
         df['dist_sma'] = (df['Clean_Close'] - df['sma_50']) / df['sma_50']
-        df['trend_direction'] = np.where(df['Clean_Close'] > df['sma_50'], 1, -1)
+        df['trend_direction'] = np.where(df['sma_50'].notna(), np.where(df['Clean_Close'] > df['sma_50'], 1.0, -1.0), np.nan)
         df['std_50'] = df['Clean_Close'].rolling(window=50).std()
         df['z_score'] = (df['Clean_Close'] - df['sma_50']) / (df['std_50'] + 1e-9)
 
         df['rsi'] = calculate_wilder_rsi(df['Close'], period=14)
-        df['rsi_extreme_low'] = (df['rsi'] <= 5).astype(int)
-        df['rsi_extreme_high'] = (df['rsi'] >= 95).astype(int)
+        df['rsi_extreme_low'] = (df['rsi'] <= 5).astype(float).where(df['rsi'].notna(), np.nan)
+        df['rsi_extreme_high'] = (df['rsi'] >= 95).astype(float).where(df['rsi'].notna(), np.nan)
 
         df['atr'] = calculate_true_wilder_atr(df, window=14)
         df['adx'], df['plus_di'], df['minus_di'], df['adx_rising'] = calculate_true_wilder_adx(df)
@@ -1996,15 +1994,16 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         df['range_size'] = df['High'] - df['Low']
         df['range_mean'] = df['range_size'].rolling(window=24).mean()
-        df['range_spike'] = np.where(df['range_size'] > (df['range_mean'] * 1.5), 1, 0)
-
+        df['range_spike'] = np.where(df['range_mean'].notna(), (df['range_size'] > (df['range_mean'] * 1.5)).astype(float), np.nan)
         df['prev_high'] = df['High'].shift(1)
         df['prev_low'] = df['Low'].shift(1)
-        df['bearish_sweep'] = np.where((df['High'] > df['prev_high']) & (df['Close'] < df['prev_high']) & (df['range_spike'] == 1), -1, 0)
-        df['bullish_sweep'] = np.where((df['Low'] < df['prev_low']) & (df['Close'] > df['prev_low']) & (df['range_spike'] == 1), 1, 0)
+        df['bearish_sweep'] = np.where(df['prev_high'].notna() & df['range_spike'].notna(), np.where((df['High'] > df['prev_high']) & (df['Close'] < df['prev_high']) & (df['range_spike'] == 1), -1.0, 0.0), np.nan)
+        df['bullish_sweep'] = np.where(df['prev_low'].notna() & df['range_spike'].notna(), np.where((df['Low'] < df['prev_low']) & (df['Close'] > df['prev_low']) & (df['range_spike'] == 1), 1.0, 0.0), np.nan)
         df['net_sweep'] = df['bullish_sweep'] + df['bearish_sweep']
 
         df = _add_prior_swing_proximity_features(df, window=5)
+        # Causal return, volatility, regression and candle-shape features.
+        df = build_short_term_features(df)
 
         periods_ahead = req.forecast_days * 24
 
@@ -2095,7 +2094,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             }
             advanced_features = []
 
-        features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
+        features = short_term_feature_columns(dxy_feature_available, macro_features) + SHORT_TERM_FEATURE_COLUMNS + advanced_features
         for name in features:
             df[name] = pd.to_numeric(df[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # Retain partially observed optional inputs. Each fold fits its own imputer;
@@ -2497,8 +2496,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "signal": signal,
             "raw_signal": raw_signal,
             "horizon_conflict": horizon_conflict,
-            "mtf_trend": mtf_alignment,
-            "market_regime": market_regime,
+            "mtf_trend": mtf_alignment,            "market_regime": market_regime,
             "adx_value": current_adx,
             "plus_di": current_plus_di,
             "minus_di": current_minus_di,

@@ -207,7 +207,7 @@ def currency_derived_forecast(
         result = dict(cached.get("forecast") or {})
         result["issued_at"] = issued_at.isoformat()
         result["as_of"] = issued_at.isoformat()
-        result["stale"] = age_seconds > 5400
+        result["stale"] = age_seconds > 3900
         result["cache"] = {
             "status": "last_good_forecast",
             "age_seconds": round(age_seconds, 2),

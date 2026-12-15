@@ -997,9 +997,19 @@ def fit_currency_derived_forecast(
         validation_actual: list[float] = []
         validation_origins: list[str] = []
         n_rows = len(features)
-        candidate_rows = np.arange(max(220, int(n_rows * 0.50)), n_rows, dtype=int)
+        # Select validation origins only from rows with fully matured H-bar
+        # outcomes. Sampling through n_rows included the final, necessarily
+        # unlabelled rows, silently wasting one of the four origin slots.
+        first_validation_row = max(220, int(n_rows * 0.50))
+        eligible_validation_rows = np.flatnonzero(
+            matured & (np.arange(n_rows, dtype=int) >= first_validation_row)
+        )
+        candidate_rows = eligible_validation_rows
         if len(candidate_rows) > CURRENCY_VALIDATION_ORIGIN_BUDGET:
-            offsets = np.linspace(0, len(candidate_rows) - 1, CURRENCY_VALIDATION_ORIGIN_BUDGET).round().astype(int)
+            offsets = np.linspace(
+                0, len(candidate_rows) - 1,
+                CURRENCY_VALIDATION_ORIGIN_BUDGET,
+            ).round().astype(int)
             candidate_rows = candidate_rows[np.unique(offsets)]
         last_origin_position = -10**12
         validation_started = time.perf_counter()

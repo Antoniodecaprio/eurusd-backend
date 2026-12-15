@@ -97,9 +97,16 @@ def persist_currency_histories(
 
 
 def load_currency_histories(
-    pairs: list[str], timeframe: str,
+    pairs: list[str], timeframe: str, *,
+    start_at: Any | None = None, end_at: Any | None = None,
+    max_rows_per_pair: int = 3000,
 ) -> tuple[dict[str, pd.Series], dict[str, Any]]:
-    """Load bounded archived observations in timestamp order, paginating safely."""
+    """Load only the requested archive window; never scan the entire pair history.
+
+    The forecast feature matrix is aligned to the supplied primary-candle window.
+    Older observations cannot contribute to that matrix, so callers should pass
+    its UTC bounds. Pagination remains bounded for predictable request latency.
+    """
     config = _config()
     if not config:
         return {}, {"status": "not_configured", "loaded_rows": 0}
@@ -107,10 +114,18 @@ def load_currency_histories(
     histories: dict[str, pd.Series] = {}
     errors: dict[str, str] = {}
     total = 0
+    page_count = 0
+    lower = pd.Timestamp(start_at) if start_at is not None else None
+    upper = pd.Timestamp(end_at) if end_at is not None else None
+    if lower is not None:
+        lower = lower.tz_localize("UTC") if lower.tzinfo is None else lower.tz_convert("UTC")
+    if upper is not None:
+        upper = upper.tz_localize("UTC") if upper.tzinfo is None else upper.tz_convert("UTC")
+    row_cap = max(1, min(int(max_rows_per_pair), MAX_ARCHIVE_ROWS_PER_PAIR))
     for pair in pairs:
         rows: list[dict[str, Any]] = []
         try:
-            for start in range(0, MAX_ARCHIVE_ROWS_PER_PAIR, PAGE_SIZE):
+            for start in range(0, row_cap, PAGE_SIZE):
                 end = start + PAGE_SIZE - 1
                 response = requests.get(
                     f"{url}/rest/v1/{TABLE}",
@@ -118,6 +133,9 @@ def load_currency_histories(
                         "select": "observed_at,close,captured_at,provider_family",
                         "pair": f"eq.{pair}",
                         "timeframe": f"eq.{timeframe.upper()}",
+                        **({"observed_at": f"gte.{lower.isoformat()}"} if lower is not None else {}),
+                        **({"and": f"(observed_at.lte.{upper.isoformat()}"} if upper is not None and lower is not None else {}),
+                        **({"observed_at": f"lte.{upper.isoformat()}"} if upper is not None and lower is None else {}),
                         "order": "observed_at.asc",
                         "limit": str(PAGE_SIZE),
                     },
@@ -128,6 +146,7 @@ def load_currency_histories(
                 page = response.json()
                 if not isinstance(page, list):
                     raise ValueError("archive_response_not_list")
+                page_count += 1
                 rows.extend(page)
                 if len(page) < PAGE_SIZE:
                     break
@@ -153,7 +172,10 @@ def load_currency_histories(
         "status": "partial" if errors else "available",
         "loaded_rows": total,
         "pair_read_errors": errors,
-        "max_rows_per_pair": MAX_ARCHIVE_ROWS_PER_PAIR,
+        "max_rows_per_pair": row_cap,
+        "pages_read": page_count,
+        "requested_start_at": lower.isoformat() if lower is not None else None,
+        "requested_end_at": upper.isoformat() if upper is not None else None,
         "table": TABLE,
     }
 

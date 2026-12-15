@@ -1,10 +1,12 @@
-"""Offline same-origin ablation of V4.4 causal H1 feature groups.
+"""Same-origin ablation of V4.4 causal H1 feature groups.
 
-Uses Yahoo Finance EURUSD=X H1 data as an independent research proxy. Results
-must not be treated as production-provider evidence or used to promote a model.
+Uses Twelve Data EUR/USD H1 candles by default in CI so feature screening matches
+the production feed. Yahoo Finance is retained only as an explicitly selected
+independent research proxy. This experiment cannot promote a model by itself.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os

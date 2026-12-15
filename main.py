@@ -2098,7 +2098,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             }
             advanced_features = []
 
-        features = short_term_feature_columns(dxy_feature_available, macro_features) + SHORT_TERM_FEATURE_COLUMNS + advanced_features
+        features = short_term_feature_columns(dxy_feature_available, macro_features) + advanced_features
         for name in features:
             df[name] = pd.to_numeric(df[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # Retain partially observed optional inputs. Each fold fits its own imputer;
@@ -2401,6 +2401,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "advanced_feature_models": advanced_feature_diagnostics,
             "advanced_feature_cache_hit": advanced_feature_cache_hit,
             "advanced_feature_names": advanced_features,
+            "short_term_feature_context_role": "diagnostic_only_not_used_by_directional_model_pending_source_matched_ablation",
             "short_term_feature_context": {
                 name: (
                     float(df[name].iloc[-1])

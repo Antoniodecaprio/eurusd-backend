@@ -1,6 +1,7 @@
 import numpy as np
 
 from scripts.evaluate_short_term_feature_ablation import (
+    _build_horizon_dataset,
     _paired_block_bootstrap_improvement,
 )
 
@@ -63,3 +64,31 @@ def test_paired_block_bootstrap_rejects_mismatched_oos_origins():
     )
     assert result["status"] == "not_evaluable"
     assert "origins_mismatch" in result["reason"]
+
+
+def test_each_app_horizon_builds_its_own_labels_and_purge_window():
+    rng = np.random.default_rng(20261215)
+    n = 2400
+    index = pd.date_range("2025-01-01", periods=n, freq="h", tz="UTC")
+    close = 1.08 * np.exp(np.cumsum(rng.normal(0.0, 0.00045, n)))
+    frame = pd.DataFrame({"Close": close, "x": rng.normal(size=n)}, index=index)
+
+    for horizon in (24, 48, 72, 120, 168):
+        train, folds = _build_horizon_dataset(frame, horizon)
+        assert len(train) == n - horizon
+        assert train["target_end_time"].iloc[0] == index[horizon]
+        assert train["target_end_time"].iloc[-1] == index[-1]
+        assert len(folds) >= 2
+        assert all(
+            pd.to_datetime(train_fold["target_end_time"], utc=True).max()
+            < test_fold.index[0]
+            for train_fold, test_fold in folds
+        )
+        assert all(len(test_fold) >= horizon for _, test_fold in folds)
+
+
+def test_horizon_dataset_rejects_unsupported_bar_counts():
+    index = pd.date_range("2025-01-01", periods=300, freq="h", tz="UTC")
+    frame = pd.DataFrame({"Close": np.linspace(1.08, 1.10, len(index))}, index=index)
+    with np.testing.assert_raises(ValueError):
+        _build_horizon_dataset(frame, 36)

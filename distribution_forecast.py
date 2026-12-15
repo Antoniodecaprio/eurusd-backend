@@ -116,3 +116,36 @@ def evaluate_quantiles(actual, forecasts, baseline):
         "central_90_interval_coverage": coverage,
         "central_90_interval_mean_width": width,
     }
+
+
+def assess_distribution_quality(validation, min_sample_count=100, coverage_tolerance=0.05):
+    """Prevent nominal quantile bands being presented as calibrated intervals."""
+    validation = validation or {}
+    sample_count = int(validation.get("sample_count") or 0)
+    pinball_skill = validation.get("mean_pinball_skill_score")
+    coverage = validation.get("central_90_interval_coverage")
+    issues = []
+    if validation.get("status") != "evaluated" or sample_count < min_sample_count:
+        issues.append("insufficient_matured_oos_sample")
+    if pinball_skill is None or not np.isfinite(float(pinball_skill)) or float(pinball_skill) <= 0.0:
+        issues.append("quantile_model_does_not_beat_training_quantile_baseline")
+    if coverage is None or not np.isfinite(float(coverage)):
+        issues.append("central_90_coverage_unavailable")
+    elif abs(float(coverage) - 0.90) > coverage_tolerance:
+        issues.append(
+            "nominal_90_interval_undercoverage"
+            if float(coverage) < 0.90 else "nominal_90_interval_overcoverage"
+        )
+    return {
+        "status": "candidate" if not issues else "not_validated",
+        "issues": issues,
+        "sample_count": sample_count,
+        "mean_pinball_skill_score": (
+            float(pinball_skill) if pinball_skill is not None and np.isfinite(float(pinball_skill)) else None
+        ),
+        "central_90_interval_coverage": (
+            float(coverage) if coverage is not None and np.isfinite(float(coverage)) else None
+        ),
+        "nominal_interval": "Q05-Q95",
+        "coverage_tolerance": float(coverage_tolerance),
+    }

@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from short_term_features import FEATURE_COLUMNS, build_short_term_features
+from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
 
 def _ohlc(n=240):
     index = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
@@ -35,3 +35,31 @@ def test_candle_shape_features_respect_bounds():
         assert ((out[name].dropna() >= 0) & (out[name].dropna() <= 1)).all()
     assert ((out["candle_wick_imbalance"].dropna() >= -1) &
             (out["candle_wick_imbalance"].dropna() <= 1)).all()
+
+
+def test_afml_and_ohlc_research_candidates_are_causal_and_not_live_inputs():
+    frame = _ohlc(420)
+    original = build_short_term_features(frame)
+    assert set(RESEARCH_FEATURE_COLUMNS).issubset(original.columns)
+    assert not set(RESEARCH_FEATURE_COLUMNS).intersection(FEATURE_COLUMNS)
+    assert original.loc[original.index[240]:, RESEARCH_FEATURE_COLUMNS].notna().all().all()
+
+    changed = frame.copy()
+    changed.loc[changed.index[300]:, ["Open", "High", "Low", "Close"]] *= 1.02
+    revised = build_short_term_features(changed)
+    np.testing.assert_allclose(
+        original.loc[:frame.index[299], RESEARCH_FEATURE_COLUMNS].to_numpy(),
+        revised.loc[:frame.index[299], RESEARCH_FEATURE_COLUMNS].to_numpy(),
+        equal_nan=True,
+    )
+
+
+def test_h1_return_features_do_not_bridge_missing_hourly_candles():
+    frame = _ohlc(420)
+    gap_time = frame.index[200]
+    frame = frame.drop(gap_time)
+    out = build_short_term_features(frame)
+    next_time = frame.index[200]
+    following = frame.index[201:204]
+    assert out.loc[next_time:following[-1], "log_ret_3h"].isna().all()
+    assert pd.notna(out.loc[frame.index[204], "log_ret_3h"])

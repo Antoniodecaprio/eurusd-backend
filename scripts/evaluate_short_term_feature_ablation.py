@@ -59,7 +59,9 @@ def _download_hourly() -> pd.DataFrame:
     frame = frame.loc[frame.index < pd.Timestamp.now(tz="UTC").floor("h")]
     if len(frame) < 1500:
         raise RuntimeError(f"Only {len(frame)} valid completed H1 candles; need at least 1500.")
-    return frame
+    # Match the production short-term training window instead of letting the
+    # research source silently dominate through a much longer history.
+    return frame.tail(2500).copy()
 
 
 def _build_dataset(raw: pd.DataFrame):

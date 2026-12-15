@@ -770,7 +770,9 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
 
         def fetch_one_fred(name: str, definition: dict[str, Any]):
             try:
-                return name, _fred_observations(definition["series_id"], api_key), None
+                return name, _fred_observations(
+                    definition["series_id"], api_key, observation_start="2016-01-01"
+                ), None
             except Exception as exc:
                 return name, None, exc
 

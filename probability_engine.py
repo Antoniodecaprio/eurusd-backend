@@ -284,8 +284,12 @@ def _meta_matrix(base_frame, names):
     return base_frame[names].to_numpy(dtype=float)
 
 
-def _crossfit_meta(base_frame, names):
-    """Cross-fit level-2 learners with target-window purging at every boundary."""
+def _crossfit_meta(base_frame, names, meta_class_weight=meta_class_weight):
+    """Cross-fit level-2 learners with target-window purging at every boundary.
+
+    meta_class_weight may be None for a natural-prior probability challenger;
+    weighted classification scores are not assumed to be calibrated probabilities.
+    """
     n = len(base_frame)
     if n < 120 or "target_end_time" not in base_frame:
         return None, None, None, None
@@ -321,12 +325,14 @@ def _crossfit_meta(base_frame, names):
     return (np.asarray(rows, dtype=float), np.asarray(targets, dtype=int),
             pd.DatetimeIndex(times), pd.DatetimeIndex(ends))
 
-def _fit_stack_and_calibrator(base_oof, names):
+def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
     """Fit L2/L3 stackers and a past-only, gated residual probability map."""
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
 
-    crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(base_oof, names)
+    crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(
+        base_oof, names, meta_class_weight=meta_class_weight
+    )
     if crossfit_l2 is None:
         # When the matured inner OOF window contains one class, logistic
         # regression is undefined. Preserve a usable, explicitly labelled
@@ -425,7 +431,7 @@ def _stack_predict(bank, stack):
     return raw
 
 
-def _fit_full_stack(base_oof, names, stack):
+def _fit_full_stack(base_oof, names, stack, meta_class_weight="balanced"):
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
     if stack["mode"] in ("constant_prior_fallback", "single_layer_fallback"):
@@ -612,7 +618,8 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
 
 
 def run_probability_engine(
-    df_train, features, x_live, outer_folds, include_validation_predictions=False
+    df_train, features, x_live, outer_folds, include_validation_predictions=False,
+    meta_class_weight="balanced",
 ):
     """Return leakage-resistant OOF scores and a live multi-layer probability.
 
@@ -675,8 +682,8 @@ def run_probability_engine(
             )
             continue
         names = [c for c in inner.columns if c not in ("target", "target_end_time")]
-        stack = _fit_stack_and_calibrator(inner, names)
-        stack = _fit_full_stack(inner, names, stack)
+        stack = _fit_stack_and_calibrator(inner, names, meta_class_weight=meta_class_weight)
+        stack = _fit_full_stack(inner, names, stack, meta_class_weight=meta_class_weight)
         bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                          test[features], factories)
         common = [n for n in names if n in bank_test]
@@ -695,8 +702,8 @@ def run_probability_engine(
         if common != names:
             inner = inner[common + ["target", "target_end_time"]]
             names = common
-            stack = _fit_stack_and_calibrator(inner, names)
-            stack = _fit_full_stack(inner, names, stack)
+            stack = _fit_stack_and_calibrator(inner, names, meta_class_weight=meta_class_weight)
+            stack = _fit_full_stack(inner, names, stack, meta_class_weight=meta_class_weight)
         p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
         # Equal-weight soft voting is retained as a transparent challenger to
         # the deeper stack. It is evaluated on exactly the same outer-fold rows.
@@ -874,8 +881,8 @@ def run_probability_engine(
     if final_inner.empty or len(final_inner) < 40:
         raise ValueError("Insufficient inner chronological predictions to train the stack.")
     names = [c for c in final_inner.columns if c not in ("target", "target_end_time")]
-    stack = _fit_stack_and_calibrator(final_inner, names)
-    stack = _fit_full_stack(final_inner, names, stack)
+    stack = _fit_stack_and_calibrator(final_inner, names, meta_class_weight=meta_class_weight)
+    stack = _fit_full_stack(final_inner, names, stack, meta_class_weight=meta_class_weight)
     final_bank, _ = _fit_predict_bank(df_train[features], df_train["target"].astype(int),
                                       x_live, factories)
     available_names = [n for n in names if n in final_bank]
@@ -889,8 +896,8 @@ def run_probability_engine(
         if len(final_inner) < 40:
             raise ValueError("Insufficient aligned OOF rows after live learner fallback.")
         names = available_names
-        stack = _fit_stack_and_calibrator(final_inner, names)
-        stack = _fit_full_stack(final_inner, names, stack)
+        stack = _fit_stack_and_calibrator(final_inner, names, meta_class_weight=meta_class_weight)
+        stack = _fit_full_stack(final_inner, names, stack, meta_class_weight=meta_class_weight)
     else:
         names = available_names
     p_raw = _predict_stack({n: final_bank[n] for n in names}, stack)

@@ -404,7 +404,16 @@ def _build_dataset(raw: pd.DataFrame):
     if len(folds) < 2:
         raise RuntimeError(f"Insufficient eligible purged folds: {len(folds)}")
     feature_metadata = {
-        "feature_parity": True,
+        "feature_selection_rules_mirrored": True,
+        "feature_scope": (
+            "live_V4.4_core_plus_available_DXY_FRED_and_advanced_features"
+            "_plus_research_candidates"
+        ),
+        "source_snapshot_note": (
+            "Twelve Data EUR/USD, Yahoo DXY and FRED/ALFRED are fetched during this "
+            "research run; they are provider-matched and use the live as-of/coverage "
+            "rules, but are not a byte-identical snapshot of a prior production request."
+        ),
         "core_features": list(features),
         "missingness_features": list(missingness_features),
         "dxy_fetch_status": dxy_fetch_status,
@@ -413,8 +422,15 @@ def _build_dataset(raw: pd.DataFrame):
         "macro_feature_audit": macro_feature_audit,
         "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
         "advanced_feature_status": advanced_feature_status,
+        "advanced_feature_cache_hit": bool(advanced_cache_hit) if "advanced_cache_hit" in locals() else False,
         "advanced_feature_names": list(advanced_features),
         "advanced_feature_diagnostics": advanced_diagnostics,
+        "source_coverage": {
+            "dxy_features_selected": bool(dxy_feature_available),
+            "macro_feature_count": int(len(macro_features)),
+            "advanced_feature_count": int(len(advanced_features)),
+            "macro_cpi_vintage_mode": macro_cpi_vintage_mode,
+        },
         "feature_count_before_research_additions": int(len(base_features)),
         "research_candidate_columns": list(FEATURE_COLUMNS + RESEARCH_FEATURE_COLUMNS),
         "promotion_allowed": False,

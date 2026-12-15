@@ -26,7 +26,7 @@ from main import (
     short_term_feature_columns,
 )
 from probability_engine import run_probability_engine
-from short_term_features import FEATURE_COLUMNS, build_short_term_features
+from short_term_features import FEATURE_COLUMNS, RESEARCH_FEATURE_COLUMNS, build_short_term_features
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("short_term_feature_ablation")
@@ -116,14 +116,14 @@ def _build_dataset(raw: pd.DataFrame):
     frame = _add_prior_swing_proximity_features(frame, window=5)
     frame = build_short_term_features(frame)
 
-    horizon = 72
+    horizon = 72  # completed H1 bars, not 72 wall-clock hours
     frame["target_end_time"] = frame.index.to_series().shift(-horizon)
     future_close = frame["Close"].shift(-horizon)
     frame["target"] = np.where(future_close.notna(), (future_close > frame["Close"]).astype(float), np.nan)
     frame["target_log_return"] = np.log(future_close / frame["Close"])
     frame = frame.replace([np.inf, -np.inf], np.nan)
     base_raw_features = short_term_feature_columns(False, [])
-    extended_raw_features = base_raw_features + list(FEATURE_COLUMNS)
+    extended_raw_features = base_raw_features + list(FEATURE_COLUMNS) + list(RESEARCH_FEATURE_COLUMNS)
     # Materialize missingness indicators before splitting train/live so both
     # matrices share exactly the same column schema.
     for name in extended_raw_features:
@@ -144,6 +144,20 @@ def _build_dataset(raw: pd.DataFrame):
         "rolling_regression": FEATURE_COLUMNS[7:11],
         "candle_and_time": FEATURE_COLUMNS[11:],
         "combined_all_new": FEATURE_COLUMNS,
+        "afml_fractional_entropy": [
+            "fracdiff_log_price_04_z72", "sign_entropy_48",
+            "sign_transition_rate_48",
+        ],
+        "ohlc_range_volatility": [
+            "parkinson_vol_24", "garman_klass_vol_24",
+            "rogers_satchell_vol_24", "downside_vol_24", "upside_vol_24",
+        ],
+        "trend_efficiency_and_autocorrelation": [
+            "efficiency_ratio_24", "efficiency_ratio_72",
+            "range_position_24", "range_position_72",
+            "return_autocorr_24",
+        ],
+        "combined_research_candidates": RESEARCH_FEATURE_COLUMNS,
     }
     folds = purged_walk_forward_folds(train, n_folds=5, min_train=350, min_test=100)
     if len(folds) < 2:
@@ -226,7 +240,7 @@ def main():
         "research_only": True,
         "provider": "Yahoo Finance EURUSD=X",
         "interval": "H1",
-        "target": "EUR/USD close higher after 72 completed H1 candles",
+        "target": "EUR/USD close higher after 72 completed H1 bars",
         "data_rows": int(len(train)),
         "first_origin_utc": train.index.min().isoformat(),
         "last_origin_utc": train.index.max().isoformat(),
@@ -239,7 +253,7 @@ def main():
             "same_chronological_origins": True,
             "purged_72_bar_target_windows": True,
             "promotion_allowed": False,
-            "note": "Yahoo proxy is a portability and feature-ablation check only. No group is promoted by this script. Production promotion requires Twelve Data evaluation and a later untouched holdout.",
+            "note": "Yahoo proxy is a portability and feature-ablation check only. AFML-inspired fractional-difference/entropy and OHLC range-volatility groups are research candidates only. No group is promoted by this script. Production promotion requires Twelve Data evaluation and a later untouched holdout.",
         },
     }
     output = Path("artifacts/short_term_feature_group_ablation.json")

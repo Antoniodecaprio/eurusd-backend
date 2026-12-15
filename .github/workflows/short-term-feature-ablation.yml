@@ -27,8 +27,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      - name: Run same-origin feature ablation
-        run: python scripts/evaluate_short_term_feature_ablation.py
+      - name: Run same-origin feature ablation on production-matched H1 data
+        env:
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+        run: |
+          if [ -z "$TWELVE_DATA_KEY" ]; then
+            echo "Missing TWELVE_DATA_KEY repository Actions secret; refusing to substitute Yahoo data."
+            exit 1
+          fi
+          python scripts/evaluate_short_term_feature_ablation.py --provider twelve_data
       - name: Upload research report
         if: always()
         uses: actions/upload-artifact@v4

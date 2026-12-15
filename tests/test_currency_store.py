@@ -46,6 +46,33 @@ class CurrencyStoreTests(unittest.TestCase):
         self.assertEqual(len(histories["EURGBP"]), 2)
         self.assertEqual(meta["loaded_rows"], 2)
 
+    @patch("v6.currency_store.requests.get")
+    def test_archive_query_is_limited_to_primary_candle_window(self, get):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = [
+            {"observed_at": "2026-01-01T00:00:00Z", "close": 0.85,
+             "captured_at": "2026-01-01T01:00:00Z", "provider_family": "biquote"},
+        ]
+        get.return_value = response
+        lower = pd.Timestamp("2026-01-01T00:00:00Z")
+        upper = pd.Timestamp("2026-02-11T00:00:00Z")
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            histories, meta = load_currency_histories(
+                ["EURGBP"], "H1", start_at=lower, end_at=upper,
+                max_rows_per_pair=1100,
+            )
+        params = get.call_args.kwargs["params"]
+        self.assertIn("observed_at.gte.2026-01-01", params["and"])
+        self.assertIn("observed_at.lte.2026-02-11", params["and"])
+        self.assertEqual(params["limit"], "1000")
+        self.assertEqual(meta["max_rows_per_pair"], 1100)
+        self.assertEqual(meta["pages_read"], 1)
+        self.assertEqual(len(histories["EURGBP"]), 1)
+
     @patch("v6.currency_store.requests.post")
     def test_archive_upserts_observations_with_provenance(self, post):
         response = Mock()

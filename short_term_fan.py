@@ -56,13 +56,13 @@ def build_conditional_fan_path(
     if len(prices) <= horizon_bars + block_length:
         raise ValueError("Historical path length is shorter than the requested horizon.")
 
-    log_returns = np.log(prices).diff()
-    returns = _finite_returns(log_returns)
+    log_returns = np.log(prices).diff().dropna()
+    return_series = pd.Series(log_returns.to_numpy(dtype=float), index=log_returns.index)
+    returns = return_series.to_numpy(dtype=float)
     if len(returns) < horizon_bars + block_length:
         raise ValueError("Insufficient finite hourly returns for block bootstrap.")
 
     # Match candidate blocks to the latest completed 24-hour volatility state.
-    return_series = pd.Series(log_returns.to_numpy(), index=prices.index)
     rolling_vol = return_series.rolling(24, min_periods=24).std()
     current_vol = float(rolling_vol.iloc[-1]) if pd.notna(rolling_vol.iloc[-1]) else float("nan")
     if not np.isfinite(current_vol) or current_vol <= 0:

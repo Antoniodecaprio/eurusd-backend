@@ -2641,6 +2641,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "execution_price_warning": "No verified executable quote. Confirm prices in MT5 demo.",
             "raw_probability_up": None, "probability_calibration": "unavailable",
             "return_distribution": {"status": "unavailable", "reason": "forecast_calculation_failed"},
+            "short_term_fan_path": {"status": "unavailable", "reason": "forecast_calculation_failed", "path": []},
             "distribution_validation": {"status": "not_evaluable", "sample_count": 0},
             "distribution_quantile_price_levels": {},
             "probability_strength": "unavailable",

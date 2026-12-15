@@ -988,6 +988,7 @@ def run_probability_engine(
     result = {
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
+        "meta_class_weight": meta_class_weight,
         "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
         "simple_average_model_names": list(simple_live_names),
         "simple_average_validation_brier_score": simple_metrics["brier_score"],

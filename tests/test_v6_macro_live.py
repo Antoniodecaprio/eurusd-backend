@@ -322,3 +322,34 @@ def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight()
     unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
     assert unmatched["status"] == "awaiting_common_observation_month"
     assert unmatched["spread_percentage_points"] is None
+
+def test_calendar_event_identity_timestamp_match_is_verified():
+    from v6.macro_live import _event_identity_time_mismatch
+
+    stamp = datetime(2026, 12, 15, 13, 30, tzinfo=timezone.utc)
+    assert _event_identity_time_mismatch("usd-cpi.20261215T1330", stamp) is False
+
+
+def test_calendar_event_identity_timestamp_mismatch_is_detected():
+    from v6.macro_live import _event_identity_time_mismatch
+
+    stamp = datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc)
+    assert _event_identity_time_mismatch("usd-retail-sales.20261211T1330", stamp) is True
+
+
+def test_calendar_event_identity_without_encoded_time_is_not_assumed_mismatched():
+    from v6.macro_live import _event_identity_time_mismatch
+
+    stamp = datetime(2026, 12, 15, 13, 30, tzinfo=timezone.utc)
+    assert _event_identity_time_mismatch("provider-event-123", stamp) is False
+
+
+def test_matched_monthly_spread_has_pandas_runtime_dependency_available():
+    import pandas as pd
+    from v6.macro_live import _matched_monthly_spread
+
+    us = pd.Series([4.0], index=pd.to_datetime(["2026-11-01"], utc=True))
+    euro = pd.Series([2.7], index=pd.to_datetime(["2026-11-01"], utc=True))
+    result = _matched_monthly_spread(us, euro)
+    assert result["status"] == "available_context_only"
+    assert abs(result["spread_percentage_points"] - 1.3) < 1e-12

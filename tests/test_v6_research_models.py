@@ -522,6 +522,10 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(result["workload"]["fit_iterations"], 300)
         self.assertEqual(result["workload"]["initialization_starts"], 8)
         self.assertEqual(result["workload"]["simulation_paths_per_origin"], 20000)
+        self.assertEqual(result["runtime"]["backends"], ["unknown"])
+        self.assertGreaterEqual(result["runtime"]["total_fit_seconds"], 0.0)
+        self.assertEqual(len(result["observations"]), 3)
+        self.assertTrue(all(row["fit_runtime_seconds"] >= 0.0 for row in result["observations"]))
         self.assertAlmostEqual(
             result["regime_stability"]["high_to_low_volatility_ratio"]["mean"], 3.0
         )

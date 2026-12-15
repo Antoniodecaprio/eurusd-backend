@@ -1410,7 +1410,9 @@ def backtest_msm_rolling_origin(
         train = values[:origin]
         spot, actual = float(train[-1]), float(values[origin + horizon - 1])
         try:
+            origin_fit_started = perf_counter()
             forecast = fit_msm(train, horizon, random_seed=int(random_seed))
+            origin_fit_runtime_seconds = perf_counter() - origin_fit_started
             if forecast.get("status") != "available":
                 raise ValueError("msm_forecast_unavailable")
             diagnostics = forecast.get("diagnostics", {})
@@ -1452,6 +1454,10 @@ def backtest_msm_rolling_origin(
                 "log_likelihood": float(diagnostics["log_likelihood"]),
                 "iterations": int(diagnostics["iterations"]),
                 "successful_initializations": int(diagnostics["successful_initializations"]),
+                "fit_runtime_seconds": float(origin_fit_runtime_seconds),
+                "e_step_runtime_seconds": float(diagnostics.get("expectation_seconds", 0.0)),
+                "e_step_evaluations": int(diagnostics.get("expectation_evaluations", 0)),
+                "estimation_backend": str(diagnostics.get("expectation_backend", "unknown")),
             })
         except Exception as exc:
             failures.append({
@@ -1501,6 +1507,14 @@ def backtest_msm_rolling_origin(
         "successful_origins": len(rows),
         "failed_origins": len(failures),
         "origins_non_overlapping": bool(step >= horizon),
+        "runtime": {
+            "total_fit_seconds": float(sum(row["fit_runtime_seconds"] for row in rows)),
+            "mean_fit_seconds": float(np.mean([row["fit_runtime_seconds"] for row in rows])),
+            "maximum_fit_seconds": float(np.max([row["fit_runtime_seconds"] for row in rows])),
+            "mean_e_step_seconds": float(np.mean([row["e_step_runtime_seconds"] for row in rows])),
+            "total_e_step_evaluations": int(sum(row["e_step_evaluations"] for row in rows)),
+            "backends": sorted(set(row["estimation_backend"] for row in rows)),
+        },
         "msm": msm_metrics,
         "random_walk_baseline": baseline_metrics,
         "msm_mae_skill_vs_random_walk": (

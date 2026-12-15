@@ -180,17 +180,75 @@ def currency_derived_forecast(
         description="Research challenger: compare cached US-euro yield spreads against the same model without them",
     ),
 ):
-    """Run the standalone currency-strength-derived EUR/USD research forecast."""
+    """Serve the last persisted forecast; model fitting is performed by the scheduled worker."""
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    try:
+        from .currency_store import load_currency_forecast
+        cached = load_currency_forecast(
+            timeframe=tf, horizon_bars=horizon_bars,
+            fractional_features=fractional_features,
+            rate_spread_ablation=rate_spread_ablation,
+        )
+        if cached is None:
+            return {
+                "status": "warming",
+                "forecast_available": False,
+                "reason": "no_persisted_forecast_yet; scheduled_refresh_must_complete",
+                "timeframe": tf,
+                "horizon_bars": horizon_bars,
+                "trading_enabled": False,
+            }
+        issued_at = datetime.fromisoformat(
+            str(cached["issued_at"]).replace("Z", "+00:00")
+        )
+        age_seconds = max(0.0, (datetime.now(timezone.utc) - issued_at).total_seconds())
+        result = dict(cached.get("forecast") or {})
+        result["issued_at"] = issued_at.isoformat()
+        result["as_of"] = issued_at.isoformat()
+        result["stale"] = age_seconds > 5400
+        result["cache"] = {
+            "status": "last_good_forecast",
+            "age_seconds": round(age_seconds, 2),
+            "candle_close_at": cached.get("candle_close_at"),
+            "validation_summary_as_of": issued_at.isoformat(),
+            "validation_summary": cached.get("validation_summary"),
+            "served_from_persistent_cache": True,
+        }
+        result["trading_enabled"] = False
+        return result
+    except Exception as exc:
+        logger.exception("Cached currency-derived forecast read failed")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Cached currency forecast unavailable: {type(exc).__name__}",
+        ) from exc
+
+
+@router.post("/v6/research/currency-forecast/refresh")
+def refresh_currency_derived_forecast(
+    x_v6_currency_refresh_secret: Optional[str] = Header(None),
+    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
+    horizon_bars: int = Query(72, ge=1, le=240),
+):
+    """Scheduled worker entry point: fetch, validate, refit and persist one forecast."""
+    expected = os.getenv("V6_CURRENCY_REFRESH_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="currency_refresh_secret_not_configured")
+    if not x_v6_currency_refresh_secret or not secrets.compare_digest(
+        x_v6_currency_refresh_secret, expected
+    ):
+        raise HTTPException(status_code=401, detail="unauthorized_currency_refresh")
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
         candles, metadata = fetch_timeframe(tf, minimum_candles=900)
         from .currency_intelligence import fit_currency_derived_forecast
+        from .currency_store import save_currency_forecast
         result = fit_currency_derived_forecast(
             candles, horizon_bars=horizon_bars, timeframe=tf,
-            include_fractional_features=fractional_features,
-            include_rate_spread_ablation=rate_spread_ablation,
         )
         result["data"] = {
             "source": metadata.get("source"),
@@ -200,10 +258,34 @@ def currency_derived_forecast(
             "quality": metadata.get("quality"),
         }
         result["trading_enabled"] = False
-        return result
+        if result.get("status") != "available":
+            return {
+                "status": "refresh_failed",
+                "forecast_preserved": True,
+                "reason": result.get("reason", "currency_forecast_unavailable"),
+                "diagnostics": result.get("diagnostics", {}),
+                "trading_enabled": False,
+            }
+        saved = save_currency_forecast(
+            result, timeframe=tf, horizon_bars=horizon_bars,
+            candle_close_at=metadata.get("quality", {}).get("last_candle_close_utc"),
+        )
+        result.pop("_source_observations", None)
+        result.pop("_source_observation_providers", None)
+        return {
+            "status": "refreshed" if saved.get("status") == "persisted" else "computed_not_persisted",
+            "persistence": saved,
+            "issued_at": datetime.now(timezone.utc).isoformat(),
+            "diagnostics": result.get("diagnostics", {}),
+            "forecast": result,
+            "trading_enabled": False,
+        }
     except Exception as exc:
-        logger.exception("Currency-derived research forecast failed")
-        raise HTTPException(status_code=502, detail=f"Currency research failure: {type(exc).__name__}") from exc
+        logger.exception("Scheduled currency-derived refresh failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Currency refresh failure: {type(exc).__name__}",
+        ) from exc
 
 
 

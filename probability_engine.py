@@ -284,7 +284,7 @@ def _meta_matrix(base_frame, names):
     return base_frame[names].to_numpy(dtype=float)
 
 
-def _crossfit_meta(base_frame, names, meta_class_weight=meta_class_weight):
+def _crossfit_meta(base_frame, names, meta_class_weight="balanced"):
     """Cross-fit level-2 learners with target-window purging at every boundary.
 
     meta_class_weight may be None for a natural-prior probability challenger;
@@ -307,7 +307,7 @@ def _crossfit_meta(base_frame, names, meta_class_weight=meta_class_weight):
         train_idx = np.flatnonzero(eligible)
         if len(train_idx) < 50 or len(np.unique(y[train_idx])) < 2:
             continue
-        linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+        linear = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         linear.fit(X[train_idx], y[train_idx])
         p_linear = _safe_probability(linear, X[left:right])
         nonlinear = HistGradientBoostingClassifier(
@@ -355,13 +355,13 @@ def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
             }
 
         # Low-sample fallback with both classes: regularized linear stack only.
-        l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+        l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         l2.fit(X, y)
         return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
                 "calibrator": None, "calibration_gate": 0.0,
                 "calibration_status": "insufficient_crossfit_history"}
 
-    l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
+    l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
     l3.fit(crossfit_l2, crossfit_y)
 
     # Three chronological segments: fit the level-3 combiner, fit the
@@ -385,7 +385,7 @@ def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
                 and len(np.unique(crossfit_y[first_idx])) == 2
                 and len(np.unique(crossfit_y[middle_idx])) == 2
                 and len(np.unique(crossfit_y[holdout_idx])) == 2):
-            l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
+            l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
             l3_pre.fit(crossfit_l2[first_idx], crossfit_y[first_idx])
             middle_raw = _safe_probability(l3_pre, crossfit_l2[middle_idx]).reshape(-1, 1)
             holdout_raw = _safe_probability(l3_pre, crossfit_l2[holdout_idx]).reshape(-1, 1)
@@ -436,7 +436,7 @@ def _fit_full_stack(base_oof, names, stack, meta_class_weight="balanced"):
     y = base_oof["target"].to_numpy(dtype=int)
     if stack["mode"] in ("constant_prior_fallback", "single_layer_fallback"):
         return stack
-    linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+    linear = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
     linear.fit(X, y)
     nonlinear = HistGradientBoostingClassifier(
         max_iter=50, learning_rate=0.035, max_leaf_nodes=3,

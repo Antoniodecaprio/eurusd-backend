@@ -37,6 +37,11 @@ def build_conditional_fan_path(
             raise ValueError("close DataFrame must contain a Close column")
         close = close["Close"]
     prices = pd.to_numeric(close, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if not isinstance(prices.index, pd.DatetimeIndex):
+        raise ValueError("Hourly close prices require a UTC DatetimeIndex.")
+    prices.index = pd.to_datetime(prices.index, utc=True, errors="coerce")
+    prices = prices.loc[~prices.index.isna()]
+    prices = prices[~prices.index.duplicated(keep="last")].sort_index()
     prices = prices[prices > 0].dropna()
     if len(prices) < max(160, horizon_bars + block_length + 24):
         raise ValueError("Insufficient completed hourly prices for conditional path simulation.")
@@ -56,11 +61,16 @@ def build_conditional_fan_path(
     if len(prices) <= horizon_bars + block_length:
         raise ValueError("Historical path length is shorter than the requested horizon.")
 
-    log_returns = np.log(prices).diff().dropna()
-    return_series = pd.Series(log_returns.to_numpy(dtype=float), index=log_returns.index)
+    log_returns = np.log(prices).diff()
+    # Never treat a multi-hour data gap as a single hourly return. Keeping the
+    # original hourly index also prevents blocks from bridging missing candles.
+    hourly_steps = prices.index.to_series().diff()
+    log_returns = log_returns.where(hourly_steps.eq(pd.Timedelta(hours=1)))
+    return_series = pd.Series(log_returns.to_numpy(dtype=float), index=prices.index)
     returns = return_series.to_numpy(dtype=float)
-    if len(returns) < horizon_bars + block_length:
-        raise ValueError("Insufficient finite hourly returns for block bootstrap.")
+    finite_returns = returns[np.isfinite(returns)]
+    if len(finite_returns) < horizon_bars + block_length:
+        raise ValueError("Insufficient consecutive finite hourly returns for block bootstrap.")
 
     # Match candidate blocks to the latest completed 24-hour volatility state.
     rolling_vol = return_series.rolling(24, min_periods=24).std()
@@ -72,7 +82,9 @@ def build_conditional_fan_path(
     last_start = len(return_series) - block_length
     for start in range(max(24, len(return_series) - 1000), last_start + 1):
         value = vol_values[start]
-        if np.isfinite(value) and value > 0:
+        block = returns[start:start + block_length]
+        if (np.isfinite(value) and value > 0 and len(block) == block_length
+                and np.isfinite(block).all()):
             candidate_starts.append((start, abs(np.log(value / current_vol))))
     if not candidate_starts:
         raise ValueError("No historical blocks have valid volatility context.")
@@ -91,7 +103,7 @@ def build_conditional_fan_path(
     sampled = returns[indices]
     # Remove historical unconditional drift; the live sign/magnitude engine
     # supplies the conditional drift forecast for the selected horizon.
-    historical_mean = float(np.mean(returns[-min(500, len(returns)):]))
+    historical_mean = float(np.mean(finite_returns[-min(500, len(finite_returns)):]))
     residual_paths = sampled - historical_mean
     drift = float(expected_signed_return)
     if not np.isfinite(drift):

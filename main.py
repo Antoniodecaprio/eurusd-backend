@@ -2480,7 +2480,7 @@ def get_short_term_forecast(req: ShortTermRequest):
                 )
                 for name in SCREENED_FEATURE_COLUMNS
             },
-            "model_feature_count": int(len(features) + len(missingness_features)),
+            "model_feature_count": int(len(features)),
             "short_term_feature_context_role": "diagnostic_only_not_used_by_directional_model_pending_source_matched_ablation",
             "short_term_feature_context": {
                 name: (

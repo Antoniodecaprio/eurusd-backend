@@ -30,9 +30,14 @@ jobs:
       - name: Run same-origin feature ablation on production-matched H1 data
         env:
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: |
           if [ -z "$TWELVE_DATA_KEY" ]; then
-            echo "Missing TWELVE_DATA_KEY repository Actions secret; refusing to substitute Yahoo data."
+            echo "Missing TWELVE_DATA_KEY repository Actions secret; refusing to substitute Yahoo EUR/USD data."
+            exit 1
+          fi
+          if [ -z "$FRED_API_KEY" ]; then
+            echo "Missing FRED_API_KEY repository Actions secret; cannot reproduce live rate/yield/CPI feature availability."
             exit 1
           fi
           python scripts/evaluate_short_term_feature_ablation.py --provider twelve_data

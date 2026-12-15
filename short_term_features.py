@@ -72,18 +72,24 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     for name in required:
         out[name] = pd.to_numeric(out[name], errors="coerce")
     valid_ohlc = (
-        (out[required] > 0).all(axis=1)
+        (out[list(required)] > 0).all(axis=1)
         & (out["High"] >= out[["Open", "Low", "Close"]].max(axis=1))
         & (out["Low"] <= out[["Open", "High", "Close"]].min(axis=1))
     )
     out.loc[~valid_ohlc, list(required)] = np.nan
     close = out["Close"].where(out["Close"] > 0)
     log_price = np.log(close)
-    if not isinstance(out.index, pd.DatetimeIndex):
-        raise ValueError("Short-term H1 features require a DatetimeIndex.")
-    timestamps = pd.DatetimeIndex(pd.to_datetime(out.index, utc=True, errors="coerce"))
-    hourly_steps = pd.Series(timestamps, index=out.index).diff()
-    consecutive_h1 = hourly_steps.eq(pd.Timedelta(hours=1))
+    timestamps = None
+    if isinstance(out.index, pd.DatetimeIndex):
+        timestamps = pd.DatetimeIndex(pd.to_datetime(out.index, utc=True, errors="coerce"))
+        hourly_steps = pd.Series(timestamps, index=out.index).diff()
+        consecutive_h1 = hourly_steps.eq(pd.Timedelta(hours=1))
+    else:
+        # Some unit-test/offline frames have no clock index. Treat row order as
+        # consecutive bars for price features, but do not invent UTC session data.
+        consecutive_h1 = pd.Series(True, index=out.index, dtype=bool)
+        if len(consecutive_h1):
+            consecutive_h1.iloc[0] = False
     returns = log_price.diff().where(consecutive_h1)
     for horizon in (3, 6, 12, 72):
         contiguous_window = consecutive_h1.rolling(
@@ -110,12 +116,15 @@ def build_short_term_features(frame: pd.DataFrame) -> pd.DataFrame:
     out["candle_close_location"] = ((out["Close"] - out["Low"]) / valid_range).clip(0.0, 1.0)
     out["candle_body_fraction"] = (body / valid_range).clip(0.0, 1.0)
     out["candle_wick_imbalance"] = ((upper_wick - lower_wick) / valid_range).clip(-1.0, 1.0)
-    hour = pd.Series(timestamps.hour, index=out.index, dtype=float)
-    weekday = pd.Series(timestamps.dayofweek, index=out.index, dtype=float)
-    out["utc_hour_sin"] = np.sin(2.0 * np.pi * hour / 24.0)
-    out["utc_hour_cos"] = np.cos(2.0 * np.pi * hour / 24.0)
-    out["utc_weekday_sin"] = np.sin(2.0 * np.pi * weekday / 7.0)
-    out["utc_weekday_cos"] = np.cos(2.0 * np.pi * weekday / 7.0)
+    if timestamps is not None:
+        hour = pd.Series(timestamps.hour, index=out.index, dtype=float)
+        weekday = pd.Series(timestamps.dayofweek, index=out.index, dtype=float)
+        out["utc_hour_sin"] = np.sin(2.0 * np.pi * hour / 24.0)
+        out["utc_hour_cos"] = np.cos(2.0 * np.pi * hour / 24.0)
+        out["utc_weekday_sin"] = np.sin(2.0 * np.pi * weekday / 7.0)
+        out["utc_weekday_cos"] = np.cos(2.0 * np.pi * weekday / 7.0)
+    else:
+        out[["utc_hour_sin", "utc_hour_cos", "utc_weekday_sin", "utc_weekday_cos"]] = np.nan
 
     # AFML-inspired fixed fractional differencing, computed only from trailing
     # log prices. The rolling z-score is also strictly backward-looking.

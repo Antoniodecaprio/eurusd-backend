@@ -218,7 +218,7 @@ class ResearchModelTests(unittest.TestCase):
                 module._FRED_CACHE["TESTSERIES:1999-01-01"] = (90.0, first)
                 cached = module._fred_observations("TESTSERIES", "test-key")
                 cached.iloc[0] = 999.0
-                self.assertEqual(float(module._FRED_CACHE["TESTSERIES"][1].iloc[0]), 100.0)
+                self.assertEqual(float(module._FRED_CACHE["TESTSERIES:1999-01-01"][1].iloc[0]), 100.0)
                 clock[0] = 116.0
                 refreshed = module._fred_observations("TESTSERIES", "test-key")
             self.assertEqual(float(refreshed.iloc[0]), 101.0)

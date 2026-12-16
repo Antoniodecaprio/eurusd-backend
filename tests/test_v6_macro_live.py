@@ -2,6 +2,18 @@
 from datetime import datetime, timedelta, timezone
 
 from v6.macro_live import _cpi_event_actual, build_macro_context
+import pytest
+from v6 import macro_live as _macro_live
+
+
+@pytest.fixture(autouse=True)
+def isolate_fred_macro_context_cache():
+    """Each source test must exercise its own provider result, not a prior test's cache."""
+    with _macro_live._CACHE_LOCK:
+        _macro_live._CACHE.pop("fred:macro_context", None)
+    yield
+    with _macro_live._CACHE_LOCK:
+        _macro_live._CACHE.pop("fred:macro_context", None)
 
 
 def _bls():
@@ -167,6 +179,8 @@ def test_fred_context_fetches_and_labels_each_series(monkeypatch):
     from v6.macro_live import _fetch_fred_context, FRED_CONTEXT_SERIES
 
     monkeypatch.setenv("FRED_API_KEY", "test-secret")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
     calls = []
 
     def fake_observations(series_id, api_key, observation_start='1999-01-01'):
@@ -228,6 +242,8 @@ def test_fred_context_keeps_live_data_available_when_supabase_persistence_fails(
     from v6.macro_live import _fetch_fred_context
 
     monkeypatch.setenv("FRED_API_KEY", "test-secret")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
     series = pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))
     with patch("v6.research_models._fred_observations", return_value=series), \
          patch("v6.macro_live._fetch_ecb_two_year_yield", return_value=series), \

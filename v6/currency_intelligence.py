@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from typing import Any
-from threading import Event
+from threading import Event, Lock
 
 import numpy as np
 import pandas as pd
@@ -47,6 +47,9 @@ PAIR_SIGN = {
 INTERVALS = {"M15": "15m", "H1": "1h", "H4": "4h", "D1": "1d"}
 TWELVE_INTERVALS = {"M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
 MAX_BARS = 1000
+REFERENCE_CONTEXT_CACHE_TTL_SECONDS = 3600
+_REFERENCE_CONTEXT_CACHE_LOCK = Lock()
+_REFERENCE_CONTEXT_CACHE: tuple[float, pd.DataFrame, dict[str, Any]] | None = None
 
 
 class CurrencyIntelligenceError(RuntimeError):
@@ -180,7 +183,7 @@ def fetch_pair_history(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, 
     )
 
 
-def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
+def _fetch_reference_context_uncached() -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch slow official context; absence never blocks the cross-pair model."""
     pieces: dict[str, pd.Series] = {}
     sources: dict[str, Any] = {}
@@ -304,6 +307,10 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
         rate_feature_map = {
             "us_minus_euro_10y_yield_spread": "fred_us_minus_euro_10y_yield_spread",
             "us_minus_euro_3m_rate_spread": "fred_us_minus_euro_3m_rate_spread",
+            "us_minus_euro_overnight_rate_proxy_spread": "fred_us_minus_euro_overnight_rate_proxy_spread",
+            "us_minus_euro_2y_yield_spread": "fred_us_minus_euro_2y_yield_spread",
+            "us_minus_euro_inflation_yoy_spread": "fred_us_minus_euro_inflation_yoy_spread",
+            "us_minus_euro_real_gdp_qoq_annualised_spread": "fred_us_minus_euro_real_gdp_qoq_annualised_spread",
         }
         for factor_name, feature_name in rate_feature_map.items():
             factor = derived_factors.get(factor_name) or {}
@@ -333,39 +340,42 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
                 rate_context_status[factor_name] = factor.get(
                     "status", "unavailable"
                 )
-            if factor_name == "us_minus_euro_10y_yield_spread":
-                components = (
-                    "us_10y_treasury_yield",
-                    "euro_area_10y_government_yield",
-                )
-            else:
-                components = (
-                    "us_3m_treasury_bill",
-                    "euro_area_3m_interbank_rate",
-                )
-            rate_source_ids[factor_name] = [
-                persisted_series_ids.get(
-                    item,
-                    "FRED:" + FRED_CONTEXT_SERIES[item]["series_id"],
-                )
-                for item in components
-            ]
+            component_map = {
+                "us_minus_euro_10y_yield_spread": ("us_10y_treasury_yield", "euro_area_10y_government_yield"),
+                "us_minus_euro_3m_rate_spread": ("us_3m_treasury_bill", "euro_area_3m_interbank_rate"),
+                "us_minus_euro_overnight_rate_proxy_spread": ("us_effective_federal_funds_rate", "ecb_deposit_facility_rate"),
+                "us_minus_euro_2y_yield_spread": ("us_2y_treasury_yield", "euro_area_2y_government_yield"),
+                "us_minus_euro_inflation_yoy_spread": ("us_headline_cpi", "euro_area_hicp"),
+                "us_minus_euro_real_gdp_qoq_annualised_spread": ("us_real_gdp", "euro_area_real_gdp"),
+            }
+            components = component_map[factor_name]
+            def source_id(item: str) -> str:
+                if item in persisted_series_ids:
+                    return persisted_series_ids[item]
+                if item == "euro_area_2y_government_yield":
+                    return "ECB:" + ECB_TWO_YEAR_YIELD["series_key"]
+                return "FRED:" + FRED_CONTEXT_SERIES[item]["series_id"]
+            rate_source_ids[factor_name] = [source_id(item) for item in components]
             rate_snapshot_ids[factor_name] = {
                 item: persisted_snapshot_ids.get(item) for item in components
             }
 
-        sources["fred_rate_differentials"] = {
+        sources["fred_macro_differentials"] = {
             "status": (
-                "available" if any(
-                    item == "available" for item in rate_context_status.values()
-                ) else fred_status
+                "available" if any(item == "available" for item in rate_context_status.values())
+                else "degraded" if fred_status == "degraded" else "unavailable"
             ),
             "factor_status": rate_context_status,
             "source_series_ids": rate_source_ids,
             "source_snapshot_ids": rate_snapshot_ids,
-            "availability_rule": "matched_monthly_average_plus_one_calendar_month_and_15_day_buffer",
-            "maximum_feature_age_days": 75,
-            "lineage": "FRED source series; not treated as independent from other FRED macro inputs",
+            "availability_rules": {
+                "monthly_rate_spreads": "matched monthly averages available after month plus one calendar month plus 15 days",
+                "daily_two_year_yield": "exact common UTC business date plus one day",
+                "inflation_yoy": "common CPI/HICP month plus one calendar month plus 15 days",
+                "quarterly_real_gdp": "common quarter end plus 45 days",
+            },
+            "lineage": "FRED and ECB official source series; related macro inputs are not independent confirmations",
+            "forecast_weight": 0.0,
         }
         sources["fred_context"] = {
             "status": fred_status,
@@ -394,6 +404,39 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
     return pd.concat(pieces, axis=1).sort_index(), {
         "status": "available", "sources": sources,
     }
+
+
+def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Reuse successfully retrieved slow reference series between hourly model refreshes."""
+    global _REFERENCE_CONTEXT_CACHE
+    with _REFERENCE_CONTEXT_CACHE_LOCK:
+        now = time.monotonic()
+        cached = _REFERENCE_CONTEXT_CACHE
+        if cached is not None:
+            fetched_at, reference, metadata = cached
+            age = max(0.0, now - fetched_at)
+            if age < REFERENCE_CONTEXT_CACHE_TTL_SECONDS:
+                return reference.copy(deep=True), {
+                    **metadata,
+                    "cache": {
+                        "status": "hit",
+                        "age_seconds": round(age, 2),
+                        "ttl_seconds": REFERENCE_CONTEXT_CACHE_TTL_SECONDS,
+                    },
+                }
+        reference, metadata = _fetch_reference_context_uncached()
+        if not reference.empty:
+            _REFERENCE_CONTEXT_CACHE = (
+                time.monotonic(), reference.copy(deep=True), dict(metadata)
+            )
+        return reference.copy(deep=True), {
+            **metadata,
+            "cache": {
+                "status": "refreshed" if not reference.empty else "not_cached",
+                "age_seconds": 0.0,
+                "ttl_seconds": REFERENCE_CONTEXT_CACHE_TTL_SECONDS,
+            },
+        }
 
 
 def fetch_currency_inputs(
@@ -523,9 +566,14 @@ def _merge_slow_context(
         joined = series.reindex(index, method="ffill")
         stamps = pd.Series(series.index, index=series.index).reindex(index, method="ffill")
         age_days = (pd.Series(index, index=index) - stamps).dt.total_seconds() / 86400.0
-        maximum_age_days = (
-            75.0 if column.startswith("fred_us_minus_euro_") else 10.0
-        )
+        if "real_gdp" in column:
+            maximum_age_days = 150.0
+        elif "2y_yield" in column:
+            maximum_age_days = 10.0
+        else:
+            maximum_age_days = (
+                75.0 if column.startswith("fred_us_minus_euro_") else 10.0
+            )
         joined = joined.where(age_days <= maximum_age_days)
         if joined.notna().sum() >= 80:
             features[column] = joined.to_numpy(dtype=float)
@@ -933,6 +981,8 @@ def fit_currency_derived_forecast(
         rate_feature_columns = [
             "fred_us_minus_euro_10y_yield_spread",
             "fred_us_minus_euro_3m_rate_spread",
+            "fred_us_minus_euro_2y_yield_spread",
+            "fred_us_minus_euro_overnight_rate_proxy_spread",
         ]
         available_rate_columns = [
             column for column in rate_feature_columns

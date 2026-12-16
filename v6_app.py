@@ -28,6 +28,170 @@ logger = logging.getLogger("eurusd_v6")
 _currency_scheduler_started = False
 _currency_scheduler_lock = threading.Lock()
 
+_aire_scheduler_started = False
+_aire_scheduler_lock = threading.Lock()
+_aire_scheduler_state_lock = threading.Lock()
+_aire_scheduler_state: dict[str, Any] = {
+    "status": "initializing",
+    "reason": "Render V6 process scheduler has not completed startup.",
+    "next_action": "Check the Render V6 staging startup log.",
+    "last_attempt_at": None,
+    "last_success_at": None,
+    "last_reflection_generated_at": None,
+    "next_run_at": None,
+    "control_plane": "Render V6 staging process",
+    "cadence": "Daily at 02:30 UTC while the instance is awake; catch up on the next instance wake.",
+}
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _aire_reflection_due(latest_reflection: dict[str, Any] | None, now: datetime) -> bool:
+    """Return whether today's UTC AIRE reflection is missing."""
+    current = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    last = _parse_utc_timestamp(
+        latest_reflection.get("generated_at") if isinstance(latest_reflection, dict) else None
+    )
+    return last is None or last.date() < current.date()
+
+
+def _next_aire_reflection_run(now: datetime) -> datetime:
+    """Daily 02:30 UTC schedule; an asleep free instance catches up on wake."""
+    current = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    next_run = current.replace(hour=2, minute=30, second=0, microsecond=0)
+    if next_run <= current:
+        next_run += timedelta(days=1)
+    return next_run
+
+
+def _aire_scheduler_snapshot() -> dict[str, Any]:
+    with _aire_scheduler_state_lock:
+        return dict(_aire_scheduler_state)
+
+
+def _set_aire_scheduler_state(**updates: Any) -> None:
+    with _aire_scheduler_state_lock:
+        _aire_scheduler_state.update(updates)
+
+
+def _run_due_aire_reflection(secret: str) -> bool:
+    """Run at most one append-only AIRE reflection per UTC date.
+
+    Returns True when the scheduler should retry soon (lease contention or a
+    transient failure), otherwise False until the next daily window.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        from v6.aire.store import AIREStore
+        from v6.aire.api import trigger_daily_reflection
+
+        latest = AIREStore().latest_reflection()
+        latest_stamp = _parse_utc_timestamp(
+            latest.get("generated_at") if isinstance(latest, dict) else None
+        )
+        if not _aire_reflection_due(latest, now):
+            _set_aire_scheduler_state(
+                status="operational",
+                reason="AIRE reflection is already persisted for the current UTC date.",
+                next_action="The scheduler will check again at 02:30 UTC; a sleeping free instance catches up on its next wake.",
+                last_reflection_generated_at=latest_stamp.isoformat() if latest_stamp else None,
+            )
+            return False
+
+        _set_aire_scheduler_state(
+            status="synchronizing",
+            reason="AIRE is generating today's append-only reflection from matured Forecast Arena outcomes.",
+            next_action="Wait for the guarded reflection and database write to finish.",
+            last_attempt_at=now.isoformat(),
+        )
+        result = trigger_daily_reflection(cron_secret=secret)
+        state = str(result.get("status", "unknown")) if isinstance(result, dict) else "unknown"
+        if state == "recorded":
+            report = result.get("report") or {}
+            report_stamp = _parse_utc_timestamp(report.get("generated_at")) or datetime.now(timezone.utc)
+            _set_aire_scheduler_state(
+                status="operational",
+                reason=None,
+                next_action="Next scheduled check: 02:30 UTC.",
+                last_success_at=datetime.now(timezone.utc).isoformat(),
+                last_reflection_generated_at=report_stamp.isoformat(),
+            )
+            logger.info(
+                "AIRE daily reflection recorded report_id=%s evidence_count=%s",
+                report.get("report_id"),
+                report.get("evidence_count"),
+            )
+            return False
+        if state == "skipped":
+            reason = str(result.get("reason", "reflection_skipped"))
+            _set_aire_scheduler_state(
+                status="synchronizing",
+                reason=reason,
+                next_action="Retry after the existing AIRE database lease has expired or been released.",
+            )
+            logger.info("AIRE daily reflection skipped reason=%s", reason)
+            return True
+
+        reason = str(result.get("reason", "reflection_not_recorded"))
+        _set_aire_scheduler_state(
+            status="degraded",
+            reason=reason,
+            next_action="Inspect the reflection endpoint and Supabase lease/report writes; the scheduler will retry.",
+        )
+        logger.error("AIRE daily reflection did not record status=%s reason=%s", state, reason)
+        return True
+    except Exception as exc:
+        reason = f"aire_reflection_scheduler_error:{type(exc).__name__}"
+        _set_aire_scheduler_state(
+            status="degraded",
+            reason=reason,
+            next_action="Inspect Render logs and Supabase connectivity; the scheduler will retry in 15 minutes.",
+        )
+        logger.exception("AIRE daily reflection scheduler failed")
+        return True
+
+
+def _aire_reflection_scheduler() -> None:
+    """Daily guarded reflection; catches up after a sleeping Render Free instance wakes."""
+    secret = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
+    if not secret:
+        _set_aire_scheduler_state(
+            status="awaiting_credentials",
+            reason="V6_ARENA_CRON_SECRET is not configured on the Render service.",
+            next_action="Set the existing V6 Arena cron secret in the Render V6 staging service environment.",
+        )
+        logger.warning("AIRE reflection scheduler not started: V6_ARENA_CRON_SECRET missing")
+        return
+
+    while True:
+        retry = _run_due_aire_reflection(secret)
+        now = datetime.now(timezone.utc)
+        next_run = now + timedelta(minutes=15) if retry else _next_aire_reflection_run(now)
+        _set_aire_scheduler_state(next_run_at=next_run.isoformat())
+        time.sleep(max(1.0, (next_run - now).total_seconds()))
+
+
+def _start_aire_reflection_scheduler() -> None:
+    global _aire_scheduler_started
+    with _aire_scheduler_lock:
+        if _aire_scheduler_started:
+            return
+        _aire_scheduler_started = True
+    thread = threading.Thread(
+        target=_aire_reflection_scheduler,
+        name="v6-aire-daily-reflection-scheduler",
+        daemon=True,
+    )
+    thread.start()
+
 
 def _currency_forecast_scheduler() -> None:
     """Refresh H1 currency research off the request path after each completed bar."""
@@ -102,6 +266,7 @@ app.include_router(macro_live_router)
 @app.on_event("startup")
 def start_background_currency_scheduler() -> None:
     _start_currency_forecast_scheduler()
+    _start_aire_reflection_scheduler()
 
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
@@ -145,9 +310,10 @@ def status():
         "forecast_arena_enabled": True,
         "aire_architecture_registered": True,
         "aire_runtime_enabled": True,
-        "aire_scheduler": "github_actions_default_branch_trigger",
-        "aire_scheduler_state": "trigger_configured_runtime_unverified",
-        "aire_scheduler_configuration_source": "main:.github/workflows/v6-aire-reflection-trigger.yml; V6 manual dispatch: .github/workflows/aire-reflection.yml",
+        "aire_scheduler": "render_process_daily_reflection",
+        "aire_scheduler_state": _aire_scheduler_snapshot()["status"],
+        "aire_scheduler_configuration_source": "V6 Render staging process; daily 02:30 UTC while awake with catch-up on the next instance wake",
+        "aire_scheduler_details": _aire_scheduler_snapshot(),
         "aire_reflection_enabled": True,
         "stacked_intelligence_enabled": True,
         "intelligence_memory": "supabase_persistent_snapshots",
@@ -168,10 +334,17 @@ def aire_architecture():
     return {
         "service": "EUR/USD AIRE",
         "architecture_version": AIRE_VERSION,
-        "status": "architecture_registered_external_scheduler_managed",
-        "scheduler_control_plane": "GitHub Actions",
-        "scheduler_state": "externally_managed",
-        "scheduler_activation": "daily cron trigger is defined on the repository default branch in .github/workflows/v6-aire-reflection-trigger.yml; V6 branch workflow is manual-only",
+        "status": "architecture_registered_render_process_scheduler_managed",
+        "scheduler_control_plane": "Render V6 staging process",
+        "scheduler_state": _aire_scheduler_snapshot()["status"],
+        "scheduler_status": _aire_scheduler_snapshot()["status"],
+        "scheduler_reason": _aire_scheduler_snapshot()["reason"],
+        "scheduler_next_action": _aire_scheduler_snapshot()["next_action"],
+        "scheduler_last_attempt_at": _aire_scheduler_snapshot()["last_attempt_at"],
+        "scheduler_last_success_at": _aire_scheduler_snapshot()["last_success_at"],
+        "scheduler_last_reflection_generated_at": _aire_scheduler_snapshot()["last_reflection_generated_at"],
+        "scheduler_next_run_at": _aire_scheduler_snapshot()["next_run_at"],
+        "scheduler_cadence": "Daily at 02:30 UTC while awake; catches up on the next Render Free instance wake.",
         "reflection_mode": "read_only",
         "automatic_model_promotion": False,
         "trading_enabled": False,

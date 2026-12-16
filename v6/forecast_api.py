@@ -273,11 +273,17 @@ def refresh_currency_derived_forecast(
         }
         result["trading_enabled"] = False
         if result.get("status") != "available":
+            failed_timings = {
+                "market_data_fetch_ms": market_fetch_ms,
+                "model_fit_and_validation_ms": fit_ms,
+                "total_refresh_ms": round((__import__("time").perf_counter() - refresh_started) * 1000, 2),
+            }
             return {
                 "status": "refresh_failed",
                 "forecast_preserved": True,
                 "reason": result.get("reason", "currency_forecast_unavailable"),
                 "diagnostics": result.get("diagnostics", {}),
+                "refresh_stage_timings_ms": failed_timings,
                 "trading_enabled": False,
             }
         persist_started = __import__("time").perf_counter()

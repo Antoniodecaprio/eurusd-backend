@@ -1744,6 +1744,24 @@ BASE_MODEL_RUNNERS = {
 }
 
 
+def _warm_arena_model_dependencies() -> None:
+    """Import heavy numerical runtimes before worker threads start.
+
+    SciPy/Statsmodels perform native extension imports during first use. Doing
+    those imports concurrently from model workers can deadlock Python's module
+    lock (observed for scipy.linalg.cython_blas). Warm the shared runtimes on
+    the request thread, then allow isolated models to fit concurrently.
+    """
+    from scipy.linalg import cython_blas  # noqa: F401
+    from scipy.stats import t as student_t  # noqa: F401
+    from statsmodels.tsa.arima.model import ARIMA  # noqa: F401
+    from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch  # noqa: F401
+    from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor  # noqa: F401
+    from sklearn.linear_model import Ridge  # noqa: F401
+    from sklearn.pipeline import make_pipeline  # noqa: F401
+    from sklearn.preprocessing import StandardScaler  # noqa: F401
+
+
 def run_new_models(prices: Any, horizon_bars: int,
                    timeframe: str = "H1", *, focus_profile: str = "standard",
                    currency_candles: Any | None = None) -> dict[str, dict[str, Any]]:
@@ -1801,18 +1819,22 @@ def run_new_models(prices: Any, horizon_bars: int,
         return model_id, result
 
     try:
-        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "180")))
+        timeout_seconds = max(0.05, float(os.getenv("AIRE_MODEL_TIMEOUT_SECONDS", "300")))
     except (TypeError, ValueError):
         timeout_seconds = 180.0
     results = {}
     execution_started_at = {}
     submitted_at = {name: datetime.now(timezone.utc) for name in runners}
-    # All registered candidates must begin within the same cycle window.
-    # A two-worker queue allowed slow MSM/ARIMA fits to consume the shared
-    # deadline before macro/currency candidates even started, falsely marking
-    # queued models as timed out. The Arena runs on a background cron worker,
-    # so isolate each model in its own thread and apply the common deadline.
-    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="eurusd-model")
+    # Warm native numerical libraries on this thread before concurrent fits.
+    # This avoids first-import races between SciPy/Statsmodels worker threads.
+    _warm_arena_model_dependencies()
+    # All five standalone candidates are independently compute-bounded. Start
+    # them together: serial queueing caused macro/currency models to be marked
+    # timed out before they had a fair execution window.
+    pool = ThreadPoolExecutor(
+        max_workers=min(5, max(1, len(runners))),
+        thread_name_prefix="eurusd-model",
+    )
     futures = {pool.submit(execute, name, runner): name for name, runner in runners.items()}
     done, pending = wait(futures, timeout=timeout_seconds)
     for future in done:

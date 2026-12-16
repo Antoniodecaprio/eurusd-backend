@@ -86,6 +86,25 @@ class V6ApiTests(unittest.TestCase):
                  patch("v6.forecast_arena.run_forecast_cycle", return_value={"status": "recorded"}):
                 self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 200)
 
+    def test_aire_reflection_schedule_is_due_when_no_current_day_report_exists(self):
+        from datetime import datetime, timezone
+        from v6_app import _aire_reflection_due
+
+        now = datetime(2026, 12, 16, 13, 0, tzinfo=timezone.utc)
+        self.assertTrue(_aire_reflection_due(None, now))
+        self.assertTrue(_aire_reflection_due({"generated_at": "2026-12-15T23:59:59Z"}, now))
+        self.assertFalse(_aire_reflection_due({"generated_at": "2026-12-16T00:43:32Z"}, now))
+        self.assertTrue(_aire_reflection_due({"generated_at": "invalid"}, now))
+
+    def test_aire_reflection_next_run_is_daily_at_0230_utc(self):
+        from datetime import datetime, timezone
+        from v6_app import _next_aire_reflection_run
+
+        before = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 16, 13, 0, tzinfo=timezone.utc)
+        self.assertEqual(_next_aire_reflection_run(before).isoformat(), "2026-12-16T02:30:00+00:00")
+        self.assertEqual(_next_aire_reflection_run(after).isoformat(), "2026-12-17T02:30:00+00:00")
+
     def test_root_identifies_staging(self):
         data = self.client.get("/").json()
         self.assertEqual(data["version"], "6.0.0-dev")

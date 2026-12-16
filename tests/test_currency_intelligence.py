@@ -344,7 +344,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             metadata["sources"]["fred_macro_differentials"]["factor_status"][
                 "us_minus_euro_2y_yield_spread"
             ],
-            "failed",
+            "unavailable",
         )
         self.assertEqual(
             metadata["sources"]["fred_context"]["cache_ttl_seconds"], 900

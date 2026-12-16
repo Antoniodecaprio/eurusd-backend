@@ -252,7 +252,7 @@ def _fetch_reference_context_uncached() -> tuple[pd.DataFrame, dict[str, Any]]:
         # Reuse the same cached, source-stamped FRED context exposed by V6
         # Macro Context. This avoids a second independent fetch of the same
         # rate/yield and broad-dollar series during a single forecast cycle.
-        from .macro_live import FRED_CONTEXT_SERIES, _fetch_fred_context
+        from .macro_live import ECB_TWO_YEAR_YIELD, FRED_CONTEXT_SERIES, _fetch_fred_context
         fred_context = _fetch_fred_context()
         fred_status = str(fred_context.get("status", "unavailable"))
         fred_series = fred_context.get("series") or {}
@@ -380,7 +380,7 @@ def _fetch_reference_context_uncached() -> tuple[pd.DataFrame, dict[str, Any]]:
         sources["fred_context"] = {
             "status": fred_status,
             "retrieved_at_utc": fred_context.get("retrieved_at_utc"),
-            "cache_ttl_seconds": fred_context.get("cache_ttl_seconds", 900),
+            "cache_ttl_seconds": fred_context.get("cache_ttl_seconds", 21600),
             "source_series_ids": persisted_series_ids,
             "source_snapshot_ids": persisted_snapshot_ids,
         }
@@ -392,11 +392,15 @@ def _fetch_reference_context_uncached() -> tuple[pd.DataFrame, dict[str, Any]]:
         sources["fred_dtwexbgs"] = {
             "status": "unavailable", "reason": type(exc).__name__
         }
-        sources["fred_rate_differentials"] = {
-            "status": "unavailable", "reason": type(exc).__name__,
+        sources["fred_macro_differentials"] = {
+            "status": "unavailable",
+            "reason": type(exc).__name__,
             "factor_status": {},
             "source_series_ids": {},
             "source_snapshot_ids": {},
+            "availability_rules": {},
+            "lineage": "FRED and ECB source lineage unavailable because context construction failed",
+            "forecast_weight": 0.0,
         }
 
     if not pieces:

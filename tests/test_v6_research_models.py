@@ -215,7 +215,7 @@ class ResearchModelTests(unittest.TestCase):
             }
             response.raise_for_status.return_value = None
             with patch("v6.research_models.perf_counter", side_effect=lambda: clock[0]), patch.dict("os.environ", {"FRED_CACHE_TTL_SECONDS": "15"}):
-                module._FRED_CACHE["TESTSERIES"] = (90.0, first)
+                module._FRED_CACHE["TESTSERIES:1999-01-01"] = (90.0, first)
                 cached = module._fred_observations("TESTSERIES", "test-key")
                 cached.iloc[0] = 999.0
                 self.assertEqual(float(module._FRED_CACHE["TESTSERIES"][1].iloc[0]), 100.0)

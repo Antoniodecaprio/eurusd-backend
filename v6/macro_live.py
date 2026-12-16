@@ -504,7 +504,10 @@ def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, A
     data_period = metric.get("latest_period")
     forecast = _number(event.get("forecast"))
     matches = event_period is not None and event_period == data_period and actual is not None
-    observed_difference = actual - forecast if matches and forecast is not None else None
+    observed_difference = (
+        round(float(actual - forecast), 10)
+        if matches and forecast is not None else None
+    )
     token = re.search(r"[-+]?(?:\\d+(?:\\.(\\d*))?|\\.(\\d+))", str(event.get("forecast") or ""))
     precision = len(token.group(1) if token and token.group(1) is not None else token.group(2) or "") if token else None
     schedule = bls.get("release_schedule") or {}

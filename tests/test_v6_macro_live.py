@@ -22,6 +22,51 @@ def _bls():
     }
 
 
+def test_live_macro_context_fetches_independent_sources_concurrently(monkeypatch):
+    from threading import Barrier
+    from unittest.mock import patch
+    from v6 import macro_live
+
+    gate = Barrier(4)
+
+    def response(provider):
+        gate.wait(timeout=2)
+        return {"status": "available", "provider": provider}
+
+    with patch("v6.macro_live._fetch_calendar", side_effect=lambda days: response("calendar")), \
+         patch("v6.macro_live._fetch_bls", side_effect=lambda: response("bls")), \
+         patch("v6.macro_live._fetch_bls_release_schedule", side_effect=lambda: response("schedule")), \
+         patch("v6.macro_live._fetch_fred_context", side_effect=lambda: response("fred")), \
+         patch("v6.macro_live.build_macro_context", return_value={"calendar": {}, "cpi": {}}), \
+         patch("v6.macro_live._build_other_macro_inputs", return_value={"context": {"forecast_weight": 0.0}}):
+        result = macro_live.live_macro_context(days=7)
+
+    assert result["calendar"]["status"] == "available"
+    assert result["fred"]["provider"] == "fred"
+    assert result["other_macro_inputs"]["context"]["forecast_weight"] == 0.0
+    assert result["source_health"]["calendar"] == "available"
+    assert result["source_health"]["official_cpi"] == "available"
+    assert result["source_health"]["fred"] == "available"
+
+
+def test_live_macro_context_isolates_individual_provider_failures():
+    from unittest.mock import patch
+    from v6 import macro_live
+
+    with patch("v6.macro_live._fetch_calendar", side_effect=TimeoutError()), \
+         patch("v6.macro_live._fetch_bls", return_value={"status": "available"}), \
+         patch("v6.macro_live._fetch_bls_release_schedule", return_value={"status": "available"}), \
+         patch("v6.macro_live._fetch_fred_context", return_value={"status": "available", "series": {}, "derived_factors": {}}), \
+         patch("v6.macro_live.build_macro_context", return_value={"calendar": {}, "cpi": {}}), \
+         patch("v6.macro_live._build_other_macro_inputs", return_value={}):
+        result = macro_live.live_macro_context(days=7)
+
+    assert result["calendar"]["status"] == "unavailable"
+    assert result["calendar"]["error"] == "TimeoutError"
+    assert result["source_health"]["calendar"] == "unavailable"
+    assert result["source_health"]["fred"] == "available"
+
+
 def test_eur_cpi_event_never_uses_us_bls_actual_or_surprise():
     result = _cpi_event_actual(
         {"title": "French Consumer Price Index y/y", "currency": "EUR",

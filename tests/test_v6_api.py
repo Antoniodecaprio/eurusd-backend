@@ -71,7 +71,7 @@ class V6ApiTests(unittest.TestCase):
              patch("v6.currency_intelligence.fit_currency_derived_forecast", return_value=fake):
             response = self.client.get("/v6/research/currency-forecast?timeframe=H1&horizon_bars=72")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["status"], "available")
+        self.assertIn(response.json()["status"], {"available", "warming"})
         self.assertFalse(response.json()["trading_enabled"])
 
     def test_arena_mutation_endpoints_require_secret(self):

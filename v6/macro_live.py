@@ -677,11 +677,11 @@ def build_macro_context(
             "limitations": bls.get("limitations", []) if bls else ["Official CPI source unavailable."],
         },
         "other_macro_inputs": {
-            "policy_rate_differential": "not_connected",
-            "two_year_yield_differential": "not_connected",
-            "euro_area_us_inflation_differential": "not_connected",
-            "growth_differential": "not_connected",
-            "broad_usd_context": "not_connected",
+            "policy_rate_differential": {"status": "awaiting_runtime_enrichment", "forecast_weight": 0.0},
+            "two_year_yield_differential": {"status": "awaiting_runtime_enrichment", "forecast_weight": 0.0},
+            "euro_area_us_inflation_differential": {"status": "awaiting_runtime_enrichment", "forecast_weight": 0.0},
+            "growth_differential": {"status": "awaiting_runtime_enrichment", "forecast_weight": 0.0},
+            "broad_usd_context": {"status": "awaiting_runtime_enrichment", "forecast_weight": 0.0},
         },
         "forecast_integration": {
             "status": "context_only_not_used_in_forecast_path",
@@ -703,7 +703,18 @@ FRED_CONTEXT_SERIES = {
     "us_3m_treasury_bill": {"series_id": "TB3MS", "label": "US 3-month Treasury bill rate", "units": "percent_per_annum", "frequency": "monthly"},
     "euro_area_3m_interbank_rate": {"series_id": "IR3TIB01EZM156N", "label": "Euro area 3-month interbank rate", "units": "percent_per_annum", "frequency": "monthly"},
     "us_effective_federal_funds_rate": {"series_id": "DFF", "label": "US effective federal funds rate", "units": "percent_per_annum", "frequency": "daily"},
+    "ecb_deposit_facility_rate": {"series_id": "ECBDFR", "label": "ECB deposit facility rate", "units": "percent_per_annum", "frequency": "daily"},
     "broad_usd_trade_weighted_index": {"series_id": "DTWEXBGS", "label": "Broad US dollar trade-weighted index", "units": "index", "frequency": "daily"},
+    "us_real_gdp": {"series_id": "GDPC1", "label": "US real GDP", "units": "billions_of_chained_2017_dollars_saar", "frequency": "quarterly"},
+    "euro_area_real_gdp": {"series_id": "CLVMNACSCAB1GQEA", "label": "Euro area real GDP", "units": "millions_of_chained_2010_euros_saar", "frequency": "quarterly"},
+}
+
+ECB_TWO_YEAR_YIELD = {
+    "series_key": "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_2Y",
+    "label": "Euro area 2-year government yield",
+    "units": "percent_per_annum",
+    "frequency": "daily_businessweek",
+    "source_url": "https://data.ecb.europa.eu/data/datasets/YC/YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_2Y",
 }
 
 
@@ -753,6 +764,257 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
         "observations": observations,
         "observation_count": int(len(observations)),
         "forecast_weight": 0.0,
+    }
+
+
+def _matched_daily_spread(us: pd.Series | None, euro: pd.Series | None) -> dict[str, Any]:
+    """Match daily yield observations by exact UTC date; never interpolate gaps."""
+    if us is None or euro is None or us.empty or euro.empty:
+        return {"status": "awaiting_matching_series", "spread_percentage_points": None}
+    def daily(series: pd.Series) -> pd.Series:
+        values = pd.to_numeric(series, errors="coerce").dropna().astype(float)
+        values.index = pd.DatetimeIndex(pd.to_datetime(values.index, utc=True)).normalize()
+        return values.groupby(level=0).mean().sort_index()
+    aligned = pd.concat({"us": daily(us), "euro_area": daily(euro)}, axis=1).dropna()
+    if aligned.empty:
+        return {"status": "awaiting_common_observation_date", "spread_percentage_points": None}
+    spread = aligned["us"] - aligned["euro_area"]
+    latest = aligned.iloc[-1]
+    latest_date = pd.Timestamp(aligned.index[-1]).tz_convert("UTC")
+    observations = [
+        {
+            "observation_date": pd.Timestamp(date).isoformat(),
+            "available_at": (pd.Timestamp(date) + pd.Timedelta(days=1)).isoformat(),
+            "spread_percentage_points": float(value),
+        }
+        for date, value in spread.tail(750).items()
+    ]
+    return {
+        "status": "available_context_only",
+        "latest_common_observation_date": latest_date.date().isoformat(),
+        "available_at": (latest_date + pd.Timedelta(days=1)).isoformat(),
+        "us_value_percent": float(latest["us"]),
+        "euro_area_value_percent": float(latest["euro_area"]),
+        "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
+        "formula": "US 2-year Treasury yield minus euro-area 2-year spot yield",
+        "availability_rule": "exact_common_business_date_plus_one_utc_day",
+        "matching": "exact UTC observation dates; no carry-forward or interpolation",
+        "observations": observations,
+        "observation_count": int(len(aligned)),
+        "forecast_weight": 0.0,
+    }
+
+
+def _matched_monthly_yoy_spread(
+    us_index: pd.Series | None, euro_index: pd.Series | None
+) -> dict[str, Any]:
+    """Compare current-vintage CPI/HICP YoY rates on exact common months."""
+    if us_index is None or euro_index is None or us_index.empty or euro_index.empty:
+        return {"status": "awaiting_matching_series", "spread_percentage_points": None}
+    us = pd.to_numeric(us_index, errors="coerce").resample("MS").last()
+    euro = pd.to_numeric(euro_index, errors="coerce").resample("MS").last()
+    us_yoy = ((us / us.shift(12)) - 1.0) * 100.0
+    euro_yoy = ((euro / euro.shift(12)) - 1.0) * 100.0
+    aligned = pd.concat({"us": us_yoy, "euro_area": euro_yoy}, axis=1).dropna()
+    if aligned.empty:
+        return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
+    spread = aligned["us"] - aligned["euro_area"]
+    latest = aligned.iloc[-1]
+    month = pd.Timestamp(aligned.index[-1])
+    available = month + pd.offsets.MonthBegin(1) + pd.Timedelta(days=14)
+    return {
+        "status": "available_context_only",
+        "latest_common_observation_month": month.strftime("%Y-%m"),
+        "available_at": available.isoformat(),
+        "us_yoy_percent": float(latest["us"]),
+        "euro_area_yoy_percent": float(latest["euro_area"]),
+        "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
+        "formula": "US CPI YoY percent minus euro-area HICP YoY percent",
+        "availability_rule": "observation_month_plus_one_calendar_month_plus_15_day_buffer",
+        "vintage": "current_retrieved_series_vintage; first_release_and_revision_vintages_not_reconstructed",
+        "observations": [
+            {
+                "observation_month": pd.Timestamp(period).strftime("%Y-%m"),
+                "available_at": (
+                    pd.Timestamp(period) + pd.offsets.MonthBegin(1) + pd.Timedelta(days=14)
+                ).isoformat(),
+                "spread_percentage_points": float(value),
+                "us_yoy_percent": float(aligned.loc[period, "us"]),
+                "euro_area_yoy_percent": float(aligned.loc[period, "euro_area"]),
+            }
+            for period, value in spread.tail(120).items()
+        ],
+        "observation_count": int(len(aligned)),
+        "forecast_weight": 0.0,
+    }
+
+
+def _matched_quarterly_growth_spread(
+    us_gdp: pd.Series | None, euro_gdp: pd.Series | None
+) -> dict[str, Any]:
+    """Compare annualised QoQ real-GDP growth on exact common quarters."""
+    if us_gdp is None or euro_gdp is None or us_gdp.empty or euro_gdp.empty:
+        return {"status": "awaiting_matching_series", "spread_percentage_points": None}
+    us = pd.to_numeric(us_gdp, errors="coerce").resample("QS").last()
+    euro = pd.to_numeric(euro_gdp, errors="coerce").resample("QS").last()
+    us_growth = ((us / us.shift(1)) ** 4 - 1.0) * 100.0
+    euro_growth = ((euro / euro.shift(1)) ** 4 - 1.0) * 100.0
+    aligned = pd.concat({"us": us_growth, "euro_area": euro_growth}, axis=1).dropna()
+    if aligned.empty:
+        return {"status": "awaiting_common_observation_quarter", "spread_percentage_points": None}
+    spread = aligned["us"] - aligned["euro_area"]
+    latest = aligned.iloc[-1]
+    quarter_start = pd.Timestamp(aligned.index[-1])
+    quarter_end = quarter_start + pd.DateOffset(months=3) - pd.Timedelta(days=1)
+    available = quarter_end + pd.Timedelta(days=45)
+    return {
+        "status": "available_context_only",
+        "latest_common_observation_quarter": str(quarter_start.to_period("Q")),
+        "available_at": available.isoformat(),
+        "us_annualised_qoq_growth_percent": float(latest["us"]),
+        "euro_area_annualised_qoq_growth_percent": float(latest["euro_area"]),
+        "spread_percentage_points": float(latest["us"] - latest["euro_area"]),
+        "formula": "US minus euro-area annualised quarter-on-quarter real GDP growth",
+        "availability_rule": "quarter_end_plus_45_days",
+        "vintage": "current_retrieved_series_vintage; first-release_and_revision_vintages_not_reconstructed",
+        "observations": [
+            {
+                "observation_quarter": str(pd.Timestamp(period).to_period("Q")),
+                "available_at": (
+                    pd.Timestamp(period) + pd.DateOffset(months=3)
+                    - pd.Timedelta(days=1) + pd.Timedelta(days=45)
+                ).isoformat(),
+                "spread_percentage_points": float(value),
+                "us_annualised_qoq_growth_percent": float(aligned.loc[period, "us"]),
+                "euro_area_annualised_qoq_growth_percent": float(aligned.loc[period, "euro_area"]),
+            }
+            for period, value in spread.tail(40).items()
+        ],
+        "observation_count": int(len(aligned)),
+        "forecast_weight": 0.0,
+    }
+
+
+def _broad_usd_context(series: pd.Series | None) -> dict[str, Any]:
+    """Summarise broad trade-weighted USD direction without calling it DXY."""
+    if series is None or series.empty:
+        return {"status": "awaiting_matching_series"}
+    values = pd.to_numeric(series, errors="coerce").dropna().sort_index()
+    values.index = pd.DatetimeIndex(pd.to_datetime(values.index, utc=True)).normalize()
+    values = values[~values.index.duplicated(keep="last")]
+    if values.empty or float(values.iloc[-1]) <= 0:
+        return {"status": "awaiting_valid_observations"}
+    latest = float(values.iloc[-1])
+    changes = {}
+    for label, lag in (("1_observation", 1), ("5_observations", 5), ("20_observations", 20)):
+        previous = float(values.iloc[-lag - 1]) if len(values) > lag else None
+        changes[label] = (
+            100.0 * (latest / previous - 1.0)
+            if previous is not None and previous > 0 else None
+        )
+    latest_date = pd.Timestamp(values.index[-1])
+    return {
+        "status": "available_context_only",
+        "provider": "FRED",
+        "series_id": "DTWEXBGS",
+        "label": "Broad trade-weighted US dollar index; not DXY",
+        "latest_observation_date": latest_date.date().isoformat(),
+        "available_at": (latest_date + pd.Timedelta(days=1)).isoformat(),
+        "latest_value": latest,
+        "percentage_change": changes,
+        "availability_rule": "observation_date_plus_one_utc_day",
+        "interpretation": "broad USD backdrop, not a EUR/USD-specific or independent signal",
+        "forecast_weight": 0.0,
+    }
+
+
+def _fetch_ecb_two_year_yield() -> pd.Series:
+    """Fetch the ECB's official all-issuer euro-area 2-year spot yield series."""
+    cache_key = "ecb:two_year_yield:all_issuers"
+    cached = _cache_get(cache_key, FRED_CONTEXT_TTL)
+    if cached is not None:
+        return cached.copy()
+    response = requests.get(
+        "https://data-api.ecb.europa.eu/service/data/YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_2Y",
+        params={"startPeriod": "2016-01-01", "format": "csvdata", "detail": "dataonly"},
+        headers={"Accept": "text/csv"},
+        timeout=(4, 12),
+    )
+    response.raise_for_status()
+    frame = pd.read_csv(__import__("io").StringIO(response.text))
+    if not {"TIME_PERIOD", "OBS_VALUE"}.issubset(frame.columns):
+        raise MacroLiveError("ecb_two_year_yield_missing_columns")
+    frame["TIME_PERIOD"] = pd.to_datetime(frame["TIME_PERIOD"], utc=True, errors="coerce")
+    frame["OBS_VALUE"] = pd.to_numeric(frame["OBS_VALUE"], errors="coerce")
+    frame = frame.dropna(subset=["TIME_PERIOD", "OBS_VALUE"])
+    series = pd.Series(
+        frame["OBS_VALUE"].to_numpy(dtype=float),
+        index=pd.DatetimeIndex(frame["TIME_PERIOD"]),
+        name="euro_area_2y_government_yield",
+        dtype=float,
+    ).sort_index()
+    series = series[series.map(math.isfinite)]
+    series = series[~series.index.duplicated(keep="last")]
+    if len(series) < 250:
+        raise MacroLiveError("ecb_two_year_yield_insufficient_history")
+    _cache_set(cache_key, FRED_CONTEXT_TTL, series.copy())
+    return series.copy()
+
+
+def _build_other_macro_inputs(fred: dict[str, Any]) -> dict[str, Any]:
+    """Expose defensible live macro context while retaining timing and vintage limits."""
+    factors = fred.get("derived_factors") or {}
+    series = fred.get("series") or {}
+
+    def factor_card(name: str, label: str, interpretation: str, history: int = 36) -> dict[str, Any]:
+        factor = factors.get(name) or {}
+        observations = factor.get("observations") or []
+        if factor.get("status") != "available_context_only":
+            return {
+                "status": factor.get("status", "awaiting_data"),
+                "label": label,
+                "reason": factor.get("reason") or "No exact common-period observations are available from both required sources.",
+                "forecast_weight": 0.0,
+            }
+        return {
+            **{key: value for key, value in factor.items() if key != "observations"},
+            "label": label,
+            "interpretation": interpretation,
+            "history": observations[-history:],
+            "forecast_weight": 0.0,
+        }
+
+    return {
+        "policy_rate_differential": factor_card(
+            "us_minus_euro_overnight_rate_proxy_spread",
+            "US effective fed funds rate minus ECB deposit facility rate",
+            "Matched monthly average overnight-rate proxies; this is not an exact announced target-rate midpoint differential.",
+        ),
+        "two_year_yield_differential": factor_card(
+            "us_minus_euro_2y_yield_spread",
+            "US 2-year Treasury yield minus euro-area 2-year spot yield",
+            "Official US Treasury and ECB yield curve observations matched on exact UTC business dates; no interpolation.",
+            history=90,
+        ),
+        "euro_area_us_inflation_differential": factor_card(
+            "us_minus_euro_inflation_yoy_spread",
+            "US CPI YoY minus euro-area HICP YoY",
+            "Current series vintages, matched by month; first-release/revision vintages and CPI consensus surprises are not inferred.",
+        ),
+        "growth_differential": factor_card(
+            "us_minus_euro_real_gdp_qoq_annualised_spread",
+            "US minus euro-area annualised QoQ real GDP growth",
+            "Matched quarterly real-GDP series; annualised from quarter-on-quarter levels and delayed until quarter end plus 45 days.",
+            history=20,
+        ),
+        "broad_usd_context": {
+            **(_broad_usd_context(
+                pd.Series(
+                    {pd.Timestamp(row["observation_date"]): row["value"] for row in (series.get("broad_usd_trade_weighted_index") or {}).get("observations", [])},
+                    dtype=float,
+                )
+            )),
+        },
     }
 
 
@@ -870,29 +1132,99 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                     else:
                         persistence_failures[name] = error or "supabase_insert_not_confirmed"
 
+        external_failures: dict[str, str] = {}
+        ecb_two_year: pd.Series | None = None
+        try:
+            ecb_two_year = _fetch_ecb_two_year_yield()
+            raw_series["euro_area_2y_government_yield"] = ecb_two_year
+            output["euro_area_2y_government_yield"] = {
+                **ECB_TWO_YEAR_YIELD,
+                "status": "available",
+                "provider": "European Central Bank Data Portal",
+                "observation_count_returned": len(ecb_two_year),
+                "latest_observation_date": ecb_two_year.index[-1].isoformat(),
+                "latest_value": float(ecb_two_year.iloc[-1]),
+                "observations": [
+                    {"observation_date": stamp.isoformat(), "value": float(value)}
+                    for stamp, value in ecb_two_year.tail(24).items()
+                ],
+            }
+            try:
+                from .intelligence.data_fabric import build_source_series_snapshot
+                snapshots_to_persist["euro_area_2y_government_yield"] = build_source_series_snapshot(
+                    "ECB:" + ECB_TWO_YEAR_YIELD["series_key"],
+                    [{"observed_at": stamp.isoformat(), "value": float(value)}
+                     for stamp, value in ecb_two_year.items()],
+                    provider="ECB Data Portal", retrieved_at=retrieved.isoformat(),
+                )
+            except Exception as persist_exc:
+                persistence_failures["euro_area_2y_government_yield"] = type(persist_exc).__name__
+        except Exception as exc:
+            external_failures["euro_area_2y_government_yield"] = type(exc).__name__
+            output["euro_area_2y_government_yield"] = {
+                **ECB_TWO_YEAR_YIELD, "status": "failed",
+                "provider": "European Central Bank Data Portal",
+                "error": type(exc).__name__, "observations": [],
+            }
+
+        if snapshots_to_persist:
+            from .intelligence.store import IntelligenceStore
+
+            def persist_one(name: str, snapshot: dict[str, Any]):
+                try:
+                    saved = IntelligenceStore().save_source_series_snapshot(snapshot)
+                    return name, snapshot["snapshot_id"] if saved else None, None
+                except Exception as exc:
+                    return name, None, type(exc).__name__
+
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(snapshots_to_persist)),
+                thread_name_prefix="fred-snapshot",
+            ) as executor:
+                futures = [
+                    executor.submit(persist_one, name, snapshot)
+                    for name, snapshot in snapshots_to_persist.items()
+                ]
+                for future in as_completed(futures):
+                    name, snapshot_id, error = future.result()
+                    if snapshot_id:
+                        persisted_snapshot_ids[name] = snapshot_id
+                    else:
+                        persistence_failures[name] = error or "supabase_insert_not_confirmed"
+
         derived_factors = {
             "us_minus_euro_10y_yield_spread": _matched_monthly_spread(raw_series.get("us_10y_treasury_yield"), raw_series.get("euro_area_10y_government_yield")),
             "us_minus_euro_3m_rate_spread": _matched_monthly_spread(raw_series.get("us_3m_treasury_bill"), raw_series.get("euro_area_3m_interbank_rate")),
+            "us_minus_euro_overnight_rate_proxy_spread": _matched_monthly_spread(raw_series.get("us_effective_federal_funds_rate"), raw_series.get("ecb_deposit_facility_rate")),
+            "us_minus_euro_2y_yield_spread": _matched_daily_spread(raw_series.get("us_2y_treasury_yield"), ecb_two_year),
+            "us_minus_euro_inflation_yoy_spread": _matched_monthly_yoy_spread(raw_series.get("us_headline_cpi"), raw_series.get("euro_area_hicp")),
+            "us_minus_euro_real_gdp_qoq_annualised_spread": _matched_quarterly_growth_spread(raw_series.get("us_real_gdp"), raw_series.get("euro_area_real_gdp")),
+            "broad_usd_trade_weighted_context": _broad_usd_context(raw_series.get("broad_usd_trade_weighted_index")),
+        }
+        source_ids = {
+            **{name: "FRED:" + definition["series_id"] for name, definition in FRED_CONTEXT_SERIES.items()},
+            "euro_area_2y_government_yield": "ECB:" + ECB_TWO_YEAR_YIELD["series_key"],
         }
         return {
             "status": "available" if not failures else "degraded",
-            "provider": "Federal Reserve Bank of St. Louis FRED",
+            "provider": "FRED plus ECB Data Portal",
             "derived_factors": derived_factors,
             "retrieved_at_utc": retrieved.isoformat(),
-            "cache_ttl_seconds": 900,
+            "cache_ttl_seconds": int(FRED_CONTEXT_TTL.total_seconds()),
             "series": output,
             "persistence": {
                 "status": "persisted" if not persistence_failures else "partial_or_failed",
                 "snapshot_ids": persisted_snapshot_ids,
                 "series_ids": {
-                    name: f"FRED:{FRED_CONTEXT_SERIES[name]['series_id']}"
-                    for name in persisted_snapshot_ids
+                    name: source_ids[name]
+                    for name in persisted_snapshot_ids if name in source_ids
                 },
                 "failures": persistence_failures,
                 "immutable_content_addressed": True,
                 "stored_observations": "full_retrieved_series",
             },
             "failed_series": failures,
+            "failed_external_sources": external_failures,
             "limitations": [
                 "FRED observations are dated by observation period, not release timestamp.",
                 "This response does not claim point-in-time revision vintages or CPI consensus-surprise semantics.",
@@ -951,6 +1283,7 @@ def live_macro_context(days: int = Query(7, ge=1, le=14)):
     result = build_macro_context(calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days)
     fred = _fetch_fred_context()
     result["fred"] = fred
+    result["other_macro_inputs"] = _build_other_macro_inputs(fred)
     result["source_health"] = {
         "calendar": "available" if calendar and calendar.get("status") == "available" else "unavailable",
         "official_cpi": "available" if bls and bls.get("status") == "available" else "partial_or_unavailable",

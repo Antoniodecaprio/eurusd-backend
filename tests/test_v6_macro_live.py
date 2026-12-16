@@ -132,15 +132,18 @@ def test_fred_context_fetches_and_labels_each_series(monkeypatch):
         )
 
     with patch("v6.research_models._fred_observations", side_effect=fake_observations), \
+         patch("v6.macro_live._fetch_ecb_two_year_yield", return_value=pd.Series(
+             [2.0, 2.1], index=pd.to_datetime(["2026-09-01", "2026-10-01"], utc=True)
+         )), \
          patch("v6.intelligence.store.IntelligenceStore.save_source_series_snapshot", return_value=True) as save_snapshot:
         result = _fetch_fred_context()
 
     assert result["status"] == "available"
     assert result["persistence"]["status"] == "persisted"
-    assert len(result["persistence"]["snapshot_ids"]) == 3
-    assert save_snapshot.call_count == 3
-    assert all(call.args[0]["observation_count"] == 2 for call in save_snapshot.call_args_list)
-    assert len(calls) == 3
+    assert len(result["persistence"]["snapshot_ids"]) == len(FRED_CONTEXT_SERIES) + 1
+    assert save_snapshot.call_count == len(FRED_CONTEXT_SERIES) + 1
+    assert all(call.args[0]["observation_count"] >= 2 for call in save_snapshot.call_args_list)
+    assert len(calls) == len(FRED_CONTEXT_SERIES)
     assert result["series"]["us_headline_cpi"]["latest_value"] == 101.0
     assert result["series"]["euro_area_hicp"]["units"] == "index_2015_100"
     assert result["series"]["eur_usd_reference"]["units"] == "USD_per_EUR"
@@ -162,7 +165,10 @@ def test_fred_context_reports_partial_failure_without_hiding_valid_series(monkey
             raise ValueError("fred_api_error:DEXUSEU:code_400")
         return pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))
 
-    with patch("v6.research_models._fred_observations", side_effect=fake_observations):
+    with patch("v6.research_models._fred_observations", side_effect=fake_observations), \
+         patch("v6.macro_live._fetch_ecb_two_year_yield", return_value=pd.Series(
+             [2.0], index=pd.to_datetime(["2026-10-01"], utc=True)
+         )):
         result = _fetch_fred_context()
 
     assert result["status"] == "degraded"
@@ -179,6 +185,7 @@ def test_fred_context_keeps_live_data_available_when_supabase_persistence_fails(
     monkeypatch.setenv("FRED_API_KEY", "test-secret")
     series = pd.Series([100.0], index=pd.to_datetime(["2026-10-01"], utc=True))
     with patch("v6.research_models._fred_observations", return_value=series), \
+         patch("v6.macro_live._fetch_ecb_two_year_yield", return_value=series), \
          patch("v6.intelligence.store.IntelligenceStore.save_source_series_snapshot", side_effect=RuntimeError("database unavailable")):
         result = _fetch_fred_context()
 
@@ -322,6 +329,105 @@ def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight()
     unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
     assert unmatched["status"] == "awaiting_common_observation_month"
     assert unmatched["spread_percentage_points"] is None
+
+def test_macro_daily_yield_spread_requires_exact_common_dates():
+    import pandas as pd
+    from v6.macro_live import _matched_daily_spread
+
+    us = pd.Series(
+        [4.1, 4.2],
+        index=pd.to_datetime(["2026-12-14", "2026-12-15"], utc=True),
+    )
+    euro = pd.Series(
+        [2.0, 2.1],
+        index=pd.to_datetime(["2026-12-14", "2026-12-16"], utc=True),
+    )
+    result = _matched_daily_spread(us, euro)
+    assert result["status"] == "available_context_only"
+    assert result["latest_common_observation_date"] == "2026-12-14"
+    assert abs(result["spread_percentage_points"] - 2.1) < 1e-12
+    assert result["availability_rule"] == "exact_common_business_date_plus_one_utc_day"
+    assert result["observation_count"] == 1
+
+
+def test_macro_inflation_differential_uses_common_months_and_yoy_rates():
+    import pandas as pd
+    from v6.macro_live import _matched_monthly_yoy_spread
+
+    dates = pd.date_range("2025-01-01", periods=14, freq="MS", tz="UTC")
+    us = pd.Series([100.0 + i for i in range(14)], index=dates)
+    euro = pd.Series([110.0 + i * 0.5 for i in range(14)], index=dates)
+    result = _matched_monthly_yoy_spread(us, euro)
+    expected_us = (us.iloc[-1] / us.iloc[-13] - 1.0) * 100.0
+    expected_euro = (euro.iloc[-1] / euro.iloc[-13] - 1.0) * 100.0
+    assert result["status"] == "available_context_only"
+    assert result["us_yoy_percent"] == expected_us
+    assert result["euro_area_yoy_percent"] == expected_euro
+    assert abs(result["spread_percentage_points"] - (expected_us - expected_euro)) < 1e-12
+    assert result["forecast_weight"] == 0.0
+
+
+def test_macro_growth_differential_uses_matching_quarters_and_annualised_qoq():
+    import pandas as pd
+    from v6.macro_live import _matched_quarterly_growth_spread
+
+    dates = pd.date_range("2025-01-01", periods=8, freq="QS", tz="UTC")
+    us = pd.Series([100.0 * (1.01 ** i) for i in range(8)], index=dates)
+    euro = pd.Series([100.0 * (1.005 ** i) for i in range(8)], index=dates)
+    result = _matched_quarterly_growth_spread(us, euro)
+    assert result["status"] == "available_context_only"
+    assert result["latest_common_observation_quarter"] == "2026Q4"
+    assert result["us_annualised_qoq_growth_percent"] > result["euro_area_annualised_qoq_growth_percent"]
+    assert result["availability_rule"] == "quarter_end_plus_45_days"
+    assert result["forecast_weight"] == 0.0
+
+
+def test_macro_context_reports_live_proxy_inputs_and_context_only_growth(monkeypatch):
+    import pandas as pd
+    from v6.macro_live import _build_other_macro_inputs
+
+    index = pd.date_range("2025-01-01", periods=30, freq="MS", tz="UTC")
+    monthly = pd.Series([100.0 + i for i in range(30)], index=index)
+    daily_index = pd.date_range("2026-10-01", periods=24, freq="D", tz="UTC")
+    dgs2 = pd.Series([4.0] * 24, index=daily_index)
+    ecb2y = pd.Series([2.0] * 24, index=daily_index)
+    fred = {
+        "derived_factors": {
+            "us_minus_euro_overnight_rate_proxy_spread": {
+                "status": "available_context_only", "spread_percentage_points": 1.5,
+                "us_value_percent": 4.0, "euro_area_value_percent": 2.5, "observations": [],
+            },
+            "us_minus_euro_2y_yield_spread": {
+                "status": "available_context_only", "spread_percentage_points": 2.0,
+                "us_value_percent": 4.0, "euro_area_value_percent": 2.0, "observations": [],
+            },
+            "us_minus_euro_inflation_yoy_spread": {
+                "status": "available_context_only", "spread_percentage_points": 0.5,
+                "us_yoy_percent": 3.0, "euro_area_yoy_percent": 2.5, "observations": [],
+            },
+            "us_minus_euro_real_gdp_qoq_annualised_spread": {
+                "status": "available_context_only", "spread_percentage_points": 0.4,
+                "us_annualised_qoq_growth_percent": 2.0,
+                "euro_area_annualised_qoq_growth_percent": 1.6, "observations": [],
+            },
+        },
+        "series": {
+            "broad_usd_trade_weighted_index": {
+                "observations": [
+                    {"observation_date": d.isoformat(), "value": 100.0 + i}
+                    for i, d in enumerate(daily_index)
+                ]
+            }
+        },
+    }
+    result = _build_other_macro_inputs(fred)
+    assert result["policy_rate_differential"]["spread_percentage_points"] == 1.5
+    assert result["two_year_yield_differential"]["spread_percentage_points"] == 2.0
+    assert result["euro_area_us_inflation_differential"]["spread_percentage_points"] == 0.5
+    assert result["growth_differential"]["spread_percentage_points"] == 0.4
+    assert result["broad_usd_context"]["status"] == "available_context_only"
+    assert all(result[key]["forecast_weight"] == 0.0 for key in result)
+
 
 def test_calendar_event_identity_timestamp_match_is_verified():
     from v6.macro_live import _event_identity_time_mismatch

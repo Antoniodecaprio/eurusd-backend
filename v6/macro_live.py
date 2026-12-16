@@ -9,6 +9,7 @@ an EUR/USD direction or alter the production forecast path.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import re
@@ -1287,28 +1288,60 @@ def _fetch_fred_context() -> dict[str, Any]:
         return result
 
 
+def _macro_source_result(
+    provider: str, fetcher: Any, *, source_url: str | None = None
+) -> dict[str, Any]:
+    """Turn one independent source failure into an explicit degraded result."""
+    try:
+        return fetcher()
+    except Exception as exc:
+        result = {
+            "status": "unavailable",
+            "provider": provider,
+            "error": type(exc).__name__,
+        }
+        if source_url:
+            result["source_url"] = source_url
+        return result
+
+
 @router.get("/v6/macro-context")
 def live_macro_context(days: int = Query(7, ge=1, le=14)):
-    """Return source-stamped EUR/USD calendar and official CPI context."""
+    """Return source-stamped EUR/USD context without serial network waits.
+
+    Calendar, CPI, release schedule and FRED are independent inputs. Fetch them
+    concurrently so one provider's timeout cannot consume the combined request
+    budget before the other sources have even started.
+    """
     retrieved = _utc_now()
-    calendar: dict[str, Any] | None
-    bls: dict[str, Any] | None
-    try:
-        calendar = _fetch_calendar(days)
-    except Exception as exc:
-        calendar = {"status": "unavailable", "provider": "ShowMyTrades", "error": f"{type(exc).__name__}"}
-    try:
-        bls = _fetch_bls()
-    except Exception as exc:
-        bls = {"status": "unavailable", "provider": "US Bureau of Labor Statistics", "error": f"{type(exc).__name__}"}
-    try:
-        release_schedule = _fetch_bls_release_schedule()
-    except Exception as exc:
-        release_schedule = {"status": "unavailable", "provider": "US Bureau of Labor Statistics", "error": type(exc).__name__, "source_url": BLS_CPI_SCHEDULE_URL}
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="macro-live") as executor:
+        calendar_future = executor.submit(
+            _macro_source_result, "ShowMyTrades",
+            lambda: _fetch_calendar(days),
+        )
+        bls_future = executor.submit(
+            _macro_source_result, "US Bureau of Labor Statistics",
+            _fetch_bls,
+        )
+        release_future = executor.submit(
+            _macro_source_result, "US Bureau of Labor Statistics",
+            _fetch_bls_release_schedule,
+            source_url=BLS_CPI_SCHEDULE_URL,
+        )
+        fred_future = executor.submit(
+            _macro_source_result, "Federal Reserve Bank of St. Louis FRED",
+            _fetch_fred_context,
+        )
+        calendar = calendar_future.result()
+        bls = bls_future.result()
+        release_schedule = release_future.result()
+        fred = fred_future.result()
+
     if bls and bls.get("status") in {"available", "partial"}:
         bls = {**bls, "release_schedule": release_schedule}
-    result = build_macro_context(calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days)
-    fred = _fetch_fred_context()
+    result = build_macro_context(
+        calendar=calendar, bls=bls, retrieved_at_utc=retrieved, days=days
+    )
     result["fred"] = fred
     result["other_macro_inputs"] = _build_other_macro_inputs(fred)
     result["source_health"] = {

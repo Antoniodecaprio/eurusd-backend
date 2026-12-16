@@ -120,10 +120,10 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("timeout", results["MSM"]["reason"])
         self.assertEqual(results["ARIMA"]["status"], "available")
 
-    def test_arena_candidates_run_with_two_worker_limit(self):
+    def test_arena_candidates_run_concurrently_without_a_two_worker_queue(self):
         from threading import Barrier
 
-        gate = Barrier(2)
+        gate = Barrier(4)
         def concurrent_model(prices, horizon):
             gate.wait(timeout=3)
             return {"status": "available", "median": 1.08, "diagnostics": {}}
@@ -154,6 +154,22 @@ class ResearchModelTests(unittest.TestCase):
                 "MACRO_FAIR_VALUE": "available",
             },
         )
+
+    def test_arena_warms_native_dependencies_before_starting_workers(self):
+        from threading import Event
+        warmed = Event()
+
+        def quick_model(prices, horizon):
+            self.assertTrue(warmed.is_set())
+            return {"status": "available", "median": float(prices[-1]), "diagnostics": {}}
+
+        with patch("v6.research_models._warm_arena_model_dependencies", side_effect=warmed.set), \
+             patch("v6.research_models.BASE_MODEL_RUNNERS", {"ARIMA": quick_model}), \
+             patch("v6.research_models.fit_macro_fair_value", return_value={"status": "available", "median": 1.08, "diagnostics": {}}):
+            results = run_new_models(synthetic_prices(), 72)
+
+        self.assertEqual(results["ARIMA"]["status"], "available")
+        self.assertTrue(warmed.is_set())
 
     def test_currency_model_is_registered_without_changing_existing_models(self):
         from unittest.mock import patch

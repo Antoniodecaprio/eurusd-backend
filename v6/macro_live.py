@@ -729,8 +729,14 @@ def _matched_monthly_spread(us: pd.Series | None, euro: pd.Series | None) -> dic
     us_monthly = us.resample("MS").mean().dropna()
     euro_monthly = euro.resample("MS").mean().dropna()
     aligned = pd.concat({"us": us_monthly, "euro_area": euro_monthly}, axis=1).dropna()
+    available_at = (
+        pd.DatetimeIndex(aligned.index)
+        + pd.offsets.MonthBegin(1)
+        + pd.Timedelta(days=14)
+    )
+    aligned = aligned.loc[available_at <= pd.Timestamp(_utc_now())]
     if aligned.empty:
-        return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
+        return {"status": "awaiting_available_common_observation_month", "spread_percentage_points": None}
     latest = aligned.iloc[-1]
     month = aligned.index[-1]
     spread = aligned["us"] - aligned["euro_area"]
@@ -776,8 +782,10 @@ def _matched_daily_spread(us: pd.Series | None, euro: pd.Series | None) -> dict[
         values.index = pd.DatetimeIndex(pd.to_datetime(values.index, utc=True)).normalize()
         return values.groupby(level=0).mean().sort_index()
     aligned = pd.concat({"us": daily(us), "euro_area": daily(euro)}, axis=1).dropna()
+    available_dates = pd.DatetimeIndex(aligned.index) + pd.Timedelta(days=1)
+    aligned = aligned.loc[available_dates <= pd.Timestamp(_utc_now())]
     if aligned.empty:
-        return {"status": "awaiting_common_observation_date", "spread_percentage_points": None}
+        return {"status": "awaiting_available_common_observation_date", "spread_percentage_points": None}
     spread = aligned["us"] - aligned["euro_area"]
     latest = aligned.iloc[-1]
     latest_date = pd.Timestamp(aligned.index[-1]).tz_convert("UTC")
@@ -816,8 +824,14 @@ def _matched_monthly_yoy_spread(
     us_yoy = ((us / us.shift(12)) - 1.0) * 100.0
     euro_yoy = ((euro / euro.shift(12)) - 1.0) * 100.0
     aligned = pd.concat({"us": us_yoy, "euro_area": euro_yoy}, axis=1).dropna()
+    available_dates = (
+        pd.DatetimeIndex(aligned.index)
+        + pd.offsets.MonthBegin(1)
+        + pd.Timedelta(days=14)
+    )
+    aligned = aligned.loc[available_dates <= pd.Timestamp(_utc_now())]
     if aligned.empty:
-        return {"status": "awaiting_common_observation_month", "spread_percentage_points": None}
+        return {"status": "awaiting_available_common_observation_month", "spread_percentage_points": None}
     spread = aligned["us"] - aligned["euro_area"]
     latest = aligned.iloc[-1]
     month = pd.Timestamp(aligned.index[-1])
@@ -860,8 +874,15 @@ def _matched_quarterly_growth_spread(
     us_growth = ((us / us.shift(1)) ** 4 - 1.0) * 100.0
     euro_growth = ((euro / euro.shift(1)) ** 4 - 1.0) * 100.0
     aligned = pd.concat({"us": us_growth, "euro_area": euro_growth}, axis=1).dropna()
+    quarter_ends = (
+        pd.DatetimeIndex(aligned.index)
+        + pd.DateOffset(months=3)
+        - pd.Timedelta(days=1)
+    )
+    available_dates = quarter_ends + pd.Timedelta(days=45)
+    aligned = aligned.loc[available_dates <= pd.Timestamp(_utc_now())]
     if aligned.empty:
-        return {"status": "awaiting_common_observation_quarter", "spread_percentage_points": None}
+        return {"status": "awaiting_available_common_observation_quarter", "spread_percentage_points": None}
     spread = aligned["us"] - aligned["euro_area"]
     latest = aligned.iloc[-1]
     quarter_start = pd.Timestamp(aligned.index[-1])
@@ -904,6 +925,12 @@ def _broad_usd_context(series: pd.Series | None) -> dict[str, Any]:
     values = values[~values.index.duplicated(keep="last")]
     if values.empty or float(values.iloc[-1]) <= 0:
         return {"status": "awaiting_valid_observations"}
+    available_values = values.loc[
+        (values.index + pd.Timedelta(days=1)) <= pd.Timestamp(_utc_now())
+    ]
+    if available_values.empty:
+        return {"status": "awaiting_available_observation"}
+    values = available_values
     latest = float(values.iloc[-1])
     changes = {}
     for label, lag in (("1_observation", 1), ("5_observations", 5), ("20_observations", 20)):

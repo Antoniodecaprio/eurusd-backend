@@ -1081,10 +1081,15 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                 return name, None, exc
 
         fetched: dict[str, tuple[pd.Series | None, Exception | None]] = {}
+        ecb_two_year: pd.Series | None = None
+        ecb_error: Exception | None = None
         with ThreadPoolExecutor(
-            max_workers=min(10, len(FRED_CONTEXT_SERIES)),
+            max_workers=min(12, len(FRED_CONTEXT_SERIES) + 1),
             thread_name_prefix="fred-context",
         ) as executor:
+            # Fetch the independent ECB yield series during the same network
+            # window as FRED rather than serially after FRED snapshot writes.
+            ecb_future = executor.submit(_fetch_ecb_two_year_yield)
             futures = [
                 executor.submit(fetch_one_fred, name, definition)
                 for name, definition in FRED_CONTEXT_SERIES.items()
@@ -1092,6 +1097,10 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
             for future in as_completed(futures):
                 name, observations, error = future.result()
                 fetched[name] = (observations, error)
+            try:
+                ecb_two_year = ecb_future.result()
+            except Exception as exc:
+                ecb_error = exc
 
         for name, definition in FRED_CONTEXT_SERIES.items():
             try:
@@ -1135,35 +1144,8 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                 failures[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                 output[name] = {**definition, "status": "failed", "error": failures[name], "observations": []}
 
-        if snapshots_to_persist:
-            from .intelligence.store import IntelligenceStore
-
-            def persist_one(name: str, snapshot: dict[str, Any]):
-                try:
-                    saved = IntelligenceStore().save_source_series_snapshot(snapshot)
-                    return name, snapshot["snapshot_id"] if saved else None, None
-                except Exception as exc:
-                    return name, None, type(exc).__name__
-
-            with ThreadPoolExecutor(
-                max_workers=min(4, len(snapshots_to_persist)),
-                thread_name_prefix="fred-snapshot",
-            ) as executor:
-                futures = [
-                    executor.submit(persist_one, name, snapshot)
-                    for name, snapshot in snapshots_to_persist.items()
-                ]
-                for future in as_completed(futures):
-                    name, snapshot_id, error = future.result()
-                    if snapshot_id:
-                        persisted_snapshot_ids[name] = snapshot_id
-                    else:
-                        persistence_failures[name] = error or "supabase_insert_not_confirmed"
-
         external_failures: dict[str, str] = {}
-        ecb_two_year: pd.Series | None = None
-        try:
-            ecb_two_year = _fetch_ecb_two_year_yield()
+        if ecb_two_year is not None:
             raw_series["euro_area_2y_government_yield"] = ecb_two_year
             output["euro_area_2y_government_yield"] = {
                 **ECB_TWO_YEAR_YIELD,
@@ -1187,12 +1169,15 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                 )
             except Exception as persist_exc:
                 persistence_failures["euro_area_2y_government_yield"] = type(persist_exc).__name__
-        except Exception as exc:
-            external_failures["euro_area_2y_government_yield"] = type(exc).__name__
+        else:
+            external_failures["euro_area_2y_government_yield"] = (
+                type(ecb_error).__name__ if ecb_error else "ecb_two_year_yield_unavailable"
+            )
             output["euro_area_2y_government_yield"] = {
                 **ECB_TWO_YEAR_YIELD, "status": "failed",
                 "provider": "European Central Bank Data Portal",
-                "error": type(exc).__name__, "observations": [],
+                "error": external_failures["euro_area_2y_government_yield"],
+                "observations": [],
             }
 
         if snapshots_to_persist:
@@ -1206,7 +1191,7 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
                     return name, None, type(exc).__name__
 
             with ThreadPoolExecutor(
-                max_workers=min(4, len(snapshots_to_persist)),
+                max_workers=min(8, len(snapshots_to_persist)),
                 thread_name_prefix="fred-snapshot",
             ) as executor:
                 futures = [
@@ -1240,6 +1225,7 @@ def _fetch_fred_context_uncached() -> dict[str, Any]:
             "retrieved_at_utc": retrieved.isoformat(),
             "cache_ttl_seconds": int(FRED_CONTEXT_TTL.total_seconds()),
             "series": output,
+            "snapshot_persistence_passes": 1,
             "persistence": {
                 "status": "persisted" if not persistence_failures else "partial_or_failed",
                 "snapshot_ids": persisted_snapshot_ids,

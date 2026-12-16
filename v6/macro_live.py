@@ -327,7 +327,7 @@ def _parse_bls_release_schedule_html(html: str, *, retrieved_at: datetime | None
             continue
         try:
             reference = datetime.strptime(row[0], "%B %Y")
-            release_date = re.sub(r"(?<=\\b[A-Za-z]{3})\\.", "", row[1])
+            release_date = row[1].replace(".", "").strip()
             local_date = datetime.strptime(release_date, "%b %d, %Y").date()
             release_time = datetime.strptime(row[2], "%I:%M %p").time()
             local_stamp = datetime.combine(local_date, release_time, tzinfo=zone)
@@ -494,7 +494,10 @@ def _cpi_event_actual(event: dict[str, Any], bls: dict[str, Any]) -> dict[str, A
     title = event["title"].lower()
     is_core = "core" in title or "ex food" in title or "less food" in title
     metric = bls["core"] if is_core else bls["headline"]
-    is_yoy = "yoy" in title or "year-over-year" in title or "year over year" in title
+    is_yoy = (
+        "yoy" in title or "year-over-year" in title or "year over year" in title
+        or "y/y" in title or "year to year" in title
+    )
     measure = "yoy_percent" if is_yoy else "mom_percent"
     actual = metric.get(measure)
     event_period = _period_key(event.get("period"))
@@ -1270,7 +1273,12 @@ def _fetch_fred_context() -> dict[str, Any]:
         if cached is not None:
             return cached
         result = _fetch_fred_context_uncached()
-        _cache_set("fred:macro_context", FRED_CONTEXT_TTL, result)
+        # Missing credentials and complete provider failures are transient
+        # operational states, not reusable source snapshots. Never cache them:
+        # a newly supplied key or recovered provider must activate on the next
+        # request instead of being hidden behind a six-hour negative cache.
+        if result.get("status") not in {"awaiting_credentials", "failed"}:
+            _cache_set("fred:macro_context", FRED_CONTEXT_TTL, result)
         return result
 
 

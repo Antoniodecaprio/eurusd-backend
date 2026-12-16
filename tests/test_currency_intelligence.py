@@ -307,6 +307,9 @@ class CurrencyIntelligenceTests(unittest.TestCase):
                 },
             },
         }
+        from v6 import currency_intelligence as currency_module
+        with currency_module._REFERENCE_CONTEXT_CACHE_LOCK:
+            currency_module._REFERENCE_CONTEXT_CACHE = None
         with patch(
             "v6.currency_intelligence.requests.get",
             side_effect=TimeoutError("ECB temporary outage"),
@@ -324,20 +327,31 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             1.25,
         )
         self.assertEqual(
-            metadata["sources"]["fred_rate_differentials"]["source_series_ids"][
+            metadata["sources"]["fred_macro_differentials"]["source_series_ids"][
                 "us_minus_euro_10y_yield_spread"
             ],
             ["FRED:DGS10", "FRED:IRLTLT01EZM156N"],
         )
         self.assertEqual(
-            metadata["sources"]["fred_rate_differentials"]["availability_rule"],
-            "matched_monthly_average_plus_one_calendar_month_and_15_day_buffer",
+            metadata["sources"]["fred_macro_differentials"]["availability_rules"]["monthly_rate_spreads"],
+            "matched monthly averages available after month plus one calendar month plus 15 days",
         )
         self.assertIn(
-            "not treated as independent",
-            metadata["sources"]["fred_rate_differentials"]["lineage"],
+            "not independent confirmations",
+            metadata["sources"]["fred_macro_differentials"]["lineage"],
+        )
+        self.assertEqual(
+            metadata["sources"]["fred_macro_differentials"]["factor_status"][
+                "us_minus_euro_2y_yield_spread"
+            ],
+            "failed",
+        )
+        self.assertEqual(
+            metadata["sources"]["fred_context"]["cache_ttl_seconds"], 900
         )
         shared_fred.assert_called_once()
+        with currency_module._REFERENCE_CONTEXT_CACHE_LOCK:
+            currency_module._REFERENCE_CONTEXT_CACHE = None
 
     def test_slow_context_uses_longer_age_limit_for_monthly_rate_spreads(self):
         from v6.currency_intelligence import _merge_slow_context

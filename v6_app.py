@@ -40,10 +40,25 @@ def _currency_forecast_scheduler() -> None:
     while True:
         try:
             result = refresh_currency_derived_forecast(secret, "H1", 72)
-            logger.info(
-                "Scheduled currency forecast refresh status=%s",
-                result.get("status") if isinstance(result, dict) else "unknown",
-            )
+            if isinstance(result, dict):
+                diagnostics = result.get("diagnostics") or {}
+                timings = result.get("refresh_stage_timings_ms") or {}
+                if not timings:
+                    timings = diagnostics.get("refresh_stage_timings_ms") or {}
+                logger.info(
+                    "Scheduled currency forecast refresh status=%s reason=%s "
+                    "forecast_preserved=%s issued_at=%s market_fetch_ms=%s "
+                    "fit_ms=%s total_ms=%s",
+                    result.get("status", "unknown"),
+                    str(result.get("reason") or diagnostics.get("reason") or "")[:160],
+                    result.get("forecast_preserved", False),
+                    result.get("issued_at"),
+                    timings.get("market_data_fetch_ms"),
+                    timings.get("model_fit_and_validation_ms"),
+                    timings.get("total_refresh_ms"),
+                )
+            else:
+                logger.warning("Scheduled currency forecast refresh returned a non-object response")
         except Exception:
             logger.exception("Scheduled currency forecast refresh failed")
         now = datetime.now(timezone.utc)

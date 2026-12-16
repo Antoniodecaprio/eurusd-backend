@@ -34,8 +34,10 @@ def trigger_daily_reflection(
 ):
     """Run a guarded, append-only AIRE reflection over matured Arena outcomes.
 
-    This endpoint is intended for the staging GitHub Actions scheduler. It
-    cannot promote models, change forecasts, or enable execution.
+    The V6 Render process scheduler invokes this function internally with the
+    existing server-side secret. Authenticated manual invocations remain
+    possible; the reflection cannot promote models, change forecasts, or enable
+    broker execution.
     """
     expected_secret = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
     if not expected_secret:

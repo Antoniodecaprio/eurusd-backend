@@ -37,7 +37,7 @@ def test_live_macro_context_fetches_independent_sources_concurrently(monkeypatch
          patch("v6.macro_live._fetch_bls", side_effect=lambda: response("bls")), \
          patch("v6.macro_live._fetch_bls_release_schedule", side_effect=lambda: response("schedule")), \
          patch("v6.macro_live._fetch_fred_context", side_effect=lambda: response("fred")), \
-         patch("v6.macro_live.build_macro_context", return_value={"calendar": {}, "cpi": {}}), \
+         patch("v6.macro_live.build_macro_context", side_effect=lambda calendar, bls, retrieved_at_utc, days: {"calendar": calendar, "cpi": {}}), \
          patch("v6.macro_live._build_other_macro_inputs", return_value={"context": {"forecast_weight": 0.0}}):
         result = macro_live.live_macro_context(days=7)
 
@@ -57,7 +57,7 @@ def test_live_macro_context_isolates_individual_provider_failures():
          patch("v6.macro_live._fetch_bls", return_value={"status": "available"}), \
          patch("v6.macro_live._fetch_bls_release_schedule", return_value={"status": "available"}), \
          patch("v6.macro_live._fetch_fred_context", return_value={"status": "available", "series": {}, "derived_factors": {}}), \
-         patch("v6.macro_live.build_macro_context", return_value={"calendar": {}, "cpi": {}}), \
+         patch("v6.macro_live.build_macro_context", side_effect=lambda calendar, bls, retrieved_at_utc, days: {"calendar": calendar, "cpi": {}}), \
          patch("v6.macro_live._build_other_macro_inputs", return_value={}):
         result = macro_live.live_macro_context(days=7)
 
@@ -372,7 +372,7 @@ def test_macro_yield_spreads_require_common_month_and_keep_context_only_weight()
     assert result["observations"][1]["available_at"] == "2026-12-15T00:00:00+00:00"
 
     unmatched = _matched_monthly_spread(us, pd.Series([2.7], index=pd.to_datetime(["2026-12-01"], utc=True)))
-    assert unmatched["status"] == "awaiting_common_observation_month"
+    assert unmatched["status"] == "awaiting_available_common_observation_month"
     assert unmatched["spread_percentage_points"] is None
 
 def test_macro_daily_yield_spread_requires_exact_common_dates():
@@ -417,8 +417,8 @@ def test_macro_growth_differential_uses_matching_quarters_and_annualised_qoq():
     from v6.macro_live import _matched_quarterly_growth_spread
 
     dates = pd.date_range("2025-01-01", periods=7, freq="QS", tz="UTC")
-    us = pd.Series([100.0 * (1.01 ** i) for i in range(8)], index=dates)
-    euro = pd.Series([100.0 * (1.005 ** i) for i in range(8)], index=dates)
+    us = pd.Series([100.0 * (1.01 ** i) for i in range(len(dates))], index=dates)
+    euro = pd.Series([100.0 * (1.005 ** i) for i in range(len(dates))], index=dates)
     result = _matched_quarterly_growth_spread(us, euro)
     assert result["status"] == "available_context_only"
     assert result["latest_common_observation_quarter"] == "2026Q3"

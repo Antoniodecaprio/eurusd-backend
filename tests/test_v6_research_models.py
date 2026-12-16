@@ -208,7 +208,7 @@ class ResearchModelTests(unittest.TestCase):
             "observations": [{"date": "2024-01-01", "value": "100"}]
         }, "TESTSERIES")
         clock = [100.0]
-        with patch("v6.research_models.requests.get") as get:
+        with patch("v6.research_models.requests.Session.get") as get:
             response = get.return_value
             response.json.return_value = {
                 "observations": [{"date": "2024-01-01", "value": "101"}]

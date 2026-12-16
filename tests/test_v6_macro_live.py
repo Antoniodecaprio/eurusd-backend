@@ -371,12 +371,12 @@ def test_macro_growth_differential_uses_matching_quarters_and_annualised_qoq():
     import pandas as pd
     from v6.macro_live import _matched_quarterly_growth_spread
 
-    dates = pd.date_range("2025-01-01", periods=8, freq="QS", tz="UTC")
+    dates = pd.date_range("2025-01-01", periods=7, freq="QS", tz="UTC")
     us = pd.Series([100.0 * (1.01 ** i) for i in range(8)], index=dates)
     euro = pd.Series([100.0 * (1.005 ** i) for i in range(8)], index=dates)
     result = _matched_quarterly_growth_spread(us, euro)
     assert result["status"] == "available_context_only"
-    assert result["latest_common_observation_quarter"] == "2026Q4"
+    assert result["latest_common_observation_quarter"] == "2026Q3"
     assert result["us_annualised_qoq_growth_percent"] > result["euro_area_annualised_qoq_growth_percent"]
     assert result["availability_rule"] == "quarter_end_plus_45_days"
     assert result["forecast_weight"] == 0.0

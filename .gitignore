@@ -8,3 +8,6 @@ venv/
 data/eurusd_h1.csv
 data/eurusd_h1.metadata.json
 microstructure_ablation.json
+
+data/eurusd_h1_twelvedata.csv
+artifacts/historical_reconstruction/

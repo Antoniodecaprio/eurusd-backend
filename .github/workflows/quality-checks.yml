@@ -23,8 +23,8 @@ jobs:
           pip install -r requirements.txt
           pip install pytest httpx ruff
       - name: Compile application
-        run: python -m py_compile main.py fred_fetch.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py
+        run: python -m py_compile main.py trade_risk.py fred_fetch.py scripts/reconstruct_historical_forecasts.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py
       - name: Detect undefined names and local use-before-assignment
-        run: ruff check --select F821,F823 main.py fred_fetch.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py tests
+        run: ruff check --select F821,F823 main.py trade_risk.py fred_fetch.py scripts/reconstruct_historical_forecasts.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py tests
       - name: Run unit tests
         run: pytest -q

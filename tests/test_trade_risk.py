@@ -94,3 +94,52 @@ def test_backtest_skips_missing_quote_and_reports_no_trades():
     )
     assert result["status"] == "insufficient_matured_forecasts"
     assert result["skipped"]["missing_quote_or_atr"] == 1
+
+
+def test_strength_groups_compare_all_strategies_on_identical_origins_and_account_spread_once():
+    timestamp = pd.Timestamp("2026-01-01 12:10", tz="UTC")
+    idx = pd.date_range("2026-01-01 13:00", periods=80, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "Open": np.full(len(idx), 1.10010),
+        "High": np.full(len(idx), 1.10100),
+        "Low": np.full(len(idx), 1.09900),
+        "Close": np.full(len(idx), 1.10010),
+    }, index=idx)
+    records = [{
+        "timestamp": timestamp.isoformat(), "directional_lean": "BUY",
+        "prob_up": 0.56, "lean_strength": "moderate",
+        "lean_validation_status": "unproven", "quote_bid": 1.10000,
+        "quote_ask": 1.10010, "daily_atr_14": 0.001,
+    }]
+    result = backtest_atr_forecasts(
+        records, frame, commission_round_turn_pips=0.8,
+        buy_swap_total_pips=0.2, sell_swap_total_pips=0.4,
+    )
+    group = result["strength_breakdown"]["moderate"]
+    assert group["origin_count"] == 1
+    assert group["same_entry_timestamps"] is True
+    assert group["model"]["trade_count"] == 1
+    assert group["always_buy"]["trade_count"] == 1
+    assert group["always_sell"]["trade_count"] == 1
+    buy_trade = result["metrics_always_buy"]["all"]
+    trade = result["trades"]
+    model = next(row for row in trade if row["strategy"] == "model")
+    assert np.isclose(model["net_pips"], model["gross_pips"] - 0.8 - 0.2)
+    assert result["cost_assumptions"]["spread_accounting"].startswith("Spread is included once")
+    assert result["cost_assumptions"]["net_metrics_available"] is True
+
+
+def test_backtest_does_not_report_net_results_without_explicit_commission_and_both_swaps():
+    timestamp = pd.Timestamp("2026-01-01 12:10", tz="UTC")
+    idx = pd.date_range("2026-01-01 13:00", periods=80, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "Open": np.full(len(idx), 1.10010), "High": np.full(len(idx), 1.10100),
+        "Low": np.full(len(idx), 1.09900), "Close": np.full(len(idx), 1.10010),
+    }, index=idx)
+    record = {"timestamp": timestamp.isoformat(), "directional_lean": "SELL",
+              "lean_strength": "weak", "quote_bid": 1.10000,
+              "quote_ask": 1.10010, "daily_atr_14": 0.001}
+    result = backtest_atr_forecasts([record], frame)
+    assert result["cost_assumptions"]["net_metrics_available"] is False
+    assert result["metrics_all_leans"]["total_net_pips"] is None
+    assert result["metrics_all_leans"]["total_gross_pips"] is not None

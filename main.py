@@ -231,6 +231,14 @@ def short_term_feature_columns(dxy_available: bool, macro_features: list[str] | 
 class ShortTermRequest(BaseModel):
     forecast_days: int = Field(default=3, ge=1, le=7)
 
+
+class ATRBacktestRequest(BaseModel):
+    forecast_days: int = Field(default=3, ge=1, le=7)
+    commission_round_turn_pips: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    buy_swap_pips_per_24h: float | None = Field(default=None, allow_inf_nan=False)
+    sell_swap_pips_per_24h: float | None = Field(default=None, allow_inf_nan=False)
+
+
 class ForecastRequest(BaseModel):
     horizon_years: float = Field(default=3.0, gt=0.0, le=10.0)
     pi_us: float = Field(default=0.02, ge=-0.05, le=0.25)
@@ -2799,7 +2807,7 @@ def export_journal():
     return build_journal_csv_response(rows)
 
 @app.post("/backtest")
-def backtest(req: ShortTermRequest):
+def backtest(req: ATRBacktestRequest):
     """Replay saved directional leans using fixed daily-ATR levels and 72h exits."""
     records = get_journal_rows(limit=None)
     if not records:
@@ -2839,9 +2847,12 @@ def backtest(req: ShortTermRequest):
             raise ValueError(f"{name} must be a finite number of pips.")
         return value
 
-    commission_pips = _optional_cost_env("BACKTEST_COMMISSION_ROUND_TURN_PIPS")
-    buy_swap_pips = _optional_cost_env("BACKTEST_BUY_SWAP_PIPS_PER_24H")
-    sell_swap_pips = _optional_cost_env("BACKTEST_SELL_SWAP_PIPS_PER_24H")
+    commission_pips = (req.commission_round_turn_pips if req.commission_round_turn_pips is not None
+                       else _optional_cost_env("BACKTEST_COMMISSION_ROUND_TURN_PIPS"))
+    buy_swap_pips = (req.buy_swap_pips_per_24h if req.buy_swap_pips_per_24h is not None
+                     else _optional_cost_env("BACKTEST_BUY_SWAP_PIPS_PER_24H"))
+    sell_swap_pips = (req.sell_swap_pips_per_24h if req.sell_swap_pips_per_24h is not None
+                      else _optional_cost_env("BACKTEST_SELL_SWAP_PIPS_PER_24H"))
     result = backtest_atr_forecasts(
         records, historical, holding_hours=72, stop_atr=1.0, target_atr=1.5,
         commission_round_turn_pips=commission_pips,

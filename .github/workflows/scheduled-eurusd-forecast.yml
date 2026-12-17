@@ -1,0 +1,41 @@
+name: Scheduled EURUSD short-term forecast
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eurusd-v44-short-term-forecast
+  cancel-in-progress: false
+
+jobs:
+  trigger-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger background forecast
+        env:
+          FORECAST_API_URL: https://eurusd-api-ok33.onrender.com
+          SCHEDULED_FORECAST_TOKEN: ${{ secrets.SCHEDULED_FORECAST_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${SCHEDULED_FORECAST_TOKEN}" ]]; then
+            echo "::error::Add SCHEDULED_FORECAST_TOKEN to repository Actions secrets."
+            exit 1
+          fi
+          response=$(curl --silent --show-error --max-time 35 \
+            --output /tmp/forecast-response.json --write-out "%{http_code}" \
+            --request POST "${FORECAST_API_URL}/short_term_forecast/trigger" \
+            --header "Authorization: Bearer ${SCHEDULED_FORECAST_TOKEN}" \
+            --header "Accept: application/json")
+          cat /tmp/forecast-response.json
+          if [[ "${response}" != "202" && "${response}" != "200" ]]; then
+            echo "::error::Forecast trigger failed with HTTP ${response}"
+            exit 1
+          fi
+          echo "Forecast trigger accepted or an existing run is already active."

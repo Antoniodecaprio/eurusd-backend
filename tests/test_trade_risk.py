@@ -4,6 +4,7 @@ import pandas as pd
 from trade_risk import (
     backtest_atr_forecasts, completed_daily_ohlc,
     directional_lean_fields, trade_levels, wilder_atr,
+    _paired_block_bootstrap_mean_ci,
 )
 
 
@@ -164,3 +165,26 @@ def test_backtest_includes_h1_bar_opened_at_exact_forecast_timestamp():
     assert result["metrics_all_leans"]["trade_count"] == 1
     assert result["trades"][0]["exit_reason"] == "stop_loss"
     assert result["trades"][0]["exit_timestamp"] == "2026-01-01T14:00:00+00:00"
+
+
+
+def test_paired_block_bootstrap_ci_detects_positive_and_negative_edge():
+    rng = np.random.default_rng(20261217)
+    positive = 1.2 + rng.normal(0.0, 0.15, 160)
+    negative = -0.8 + rng.normal(0.0, 0.15, 160)
+
+    positive_ci = _paired_block_bootstrap_mean_ci(positive, seed=42)
+    negative_ci = _paired_block_bootstrap_mean_ci(negative, seed=42)
+
+    assert positive_ci["status"] == "available"
+    assert positive_ci["confidence_level"] == 0.95
+    assert positive_ci["lower"] > 0.0
+    assert positive_ci["lower_bound_above_zero"] is True
+    assert negative_ci["status"] == "available"
+    assert negative_ci["upper"] < 0.0
+
+
+def test_paired_block_bootstrap_ci_refuses_small_or_invalid_samples():
+    assert _paired_block_bootstrap_mean_ci([0.1] * 29)["status"] == "insufficient_sample"
+    invalid = _paired_block_bootstrap_mean_ci([0.1, np.nan, 0.2])
+    assert invalid["status"] == "unavailable_invalid_differences"

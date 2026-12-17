@@ -241,6 +241,48 @@ def _simulate_atr_trade(side: str, timestamp: pd.Timestamp, bid: float, ask: flo
     }
 
 
+
+def _paired_block_bootstrap_mean_ci(
+    differences: list[float] | np.ndarray,
+    block_length: int = 5,
+    n_bootstrap: int = 10000,
+    seed: int = 42,
+) -> dict:
+    """95% moving-block bootstrap CI for paired mean net-pip edge."""
+    values = np.asarray(differences, dtype=float)
+    if values.ndim != 1 or not np.isfinite(values).all():
+        return {"status": "unavailable_invalid_differences", "sample_count": 0,
+                "mean_edge_pips": None, "lower": None, "upper": None}
+    n = int(values.size)
+    if n < 30 or block_length < 1 or block_length > n or n_bootstrap < 1000:
+        return {"status": "insufficient_sample", "sample_count": n,
+                "mean_edge_pips": float(values.mean()) if n else None,
+                "lower": None, "upper": None}
+    rng = np.random.default_rng(seed)
+    blocks_per_sample = int(np.ceil(n / block_length))
+    max_start = n - block_length + 1
+    offsets = np.arange(block_length)
+    bootstrap_means = np.empty(n_bootstrap, dtype=float)
+    for index in range(n_bootstrap):
+        starts = rng.integers(0, max_start, size=blocks_per_sample)
+        sampled = np.concatenate([values[start + offsets] for start in starts])[:n]
+        bootstrap_means[index] = float(sampled.mean())
+    lower, upper = np.quantile(bootstrap_means, [0.025, 0.975])
+    return {
+        "status": "available",
+        "sample_count": n,
+        "mean_edge_pips": float(values.mean()),
+        "lower": float(lower),
+        "upper": float(upper),
+        "confidence_level": 0.95,
+        "method": "paired_moving_block_bootstrap_mean_difference",
+        "block_length_origins": block_length,
+        "bootstrap_resamples": n_bootstrap,
+        "seed": seed,
+        "lower_bound_above_zero": bool(lower > 0.0),
+    }
+
+
 def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
                            holding_hours: int = 72, stop_atr: float = 1.0,
                            target_atr: float = 1.5,
@@ -375,12 +417,56 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
                 trade["timestamp"] for trade in group["model"]
             } and len(model_times) == group["origin_count"],
         }
+    model_by_time = {row["timestamp"]: row for row in model_trades}
+    buy_by_time = {row["timestamp"]: row for row in buy_trades}
+    sell_by_time = {row["timestamp"]: row for row in sell_trades}
+    model_times = set(model_by_time)
+    buy_times = set(buy_by_time)
+    sell_times = set(sell_by_time)
+    paired_times = sorted(model_times & buy_times & sell_times)
+    paired_timestamp_coverage = (
+        model_times == buy_times == sell_times
+        and len(model_times) == len(origins)
+    )
+    if costs_configured and paired_times:
+        model_minus_buy = [
+            float(model_by_time[t]["net_pips"]) - float(buy_by_time[t]["net_pips"])
+            for t in paired_times
+        ]
+        model_minus_sell = [
+            float(model_by_time[t]["net_pips"]) - float(sell_by_time[t]["net_pips"])
+            for t in paired_times
+        ]
+        edge_intervals = {
+            "model_minus_always_buy": _paired_block_bootstrap_mean_ci(
+                model_minus_buy, seed=42
+            ),
+            "model_minus_always_sell": _paired_block_bootstrap_mean_ci(
+                model_minus_sell, seed=43
+            ),
+            "paired_timestamp_count": len(paired_times),
+            "same_complete_timestamps": bool(paired_timestamp_coverage),
+        }
+    else:
+        unavailable = {
+            "status": "net_costs_unavailable" if not costs_configured else "no_paired_trades",
+            "sample_count": len(paired_times),
+            "mean_edge_pips": None, "lower": None, "upper": None,
+        }
+        edge_intervals = {
+            "model_minus_always_buy": dict(unavailable),
+            "model_minus_always_sell": dict(unavailable),
+            "paired_timestamp_count": len(paired_times),
+            "same_complete_timestamps": bool(paired_timestamp_coverage),
+        }
+
     return {
         "status": "evaluated" if origins else "insufficient_matured_forecasts",
         "holding_hours": holding_hours, "stop_atr_multiple": float(stop_atr),
         "target_atr_multiple": float(target_atr),
         "gross_break_even_win_rate_before_costs": float(stop_atr / (stop_atr + target_atr)),
         "origin_count": len(origins),
+        "paired_edge_confidence_intervals": edge_intervals,
         "metrics_model_lean": grouped_metrics(model_trades),
         "metrics_all_leans": _metrics(model_trades),
         "metrics_validated_leans": _metrics([row for row in model_trades if row["validation_status"] == "validated"]),
@@ -416,5 +502,5 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
             "Weak, moderate and strong are descriptive model groups; each group's BUY/SELL baselines use identical forecast timestamps.",
             "Research replay only; results do not validate model probability or establish profitability.",
         ],
-        "minimum_sample_for_interpretation": 30,
+        "minimum_sample_for_interpretation": 100,
     }

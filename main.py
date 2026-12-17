@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header
 from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -15,6 +15,7 @@ import xgboost as xgb
 import os
 import copy
 import hashlib
+import hmac
 import threading
 import requests
 import warnings
@@ -92,6 +93,7 @@ SPREAD_PIPS = 1.5 / 10000.0
 # inputs. This avoids retraining the same nested ensemble on every FlutterFlow
 # refresh without changing training, validation, probabilities, or thresholds.
 _PROBABILITY_CACHE = {}
+_SCHEDULED_FORECAST_LOCK = threading.Lock()
 _PROBABILITY_CACHE_LOCK = threading.Lock()
 _PROBABILITY_CACHE_MAX_ITEMS = 6
 # Identical concurrent requests share one in-flight calculation per process.
@@ -1734,20 +1736,11 @@ def _add_prior_swing_proximity_features(frame, window=5):
 def get_short_term_forecast(req: ShortTermRequest):
     request_started = time.perf_counter()
     try:
-        # 1. Macro
+        # The short-term model excludes macro bias until it passes a
+        # source-matched out-of-sample ablation.
         macro_available = False
         macro_bias = "Unavailable"
         macro_dev = 0.0
-        try:
-            cache_key = datetime.datetime.now().strftime("%Y-%m-%d-%H")
-            df_macro = fetch_macro_data_cached(cache_key).copy()
-            macro_dev_temp, _, _, _, macro_model, _ = get_macro_state(df_macro)
-            if macro_model == "AR(1)_mean_reverting":
-                macro_available = True
-                macro_dev = macro_dev_temp
-                macro_bias = "Bearish" if macro_dev > 0 else "Bullish"
-        except Exception:
-            pass
 
         # 2. Deterministic Economic Calendar (No API dependency)
         calendar_state = get_static_calendar(req.forecast_days)
@@ -1806,7 +1799,9 @@ def get_short_term_forecast(req: ShortTermRequest):
         if df_eur.empty:
             raise ValueError("No fresh, valid completed EUR/USD H1 feed. " + " | ".join(data_source_errors))
 
-        df_dxy, dxy_fetch_status = fetch_dxy_hourly_cached()
+        # DXY is disabled in the short-term model pending ablation.
+        df_dxy = pd.DataFrame()
+        dxy_fetch_status = "disabled_by_policy"
 
         current_price = float(df_eur["Close"].iloc[-1])
         daily_atr_meta = daily_atr_from_hourly(df_eur, as_of=now_utc, period=14)
@@ -1997,12 +1992,8 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Missing quote blocks an actionable setup, but must not erase a valid
         # model forecast.
         feed_discrepancy_pips = None
-        feed_tolerance_pips = max(
-            5.0,
-            float(current_atr) * 10000.0 if current_atr is not None else 5.0,
-            (3.0 * float(biquote_quote.get("spread_pips", 0.0) or 0.0))
-            if biquote_quote.get("available") else 0.0,
-        )
+        # ATR must never widen the spot/quote discrepancy ceiling.
+        feed_tolerance_pips = 5.0
         feed_consistency = False
         if biquote_quote.get("available"):
             quote_mid = float(biquote_quote["mid"])
@@ -2045,91 +2036,35 @@ def get_short_term_forecast(req: ShortTermRequest):
         # Magnitude target is the absolute future log return over the identical horizon.
         df["target_log_return"] = np.log(df["Close"].shift(-periods_ahead) / df["Close"])
 
+        # Short-term FRED/rates/yields/inflation inputs are disabled until
+        # their incremental value is established on the same historical origins.
         macro_features = []
-        macro_cpi_vintage_mode = "unavailable"
+        macro_cpi_vintage_mode = "disabled_by_policy"
         macro_feature_audit = {
-            "status": "unavailable",
+            "status": "disabled_by_policy_pending_out_of_sample_ablation",
             "selected_features": [],
             "candidate_features": [],
             "lineage": {},
         }
-        rate_history_status = "unavailable"
-        rate_cache_key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d-%H")
-        try:
-            rate_history = fetch_rate_yield_history_cached(rate_cache_key)
-            if rate_history:
-                rate_history_status = "fetched"
-                macro_frame = build_rate_yield_feature_frame(df.index, rate_history)
-                macro_cpi_vintage_mode = macro_frame.attrs.get("taylor_cpi_vintage_mode", "unknown")
-                for column in macro_frame.columns:
-                    df[column] = macro_frame[column]
-                candidate_macro_features = [
-                    "policy_rate_differential_us_euro_pp",
-                    "policy_rate_differential_change_3m_pp",
-                    "yield_differential_10y_us_euro_pp",
-                    "inflation_differential_us_euro_pp",
-                    "ex_post_real_policy_rate_differential_us_euro_pp",
-                    "us_10y_minus_policy_rate_pp",
-                    "euro_10y_minus_policy_rate_pp",
-                    "taylor_rule_implied_rate_differential_us_euro_pp",
-                    "taylor_rule_stance_gap_differential_us_euro_pp",
-                ]
-                macro_feature_audit = {
-                    "status": "available",
-                    "selected_features": [],
-                    "candidate_features": [],
-                    "lineage": macro_frame.attrs.get("feature_lineage", {}),
-                    "cpi_vintage_mode": macro_cpi_vintage_mode,
-                    "selection_rule": "latest_value_finite_and_historical_nonmissing_coverage_at_least_0.50",
-                }
-                for column in candidate_macro_features:
-                    coverage = float(df[column].notna().mean())
-                    latest_value = df[column].iloc[-1]
-                    selected = bool(coverage >= 0.15 and df[column].notna().any())
-                    audit_row = {
-                        "feature": column,
-                        "coverage": coverage,
-                        "latest_value": float(latest_value) if pd.notna(latest_value) and np.isfinite(float(latest_value)) else None,
-                        "selected_for_model": selected,
-                        "reason": "selected" if selected else (
-                            "no_historical_observations" if not df[column].notna().any() else "coverage_below_15_percent"
-                        ),
-                    }
-                    macro_feature_audit["candidate_features"].append(audit_row)
-                    if selected:
-                        macro_features.append(column)
-                        macro_feature_audit["selected_features"].append(column)
-                if not macro_features:
-                    macro_feature_audit["status"] = "fetched_no_usable_features"
-                    rate_history_status = "fetched_no_usable_features"
-        except Exception as macro_feature_exc:
-            logger.warning("Point-in-time macro features unavailable; continuing with price features: %s", macro_feature_exc)
+        rate_history_status = "disabled_by_policy"
 
-        # Causal advanced models: parameters are calibrated on an initial
-        # historical window and subsequent rows are filtered recursively.
-        advanced_feature_diagnostics = {"status": "unavailable", "models": {}}
+        # GARCH/EGARCH/regime and other advanced models are disabled until
+        # a source-matched chronological ablation proves incremental value.
+        advanced_feature_diagnostics = {
+            "status": "disabled_by_policy_pending_out_of_sample_ablation",
+            "models": {},
+        }
         advanced_feature_cache_hit = False
-        try:
-            advanced_frame, advanced_feature_diagnostics, advanced_feature_cache_hit = build_advanced_features_cached(df)
-            for column in advanced_frame.columns:
-                df[column] = advanced_frame[column]
-            advanced_features = list(advanced_frame.columns)
-            # Advanced models are optional experts. Missing or failed advanced
-            # outputs must not block a forecast supported by completed EUR/USD OHLC.
-        except Exception as advanced_exc:
-            logger.warning("Advanced feature models unavailable; using core OHLC features: %s", advanced_exc)
-            advanced_feature_diagnostics = {
-                "status": "unavailable_optional", "reason": str(advanced_exc)[:180], "models": {}
-            }
-            advanced_features = []
+        advanced_features = []
 
         # The five OHLC range-volatility estimators passed the same-source,
         # purged five-fold paired Brier/log-loss/calibration screen. They are
         # included as candidate inputs; the overall validation gate remains
         # unchanged and still controls whether any actionable signal is allowed.
+        # Exact live counterpart of build_price_only_feature_frame() in the
+        # offline reconstruction: common price/technical + screened OHLC inputs.
         features = (
-            short_term_feature_columns(dxy_feature_available, macro_features)
-            + advanced_features
+            short_term_feature_columns(dxy_available=False, macro_features=[])
             + list(SCREENED_FEATURE_COLUMNS)
         )
         for name in features:
@@ -2326,6 +2261,21 @@ def get_short_term_forecast(req: ShortTermRequest):
         lean_fields = directional_lean_fields(p_up_pure, validation_pass)
 
         raw_signal = "HOLD"
+        # The model can take minutes, so refresh the quote immediately before
+        # deciding signal eligibility and constructing levels.
+        biquote_quote = fetch_biquote_quote(max_age_seconds=45)
+        live_bid = biquote_quote.get("bid") if biquote_quote.get("available") else None
+        live_ask = biquote_quote.get("ask") if biquote_quote.get("available") else None
+        feed_tolerance_pips = 5.0
+        feed_discrepancy_pips = None
+        feed_consistency = False
+        if biquote_quote.get("available"):
+            quote_mid = float(biquote_quote["mid"])
+            feed_discrepancy_pips = abs(current_price - quote_mid) * 10000.0
+            feed_consistency = bool(
+                np.isfinite(feed_discrepancy_pips)
+                and feed_discrepancy_pips <= feed_tolerance_pips
+            )
         # Events elsewhere in the forecast horizon raise awareness; only the
         # +/-2h event window blocks an entry now.
         live_spread_price = (
@@ -2365,10 +2315,19 @@ def get_short_term_forecast(req: ShortTermRequest):
         ):
             signal = "HOLD"
 
-        entry_levels = build_forecast_entry_levels(
-            df, current_atr, signal, current_price,
-            biquote_quote.get("spread_pips", 0.0)
-        )
+        if biquote_quote.get("available") and feed_consistency:
+            entry_levels = build_forecast_entry_levels(
+                df, current_atr, signal, current_price,
+                biquote_quote.get("spread_pips", 0.0)
+            )
+        else:
+            entry_levels = {
+                "buy_price": None, "sell_price": None, "setup_type": "NONE",
+                "pullback_buy_price": None, "breakout_buy_price": None,
+                "pullback_sell_price": None, "breakout_sell_price": None,
+                "entry_buffer_pips": None, "entry_level_method": "withheld_feed_gate",
+                "support_reference": None, "resistance_reference": None,
+            }
         buy_price = entry_levels.get("buy_price")
         sell_price = entry_levels.get("sell_price")
         execution_entry_price = buy_price if signal == "BUY" else sell_price if signal == "SELL" else None
@@ -2378,7 +2337,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             signal = "HOLD"
             execution_entry_price = None
 
-        risk_side = signal if signal in ("BUY", "SELL") else lean_fields.get("directional_lean")
+        risk_side = (
+            signal if signal in ("BUY", "SELL")
+            else lean_fields.get("directional_lean")
+        ) if biquote_quote.get("available") and feed_consistency else None
         atr_levels = trade_levels(
             risk_side, live_bid, live_ask, daily_atr_14,
             stop_atr=1.0, target_atr=1.5, tick_size=0.00001
@@ -2394,9 +2356,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         if blocking_window_active:
             execution_blockers.append("high_impact_event_blocking_window")
         if not biquote_quote.get("available"):
-            execution_blockers.append("quote_unavailable")
+            quote_error = str(biquote_quote.get("error", "")).lower()
+            execution_blockers.append(
+                "quote_stale_or_unavailable" if "stale" in quote_error
+                else "quote_unavailable"
+            )
         elif not feed_consistency:
-            execution_blockers.append("feed_consistency_check_failed")
+            execution_blockers.append("feed_price_mismatch")
         if execution_entry_price is None:
             execution_blockers.append("no_validated_structure_entry")
         if daily_atr_14 is None:
@@ -2410,6 +2376,8 @@ def get_short_term_forecast(req: ShortTermRequest):
         atr_take_profit = atr_levels.get("take_profit") if atr_levels else None
         risk_level_status = (
             "indicative_trade_ready" if trade_ready else
+            "withheld_feed_mismatch_or_stale_quote"
+            if not biquote_quote.get("available") or not feed_consistency else
             "reference_only" if atr_levels else
             "unavailable_quote_or_daily_atr"
         )
@@ -2477,7 +2445,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_take_profit": atr_take_profit, "risk_level_status": risk_level_status,
             "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc")
         }
-        journal_saved = save_journal_record(journal_record)
+        journal_saved = False  # save after assembling the complete response snapshot
 
         last_signal = get_last_signal()
 
@@ -2598,7 +2566,9 @@ def get_short_term_forecast(req: ShortTermRequest):
             "lean_validation_status": lean_fields.get("lean_validation_status"),
             "lean_status": lean_fields.get("lean_status"),
             "journal_saved": journal_saved,
-            "journal_warning": None if journal_saved else "Forecast calculated, but journal persistence failed. This forecast was not saved.",
+            "journal_warning": None if journal_saved else "Forecast journal save is pending.",
+            "forecast_timestamp_utc": forecast_timestamp,
+            "model_feature_policy": "price_technical_plus_screened_OHLC_only; DXY_macro_and_advanced_market_models_disabled_pending_ablation",
             "trade_ready": trade_ready,
             "execution_blockers": execution_blockers,
             "daily_atr_14": daily_atr_14,
@@ -2720,6 +2690,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             )
         }
 
+        journal_record["forecast_data"] = copy.deepcopy(raw_response)
+        journal_saved = save_journal_record(journal_record)
+        raw_response["journal_saved"] = journal_saved
+        raw_response["journal_warning"] = (
+            None if journal_saved
+            else "Forecast calculated, but durable journal persistence failed."
+        )
         return {"status": "success", "data": adapt_for_flutter(raw_response)}
 
     except Exception as e:
@@ -2794,6 +2771,62 @@ def get_short_term_forecast(req: ShortTermRequest):
             "processing_time_ms": round((time.perf_counter() - request_started) * 1000.0, 1)
         }
         return short_term_api_response("degraded", fallback_response)
+
+
+@app.get("/short_term_forecast/latest")
+def get_latest_short_term_forecast():
+    """Return the newest complete, durable short-term forecast snapshot."""
+    if not _supabase_is_configured():
+        raise HTTPException(status_code=503, detail="Durable forecast journal is not configured.")
+    try:
+        rows = _fetch_supabase_journal(limit=1, offset=0, order="timestamp.desc")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Unable to read the durable forecast journal.") from exc
+    if not rows:
+        raise HTTPException(status_code=404, detail="No scheduled short-term forecast has been saved yet.")
+    row = rows[0]
+    payload = row.get("payload") or {}
+    legacy_record = payload.get("legacy_record") if isinstance(payload, dict) else None
+    snapshot = legacy_record.get("forecast_data") if isinstance(legacy_record, dict) else None
+    if not isinstance(snapshot, dict):
+        raise HTTPException(
+            status_code=404,
+            detail="The newest journal row predates complete forecast snapshots; waiting for the next scheduled run.",
+        )
+    data = copy.deepcopy(snapshot)
+    data["forecast_timestamp_utc"] = row.get("timestamp") or legacy_record.get("timestamp")
+    data["journal_saved"] = True
+    data["journal_warning"] = None
+    return short_term_api_response("success", data)
+
+
+def _run_scheduled_short_term_forecast():
+    try:
+        result = get_short_term_forecast(ShortTermRequest(forecast_days=3))
+        if not isinstance(result, dict) or result.get("status") != "success":
+            logger.error("Scheduled short-term forecast returned a non-success response")
+    except Exception:
+        logger.exception("Scheduled short-term forecast crashed")
+    finally:
+        _SCHEDULED_FORECAST_LOCK.release()
+
+
+@app.post("/short_term_forecast/trigger", status_code=202)
+def trigger_scheduled_short_term_forecast(
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
+    """Authenticated, non-blocking trigger used by the scheduled GitHub workflow."""
+    expected = os.getenv("SCHEDULED_FORECAST_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Scheduled forecast trigger is not configured.")
+    if not authorization or not hmac.compare_digest(authorization, f"Bearer {expected}"):
+        raise HTTPException(status_code=403, detail="Invalid scheduled forecast credentials.")
+    if not _SCHEDULED_FORECAST_LOCK.acquire(blocking=False):
+        return {"status": "already_running"}
+    background_tasks.add_task(_run_scheduled_short_term_forecast)
+    return {"status": "accepted", "forecast_days": 3}
+
 
 @app.get("/journal")
 def get_journal():

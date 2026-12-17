@@ -437,8 +437,46 @@ def main_cli() -> None:
         buy_swap_pips_per_24h=args.buy_swap_pips_per_24h if costs_complete else None,
         sell_swap_pips_per_24h=args.sell_swap_pips_per_24h if costs_complete else None,
     )
+    paired_ci = holdout.get("paired_edge_confidence_intervals", {})
+    ci_vs_buy = paired_ci.get("model_minus_always_buy", {})
+    ci_vs_sell = paired_ci.get("model_minus_always_sell", {})
+    model_net_expectancy = holdout["metrics_model_lean"]["all"]["expectancy_net_pips"]
+    acceptance_criteria = {
+        "at_least_100_later_holdout_origins": len(holdout_records) >= 100,
+        "net_costs_complete": bool(costs_complete),
+        "model_net_expectancy_positive": (
+            model_net_expectancy is not None and model_net_expectancy > 0.0
+        ),
+        "model_edge_95ci_lower_above_zero_vs_always_buy": (
+            ci_vs_buy.get("lower") is not None and ci_vs_buy["lower"] > 0.0
+        ),
+        "model_edge_95ci_lower_above_zero_vs_always_sell": (
+            ci_vs_sell.get("lower") is not None and ci_vs_sell["lower"] > 0.0
+        ),
+        "all_three_strategies_share_complete_paired_timestamps": (
+            paired_ci.get("same_complete_timestamps") is True
+            and paired_ci.get("paired_timestamp_count") == holdout.get("origin_count")
+        ),
+    }
+    holdout_acceptance = {
+        "passed": all(acceptance_criteria.values()),
+        "criteria": acceptance_criteria,
+        "rule": (
+            "Pass only with >=100 later holdout origins, complete net costs, "
+            "positive model net expectancy, and paired moving-block-bootstrap "
+            "95% CI lower bounds >0 for model edge over both always-BUY and "
+            "always-SELL on identical complete timestamps."
+        ),
+        "confidence_interval_method": (
+            "Paired moving-block bootstrap of per-origin net-pip differences; "
+            "block length 5 non-overlapping 72h origins; 10,000 resamples; "
+            "deterministic seeds 42 and 43."
+        ),
+    }
+
     result = {
         "status": "completed",
+        "holdout_acceptance": holdout_acceptance,
         "price_file": str(args.data),
         "price_rows": len(prices),
         "price_start_utc": prices.index.min().isoformat(),
@@ -456,8 +494,8 @@ def main_cli() -> None:
         "multiplier_selection": tuning,
         "untouched_later_holdout": holdout,
         "holdout_sample_warning": (
-            "Fewer than 30 holdout entries; treat group and strategy comparisons as imprecise."
-            if len(holdout_records) < 30 else None
+            "Fewer than 100 holdout origins; the pre-registered pass rule cannot be met."
+            if len(holdout_records) < 100 else None
         ),
     }
     (args.output / "evaluation.json").write_text(json.dumps(result, indent=2, allow_nan=False))
@@ -467,6 +505,8 @@ def main_cli() -> None:
         "selected_target_atr": target,
         "holdout_model_expectancy_net": holdout["metrics_model_lean"]["all"]["expectancy_net_pips"],
         "holdout_model_expectancy_gross": holdout["metrics_model_lean"]["all"]["expectancy_gross_pips"],
+        "holdout_acceptance_passed": holdout_acceptance["passed"],
+        "holdout_acceptance_criteria": holdout_acceptance["criteria"],
         "output": str(args.output),
     }, indent=2))
 

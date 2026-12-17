@@ -22,6 +22,7 @@ from v6.aire import AIRE_VERSION, MODEL_SPECS
 from v6.intelligence.api import router as intelligence_router
 from v6.aire.api import router as aire_readonly_router
 from v6.macro_live import router as macro_live_router
+from v6.gemini_api import router as gemini_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -262,6 +263,7 @@ app.include_router(adaptive_accuracy_router)
 app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
+app.include_router(gemini_router)
 
 
 @app.on_event("startup")
@@ -275,7 +277,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins or [],
     allow_credentials=bool(origins and "*" not in origins),
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 

@@ -208,7 +208,11 @@ def build_price_only_feature_frame(ohlc: pd.DataFrame) -> tuple[pd.DataFrame, li
 def add_historical_targets(frame: pd.DataFrame, horizon_hours: int = HORIZON_HOURS) -> pd.DataFrame:
     """Attach forward labels; these labels are never used before target_end_time."""
     data = frame.copy()
-    data["target_end_time"] = pd.Series(data.index, index=data.index).shift(-horizon_hours)
+    # H1 provider timestamps label candle opens; its Close is known at open + 1h.
+    data["target_end_time"] = (
+        pd.Series(data.index, index=data.index).shift(-horizon_hours)
+        + pd.Timedelta(hours=1)
+    )
     future_close = data["Close"].shift(-horizon_hours)
     data["target"] = np.where(
         future_close.notna(), (future_close > data["Close"]).astype(float), np.nan
@@ -246,7 +250,10 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
         selected = selected[:max_origins]
     records: list[dict] = []
     for number, origin in enumerate(selected, start=1):
-        train = matured_training_rows(data, origin)
+        # Features use the completed candle close, so the true decision origin
+        # is the candle close timestamp, not the provider's candle-open label.
+        decision_time = origin + pd.Timedelta(hours=1)
+        train = matured_training_rows(data, decision_time)
         # The date filter above is the key point-in-time guard: even though
         # features/targets were vectorized once, no immature outcome enters fit.
         if len(train) < 900 or train["target"].nunique() < 2:
@@ -284,11 +291,11 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
             )
             lean = directional_lean_fields(probability, validation_pass)
             atr = daily_atr_from_hourly(data.loc[:origin, ["Open", "High", "Low", "Close"]],
-                                        as_of=origin)["value"]
+                                        as_of=decision_time)["value"]
             mid = float(data.loc[origin, "Close"])
             half_spread = spread_pips * PIP / 2.0
             record = {
-                "timestamp": origin.isoformat(),
+                "timestamp": decision_time.isoformat(),
                 "prob_up": probability,
                 "directional_lean": lean["directional_lean"],
                 "lean_strength": lean["lean_strength"],

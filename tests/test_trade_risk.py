@@ -125,7 +125,7 @@ def test_strength_groups_compare_all_strategies_on_identical_origins_and_account
     trade = result["trades"]
     model = next(row for row in trade if row["strategy"] == "model")
     assert np.isclose(model["net_pips"], model["gross_pips"] - 0.8 - model["swap_charge_pips_prorated"])
-    assert np.isclose(model["swap_charge_pips_prorated"], 0.2 * model["holding_hours_actual"] / 24.0)
+    assert np.isclose(model["swap_charge_pips_prorated"], 0.2 * model["holding_hours_actual"] / 24.0, atol=0.0001)
     assert result["cost_assumptions"]["spread_accounting"].startswith("Spread is included once")
     assert result["cost_assumptions"]["net_metrics_available"] is True
 

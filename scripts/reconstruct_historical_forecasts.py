@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Offline, point-in-time EUR/USD H1 forecast reconstruction.
+
+This script is deliberately not imported by FastAPI and is never called from
+POST /backtest. It downloads price history in resumable chunks, saves it locally,
+builds causal price/range features once, and then reconstructs each forecast
+using only observations whose 72-hour targets had matured before that origin.
+
+Scope: price + screened OHLC features only. Historical point-in-time DXY,
+macro vintages, and archived live quote history are not available in the price
+file; the output records this limitation instead of silently backfilling
+today's macro data into earlier dates.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import main as live  # noqa: E402
+from trade_risk import backtest_atr_forecasts, daily_atr_from_hourly, directional_lean_fields  # noqa: E402
+
+
+DEFAULT_DATA = ROOT / "data" / "eurusd_h1_twelvedata.csv"
+DEFAULT_OUTPUT = ROOT / "artifacts" / "historical_reconstruction"
+HORIZON_HOURS = 72
+PIP = 0.0001
+
+
+def _utc_timestamp(value: str) -> pd.Timestamp:
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+
+
+def download_twelvedata_history(path: Path, start: str, end: str,
+                                api_key: str, chunk_days: int = 160) -> pd.DataFrame:
+    """Download resumable UTC H1 chunks once; retain CSV locally between runs."""
+    start_ts, end_ts = _utc_timestamp(start), _utc_timestamp(end)
+    if end_ts <= start_ts:
+        raise ValueError("--end must be later than --start")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_ohlc(path) if path.exists() else pd.DataFrame()
+    pieces = [existing] if not existing.empty else []
+    cursor = start_ts
+    session = requests.Session()
+    while cursor < end_ts:
+        chunk_end = min(cursor + pd.Timedelta(days=chunk_days), end_ts)
+        params = {
+            "symbol": "EUR/USD", "interval": "1h", "timezone": "UTC",
+            "outputsize": "5000", "order": "ASC",
+            "start_date": cursor.strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date": chunk_end.strftime("%Y-%m-%d %H:%M:%S"),
+            "apikey": api_key,
+        }
+        response = session.get(
+            "https://api.twelvedata.com/time_series", params=params, timeout=45
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("status") == "error" or not payload.get("values"):
+            raise RuntimeError(
+                f"Twelve Data returned no H1 values for {cursor}–{chunk_end}: "
+                f"{payload.get('message', 'empty response')}"
+            )
+        chunk = pd.DataFrame(payload["values"])
+        chunk = chunk.rename(columns={"datetime": "timestamp"})
+        chunk["timestamp"] = pd.to_datetime(chunk["timestamp"], utc=True, errors="coerce")
+        for column in ("open", "high", "low", "close"):
+            chunk[column] = pd.to_numeric(chunk[column], errors="coerce")
+        chunk = chunk.dropna(subset=["timestamp", "open", "high", "low", "close"])
+        chunk = chunk.rename(columns={
+            "open": "Open", "high": "High", "low": "Low", "close": "Close"
+        }).set_index("timestamp")
+        chunk = chunk[["Open", "High", "Low", "Close"]]
+        chunk = chunk.loc[(chunk.index >= cursor) & (chunk.index <= chunk_end)]
+        if not chunk.empty:
+            pieces.append(chunk)
+            combined = pd.concat(pieces).sort_index()
+            combined = combined.loc[~combined.index.duplicated(keep="last")]
+            combined.to_csv(path, index_label="timestamp")
+            pieces = [combined]
+            print(f"Saved through {combined.index.max().isoformat()} ({len(combined)} bars)")
+        if chunk_end <= cursor:
+            raise RuntimeError("History downloader did not advance its date cursor.")
+        cursor = chunk_end + pd.Timedelta(hours=1)
+        time.sleep(0.15)
+    if not path.exists():
+        raise RuntimeError("No price history was saved.")
+    return load_ohlc(path)
+
+
+def load_ohlc(path: Path) -> pd.DataFrame:
+    frame = pd.read_csv(path)
+    time_col = "timestamp" if "timestamp" in frame.columns else "datetime"
+    if time_col not in frame.columns:
+        raise ValueError("Input CSV must have a timestamp or datetime column.")
+    frame[time_col] = pd.to_datetime(frame[time_col], utc=True, errors="coerce")
+    frame = frame.set_index(time_col)
+    required = ["Open", "High", "Low", "Close"]
+    if any(column not in frame.columns for column in required):
+        # Accept standard lowercase provider columns.
+        mapping = {column.lower(): column for column in required}
+        frame = frame.rename(columns=mapping)
+    for column in required:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.dropna(subset=required).sort_index()
+    frame = frame.loc[~frame.index.duplicated(keep="last")]
+    valid = (
+        (frame[required] > 0).all(axis=1)
+        & (frame["High"] >= frame[["Open", "Low", "Close"]].max(axis=1))
+        & (frame["Low"] <= frame[["Open", "High", "Close"]].min(axis=1))
+    )
+    frame = frame.loc[valid]
+    if len(frame) < 2500:
+        raise ValueError(
+            f"Only {len(frame)} valid H1 bars found. The reconstruction needs "
+            "a multi-year history with enough matured training observations."
+        )
+    return frame[required]
+
+
+def build_price_only_feature_frame(ohlc: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Mirror the live causal price feature set; deliberately omit non-PIT feeds."""
+    frame = ohlc.copy()
+    frame["Clean_Close"] = frame["Close"].ewm(span=10, adjust=False).mean()
+    frame["ret_1h"] = frame["Clean_Close"].pct_change(1)
+    frame["ret_24h"] = frame["Clean_Close"].pct_change(24)
+    frame["sma_50"] = frame["Clean_Close"].rolling(window=50).mean()
+    frame["dist_sma"] = (frame["Clean_Close"] - frame["sma_50"]) / frame["sma_50"]
+    frame["trend_direction"] = np.where(
+        frame["sma_50"].notna(),
+        np.where(frame["Clean_Close"] > frame["sma_50"], 1.0, -1.0),
+        np.nan,
+    )
+    frame["std_50"] = frame["Clean_Close"].rolling(window=50).std()
+    frame["z_score"] = (frame["Clean_Close"] - frame["sma_50"]) / (frame["std_50"] + 1e-9)
+    frame["rsi"] = live.calculate_wilder_rsi(frame["Close"], period=14)
+    frame["rsi_extreme_low"] = (frame["rsi"] <= 5).astype(float).where(frame["rsi"].notna(), np.nan)
+    frame["rsi_extreme_high"] = (frame["rsi"] >= 95).astype(float).where(frame["rsi"].notna(), np.nan)
+    frame["atr"] = live.calculate_true_wilder_atr(frame, window=14)
+    frame["adx"], frame["plus_di"], frame["minus_di"], frame["adx_rising"] = live.calculate_true_wilder_adx(frame)
+    frame["atr_pct"] = frame["atr"] / frame["Close"].replace(0, np.nan)
+    frame["di_spread"] = (frame["plus_di"] - frame["minus_di"]) / 100.0
+    ema12 = frame["Close"].ewm(span=12, adjust=False, min_periods=12).mean()
+    ema26 = frame["Close"].ewm(span=26, adjust=False, min_periods=26).mean()
+    frame["macd_pct"] = (ema12 - ema26) / frame["Close"].replace(0, np.nan)
+    frame["realized_vol_24"] = np.log(frame["Close"]).diff().rolling(24, min_periods=24).std()
+    frame["range_size"] = frame["High"] - frame["Low"]
+    frame["range_mean"] = frame["range_size"].rolling(window=24).mean()
+    frame["range_spike"] = np.where(
+        frame["range_mean"].notna(),
+        (frame["range_size"] > frame["range_mean"] * 1.5).astype(float),
+        np.nan,
+    )
+    frame["prev_high"] = frame["High"].shift(1)
+    frame["prev_low"] = frame["Low"].shift(1)
+    frame["bearish_sweep"] = np.where(
+        frame["prev_high"].notna() & frame["range_spike"].notna(),
+        np.where(
+            (frame["High"] > frame["prev_high"])
+            & (frame["Close"] < frame["prev_high"])
+            & (frame["range_spike"] == 1), -1.0, 0.0
+        ), np.nan,
+    )
+    frame["bullish_sweep"] = np.where(
+        frame["prev_low"].notna() & frame["range_spike"].notna(),
+        np.where(
+            (frame["Low"] < frame["prev_low"])
+            & (frame["Close"] > frame["prev_low"])
+            & (frame["range_spike"] == 1), 1.0, 0.0
+        ), np.nan,
+    )
+    frame["net_sweep"] = frame["bullish_sweep"] + frame["bearish_sweep"]
+    frame = live._add_prior_swing_proximity_features(frame, window=5)
+    frame = live.build_short_term_features(frame)
+
+    features = (
+        live.short_term_feature_columns(dxy_available=False, macro_features=[])
+        + list(live.SCREENED_FEATURE_COLUMNS)
+    )
+    # Fixed feature list prevents data-dependent feature selection from looking
+    # into later periods. Missingness flags are also defined consistently.
+    features = [name for name in features if name in frame.columns]
+    for name in features:
+        frame[name] = pd.to_numeric(frame[name], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+        missing_name = f"{name}__missing"
+        frame[missing_name] = frame[name].isna().astype(float)
+    features += [f"{name}__missing" for name in features]
+    return frame, features
+
+
+def point_in_time_records(frame: pd.DataFrame, features: list[str],
+                          spread_pips: float, step_hours: int,
+                          max_origins: int | None = None) -> list[dict]:
+    """Reconstruct each origin; every training target must have matured earlier."""
+    if not np.isfinite(spread_pips) or spread_pips <= 0:
+        raise ValueError("Assumed spread must be a positive number of pips.")
+    data = frame.copy()
+    horizon = HORIZON_HOURS
+    data["target_end_time"] = pd.Series(data.index, index=data.index).shift(-horizon)
+    future_close = data["Close"].shift(-horizon)
+    data["target"] = np.where(
+        future_close.notna(), (future_close > data["Close"]).astype(float), np.nan
+    )
+    data["target_log_return"] = np.log(future_close / data["Close"])
+    earliest = max(1100, 350 + 5 * 100 + horizon + 72)
+    candidates = data.index[earliest:len(data) - horizon]
+    if step_hours < horizon:
+        raise ValueError("Origin step must be at least 72 hours to avoid overlapping targets.")
+    selected = candidates[::step_hours]
+    if max_origins is not None:
+        selected = selected[:max_origins]
+    records: list[dict] = []
+    for number, origin in enumerate(selected, start=1):
+        train = data.loc[data["target_end_time"] < origin].dropna(subset=["target"]).copy()
+        # The date filter above is the key point-in-time guard: even though
+        # features/targets were vectorized once, no immature outcome enters fit.
+        if len(train) < 900 or train["target"].nunique() < 2:
+            continue
+        x_live = data.loc[[origin], features].copy()
+        if not np.isfinite(x_live.to_numpy(dtype=float)).any():
+            continue
+        folds = live.purged_walk_forward_folds(
+            train, n_folds=5, min_train=350, min_test=100
+        )
+        if len(folds) != 5:
+            continue
+        try:
+            metrics, _cache_hit = live.run_probability_engine_cached(
+                df_train=train, features=features, x_live=x_live,
+                outer_folds=folds, forecast_days=3,
+            )
+            probability = float(metrics["probability_up"])
+            paired = metrics.get("model_comparison", {}).get(
+                "paired_block_bootstrap_brier_difference", {}
+            )
+            validation_pass = bool(
+                metrics.get("brier_skill_score") is not None
+                and metrics["brier_skill_score"] > 0
+                and metrics.get("validation_sample_count", 0) >= 100
+                and metrics.get("validation_folds_bss_mean") is not None
+                and metrics["validation_folds_bss_mean"] > 0
+                and metrics.get("model_comparison", {}).get("log_loss_improvement", 0) > 0
+                and metrics.get("validation_complete", False)
+                and metrics.get("validation_fold_count") == metrics.get("validation_expected_fold_count")
+                and metrics.get("model_comparison", {}).get("architecture_consistent", False)
+                and metrics.get("magnitude_skill_score", 0) > 0
+                and metrics.get("signed_return_skill_score", 0) > 0
+                and paired.get("low") is not None and paired["low"] > 0
+            )
+            lean = directional_lean_fields(probability, validation_pass)
+            atr = daily_atr_from_hourly(data.loc[:origin, ["Open", "High", "Low", "Close"]],
+                                        as_of=origin)["value"]
+            mid = float(data.loc[origin, "Close"])
+            half_spread = spread_pips * PIP / 2.0
+            record = {
+                "timestamp": origin.isoformat(),
+                "prob_up": probability,
+                "directional_lean": lean["directional_lean"],
+                "lean_strength": lean["lean_strength"],
+                "lean_confidence": lean["lean_confidence"],
+                "lean_validation_status": lean["lean_validation_status"],
+                "daily_atr_14": atr,
+                "quote_bid": mid - half_spread,
+                "quote_ask": mid + half_spread,
+                "probability_validation_pass": validation_pass,
+                "validation_brier_score": metrics.get("validation_brier_score"),
+                "validation_sample_count": metrics.get("validation_sample_count"),
+                "origin_price": mid,
+                "historical_quote_type": "synthetic_from_mid_with_user_assumed_constant_spread",
+            }
+            records.append(record)
+        except Exception as exc:
+            print(f"Skipped {origin.isoformat()}: {type(exc).__name__}: {exc}")
+        if number % 10 == 0:
+            print(f"Reconstructed {number}/{len(selected)} candidate origins; valid={len(records)}")
+    return records
+
+
+def tune_on_development(records: list[dict], prices: pd.DataFrame,
+                        commission: float | None, buy_swap: float | None,
+                        sell_swap: float | None) -> tuple[float, float, dict]:
+    split = max(1, int(len(records) * 0.70))
+    development, holdout = records[:split], records[split:]
+    if len(development) < 30 or len(holdout) < 10:
+        raise RuntimeError(
+            f"Need at least 30 development and 10 later holdout origins; "
+            f"got {len(development)} and {len(holdout)}."
+        )
+    grid = [(stop, target) for stop in (0.75, 1.0, 1.25, 1.5)
+            for target in (1.0, 1.5, 2.0, 2.5) if target > stop]
+    best: tuple[float, float, float] | None = None
+    development_scores = []
+    for stop, target in grid:
+        result = backtest_atr_forecasts(
+            development, prices, stop_atr=stop, target_atr=target,
+            commission_round_turn_pips=commission,
+            buy_swap_total_pips=buy_swap, sell_swap_total_pips=sell_swap,
+        )
+        model_metrics = result["metrics_model_lean"]["all"]
+        score = model_metrics["expectancy_net_pips"]
+        score_basis = "net_pips" if score is not None else "gross_pips"
+        if score is None:
+            score = model_metrics["expectancy_gross_pips"]
+        development_scores.append({
+            "stop_atr": stop, "target_atr": target,
+            "score_pips_per_trade": score, "score_basis": score_basis,
+            "trades": model_metrics["trade_count"],
+        })
+        if score is not None and model_metrics["trade_count"] >= 20:
+            if best is None or float(score) > best[2]:
+                best = (stop, target, float(score))
+    if best is None:
+        raise RuntimeError("No ATR multiplier pair had 20 development model trades.")
+    return best[0], best[1], {
+        "development_origin_count": len(development),
+        "holdout_origin_count": len(holdout),
+        "development_fraction": 0.70,
+        "selected_stop_atr": best[0], "selected_target_atr": best[1],
+        "selection_score": best[2], "grid_scores": development_scores,
+        "holdout_rule": "The later chronological 30% is not used in multiplier selection.",
+    }
+
+
+def main_cli() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--download", action="store_true",
+                        help="Download price history once using TWELVE_DATA_KEY; chunks are saved and resumable.")
+    parser.add_argument("--refresh", action="store_true",
+                        help="Replace local downloaded history with a fresh download.")
+    parser.add_argument("--start", default="2018-01-01 00:00:00")
+    parser.add_argument("--end", default=pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M:%S"))
+    parser.add_argument("--spread-pips", type=float, default=1.5,
+                        help="Explicit constant spread assumption for historical mid-price quotes.")
+    parser.add_argument("--step-hours", type=int, default=72)
+    parser.add_argument("--max-origins", type=int, default=None,
+                        help="Optional development cap; omit for full history.")
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--commission-round-turn-pips", type=float, default=None)
+    parser.add_argument("--buy-swap-total-pips", type=float, default=None,
+                        help="Signed total BUY swap cost in pips per 72-hour trade.")
+    parser.add_argument("--sell-swap-total-pips", type=float, default=None,
+                        help="Signed total SELL swap cost in pips per 72-hour trade.")
+    args = parser.parse_args()
+
+    if args.download:
+        if args.refresh and args.data.exists():
+            args.data.unlink()
+        key = os.getenv("TWELVE_DATA_KEY")
+        if not key:
+            raise RuntimeError("Set TWELVE_DATA_KEY before using --download.")
+        prices = download_twelvedata_history(args.data, args.start, args.end, key)
+    else:
+        if not args.data.exists():
+            raise FileNotFoundError(
+                f"Price cache not found: {args.data}. Run with --download first."
+            )
+        prices = load_ohlc(args.data)
+
+    frame, features = build_price_only_feature_frame(prices)
+    records = point_in_time_records(
+        frame, features, args.spread_pips, args.step_hours, args.max_origins
+    )
+    if len(records) < 40:
+        raise RuntimeError(
+            f"Only {len(records)} forecasts reconstructed. Need more historical H1 data "
+            "or remove --max-origins to obtain a multi-year sample."
+        )
+    args.output.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(records).to_csv(args.output / "reconstructed_forecasts.csv", index=False)
+
+    costs = (
+        args.commission_round_turn_pips,
+        args.buy_swap_total_pips,
+        args.sell_swap_total_pips,
+    )
+    costs_complete = all(value is not None for value in costs)
+    stop, target, tuning = tune_on_development(
+        records, prices,
+        args.commission_round_turn_pips if costs_complete else None,
+        args.buy_swap_total_pips if costs_complete else None,
+        args.sell_swap_total_pips if costs_complete else None,
+    )
+    split = max(1, int(len(records) * 0.70))
+    holdout_records = records[split:]
+    holdout = backtest_atr_forecasts(
+        holdout_records, prices, stop_atr=stop, target_atr=target,
+        commission_round_turn_pips=args.commission_round_turn_pips if costs_complete else None,
+        buy_swap_total_pips=args.buy_swap_total_pips if costs_complete else None,
+        sell_swap_total_pips=args.sell_swap_total_pips if costs_complete else None,
+    )
+    result = {
+        "status": "completed",
+        "price_file": str(args.data),
+        "price_rows": len(prices),
+        "price_start_utc": prices.index.min().isoformat(),
+        "price_end_utc": prices.index.max().isoformat(),
+        "forecast_count": len(records),
+        "forecast_reconstruction_scope": "production probability engine with causal price/technical/range features; DXY, point-in-time macro vintages, and historical quote feeds excluded",
+        "point_in_time_guard": "At each origin, training rows are filtered to target_end_time < origin; purged expanding folds are rebuilt using only those matured rows.",
+        "assumed_spread_pips": args.spread_pips,
+        "commission_and_swap_inputs": {
+            "commission_round_turn_pips": args.commission_round_turn_pips,
+            "buy_swap_total_pips": args.buy_swap_total_pips,
+            "sell_swap_total_pips": args.sell_swap_total_pips,
+            "net_costs_complete": costs_complete,
+        },
+        "multiplier_selection": tuning,
+        "untouched_later_holdout": holdout,
+        "holdout_sample_warning": (
+            "Fewer than 30 holdout entries; treat group and strategy comparisons as imprecise."
+            if len(holdout_records) < 30 else None
+        ),
+    }
+    (args.output / "evaluation.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+    print(json.dumps({
+        "status": result["status"], "forecast_count": len(records),
+        "holdout_count": len(holdout_records), "selected_stop_atr": stop,
+        "selected_target_atr": target,
+        "holdout_model_expectancy_net": holdout["metrics_model_lean"]["all"]["expectancy_net_pips"],
+        "holdout_model_expectancy_gross": holdout["metrics_model_lean"]["all"]["expectancy_gross_pips"],
+        "output": str(args.output),
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main_cli()

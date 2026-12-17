@@ -148,27 +148,105 @@ def _exit_touch(side: str, bar: pd.Series, spread: float, stop: float, target: f
     return None, None
 
 
+
 def _metrics(trades: list[dict]) -> dict:
     if not trades:
-        return {"trade_count": 0, "wins": 0, "losses": 0, "flat": 0,
-                "win_rate": None, "total_net_pips": 0.0,
-                "expectancy_net_pips": None, "profit_factor": None}
-    vals = np.asarray([t["net_pips"] for t in trades], dtype=float)
-    wins, losses, flat = int((vals > 0).sum()), int((vals < 0).sum()), int((vals == 0).sum())
-    gw = float(vals[vals > 0].sum()) if wins else 0.0
-    gl = float(-vals[vals < 0].sum()) if losses else 0.0
-    return {"trade_count": len(trades), "wins": wins, "losses": losses, "flat": flat,
-            "win_rate": float(wins/(wins+losses)) if wins+losses else None,
-            "total_net_pips": float(vals.sum()), "expectancy_net_pips": float(vals.mean()),
-            "profit_factor": float(gw/gl) if gl else float("inf") if gw else None,
-            "exit_counts": {r: int(sum(t["exit_reason"].startswith(r) for t in trades))
-                            for r in ("take_profit", "stop_loss", "time_exit")}}
+        return {
+            "trade_count": 0, "wins": 0, "losses": 0, "flat": 0,
+            "win_rate": None, "win_rate_net": None,
+            "total_gross_pips": 0.0, "expectancy_gross_pips": None,
+            "total_net_pips": None, "expectancy_net_pips": None,
+            "profit_factor": None,
+        }
+    gross = np.asarray([float(t["gross_pips"]) for t in trades], dtype=float)
+    gross_wins = int((gross > 0).sum())
+    gross_losses = int((gross < 0).sum())
+    gross_flat = int((gross == 0).sum())
+    costs_available = all(t.get("net_pips") is not None for t in trades)
+    net = np.asarray([float(t["net_pips"]) for t in trades], dtype=float) if costs_available else None
+    if net is not None:
+        wins, losses, flat = int((net > 0).sum()), int((net < 0).sum()), int((net == 0).sum())
+        gross_profit = float(net[net > 0].sum()) if wins else 0.0
+        gross_loss = float(-net[net < 0].sum()) if losses else 0.0
+        profit_factor = float(gross_profit / gross_loss) if gross_loss else float("inf") if gross_profit else None
+        total_net = float(net.sum())
+        expectancy_net = float(net.mean())
+        net_win_rate = float(wins / (wins + losses)) if wins + losses else None
+    else:
+        wins, losses, flat = gross_wins, gross_losses, gross_flat
+        profit_factor = total_net = expectancy_net = net_win_rate = None
+    return {
+        "trade_count": len(trades), "wins": wins, "losses": losses, "flat": flat,
+        "win_rate": float(gross_wins / (gross_wins + gross_losses)) if gross_wins + gross_losses else None,
+        "win_rate_net": net_win_rate,
+        "total_gross_pips": float(gross.sum()),
+        "expectancy_gross_pips": float(gross.mean()),
+        "total_net_pips": total_net, "expectancy_net_pips": expectancy_net,
+        "profit_factor": profit_factor,
+        "exit_counts": {reason: int(sum(t["exit_reason"].startswith(reason) for t in trades))
+                        for reason in ("take_profit", "stop_loss", "time_exit")},
+    }
+
+
+def _simulate_atr_trade(side: str, timestamp: pd.Timestamp, bid: float, ask: float,
+                        atr: float, future: pd.DataFrame, expiry: pd.Timestamp,
+                        stop_atr: float, target_atr: float,
+                        commission_round_turn_pips: float | None,
+                        swap_total_pips: float | None) -> dict | None:
+    """Simulate one side. Spread is paid only through Bid/Ask entry and exit prices."""
+    levels = trade_levels(side, bid, ask, atr, stop_atr, target_atr)
+    if levels is None:
+        return None
+    spread = ask - bid
+    exit_price = exit_reason = exit_time = None
+    for bar_time, bar in future.iterrows():
+        exit_price, exit_reason = _exit_touch(
+            side, bar, spread, levels["stop_loss"], levels["take_profit"]
+        )
+        if exit_price is not None:
+            exit_time = bar_time + pd.Timedelta(hours=1)
+            break
+    if exit_price is None:
+        after_expiry = future.loc[future.index >= expiry]
+        if after_expiry.empty:
+            return None
+        bar_time = after_expiry.index[0]
+        mid = float(after_expiry.iloc[0]["Open"])
+        exit_price = mid - spread / 2.0 if side == "BUY" else mid + spread / 2.0
+        exit_reason, exit_time = "time_exit", bar_time
+    sign = 1.0 if side == "BUY" else -1.0
+    gross_pips = sign * (float(exit_price) - float(levels["entry"])) * 10000.0
+    costs_available = commission_round_turn_pips is not None and swap_total_pips is not None
+    net_pips = (
+        gross_pips - float(commission_round_turn_pips) - float(swap_total_pips)
+        if costs_available else None
+    )
+    return {
+        "side": side, "entry": levels["entry"], "stop_loss": levels["stop_loss"],
+        "take_profit": levels["take_profit"], "exit_price": round(float(exit_price), 5),
+        "exit_reason": exit_reason, "exit_timestamp": pd.Timestamp(exit_time).isoformat(),
+        "holding_hours_actual": round((pd.Timestamp(exit_time) - timestamp).total_seconds() / 3600, 2),
+        "spread_pips_accounted_by_quotes": round(spread * 10000.0, 2),
+        "gross_pips": round(float(gross_pips), 4),
+        "commission_round_turn_pips": commission_round_turn_pips,
+        "swap_total_pips": swap_total_pips,
+        "net_pips": round(float(net_pips), 4) if net_pips is not None else None,
+    }
 
 
 def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
                            holding_hours: int = 72, stop_atr: float = 1.0,
-                           target_atr: float = 1.5) -> dict:
-    """Research replay of journaled leans; uses non-overlapping positions and 72h time exits."""
+                           target_atr: float = 1.5,
+                           commission_round_turn_pips: float | None = None,
+                           buy_swap_total_pips: float | None = None,
+                           sell_swap_total_pips: float | None = None) -> dict:
+    """Compare model leans with always-BUY/SELL on identical, non-overlapping origins.
+
+    Strength labels are descriptive groups. Within each group's exact forecast
+    timestamps, all three strategies are independently simulated with the same
+    ATR multipliers and 72-hour holding limit. Bid/Ask entry and exit prices
+    account for spread; no additional spread deduction is made.
+    """
     if holding_hours != 72:
         raise ValueError("The initial ATR risk backtest is fixed at 72 hours.")
     if not isinstance(hourly_ohlc, pd.DataFrame) or hourly_ohlc.empty:
@@ -177,81 +255,147 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
     frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
     frame = frame.loc[~frame.index.isna()].sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
+    for column in ("Open", "High", "Low", "Close"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
     if frame.empty:
         return {"status": "unavailable", "reason": "historical_hourly_ohlc_unavailable", "trade_count": 0}
-    ordered = sorted((r for r in records if isinstance(r, dict)), key=lambda r: str(r.get("timestamp", "")))
-    trades, skipped = [], {"missing_direction": 0, "missing_quote_or_atr": 0, "overlapping": 0, "not_matured": 0}
-    next_entry_allowed = None
+    if commission_round_turn_pips is not None and commission_round_turn_pips < 0:
+        raise ValueError("Commission must be a non-negative round-turn cost in pips.")
+    for value in (buy_swap_total_pips, sell_swap_total_pips):
+        if value is not None and not np.isfinite(float(value)):
+            raise ValueError("Swap inputs must be finite signed pips per 72-hour trade.")
+    costs_configured = all(value is not None for value in (
+        commission_round_turn_pips, buy_swap_total_pips, sell_swap_total_pips
+    ))
+    ordered = sorted((row for row in records if isinstance(row, dict)),
+                     key=lambda row: str(row.get("timestamp", "")))
+    skipped = {"missing_direction": 0, "missing_quote_or_atr": 0,
+               "overlapping": 0, "not_matured": 0}
+    origins = []
+    next_origin_allowed = None
     for record in ordered:
-        side = str(record.get("directional_lean") or "").upper()
-        if side not in ("BUY", "SELL"):
-            p = _record_number(record, "prob_up")
-            if p is None or not 0 <= p <= 1:
-                skipped["missing_direction"] += 1
-                continue
-            side = "BUY" if p >= 0.5 else "SELL"
         timestamp = pd.to_datetime(record.get("timestamp"), utc=True, errors="coerce")
         if pd.isna(timestamp):
             skipped["missing_direction"] += 1
             continue
-        if next_entry_allowed is not None and timestamp < next_entry_allowed:
+        side = str(record.get("directional_lean") or "").upper()
+        probability = _record_number(record, "prob_up")
+        if side not in ("BUY", "SELL"):
+            if probability is None or not 0 <= probability <= 1:
+                skipped["missing_direction"] += 1
+                continue
+            side = "BUY" if probability >= 0.5 else "SELL"
+        if next_origin_allowed is not None and timestamp < next_origin_allowed:
             skipped["overlapping"] += 1
             continue
         bid, ask = _record_number(record, "quote_bid"), _record_number(record, "quote_ask")
         atr = _record_number(record, "daily_atr_14")
         if atr is None:
             atr = daily_atr_from_hourly(frame, as_of=timestamp)["value"]
-        levels = trade_levels(side, bid, ask, atr, stop_atr, target_atr)
-        if levels is None:
+        if bid is None or ask is None or atr is None or bid <= 0 or ask < bid or atr <= 0:
             skipped["missing_quote_or_atr"] += 1
             continue
-        spread = ask - bid
-        expiry = timestamp + pd.Timedelta(hours=72)
-        # Do not use any of the H1 candle already forming when the forecast was issued.
+        expiry = timestamp + pd.Timedelta(hours=holding_hours)
+        # All strategies start from the same timestamp list. Wait for a full
+        # holding window before opening another origin, even if one strategy
+        # exits early; this avoids strategy-dependent sample selection.
         first_full = timestamp.floor("h") + pd.Timedelta(hours=1)
-        future = frame.loc[(frame.index >= first_full) & (frame.index < expiry)]
-        exit_price = exit_reason = exit_time = None
-        for bar_time, bar in future.iterrows():
-            exit_price, exit_reason = _exit_touch(side, bar, spread, levels["stop_loss"], levels["take_profit"])
-            if exit_price is not None:
-                exit_time = bar_time + pd.Timedelta(hours=1)
-                break
-        if exit_price is None:
-            after_expiry = frame.loc[frame.index >= expiry]
-            if after_expiry.empty:
+        future = frame.loc[(frame.index >= first_full) & (frame.index <= expiry)]
+        if future.empty or not (future.index >= expiry).any():
+            skipped["not_matured"] += 1
+            continue
+        strength = str(record.get("lean_strength") or "unclassified").lower()
+        if strength not in ("weak", "moderate", "strong"):
+            strength = "unclassified"
+        origins.append({
+            "timestamp": timestamp, "model_side": side, "strength": strength,
+            "validation_status": record.get("lean_validation_status", "unknown") or "unknown",
+            "bid": bid, "ask": ask, "atr": atr, "expiry": expiry, "future": future,
+        })
+        next_origin_allowed = timestamp + pd.Timedelta(hours=holding_hours)
+
+    model_trades, buy_trades, sell_trades = [], [], []
+    strength_breakdown = {
+        key: {"origin_count": 0, "model": [], "always_buy": [], "always_sell": []}
+        for key in ("weak", "moderate", "strong", "unclassified")
+    }
+    for origin in origins:
+        timestamp = origin["timestamp"]
+        for strategy, side, target in (
+            ("model", origin["model_side"], model_trades),
+            ("always_buy", "BUY", buy_trades),
+            ("always_sell", "SELL", sell_trades),
+        ):
+            swap = buy_swap_total_pips if side == "BUY" else sell_swap_total_pips
+            outcome = _simulate_atr_trade(
+                side, timestamp, origin["bid"], origin["ask"], origin["atr"],
+                origin["future"], origin["expiry"], stop_atr, target_atr,
+                commission_round_turn_pips if costs_configured else None,
+                swap if costs_configured else None,
+            )
+            if outcome is None:
                 skipped["not_matured"] += 1
                 continue
-            bar_time = after_expiry.index[0]
-            mid = float(after_expiry.iloc[0]["Open"])
-            exit_price = mid-spread/2 if side == "BUY" else mid+spread/2
-            exit_reason, exit_time = "time_exit", bar_time
-        sign = 1.0 if side == "BUY" else -1.0
-        net_pips = sign * (float(exit_price)-float(levels["entry"])) * 10000.0
-        trades.append({"timestamp": timestamp.isoformat(), "side": side,
-                       "validation_status": record.get("lean_validation_status", "unknown") or "unknown",
-                       "entry": levels["entry"], "stop_loss": levels["stop_loss"],
-                       "take_profit": levels["take_profit"], "exit_price": round(float(exit_price), 5),
-                       "exit_reason": exit_reason, "exit_timestamp": pd.Timestamp(exit_time).isoformat(),
-                       "holding_hours_actual": round((pd.Timestamp(exit_time)-timestamp).total_seconds()/3600, 2),
-                       "spread_pips_assumed": round(spread*10000, 2), "net_pips": round(float(net_pips), 2)})
-        next_entry_allowed = pd.Timestamp(exit_time)
-    validated = [t for t in trades if t["validation_status"] == "validated"]
-    unproven = [t for t in trades if t["validation_status"] != "validated"]
-    return {"status": "evaluated" if trades else "insufficient_matured_forecasts",
-            "holding_hours": 72, "stop_atr_multiple": float(stop_atr),
-            "target_atr_multiple": float(target_atr),
-            "gross_break_even_win_rate_before_costs": float(stop_atr/(stop_atr+target_atr)),
-            "metrics_all_leans": _metrics(trades), "metrics_validated_leans": _metrics(validated),
-            "metrics_unproven_leans": _metrics(unproven), "skipped": skipped, "trades": trades[-100:],
-            "cost_assumptions": {"entry": "BUY at saved Ask; SELL at saved Bid",
-                "exit": "BUY closed at estimated Bid; SELL closed at estimated Ask",
-                "historical_exit_spread": "entry snapshot spread held constant during trade",
-                "commission_included": False, "swap_or_financing_included": False,
-                "same_candle_stop_and_target": "stop_loss_first",
-                "time_exit": "first available H1 open at/after 72 hours"},
-            "limitations": ["BiQuote is indicative and not verified as the user's MT5 execution feed.",
-                "H1 OHLC has no historical bid/ask; exit prices use the entry spread as an approximation.",
-                "Commission and swap/financing are not included because broker-specific historical charges are unavailable.",
-                "Research replay only; results do not validate model probability or establish profitability."],
-            "minimum_sample_for_interpretation": 30,
-            "sample_interpretation": "Do not compare or optimize multipliers until at least 30 matured non-overlapping forecasts are available."}
+            trade = {
+                "timestamp": timestamp.isoformat(), "strategy": strategy,
+                "strength": origin["strength"], "validation_status": origin["validation_status"],
+                **outcome,
+            }
+            target.append(trade)
+            strength_breakdown[origin["strength"]][strategy].append(trade)
+        strength_breakdown[origin["strength"]]["origin_count"] += 1
+
+    def grouped_metrics(rows):
+        validated = [row for row in rows if row["validation_status"] == "validated"]
+        unproven = [row for row in rows if row["validation_status"] != "validated"]
+        return {"all": _metrics(rows), "validated": _metrics(validated), "unproven": _metrics(unproven)}
+
+    groups_output = {}
+    for strength, group in strength_breakdown.items():
+        groups_output[strength] = {
+            "origin_count": group["origin_count"],
+            "model": _metrics(group["model"]),
+            "always_buy": _metrics(group["always_buy"]),
+            "always_sell": _metrics(group["always_sell"]),
+            "same_entry_timestamps": len(group["model"]) == len(group["always_buy"]) == len(group["always_sell"]),
+        }
+    return {
+        "status": "evaluated" if origins else "insufficient_matured_forecasts",
+        "holding_hours": holding_hours, "stop_atr_multiple": float(stop_atr),
+        "target_atr_multiple": float(target_atr),
+        "gross_break_even_win_rate_before_costs": float(stop_atr / (stop_atr + target_atr)),
+        "origin_count": len(origins),
+        "metrics_model_lean": grouped_metrics(model_trades),
+        "metrics_always_buy": grouped_metrics(buy_trades),
+        "metrics_always_sell": grouped_metrics(sell_trades),
+        "strength_breakdown": groups_output,
+        "skipped": skipped,
+        "trades": (model_trades + buy_trades + sell_trades)[-150:],
+        "cost_assumptions": {
+            "entry": "BUY at Bid/Ask quote Ask; SELL at quote Bid",
+            "exit": "BUY exits at estimated Bid; SELL exits at estimated Ask",
+            "spread_accounting": "Spread is included once through Bid/Ask entry and exit prices; no additional spread deduction.",
+            "commission_round_turn_pips": commission_round_turn_pips,
+            "buy_swap_total_pips_per_72h": buy_swap_total_pips,
+            "sell_swap_total_pips_per_72h": sell_swap_total_pips,
+            "net_metrics_available": costs_configured,
+            "missing_cost_inputs": [] if costs_configured else [
+                key for key, value in (
+                    ("commission_round_turn_pips", commission_round_turn_pips),
+                    ("buy_swap_total_pips", buy_swap_total_pips),
+                    ("sell_swap_total_pips", sell_swap_total_pips),
+                ) if value is None
+            ],
+            "same_candle_stop_and_target": "stop_loss_first",
+            "time_exit": "first available H1 open at/after 72 hours",
+        },
+        "limitations": [
+            "BiQuote is indicative and not verified as the user's MT5 execution feed.",
+            "The historical H1 file contains mid OHLC; exits convert it to Bid/Ask using the forecast's saved entry spread.",
+            "Commission and directional swap are included only when all three explicit per-trade cost inputs are supplied.",
+            "Weak, moderate and strong are descriptive model groups; each group's BUY/SELL baselines use identical forecast timestamps.",
+            "Research replay only; results do not validate model probability or establish profitability.",
+        ],
+        "minimum_sample_for_interpretation": 30,
+    }

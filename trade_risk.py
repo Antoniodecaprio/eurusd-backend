@@ -168,7 +168,7 @@ def _metrics(trades: list[dict]) -> dict:
         wins, losses, flat = int((net > 0).sum()), int((net < 0).sum()), int((net == 0).sum())
         gross_profit = float(net[net > 0].sum()) if wins else 0.0
         gross_loss = float(-net[net < 0].sum()) if losses else 0.0
-        profit_factor = float(gross_profit / gross_loss) if gross_loss else float("inf") if gross_profit else None
+        profit_factor = float(gross_profit / gross_loss) if gross_loss else None
         total_net = float(net.sum())
         expectancy_net = float(net.mean())
         net_win_rate = float(wins / (wins + losses)) if wins + losses else None

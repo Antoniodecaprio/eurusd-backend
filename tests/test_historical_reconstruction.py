@@ -13,12 +13,14 @@ def test_point_in_time_training_excludes_every_unmatured_72h_target():
     close = 1.10 + np.arange(len(index), dtype=float) * 0.00001
     frame = pd.DataFrame({"Close": close}, index=index)
     data = add_historical_targets(frame, horizon_hours=72)
-    origin = index[150]
+    origin = index[150] + pd.Timedelta(hours=1)
     training = matured_training_rows(data, origin)
     assert not training.empty
     assert (training["target_end_time"] < origin).all()
     assert training.index.max() < origin
-    assert training.index.max() <= index[77]
+    assert training.index.max() == index[77]
+    assert data.loc[index[77], "target_end_time"] < origin
+    assert data.loc[index[78], "target_end_time"] == origin
 
 
 def test_historical_development_and_holdout_split_is_chronological():

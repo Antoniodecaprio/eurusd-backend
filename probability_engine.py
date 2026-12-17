@@ -20,6 +20,11 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, mean_abso
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
+from distribution_forecast import (
+    fit_predict_quantiles, evaluate_quantiles, assess_distribution_quality,
+    probability_up_from_quantiles,
+)
+from probability_diagnostics import probability_reliability_diagnostics
 
 logger = logging.getLogger(__name__)
 EPS = 1e-6
@@ -33,7 +38,8 @@ def _safe_probability(model, X):
     return np.clip(p[:, classes.index(1)], EPS, 1.0 - EPS)
 
 
-def _base_factories():
+def _base_factories(base_class_weight="balanced"):
+    """Build the base learner bank with an explicit class-weight challenger."""
     factories = {
         "xgb": lambda: XGBClassifier(
             n_estimators=40, max_depth=2, learning_rate=0.035,
@@ -43,12 +49,12 @@ def _base_factories():
         ),
         "rf": lambda: RandomForestClassifier(
             n_estimators=55, max_depth=4, min_samples_leaf=5,
-            max_features="sqrt", class_weight="balanced_subsample",
+            max_features="sqrt", class_weight=("balanced_subsample" if base_class_weight == "balanced" else base_class_weight),
             random_state=42, n_jobs=1,
         ),
         "extra_trees": lambda: ExtraTreesClassifier(
             n_estimators=55, max_depth=5, min_samples_leaf=5,
-            max_features="sqrt", class_weight="balanced",
+            max_features="sqrt", class_weight=base_class_weight,
             random_state=43, n_jobs=1,
         ),
         "hist_gradient": lambda: HistGradientBoostingClassifier(
@@ -58,7 +64,7 @@ def _base_factories():
         "logistic": lambda: make_pipeline(
             SimpleImputer(strategy="median"),
             StandardScaler(),
-            LogisticRegression(C=0.15, class_weight="balanced",
+            LogisticRegression(C=0.15, class_weight=base_class_weight,
                                max_iter=1000, solver="lbfgs"),
         ),
     }
@@ -80,6 +86,11 @@ def _fit_predict_bank(X_train, y_train, X_test, factories):
         model_started = time.perf_counter()
         try:
             model = factory()
+            if not hasattr(model, "named_steps"):
+                model = make_pipeline(
+                    SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+                    model,
+                )
             model.fit(X_train, y_train)
             predictions[name] = _safe_probability(model, X_test)
             fitted[name] = model
@@ -116,9 +127,12 @@ def _fit_magnitude_decomposition(train, features):
         # Log-pip target stabilizes the heavy right tail of FX move sizes.
         transformed = np.log1p(y_pips)
         if mode == "hist_gradient_boosting":
-            model = HistGradientBoostingRegressor(
-                max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
-                l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+            model = make_pipeline(
+                SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True),
+                HistGradientBoostingRegressor(
+                    max_iter=80, learning_rate=0.035, max_leaf_nodes=5,
+                    l2_regularization=5.0, min_samples_leaf=20, random_state=46,
+                ),
             )
             try:
                 model.fit(train.loc[mask, features], transformed)
@@ -147,9 +161,23 @@ def _predict_magnitude_decomposition(models, X):
     return predictions["up"], predictions["down"]
 
 
-def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
+def _target_class_counts(values):
+    counts = pd.Series(values).value_counts(dropna=False).sort_index()
+    return {str(key): int(value) for key, value in counts.items()}
+
+
+def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40,
+                            diagnostics=None):
+    """Build expanding folds and retain explicit reasons for every excluded split."""
     n = len(frame)
     if n < min_train + min_test:
+        if diagnostics is not None:
+            diagnostics.append({
+                "status": "skipped",
+                "reason": "insufficient_frame_rows",
+                "frame_rows": int(n),
+                "minimum_required_rows": int(min_train + min_test),
+            })
         return []
     count = min(n_folds, max(1, (n - min_train) // min_test))
     block = (n - min_train) // count
@@ -159,40 +187,110 @@ def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40):
         end = n if i == count - 1 else start + block
         test = frame.iloc[start:end].copy()
         if len(test) < min_test:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "test_block_below_minimum",
+                    "test_rows": int(len(test)),
+                })
             continue
         train = frame.iloc[:start].copy()
         if "target_end_time" in train:
             train = train[train["target_end_time"] < test.index[0]]
-        if len(train) < min_train or train["target"].nunique() < 2:
+        class_counts = _target_class_counts(train["target"])
+        if len(train) < min_train:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "purged_train_below_minimum",
+                    "train_rows_after_purge": int(len(train)),
+                    "minimum_train_rows": int(min_train),
+                    "train_class_counts": class_counts,
+                })
             continue
+        if train["target"].nunique() < 2:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "fold": int(i + 1), "status": "skipped",
+                    "reason": "single_class_after_purge",
+                    "train_rows_after_purge": int(len(train)),
+                    "train_class_counts": class_counts,
+                    "test_rows": int(len(test)),
+                })
+            continue
+        if diagnostics is not None:
+            diagnostics.append({
+                "fold": int(i + 1), "status": "eligible",
+                "train_rows_after_purge": int(len(train)),
+                "train_class_counts": class_counts,
+                "test_rows": int(len(test)),
+            })
         result.append((train, test))
     return result
 
 
 def _base_oof(frame, features, factories):
-    """Create base-model predictions only for rows forecast from earlier data."""
+    """Create past-only base predictions and retain diagnostics for purged inner folds."""
     pieces = []
-    for train, test in _expanding_purged_folds(frame, n_folds=3, min_train=100, min_test=25):
+    fold_builder_diagnostics = []
+    inner_folds = _expanding_purged_folds(
+        frame, n_folds=3, min_train=100, min_test=25,
+        diagnostics=fold_builder_diagnostics,
+    )
+    learner_diagnostics = []
+    for fold_number, (train, test) in enumerate(inner_folds, start=1):
         bank, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                     test[features], factories)
         if len(bank) < 2:
+            learner_diagnostics.append({
+                "fold": int(fold_number), "status": "skipped",
+                "reason": "fewer_than_two_base_learners",
+                "train_rows": int(len(train)), "test_rows": int(len(test)),
+                "learner_names": list(bank),
+            })
             continue
         block = pd.DataFrame(bank, index=test.index)
         block["target"] = test["target"].astype(int)
         block["target_end_time"] = test.get("target_end_time")
         pieces.append(block)
+        learner_diagnostics.append({
+            "fold": int(fold_number), "status": "eligible",
+            "train_rows": int(len(train)), "test_rows": int(len(test)),
+            "learner_names": list(bank),
+            "train_class_counts": _target_class_counts(train["target"]),
+        })
     if not pieces:
-        return pd.DataFrame()
-    out = pd.concat(pieces).sort_index()
-    return out.loc[~out.index.duplicated(keep="last")].dropna()
+        out = pd.DataFrame()
+    else:
+        out = pd.concat(pieces).sort_index()
+        out = out.loc[~out.index.duplicated(keep="last")].dropna()
+    out.attrs["fold_builder_diagnostics"] = fold_builder_diagnostics
+    out.attrs["learner_diagnostics"] = learner_diagnostics
+    return out
+
+
+def _validation_coverage(evaluated_count, expected_count):
+    evaluated = int(evaluated_count)
+    expected = int(expected_count)
+    complete = expected > 0 and evaluated == expected
+    return {
+        "complete": bool(complete),
+        "status": "complete" if complete else "partial",
+        "evaluated_fold_count": evaluated,
+        "expected_fold_count": expected,
+    }
 
 
 def _meta_matrix(base_frame, names):
     return base_frame[names].to_numpy(dtype=float)
 
 
-def _crossfit_meta(base_frame, names):
-    """Cross-fit level-2 learners with target-window purging at every boundary."""
+def _crossfit_meta(base_frame, names, meta_class_weight="balanced"):
+    """Cross-fit level-2 learners with target-window purging at every boundary.
+
+    meta_class_weight may be None for a natural-prior probability challenger;
+    weighted classification scores are not assumed to be calibrated probabilities.
+    """
     n = len(base_frame)
     if n < 120 or "target_end_time" not in base_frame:
         return None, None, None, None
@@ -210,7 +308,7 @@ def _crossfit_meta(base_frame, names):
         train_idx = np.flatnonzero(eligible)
         if len(train_idx) < 50 or len(np.unique(y[train_idx])) < 2:
             continue
-        linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+        linear = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         linear.fit(X[train_idx], y[train_idx])
         p_linear = _safe_probability(linear, X[left:right])
         nonlinear = HistGradientBoostingClassifier(
@@ -228,12 +326,14 @@ def _crossfit_meta(base_frame, names):
     return (np.asarray(rows, dtype=float), np.asarray(targets, dtype=int),
             pd.DatetimeIndex(times), pd.DatetimeIndex(ends))
 
-def _fit_stack_and_calibrator(base_oof, names):
+def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
     """Fit L2/L3 stackers and a past-only, gated residual probability map."""
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
 
-    crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(base_oof, names)
+    crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(
+        base_oof, names, meta_class_weight=meta_class_weight
+    )
     if crossfit_l2 is None:
         # When the matured inner OOF window contains one class, logistic
         # regression is undefined. Preserve a usable, explicitly labelled
@@ -256,13 +356,13 @@ def _fit_stack_and_calibrator(base_oof, names):
             }
 
         # Low-sample fallback with both classes: regularized linear stack only.
-        l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+        l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         l2.fit(X, y)
         return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
                 "calibrator": None, "calibration_gate": 0.0,
                 "calibration_status": "insufficient_crossfit_history"}
 
-    l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
+    l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
     l3.fit(crossfit_l2, crossfit_y)
 
     # Three chronological segments: fit the level-3 combiner, fit the
@@ -286,7 +386,7 @@ def _fit_stack_and_calibrator(base_oof, names):
                 and len(np.unique(crossfit_y[first_idx])) == 2
                 and len(np.unique(crossfit_y[middle_idx])) == 2
                 and len(np.unique(crossfit_y[holdout_idx])) == 2):
-            l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight="balanced")
+            l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
             l3_pre.fit(crossfit_l2[first_idx], crossfit_y[first_idx])
             middle_raw = _safe_probability(l3_pre, crossfit_l2[middle_idx]).reshape(-1, 1)
             holdout_raw = _safe_probability(l3_pre, crossfit_l2[holdout_idx]).reshape(-1, 1)
@@ -332,12 +432,12 @@ def _stack_predict(bank, stack):
     return raw
 
 
-def _fit_full_stack(base_oof, names, stack):
+def _fit_full_stack(base_oof, names, stack, meta_class_weight="balanced"):
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
     if stack["mode"] in ("constant_prior_fallback", "single_layer_fallback"):
         return stack
-    linear = LogisticRegression(C=0.12, max_iter=1000, class_weight="balanced")
+    linear = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
     linear.fit(X, y)
     nonlinear = HistGradientBoostingClassifier(
         max_iter=50, learning_rate=0.035, max_leaf_nodes=3,
@@ -388,6 +488,21 @@ def _drift_gate(X_train, x_live):
     z = np.abs((live[0] - med) / scale)
     drift = float(np.nanmedian(np.clip(z, 0, 20)))
     return float(np.exp(-max(0.0, drift - 2.5) / 2.0)), drift
+
+
+def _simple_vote_fallback_is_eligible(stack_mode, simple_metrics, simple_fold_scores):
+    """Allow a soft-vote fallback only with repeatable OOS improvement."""
+    fold_scores = np.asarray(simple_fold_scores, dtype=float)
+    fold_win_rate = float(np.mean(fold_scores > 0.0)) if fold_scores.size else 0.0
+    return bool(
+        stack_mode == "constant_prior_fallback"
+        and simple_metrics.get("brier_skill_score") is not None
+        and simple_metrics["brier_skill_score"] > 0.0
+        and simple_metrics.get("log_loss") is not None
+        and simple_metrics.get("baseline_log_loss") is not None
+        and simple_metrics["log_loss"] < simple_metrics["baseline_log_loss"]
+        and fold_win_rate >= 0.80
+    )
 
 
 def _metric_bundle(y_true, probabilities, baseline_probabilities, n_bins=10):
@@ -503,52 +618,113 @@ def _moving_block_brier_difference(y, old_p, new_p, block_length=72,
     }
 
 
-def run_probability_engine(df_train, features, x_live, outer_folds):
-    """Return leakage-resistant OOF scores and a live multi-layer probability."""
-    factories = _base_factories()
-    y_oof, pred_oof, legacy_oof, base_oof, baseline_oof = [], [], [], [], []
+def run_probability_engine(
+    df_train, features, x_live, outer_folds, include_validation_predictions=False,
+    meta_class_weight="balanced",
+    base_class_weight="balanced",
+):
+    """Return leakage-resistant OOF scores and a live multi-layer probability.
+
+    Research scripts may request the aligned OOF arrays for paired evaluation.
+    They are omitted from the ordinary live API calculation.
+    """
+    factories = _base_factories(base_class_weight=base_class_weight)
+    y_oof, pred_oof, legacy_oof, simple_oof, base_oof, baseline_oof = [], [], [], [], [], []
+    validation_fold_ids = []
     magnitude_actual, magnitude_predicted, magnitude_baseline = [], [], []
     signed_return_actual, signed_return_predicted, signed_return_baseline = [], [], []
     magnitude_model_diagnostics = []
+    distribution_actual = []
+    distribution_forecasts = {str(q): [] for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
+    distribution_baselines = {str(q): [] for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
+    distribution_fold_diagnostics = []
     fold_scores = []
     legacy_fold_scores = []
+    simple_fold_scores = []
     fold_estimator_modes = []
     fold_learner_sets = []
+    fold_diagnostics = []
     base_live_probs = {}
     calibration_holdout_scores = []
     engine_started = time.perf_counter()
     for fold_number, (train, test) in enumerate(outer_folds, start=1):
         fold_started = time.perf_counter()
         inner = _base_oof(train, features, factories)
+        inner_fold_builder_diagnostics = inner.attrs.get("fold_builder_diagnostics", [])
+        inner_learner_diagnostics = inner.attrs.get("learner_diagnostics", [])
+        inner_oof_rows = int(len(inner))
         logger.info(
-            "Short-term probability stage outer_fold=%d inner_oof_seconds=%.3f rows=%d",
+            "Short-term probability stage outer_fold=%d inner_oof_seconds=%.3f "
+            "train_rows=%d inner_oof_rows=%d inner_eligible_folds=%d",
             fold_number, time.perf_counter() - fold_started, len(train),
+            inner_oof_rows, sum(1 for item in inner_learner_diagnostics
+                               if item.get("status") == "eligible"),
         )
-        # Do not mix fallback equal-weight predictions into the reported
-        # stacked-model score: score only folds where the same stack architecture
-        # can be trained and applied as it is for the live forecast.
-        if inner.empty or len(inner) < 40:
+        fold_context = {
+            "fold": int(fold_number),
+            "outer_train_rows": int(len(train)),
+            "outer_test_rows": int(len(test)),
+            "outer_train_class_counts": _target_class_counts(train["target"]),
+            "outer_test_class_counts": _target_class_counts(test["target"]),
+            "inner_oof_rows": inner_oof_rows,
+            "inner_fold_builder_diagnostics": inner_fold_builder_diagnostics,
+            "inner_learner_diagnostics": inner_learner_diagnostics,
+        }
+        # Do not mix prevalence fallbacks into the stacked-model score. A
+        # fold with insufficient inner OOF evidence remains explicitly unscored.
+        if inner.empty or inner_oof_rows < 40:
+            fold_diagnostics.append({
+                **fold_context, "status": "skipped",
+                "reason": "inner_oof_empty" if inner.empty else "inner_oof_below_40",
+            })
+            logger.warning(
+                "Skipping outer fold %d: reason=%s inner_oof_rows=%d inner_fold_diagnostics=%s",
+                fold_number, fold_diagnostics[-1]["reason"], inner_oof_rows,
+                inner_fold_builder_diagnostics,
+            )
             continue
         names = [c for c in inner.columns if c not in ("target", "target_end_time")]
-        stack = _fit_stack_and_calibrator(inner, names)
-        stack = _fit_full_stack(inner, names, stack)
+        stack = _fit_stack_and_calibrator(inner, names, meta_class_weight=meta_class_weight)
+        stack = _fit_full_stack(inner, names, stack, meta_class_weight=meta_class_weight)
         bank_test, _ = _fit_predict_bank(train[features], train["target"].astype(int),
                                          test[features], factories)
         common = [n for n in names if n in bank_test]
         if len(common) < 2:
+            fold_diagnostics.append({
+                **fold_context, "status": "skipped",
+                "reason": "fewer_than_two_common_base_learners",
+                "inner_learner_names": list(names),
+                "outer_learner_names": list(bank_test),
+            })
+            logger.warning(
+                "Skipping outer fold %d: fewer than two common base learners; inner=%s outer=%s",
+                fold_number, names, list(bank_test),
+            )
             continue
         if common != names:
             inner = inner[common + ["target", "target_end_time"]]
             names = common
-            stack = _fit_stack_and_calibrator(inner, names)
-            stack = _fit_full_stack(inner, names, stack)
+            stack = _fit_stack_and_calibrator(inner, names, meta_class_weight=meta_class_weight)
+            stack = _fit_full_stack(inner, names, stack, meta_class_weight=meta_class_weight)
         p_test = _predict_stack({n: bank_test[n] for n in names}, stack)
+        # Equal-weight soft voting is retained as a transparent challenger to
+        # the deeper stack. It is evaluated on exactly the same outer-fold rows.
+        simple_p_test = np.mean(
+            np.column_stack([bank_test[name] for name in names]), axis=1
+        )
         p_test, _, _ = _apply_gated_calibration(
             p_test, stack, train[features].to_numpy(dtype=float),
             test[features].to_numpy(dtype=float)
         )
         fold_estimator_modes.append(stack["mode"])
         fold_learner_sets.append(tuple(names))
+        fold_diagnostics.append({
+            **fold_context, "status": "evaluated", "reason": None,
+            "inner_learner_names": list(names),
+            "outer_learner_names": list(bank_test),
+            "estimator_mode": stack["mode"],
+            "validation_samples": int(len(test)),
+        })
         calibration_status = stack["calibration_status"]
         y_test = test["target"].astype(int).to_numpy()
         # Separate sign classification from absolute move-size regression.
@@ -558,6 +734,28 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         mag_test_signed = test["target_log_return"].to_numpy(dtype=float)
         if not np.isfinite(mag_test_signed).all():
             raise ValueError("Magnitude validation targets contain non-finite values.")
+        try:
+            distribution_fit = fit_predict_quantiles(train, features, test[features])
+            distribution_actual.extend(mag_test_signed.tolist())
+            for quantile_key in distribution_forecasts:
+                distribution_forecasts[quantile_key].extend(
+                    distribution_fit["quantiles"][quantile_key].tolist()
+                )
+                distribution_baselines[quantile_key].extend(
+                    [distribution_fit["baseline"][quantile_key]] * len(mag_test_signed)
+                )
+            distribution_fold_diagnostics.append({
+                "fold": int(fold_number), "status": "evaluated",
+                "training_samples": distribution_fit["training_samples"],
+                "validation_samples": int(len(mag_test_signed)),
+            })
+        except Exception as distribution_exc:
+            distribution_fold_diagnostics.append({
+                "fold": int(fold_number), "status": "unavailable",
+                "reason": str(distribution_exc)[:180],
+            })
+            logger.warning("Quantile distribution challenger skipped for fold %d: %s",
+                           fold_number, distribution_exc)
         magnitude_models, magnitude_diagnostics = _fit_magnitude_decomposition(train, features)
         up_mag, down_mag = _predict_magnitude_decomposition(magnitude_models, test[features])
         p_for_magnitude = np.asarray(p_test, dtype=float)
@@ -593,27 +791,42 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
 
         new_fold = _metric_bundle(y_test, p_test, baseline)
         old_fold = _metric_bundle(y_test, legacy_p, baseline)
+        simple_fold = _metric_bundle(y_test, simple_p_test, baseline)
         fold_scores.append(float(new_fold["brier_skill_score"]))
         legacy_fold_scores.append(float(old_fold["brier_skill_score"]))
+        simple_fold_scores.append(float(simple_fold["brier_skill_score"]))
         y_oof.extend(y_test.tolist())
         pred_oof.extend(np.asarray(p_test).tolist())
+        validation_fold_ids.extend([int(fold_number)] * len(y_test))
         legacy_oof.extend(np.asarray(legacy_p).tolist())
+        simple_oof.extend(np.asarray(simple_p_test).tolist())
         baseline_oof.extend(baseline.tolist())
         base_oof.extend([calibration_status] * len(y_test))
 
     if len(y_oof) < 100 or len(np.unique(y_oof)) < 2:
-        raise ValueError("Insufficient leakage-free stacked out-of-sample predictions for probability validation.")
-    if len(fold_scores) != len(outer_folds):
         raise ValueError(
-            f"Only {len(fold_scores)}/{len(outer_folds)} outer folds supported the full stack; "
-            "extend the validated history before scoring this architecture."
+            "Insufficient leakage-free stacked out-of-sample predictions: "
+            f"{len(y_oof)} rows across {len(fold_scores)}/{len(outer_folds)} eligible outer folds."
         )
+    if len(fold_scores) < 2:
+        skipped = [item for item in fold_diagnostics if item.get("status") == "skipped"]
+        raise ValueError(
+            "Fewer than two outer folds produced eligible stacked predictions; "
+            f"eligible={len(fold_scores)}/{len(outer_folds)}; skipped={skipped[:3]}"
+        )
+    coverage = _validation_coverage(len(fold_scores), len(outer_folds))
+    validation_complete = coverage["complete"]
     y_arr = np.asarray(y_oof, dtype=int)
     p_arr = np.asarray(pred_oof, dtype=float)
     legacy_arr = np.asarray(legacy_oof, dtype=float)
+    simple_arr = np.asarray(simple_oof, dtype=float)
     b_arr = np.asarray(baseline_oof, dtype=float)
     new_metrics = _metric_bundle(y_arr, p_arr, b_arr)
     legacy_metrics = _metric_bundle(y_arr, legacy_arr, b_arr)
+    simple_metrics = _metric_bundle(y_arr, simple_arr, b_arr)
+    probability_reliability = probability_reliability_diagnostics(
+        y_arr, p_arr, block_length=72, n_bootstrap=400
+    )
     model_brier = new_metrics["brier_score"]
     baseline_brier = new_metrics["baseline_brier_score"]
     model_logloss = new_metrics["log_loss"]
@@ -622,7 +835,13 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     comparison = {
         "same_oos_samples": True,
         "sample_count": int(len(y_arr)),
+        "validation_complete": bool(validation_complete),
+        "validation_status": coverage["status"],
+        "validation_expected_fold_count": coverage["expected_fold_count"],
+        "validation_fold_count": coverage["evaluated_fold_count"],
+        "validation_fold_diagnostics": fold_diagnostics,
         "legacy_50_50_xgb_rf": legacy_metrics,
+        "simple_equal_weight_soft_vote": simple_metrics,
         "new_multilayer_stack": new_metrics,
         "brier_improvement_absolute": float(
             legacy_metrics["brier_score"] - new_metrics["brier_score"]
@@ -638,11 +857,21 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
             legacy_metrics["log_loss"] - new_metrics["log_loss"]
         ),
         "fold_bss_legacy": [float(v) for v in legacy_fold_scores],
+        "fold_bss_simple_soft_vote": [float(v) for v in simple_fold_scores],
         "fold_bss_new": [float(v) for v in fold_scores],
         "paired_block_bootstrap_brier_difference": _moving_block_brier_difference(
             y_arr, legacy_arr, p_arr, block_length=72, n_bootstrap=1000
         ),
     }
+
+    distribution_validation = evaluate_quantiles(
+        distribution_actual,
+        {key: np.asarray(value, dtype=float) for key, value in distribution_forecasts.items()},
+        {key: np.asarray(value, dtype=float) for key, value in distribution_baselines.items()},
+    ) if distribution_actual else {"status": "not_evaluable", "sample_count": 0}
+    distribution_validation["fold_diagnostics"] = distribution_fold_diagnostics
+    distribution_quality = assess_distribution_quality(distribution_validation)
+    comparison["return_distribution_challenger"] = distribution_validation
 
     # Final live model: all training labels have matured by construction.
     final_oof_started = time.perf_counter()
@@ -654,8 +883,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     if final_inner.empty or len(final_inner) < 40:
         raise ValueError("Insufficient inner chronological predictions to train the stack.")
     names = [c for c in final_inner.columns if c not in ("target", "target_end_time")]
-    stack = _fit_stack_and_calibrator(final_inner, names)
-    stack = _fit_full_stack(final_inner, names, stack)
+    stack = _fit_stack_and_calibrator(final_inner, names, meta_class_weight=meta_class_weight)
+    stack = _fit_full_stack(final_inner, names, stack, meta_class_weight=meta_class_weight)
     final_bank, _ = _fit_predict_bank(df_train[features], df_train["target"].astype(int),
                                       x_live, factories)
     available_names = [n for n in names if n in final_bank]
@@ -669,8 +898,8 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         if len(final_inner) < 40:
             raise ValueError("Insufficient aligned OOF rows after live learner fallback.")
         names = available_names
-        stack = _fit_stack_and_calibrator(final_inner, names)
-        stack = _fit_full_stack(final_inner, names, stack)
+        stack = _fit_stack_and_calibrator(final_inner, names, meta_class_weight=meta_class_weight)
+        stack = _fit_full_stack(final_inner, names, stack, meta_class_weight=meta_class_weight)
     else:
         names = available_names
     p_raw = _predict_stack({n: final_bank[n] for n in names}, stack)
@@ -686,9 +915,55 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         p_raw, stack, df_train[features].to_numpy(dtype=float),
         x_live.to_numpy(dtype=float)
     )
-    p_live = float(calibrated_live[0])
-    # Refit magnitude learner on all matured origins for the live horizon.
+    simple_live_names = [name for name in names if name in final_bank]
+    if not simple_live_names:
+        raise ValueError("No base learners remain available for the live soft-vote forecast.")
+    simple_average_live = float(np.mean([final_bank[name][0] for name in simple_live_names]))
+    # Do not default to a historical-prevalence point forecast merely because
+    # the deep stack cannot be fitted. Permit the transparent soft vote only
+    # when its own same-origin OOS evidence beats the fold-specific benchmark,
+    # improves log loss, and is positive in most chronological folds.
+    simple_fold_win_rate = (
+        float(np.mean(np.asarray(simple_fold_scores, dtype=float) > 0.0))
+        if simple_fold_scores else 0.0
+    )
+    simple_vote_fallback_eligible = bool(
+        len(simple_live_names) == len(names)
+        and _simple_vote_fallback_is_eligible(
+            stack["mode"], simple_metrics, simple_fold_scores
+        )
+    )
+    p_live = (
+        simple_average_live if simple_vote_fallback_eligible
+        else float(calibrated_live[0])
+    )
+    probability_estimator_mode = (
+        "simple_equal_weight_soft_vote_fallback"
+        if simple_vote_fallback_eligible else stack["mode"]
+    )
+    # Refit magnitude and quantile distribution challengers on all matured origins.
     magnitude_live_models, live_magnitude_diagnostics = _fit_magnitude_decomposition(df_train, features)
+    try:
+        live_distribution = fit_predict_quantiles(df_train, features, x_live[features])
+        live_quantiles = {
+            key: float(live_distribution["quantiles"][key][0])
+            for key in live_distribution["quantiles"]
+        }
+        live_distribution_status = "available"
+        live_distribution_reason = None
+    except Exception as distribution_live_exc:
+        # Distribution is an optional challenger. Its failure must not erase a
+        # valid directional candidate from the core EUR/USD model.
+        logger.warning("Live quantile distribution unavailable: %s", distribution_live_exc)
+        live_distribution = {"method": "hist_gradient_boosting_quantile", "training_samples": 0}
+        live_quantiles = {}
+        live_distribution_status = "unavailable"
+        live_distribution_reason = str(distribution_live_exc)[:180]
+    distribution_probability = probability_up_from_quantiles(live_quantiles)
+    probability_distribution_gap = (
+        float(p_live) - float(distribution_probability["probability_up"])
+        if distribution_probability.get("probability_up") is not None else None
+    )
     live_up_mag, live_down_mag = _predict_magnitude_decomposition(magnitude_live_models, x_live[features])
     expected_abs_return = float(p_live*live_up_mag[0] + (1.0-p_live)*live_down_mag[0])
     expected_signed_return = float(p_live*live_up_mag[0] - (1.0-p_live)*live_down_mag[0])
@@ -712,13 +987,21 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
     p_xgb = float(final_bank["xgb"][0]) if "xgb" in final_bank else None
     p_rf = float(final_bank["rf"][0]) if "rf" in final_bank else None
     learner_disagreement = abs(p_xgb-p_rf) if p_xgb is not None and p_rf is not None else None
-    return {
+    result = {
         "probability_up": float(np.clip(p_live, EPS, 1-EPS)),
         "raw_probability_up": float(np.clip(p_raw[0], EPS, 1-EPS)),
+        "meta_class_weight": meta_class_weight,
+        "base_class_weight": base_class_weight,
+        "simple_average_probability_up": float(np.clip(simple_average_live, EPS, 1-EPS)),
+        "simple_average_model_names": list(simple_live_names),
+        "simple_average_validation_brier_score": simple_metrics["brier_score"],
+        "simple_average_validation_brier_skill_score": simple_metrics["brier_skill_score"],
+        "simple_average_validation_log_loss": simple_metrics["log_loss"],
         "xgb_probability": p_xgb,
         "rf_probability": p_rf,
         "model_disagreement": learner_disagreement,
         "model_comparison": comparison,
+        "probability_reliability": probability_reliability,
         "validation_brier_score": model_brier,
         "baseline_brier_score": baseline_brier,
         "validation_log_loss": model_logloss,
@@ -726,12 +1009,18 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "brier_skill_score": bss,
         "validation_sample_count": int(len(y_arr)),
         "validation_fold_count": int(len(fold_scores)),
+        "validation_expected_fold_count": int(len(outer_folds)),
+        "validation_complete": bool(validation_complete),
+        "validation_status": coverage["status"],
+        "validation_fold_diagnostics": fold_diagnostics,
         "validation_folds_bss": [float(v) for v in fold_scores],
         "validation_folds_bss_mean": float(np.mean(fold_scores)) if fold_scores else None,
         "validation_folds_bss_std": float(np.std(fold_scores)) if fold_scores else None,
         "probability_calibration": stack["calibration_status"],
-        "probability_estimator_mode": stack["mode"],
+        "probability_estimator_mode": probability_estimator_mode,
         "probability_is_fallback": stack["mode"] != "multi_layer_stack",
+        "simple_average_fallback_eligible": simple_vote_fallback_eligible,
+        "simple_average_fold_win_rate": simple_fold_win_rate,
         "calibration_oof_sample_count": int(len(final_inner)),
         "calibrated_validation_brier_score": stack.get("calibrated_validation_brier"),
         "calibrated_validation_log_loss": stack.get("calibrated_validation_log_loss"),
@@ -748,6 +1037,19 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "baseline_accuracy": float(np.mean((b_arr >= 0.5) == y_arr)),
         "expected_absolute_return": expected_abs_return,
         "expected_signed_return": expected_signed_return,
+        "distribution_implied_probability_up": distribution_probability,
+        "probability_distribution_gap": probability_distribution_gap,
+        "return_distribution": {
+            "status": live_distribution_status,
+            "reason": live_distribution_reason,
+            "method": live_distribution["method"],
+            "target": "72h_log_return",
+            "units": "log_return",
+            "quantiles": live_quantiles,
+            "training_samples": live_distribution["training_samples"],
+            "validation": distribution_validation,
+            "quality": distribution_quality,
+        },
         "magnitude_validation_mae": magnitude_mae,
         "magnitude_baseline_mae": magnitude_baseline_mae,
         "magnitude_skill_score": magnitude_skill,
@@ -758,3 +1060,11 @@ def run_probability_engine(df_train, features, x_live, outer_folds):
         "signed_return_baseline_mae": signed_return_baseline_mae,
         "signed_return_skill_score": signed_return_skill,
     }
+    if include_validation_predictions:
+        result["research_validation_predictions"] = {
+            "y_true": y_arr.astype(int).tolist(),
+            "p_up": p_arr.astype(float).tolist(),
+            "baseline_probability": b_arr.astype(float).tolist(),
+            "fold_id": validation_fold_ids,
+        }
+    return result

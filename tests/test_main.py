@@ -311,6 +311,10 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
         "baseline_accuracy": 0.50,
         "validation_sample_count": 200,
         "validation_fold_count": 2,
+        "validation_expected_fold_count": 2,
+        "validation_complete": True,
+        "validation_status": "complete",
+        "validation_fold_diagnostics": [],
         "validation_folds_bss": [0.02, 0.03],
         "validation_folds_bss_mean": 0.025,
         "validation_folds_bss_std": 0.005,
@@ -359,6 +363,8 @@ def test_short_term_endpoint_completes_without_undefined_runtime_locals(monkeypa
     assert payload["data"]["last_rsi_available"] is True
     assert payload["data"]["atr_value_available"] is True
     assert payload["data"]["probability_engine_cache_hit"] is False
+    assert payload["data"]["validation_complete"] is True
+    assert payload["data"]["validation_expected_fold_count"] == 2
     assert payload["data"]["probability_estimator_mode"] == "multi_layer_stack"
     assert payload["data"]["probability_is_fallback"] is False
     assert payload["data"]["signal"] == "HOLD"

@@ -120,3 +120,122 @@ def test_vectorized_moving_block_bootstrap_matches_reference_loop():
     assert actual["high"] == pytest.approx(np.quantile(expected, 0.975))
     assert actual["probability_new_better"] == pytest.approx(np.mean(expected > 0))
     assert actual["mean_brier_improvement"] == pytest.approx(np.mean(expected))
+
+
+
+def test_expanding_purged_folds_reports_single_class_after_purge():
+    idx = pd.date_range("2026-01-01", periods=350, freq="h", tz="UTC")
+    target = np.concatenate([np.zeros(300, dtype=int), np.ones(50, dtype=int)])
+    frame = pd.DataFrame({
+        "target": target,
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+    diagnostics = []
+
+    folds = pe._expanding_purged_folds(
+        frame, n_folds=3, min_train=100, min_test=25,
+        diagnostics=diagnostics,
+    )
+
+    assert folds == []
+    assert any(item["reason"] == "single_class_after_purge" for item in diagnostics)
+    assert all(item["status"] == "skipped" for item in diagnostics)
+
+
+def test_validation_coverage_marks_partial_outer_folds_incomplete():
+    partial = pe._validation_coverage(evaluated_count=4, expected_count=5)
+    complete = pe._validation_coverage(evaluated_count=5, expected_count=5)
+
+    assert partial == {
+        "complete": False,
+        "status": "partial",
+        "evaluated_fold_count": 4,
+        "expected_fold_count": 5,
+    }
+    assert complete["complete"] is True
+    assert complete["status"] == "complete"
+
+
+def test_base_learner_imputes_partial_optional_features_with_fold_local_pipeline():
+    idx = pd.date_range("2026-01-01", periods=160, freq="h", tz="UTC")
+    x = np.linspace(-1.0, 1.0, 160)
+    frame = pd.DataFrame({"x": x, "optional": np.sin(x)}, index=idx)
+    frame.loc[::5, "optional"] = np.nan
+    y = (x > 0).astype(int)
+    X_test = pd.DataFrame({"x": [0.2, -0.3], "optional": [np.nan, 0.1]})
+
+    predictions, fitted = pe._fit_predict_bank(
+        frame, y, X_test, {"logistic": lambda: LogisticRegression(max_iter=500)}
+    )
+
+    assert "logistic" in predictions
+    assert "logistic" in fitted
+    assert np.isfinite(predictions["logistic"]).all()
+    assert ((predictions["logistic"] > 0.0) &
+            (predictions["logistic"] < 1.0)).all()
+
+
+def test_soft_vote_replaces_constant_prior_only_after_repeated_oos_improvement():
+    good = {
+        "brier_skill_score": 0.08,
+        "log_loss": 0.68,
+        "baseline_log_loss": 0.70,
+    }
+    assert pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", good, [0.12, 0.03, -0.01, 0.08, 0.02]
+    )
+    assert not pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", good, [0.12, -0.03, -0.01, 0.08, 0.02]
+    )
+    assert not pe._simple_vote_fallback_is_eligible(
+        "multi_layer_stack", good, [0.12, 0.03, 0.01, 0.08, 0.02]
+    )
+    weak = {**good, "brier_skill_score": -0.01}
+    assert not pe._simple_vote_fallback_is_eligible(
+        "constant_prior_fallback", weak, [0.12, 0.03, 0.01, 0.08, 0.02]
+    )
+
+
+def test_natural_prior_meta_challenger_removes_class_balancing_from_meta_logistic():
+    rng = np.random.default_rng(20261215)
+    n = 720
+    index = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    # An intentionally imbalanced target with weak, noisy base probabilities.
+    target = (rng.random(n) < 0.25).astype(int)
+    frame = pd.DataFrame({
+        "xgb": np.clip(0.25 + rng.normal(0.0, 0.06, n), 0.01, 0.99),
+        "rf": np.clip(0.27 + rng.normal(0.0, 0.07, n), 0.01, 0.99),
+        "target": target,
+        "target_end_time": index + pd.Timedelta(hours=72),
+    }, index=index)
+
+    balanced = pe._crossfit_meta(frame, ["xgb", "rf"], meta_class_weight="balanced")
+    natural = pe._crossfit_meta(frame, ["xgb", "rf"], meta_class_weight=None)
+
+    assert balanced[0] is not None
+    assert natural[0] is not None
+    # The unweighted meta-logistic output should reflect the 25% class prior
+    # instead of artificially moving the positive class toward 50%.
+    assert float(np.mean(balanced[0][:, 0])) > float(np.mean(natural[0][:, 0]) + 0.10)
+
+    stack = {
+        "mode": "multi_layer_stack",
+        "l3": LogisticRegression().fit(np.array([[0.2, 0.3], [0.8, 0.7], [0.25, 0.4], [0.7, 0.8]]), [0, 1, 0, 1]),
+        "calibrator": None,
+        "calibration_gate": 0.0,
+    }
+    fitted = pe._fit_full_stack(frame, ["xgb", "rf"], stack, meta_class_weight=None)
+    assert fitted["l2_linear"].class_weight is None
+
+
+def test_base_factory_class_weight_can_be_disabled_for_probability_research():
+    balanced = pe._base_factories()
+    natural = pe._base_factories(base_class_weight=None)
+
+    assert balanced["rf"]().class_weight == "balanced_subsample"
+    assert balanced["extra_trees"]().class_weight == "balanced"
+    assert balanced["logistic"]().named_steps["logisticregression"].class_weight == "balanced"
+
+    assert natural["rf"]().class_weight is None
+    assert natural["extra_trees"]().class_weight is None
+    assert natural["logistic"]().named_steps["logisticregression"].class_weight is None

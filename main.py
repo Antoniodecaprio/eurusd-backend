@@ -43,6 +43,10 @@ from macro_math import (
     fit_real_rate_dynamics,
     forecast_macro_from_history,
 )
+from trade_risk import (
+    directional_lean_fields, daily_atr_from_hourly,
+    trade_levels, backtest_atr_forecasts,
+)
 from functools import lru_cache
 from concurrent.futures import Future
 
@@ -71,7 +75,11 @@ ENABLE_TELEGRAM_ALERTS = os.getenv("ENABLE_TELEGRAM_ALERTS", "false").strip().lo
 
 JOURNAL_LEGACY_FIELDS = [
     "timestamp", "spot", "prob_up", "signal", "target", "stop",
-    "mtf_trend", "regime", "adx"
+    "mtf_trend", "regime", "adx", "directional_lean", "lean_confidence",
+    "lean_strength", "lean_validation_status", "daily_atr_14",
+    "quote_bid", "quote_ask", "quote_timestamp_utc", "quote_spread_pips",
+    "atr_entry_price", "atr_stop_loss", "atr_take_profit", "risk_level_status",
+    "candle_timestamp_utc"
 ]
 
 JOURNAL_FILE = "forecast_journal.csv"
@@ -336,7 +344,8 @@ def adapt_for_flutter(data: dict) -> dict:
         'rf_probability', 'model_disagreement', 'target_up_rate', 'validation_brier_score',
         'validation_accuracy', 'baseline_brier_score', 'baseline_accuracy', 'brier_skill_score',
         'adx_value', 'plus_di', 'minus_di', 'last_rsi', 'dxy_correlation',
-        'estimated_zscore_half_life_hours', 'atr_value', 'macro_deviation_q',
+        'estimated_zscore_half_life_hours', 'atr_value', 'daily_atr_14',
+        'atr_entry_price', 'atr_stop_loss', 'atr_take_profit', 'lean_confidence', 'macro_deviation_q',
         'reference_price', 'reference_discrepancy_pct', 'buy_price', 'sell_price',
         'execution_entry_price', 'raw_probability_up', 'calibrated_validation_brier_score',
         'calibrated_validation_log_loss', 'feed_discrepancy_pips', 'feed_tolerance_pips',
@@ -1057,6 +1066,12 @@ def _legacy_row_from_supabase(row):
         "regime": row.get("regime"),
         "adx": row.get("adx"),
     }
+    saved_payload = row.get("payload") or {}
+    saved_record = saved_payload.get("legacy_record", {}) if isinstance(saved_payload, dict) else {}
+    if isinstance(saved_record, dict):
+        for key in JOURNAL_LEGACY_FIELDS:
+            if key in saved_record:
+                legacy[key] = saved_record.get(key)
     return {
         key: "" if value is None else str(value)
         for key, value in legacy.items()
@@ -1079,7 +1094,7 @@ def _read_local_journal():
 def _fetch_supabase_journal(limit=20, offset=0, order="timestamp.desc"):
     url = f"{SUPABASE_URL}/rest/v1/forecast_journal"
     params = {
-        "select": "timestamp,created_at,spot_price,current_price,prob_up,probability_up,signal,target_price,stop_loss,mtf_trend,regime,adx",
+        "select": "timestamp,created_at,spot_price,current_price,prob_up,probability_up,signal,target_price,stop_loss,mtf_trend,regime,adx,payload",
         "order": order,
         "limit": str(limit),
         "offset": str(offset),
@@ -1791,6 +1806,8 @@ def get_short_term_forecast(req: ShortTermRequest):
         df_dxy, dxy_fetch_status = fetch_dxy_hourly_cached()
 
         current_price = float(df_eur["Close"].iloc[-1])
+        daily_atr_meta = daily_atr_from_hourly(df_eur, as_of=now_utc, period=14)
+        daily_atr_14 = daily_atr_meta.get("value")
         try:
             market_structure = analyze_market_structure(df_eur)
         except Exception as microstructure_exc:
@@ -2303,6 +2320,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             and paired_brier.get("low") is not None
             and paired_brier["low"] > 0.0
         )
+        lean_fields = directional_lean_fields(p_up_pure, validation_pass)
 
         raw_signal = "HOLD"
         # Events elsewhere in the forecast horizon raise awareness; only the
@@ -2357,28 +2375,58 @@ def get_short_term_forecast(req: ShortTermRequest):
             signal = "HOLD"
             execution_entry_price = None
 
-        if signal == "BUY" and execution_entry_price is not None:
-            target_price = execution_entry_price + (3.0 * current_atr)
-            stop_loss = execution_entry_price - (1.5 * current_atr)
-        elif signal == "SELL" and execution_entry_price is not None:
-            target_price = execution_entry_price - (3.0 * current_atr)
-            stop_loss = execution_entry_price + (1.5 * current_atr)
-        else:
-            target_price = None
-            stop_loss = None
+        risk_side = signal if signal in ("BUY", "SELL") else lean_fields.get("directional_lean")
+        atr_levels = trade_levels(
+            risk_side, live_bid, live_ask, daily_atr_14,
+            stop_atr=1.0, target_atr=1.5, tick_size=0.00001
+        ) if risk_side in ("BUY", "SELL") else None
+        # Existing trade gates remain intact; a fresh D1-ATR risk plan is also required.
+        if signal in ("BUY", "SELL") and atr_levels is None:
+            signal = "HOLD"
+            execution_entry_price = None
+        trade_ready = bool(signal in ("BUY", "SELL") and execution_entry_price is not None and atr_levels is not None)
+        execution_blockers = []
+        if not validation_pass:
+            execution_blockers.append("forecast_validation_not_passed")
+        if blocking_window_active:
+            execution_blockers.append("high_impact_event_blocking_window")
+        if not biquote_quote.get("available"):
+            execution_blockers.append("quote_unavailable")
+        elif not feed_consistency:
+            execution_blockers.append("feed_consistency_check_failed")
+        if execution_entry_price is None:
+            execution_blockers.append("no_validated_structure_entry")
+        if daily_atr_14 is None:
+            execution_blockers.append("daily_atr_unavailable")
+        if risk_side is None:
+            execution_blockers.append("model_unavailable")
+        if horizon_conflict == "Conflicting Horizons":
+            execution_blockers.append("macro_horizon_conflict")
+        atr_entry_price = atr_levels.get("entry") if atr_levels else None
+        atr_stop_loss = atr_levels.get("stop_loss") if atr_levels else None
+        atr_take_profit = atr_levels.get("take_profit") if atr_levels else None
+        risk_level_status = (
+            "indicative_trade_ready" if trade_ready else
+            "reference_only" if atr_levels else
+            "unavailable_quote_or_daily_atr"
+        )
+        target_price = atr_take_profit if trade_ready else None
+        stop_loss = atr_stop_loss if trade_ready else None
 
         if signal in ("BUY", "SELL") and execution_entry_price is not None:
             setup_state = {
                 "signal": signal,
                 "setup_type": entry_levels.get("setup_type", "PULLBACK"),
                 "entry_price": float(execution_entry_price),
+                "risk_entry_price": float(atr_entry_price) if atr_entry_price is not None else None,
                 "entry_buffer": float((entry_levels.get("entry_buffer_pips") or 2.0) / 10000.0),
                 "forecast_days": req.forecast_days,
                 "probability_up": float(p_up_pure),
                 "rsi": round(current_rsi, 1) if current_rsi is not None else "N/A",
-                "atr": round(current_atr, 5),
-                "stop_loss": round(stop_loss, 5),
-                "target_price": round(target_price, 5),
+                "atr": round(current_atr, 5) if current_atr is not None else None,
+                "daily_atr_14": round(daily_atr_14, 6) if daily_atr_14 is not None else None,
+                "stop_loss": round(stop_loss, 5) if stop_loss is not None else None,
+                "target_price": round(target_price, 5) if target_price is not None else None,
                 "prep_alerted": False,
                 "entry_alerted": False,
                 "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -2406,11 +2454,25 @@ def get_short_term_forecast(req: ShortTermRequest):
 
         history = [{"date": d.strftime("%Y-%m-%d %H:%M:%S"), "price": float(r['Close'])} for d, r in df.tail(48).iterrows()]
 
+        forecast_timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         journal_record = {
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "spot": execution_entry_price if execution_entry_price is not None else current_price, "prob_up": round(p_up_pure, 4), "signal": signal,
-            "target": round(target_price, 5) if target_price else None, "stop": round(stop_loss, 5) if stop_loss else None,
-            "mtf_trend": mtf_alignment, "regime": market_regime, "adx": round(current_adx, 2), "forecast_days": req.forecast_days
+            "timestamp": forecast_timestamp, "spot": current_price,
+            "prob_up": round(p_up_pure, 4), "signal": signal,
+            "target": round(target_price, 5) if target_price is not None else None,
+            "stop": round(stop_loss, 5) if stop_loss is not None else None,
+            "mtf_trend": mtf_alignment, "regime": market_regime,
+            "adx": round(current_adx, 2), "forecast_days": req.forecast_days,
+            "directional_lean": lean_fields.get("directional_lean"),
+            "lean_confidence": lean_fields.get("lean_confidence"),
+            "lean_strength": lean_fields.get("lean_strength"),
+            "lean_validation_status": lean_fields.get("lean_validation_status"),
+            "daily_atr_14": round(daily_atr_14, 6) if daily_atr_14 is not None else None,
+            "quote_bid": live_bid, "quote_ask": live_ask,
+            "quote_timestamp_utc": biquote_quote.get("timestamp_utc"),
+            "quote_spread_pips": biquote_quote.get("spread_pips"),
+            "atr_entry_price": atr_entry_price, "atr_stop_loss": atr_stop_loss,
+            "atr_take_profit": atr_take_profit, "risk_level_status": risk_level_status,
+            "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc")
         }
         save_journal_record(journal_record)
 
@@ -2526,6 +2588,23 @@ def get_short_term_forecast(req: ShortTermRequest):
             "buy_price": buy_price,
             "sell_price": sell_price,
             "execution_entry_price": execution_entry_price,
+            "setup_entry_candidate_price": buy_price if signal == "BUY" else sell_price if signal == "SELL" else None,
+            "directional_lean": lean_fields.get("directional_lean"),
+            "lean_confidence": lean_fields.get("lean_confidence"),
+            "lean_strength": lean_fields.get("lean_strength"),
+            "lean_validation_status": lean_fields.get("lean_validation_status"),
+            "lean_status": lean_fields.get("lean_status"),
+            "trade_ready": trade_ready,
+            "execution_blockers": execution_blockers,
+            "daily_atr_14": daily_atr_14,
+            "daily_atr_metadata": daily_atr_meta,
+            "atr_entry_price": atr_entry_price,
+            "atr_stop_loss": atr_stop_loss,
+            "atr_take_profit": atr_take_profit,
+            "risk_level_status": risk_level_status,
+            "risk_levels_label": "indicative" if atr_levels else "unavailable",
+            "risk_level_reference_only": not trade_ready and atr_levels is not None,
+            "risk_level_method": "D1_Wilder_ATR14_stop_1.0_target_1.5",
             "buy_price_basis": "Forecast H1 structure entry level" if buy_price is not None else "Unavailable",
             "sell_price_basis": "Forecast H1 structure entry level" if sell_price is not None else "Unavailable",
             "entry_setup_type": entry_levels.get("setup_type", "NONE"),
@@ -2642,6 +2721,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         logger.exception("Short-term forecast failed")
         fallback_response = {
             "current_price": None, "forecast_days": req.forecast_days,
+            "directional_lean": None, "lean_confidence": None,
+            "lean_strength": None, "lean_validation_status": "unavailable",
+            "lean_status": "model unavailable", "trade_ready": False,
+            "execution_blockers": ["forecast_calculation_failed"],
+            "daily_atr_14": None, "atr_entry_price": None,
+            "atr_stop_loss": None, "atr_take_profit": None,
+            "risk_level_status": "unavailable", "risk_level_reference_only": False,
             "probability_up": None, "xgb_probability": None, "rf_probability": None,
             "model_disagreement": None, "target_up_rate": None,
             "validation_brier_score": None, "validation_accuracy": None,
@@ -2717,7 +2803,40 @@ def export_journal():
 
 @app.post("/backtest")
 def backtest(req: ShortTermRequest):
-    return {"status": "success", "message": "Backtest endpoint placeholder. Awaiting full chronological engine."}
+    """Replay saved directional leans using fixed daily-ATR levels and 72h exits."""
+    records = get_journal_rows(limit=None)
+    if not records:
+        return {"status": "insufficient_data", "message": "No saved forecast journal records are available yet."}
+    historical = pd.DataFrame()
+    source_errors = []
+    if TWELVE_DATA_KEY:
+        try:
+            url = f"https://api.twelvedata.com/time_series?symbol=EUR/USD&interval=1h&outputsize=5000&timezone=UTC&apikey={TWELVE_DATA_KEY}"
+            response = requests.get(url, timeout=10)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or "values" not in payload:
+                raise ValueError(str(payload.get("message", "Twelve Data history unavailable"))[:180])
+            historical = pd.DataFrame(payload["values"])
+            historical["datetime"] = pd.to_datetime(historical["datetime"], utc=True, errors="coerce")
+            historical = historical.set_index("datetime").rename(columns={
+                "open": "Open", "high": "High", "low": "Low", "close": "Close"
+            })
+        except Exception as exc:
+            source_errors.append(f"Twelve Data: {str(exc)[:160]}")
+    if historical.empty:
+        try:
+            historical = yf.Ticker("EURUSD=X").history(period="180d", interval="1h", timeout=10)
+            historical = historical.rename(columns={str(c): str(c).title() for c in historical.columns})
+            historical.index = pd.to_datetime(historical.index, utc=True, errors="coerce")
+        except Exception as exc:
+            source_errors.append(f"Yahoo Finance: {str(exc)[:160]}")
+    if historical.empty:
+        return {"status": "unavailable", "message": "Historical H1 data is unavailable.", "source_errors": source_errors}
+    result = backtest_atr_forecasts(records, historical, holding_hours=72, stop_atr=1.0, target_atr=1.5)
+    result["historical_candle_source"] = "Twelve Data" if TWELVE_DATA_KEY and not source_errors else "Yahoo Finance EURUSD=X"
+    result["request_forecast_days"] = req.forecast_days
+    return {"status": "success", "schema_version": "1.0", "data": result}
 
 @app.get("/diagnostics/calendar")
 def get_calendar_diagnostic():

@@ -1,0 +1,95 @@
+import numpy as np
+import pandas as pd
+
+from trade_risk import (
+    backtest_atr_forecasts, completed_daily_ohlc,
+    directional_lean_fields, trade_levels, wilder_atr,
+)
+
+
+def test_directional_lean_reports_direction_even_when_unproven():
+    result = directional_lean_fields(0.54, validation_pass=False)
+    assert result["directional_lean"] == "BUY"
+    assert result["lean_confidence"] == 0.54
+    assert result["lean_strength"] == "weak"
+    assert result["lean_validation_status"] == "unproven"
+
+
+def test_directional_lean_uses_sell_below_half_and_strength_bands():
+    sell = directional_lean_fields(0.46, validation_pass=True)
+    moderate = directional_lean_fields(0.57, validation_pass=True)
+    strong = directional_lean_fields(0.62, validation_pass=True)
+    assert sell["directional_lean"] == "SELL"
+    assert sell["lean_confidence"] == 0.54
+    assert moderate["lean_strength"] == "moderate"
+    assert strong["lean_strength"] == "strong"
+    assert strong["lean_validation_status"] == "validated"
+
+
+def test_missing_or_invalid_probability_is_model_unavailable():
+    for value in (None, np.nan, -0.1, 1.1, "invalid"):
+        result = directional_lean_fields(value, validation_pass=True)
+        assert result["directional_lean"] is None
+        assert result["lean_status"] == "model unavailable"
+        assert result["lean_validation_status"] == "unavailable"
+
+
+def test_trade_levels_use_ask_for_buy_and_bid_for_sell():
+    buy = trade_levels("BUY", bid=1.10000, ask=1.10010, atr=0.00100)
+    sell = trade_levels("SELL", bid=1.10000, ask=1.10010, atr=0.00100)
+    assert buy["entry"] == 1.10010
+    assert buy["stop_loss"] < buy["entry"] < buy["take_profit"]
+    assert sell["entry"] == 1.10000
+    assert sell["take_profit"] < sell["entry"] < sell["stop_loss"]
+
+
+def test_trade_levels_are_unavailable_when_quote_or_atr_is_missing_or_invalid():
+    assert trade_levels("BUY", None, 1.1, 0.001) is None
+    assert trade_levels("BUY", 1.1, None, 0.001) is None
+    assert trade_levels("BUY", 1.1, 1.1001, None) is None
+    assert trade_levels("BUY", 1.1002, 1.1001, 0.001) is None
+    assert trade_levels("SELL", 1.1, 1.1001, 0) is None
+
+
+def test_sunday_session_is_merged_into_monday_and_only_completed_days_are_used():
+    idx = pd.date_range("2026-01-04 20:00", "2026-01-05 23:00", freq="h", tz="UTC")
+    values = np.arange(len(idx), dtype=float)
+    frame = pd.DataFrame({"Open": 1.10 + values*0.00001, "High": 1.101 + values*0.00001,
+                          "Low": 1.099 + values*0.00001, "Close": 1.10 + values*0.00001}, index=idx)
+    completed = completed_daily_ohlc(frame, as_of=pd.Timestamp("2026-01-06 00:00", tz="UTC"))
+    assert pd.Timestamp("2026-01-05 00:00", tz="UTC") in completed.index
+    monday = completed.loc[pd.Timestamp("2026-01-05 00:00", tz="UTC")]
+    assert monday["Open"] == frame.loc[pd.Timestamp("2026-01-04 20:00", tz="UTC"), "Open"]
+    assert monday["High"] == frame["High"].max()
+    partial = completed_daily_ohlc(frame, as_of=pd.Timestamp("2026-01-05 12:00", tz="UTC"))
+    assert pd.Timestamp("2026-01-05 00:00", tz="UTC") not in partial.index
+
+
+def test_wilder_atr_returns_none_without_fifteen_completed_daily_bars():
+    idx = pd.date_range("2026-01-01", periods=14, freq="D", tz="UTC")
+    frame = pd.DataFrame({"High": 1.11, "Low": 1.09, "Close": 1.10}, index=idx)
+    assert wilder_atr(frame, period=14) is None
+
+
+def test_backtest_applies_stop_first_when_one_hour_touches_both_levels():
+    timestamp = pd.Timestamp("2026-01-01 12:10", tz="UTC")
+    idx = pd.date_range("2026-01-01 13:00", periods=75, freq="h", tz="UTC")
+    frame = pd.DataFrame({"Open": np.full(len(idx), 1.10010),
+                          "High": np.full(len(idx), 1.10300), "Low": np.full(len(idx), 1.09700),
+                          "Close": np.full(len(idx), 1.10010)}, index=idx)
+    record = {"timestamp": timestamp.isoformat(), "directional_lean": "BUY",
+              "lean_validation_status": "validated", "quote_bid": 1.10000,
+              "quote_ask": 1.10010, "daily_atr_14": 0.001}
+    result = backtest_atr_forecasts([record], frame)
+    assert result["metrics_all_leans"]["trade_count"] == 1
+    assert result["trades"][0]["exit_reason"] == "stop_loss"
+
+
+def test_backtest_skips_missing_quote_and_reports_no_trades():
+    result = backtest_atr_forecasts(
+        [{"timestamp": "2026-01-01T12:00:00Z", "directional_lean": "SELL", "daily_atr_14": 0.001}],
+        pd.DataFrame({"Open": [1.1], "High": [1.2], "Low": [1.0], "Close": [1.1]},
+                     index=pd.to_datetime(["2026-01-01T13:00:00Z"])),
+    )
+    assert result["status"] == "insufficient_matured_forecasts"
+    assert result["skipped"]["missing_quote_or_atr"] == 1

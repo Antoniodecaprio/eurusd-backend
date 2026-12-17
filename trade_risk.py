@@ -354,12 +354,17 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
 
     groups_output = {}
     for strength, group in strength_breakdown.items():
+        model_times = {trade["timestamp"] for trade in group["model"]}
+        buy_times = {trade["timestamp"] for trade in group["always_buy"]}
+        sell_times = {trade["timestamp"] for trade in group["always_sell"]}
         groups_output[strength] = {
             "origin_count": group["origin_count"],
             "model": _metrics(group["model"]),
             "always_buy": _metrics(group["always_buy"]),
             "always_sell": _metrics(group["always_sell"]),
-            "same_entry_timestamps": len(group["model"]) == len(group["always_buy"]) == len(group["always_sell"]),
+            "same_entry_timestamps": model_times == buy_times == sell_times == {
+                trade["timestamp"] for trade in group["model"]
+            } and len(model_times) == group["origin_count"],
         }
     return {
         "status": "evaluated" if origins else "insufficient_matured_forecasts",

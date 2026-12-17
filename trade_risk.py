@@ -192,7 +192,7 @@ def _simulate_atr_trade(side: str, timestamp: pd.Timestamp, bid: float, ask: flo
                         atr: float, future: pd.DataFrame, expiry: pd.Timestamp,
                         stop_atr: float, target_atr: float,
                         commission_round_turn_pips: float | None,
-                        swap_total_pips: float | None) -> dict | None:
+                        swap_pips_per_24h: float | None) -> dict | None:
     """Simulate one side. Spread is paid only through Bid/Ask entry and exit prices."""
     levels = trade_levels(side, bid, ask, atr, stop_atr, target_atr)
     if levels is None:
@@ -217,20 +217,26 @@ def _simulate_atr_trade(side: str, timestamp: pd.Timestamp, bid: float, ask: flo
         exit_reason, exit_time = "time_exit", bar_time
     sign = 1.0 if side == "BUY" else -1.0
     gross_pips = sign * (float(exit_price) - float(levels["entry"])) * 10000.0
-    costs_available = commission_round_turn_pips is not None and swap_total_pips is not None
+    holding_hours_actual = (pd.Timestamp(exit_time) - timestamp).total_seconds() / 3600
+    swap_charge_pips = (
+        float(swap_pips_per_24h) * holding_hours_actual / 24.0
+        if swap_pips_per_24h is not None else None
+    )
+    costs_available = commission_round_turn_pips is not None and swap_charge_pips is not None
     net_pips = (
-        gross_pips - float(commission_round_turn_pips) - float(swap_total_pips)
+        gross_pips - float(commission_round_turn_pips) - swap_charge_pips
         if costs_available else None
     )
     return {
         "side": side, "entry": levels["entry"], "stop_loss": levels["stop_loss"],
         "take_profit": levels["take_profit"], "exit_price": round(float(exit_price), 5),
         "exit_reason": exit_reason, "exit_timestamp": pd.Timestamp(exit_time).isoformat(),
-        "holding_hours_actual": round((pd.Timestamp(exit_time) - timestamp).total_seconds() / 3600, 2),
+        "holding_hours_actual": round(holding_hours_actual, 2),
         "spread_pips_accounted_by_quotes": round(spread * 10000.0, 2),
         "gross_pips": round(float(gross_pips), 4),
         "commission_round_turn_pips": commission_round_turn_pips,
-        "swap_total_pips": swap_total_pips,
+        "swap_pips_per_24h": swap_pips_per_24h,
+        "swap_charge_pips_prorated": round(float(swap_charge_pips), 4) if swap_charge_pips is not None else None,
         "net_pips": round(float(net_pips), 4) if net_pips is not None else None,
     }
 
@@ -239,8 +245,8 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
                            holding_hours: int = 72, stop_atr: float = 1.0,
                            target_atr: float = 1.5,
                            commission_round_turn_pips: float | None = None,
-                           buy_swap_total_pips: float | None = None,
-                           sell_swap_total_pips: float | None = None) -> dict:
+                           buy_swap_pips_per_24h: float | None = None,
+                           sell_swap_pips_per_24h: float | None = None) -> dict:
     """Compare model leans with always-BUY/SELL on identical, non-overlapping origins.
 
     Strength labels are descriptive groups. Within each group's exact forecast
@@ -263,11 +269,11 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
         return {"status": "unavailable", "reason": "historical_hourly_ohlc_unavailable", "trade_count": 0}
     if commission_round_turn_pips is not None and commission_round_turn_pips < 0:
         raise ValueError("Commission must be a non-negative round-turn cost in pips.")
-    for value in (buy_swap_total_pips, sell_swap_total_pips):
+    for value in (buy_swap_pips_per_24h, sell_swap_pips_per_24h):
         if value is not None and not np.isfinite(float(value)):
-            raise ValueError("Swap inputs must be finite signed pips per 72-hour trade.")
+            raise ValueError("Swap inputs must be finite signed pips per 24 hours.")
     costs_configured = all(value is not None for value in (
-        commission_round_turn_pips, buy_swap_total_pips, sell_swap_total_pips
+        commission_round_turn_pips, buy_swap_pips_per_24h, sell_swap_pips_per_24h
     ))
     ordered = sorted((row for row in records if isinstance(row, dict)),
                      key=lambda row: str(row.get("timestamp", "")))
@@ -331,7 +337,7 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
             ("always_buy", "BUY", buy_trades),
             ("always_sell", "SELL", sell_trades),
         ):
-            swap = buy_swap_total_pips if side == "BUY" else sell_swap_total_pips
+            swap = buy_swap_pips_per_24h if side == "BUY" else sell_swap_pips_per_24h
             outcome = _simulate_atr_trade(
                 side, timestamp, origin["bid"], origin["ask"], origin["atr"],
                 origin["future"], origin["expiry"], stop_atr, target_atr,
@@ -389,14 +395,15 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
             "exit": "BUY exits at estimated Bid; SELL exits at estimated Ask",
             "spread_accounting": "Spread is included once through Bid/Ask entry and exit prices; no additional spread deduction.",
             "commission_round_turn_pips": commission_round_turn_pips,
-            "buy_swap_total_pips_per_72h": buy_swap_total_pips,
-            "sell_swap_total_pips_per_72h": sell_swap_total_pips,
+            "buy_swap_pips_per_24h": buy_swap_pips_per_24h,
+            "sell_swap_pips_per_24h": sell_swap_pips_per_24h,
+            "swap_method": "Signed per-24h pip rate prorated by actual holding hours; this is an approximation, not exact broker rollover/triple-swap accounting.",
             "net_metrics_available": costs_configured,
             "missing_cost_inputs": [] if costs_configured else [
                 key for key, value in (
                     ("commission_round_turn_pips", commission_round_turn_pips),
-                    ("buy_swap_total_pips", buy_swap_total_pips),
-                    ("sell_swap_total_pips", sell_swap_total_pips),
+                    ("buy_swap_pips_per_24h", buy_swap_pips_per_24h),
+                    ("sell_swap_pips_per_24h", sell_swap_pips_per_24h),
                 ) if value is None
             ],
             "same_candle_stop_and_target": "stop_loss_first",
@@ -405,7 +412,7 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
         "limitations": [
             "BiQuote is indicative and not verified as the user's MT5 execution feed.",
             "The historical H1 file contains mid OHLC; exits convert it to Bid/Ask using the forecast's saved entry spread.",
-            "Commission and directional swap are included only when all three explicit per-trade cost inputs are supplied.",
+            "Commission and directional swap are included only when all three explicit cost inputs are supplied; swap is prorated by actual holding hours and does not model broker-specific rollover/triple-swap events.",
             "Weak, moderate and strong are descriptive model groups; each group's BUY/SELL baselines use identical forecast timestamps.",
             "Research replay only; results do not validate model probability or establish profitability.",
         ],

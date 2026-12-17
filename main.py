@@ -2263,7 +2263,7 @@ def get_short_term_forecast(req: ShortTermRequest):
         raw_signal = "HOLD"
         # The model can take minutes, so refresh the quote immediately before
         # deciding signal eligibility and constructing levels.
-        biquote_quote = fetch_biquote_quote(max_age_seconds=45)
+        biquote_quote = fetch_biquote_quote()
         live_bid = biquote_quote.get("bid") if biquote_quote.get("available") else None
         live_ask = biquote_quote.get("ask") if biquote_quote.get("available") else None
         feed_tolerance_pips = 5.0

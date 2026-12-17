@@ -319,8 +319,8 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
 
 
 def tune_on_development(records: list[dict], prices: pd.DataFrame,
-                        commission: float | None, buy_swap: float | None,
-                        sell_swap: float | None) -> tuple[float, float, dict]:
+                        commission: float | None, buy_swap_per_24h: float | None,
+                        sell_swap_per_24h: float | None) -> tuple[float, float, dict]:
     development, holdout = chronological_split(records, 0.70)
     if len(development) < 30 or len(holdout) < 10:
         raise RuntimeError(
@@ -335,7 +335,7 @@ def tune_on_development(records: list[dict], prices: pd.DataFrame,
         result = backtest_atr_forecasts(
             development, prices, stop_atr=stop, target_atr=target,
             commission_round_turn_pips=commission,
-            buy_swap_total_pips=buy_swap, sell_swap_total_pips=sell_swap,
+            buy_swap_pips_per_24h=buy_swap_per_24h, sell_swap_pips_per_24h=sell_swap_per_24h,
         )
         model_metrics = result["metrics_model_lean"]["all"]
         buy_metrics = result["metrics_always_buy"]["all"]
@@ -420,22 +420,22 @@ def main_cli() -> None:
 
     costs = (
         args.commission_round_turn_pips,
-        args.buy_swap_total_pips,
-        args.sell_swap_total_pips,
+        args.buy_swap_pips_per_24h,
+        args.sell_swap_pips_per_24h,
     )
     costs_complete = all(value is not None for value in costs)
     stop, target, tuning = tune_on_development(
         records, prices,
         args.commission_round_turn_pips if costs_complete else None,
-        args.buy_swap_total_pips if costs_complete else None,
-        args.sell_swap_total_pips if costs_complete else None,
+        args.buy_swap_pips_per_24h if costs_complete else None,
+        args.sell_swap_pips_per_24h if costs_complete else None,
     )
     _development_records, holdout_records = chronological_split(records, 0.70)
     holdout = backtest_atr_forecasts(
         holdout_records, prices, stop_atr=stop, target_atr=target,
         commission_round_turn_pips=args.commission_round_turn_pips if costs_complete else None,
-        buy_swap_total_pips=args.buy_swap_total_pips if costs_complete else None,
-        sell_swap_total_pips=args.sell_swap_total_pips if costs_complete else None,
+        buy_swap_pips_per_24h=args.buy_swap_pips_per_24h if costs_complete else None,
+        sell_swap_pips_per_24h=args.sell_swap_pips_per_24h if costs_complete else None,
     )
     result = {
         "status": "completed",
@@ -449,8 +449,8 @@ def main_cli() -> None:
         "assumed_spread_pips": args.spread_pips,
         "commission_and_swap_inputs": {
             "commission_round_turn_pips": args.commission_round_turn_pips,
-            "buy_swap_total_pips": args.buy_swap_total_pips,
-            "sell_swap_total_pips": args.sell_swap_total_pips,
+            "buy_swap_pips_per_24h": args.buy_swap_pips_per_24h,
+            "sell_swap_pips_per_24h": args.sell_swap_pips_per_24h,
             "net_costs_complete": costs_complete,
         },
         "multiplier_selection": tuning,

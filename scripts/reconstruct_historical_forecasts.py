@@ -99,7 +99,8 @@ def download_twelvedata_history(path: Path, start: str, end: str,
         time.sleep(0.15)
     if not path.exists():
         raise RuntimeError("No price history was saved.")
-    return load_ohlc(path)
+    saved = load_ohlc(path)
+    return saved.loc[(saved.index >= start_ts) & (saved.index <= end_ts)]
 
 
 def load_ohlc(path: Path, minimum_rows: int = 2500) -> pd.DataFrame:

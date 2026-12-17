@@ -386,10 +386,10 @@ def main_cli() -> None:
                         help="Optional development cap; omit for full history.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--commission-round-turn-pips", type=float, default=None)
-    parser.add_argument("--buy-swap-total-pips", type=float, default=None,
-                        help="Signed total BUY swap cost in pips per 72-hour trade.")
-    parser.add_argument("--sell-swap-total-pips", type=float, default=None,
-                        help="Signed total SELL swap cost in pips per 72-hour trade.")
+    parser.add_argument("--buy-swap-pips-per-24h", type=float, default=None,
+                        help="Signed BUY swap cost/credit in pips per 24 hours; prorated by holding time.")
+    parser.add_argument("--sell-swap-pips-per-24h", type=float, default=None,
+                        help="Signed SELL swap cost/credit in pips per 24 hours; prorated by holding time.")
     args = parser.parse_args()
 
     if args.download:

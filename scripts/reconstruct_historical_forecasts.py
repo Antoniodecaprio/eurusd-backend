@@ -235,7 +235,8 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
     """Reconstruct each origin; every training target must have matured earlier."""
     if not np.isfinite(spread_pips) or spread_pips <= 0:
         raise ValueError("Assumed spread must be a positive number of pips.")
-    data = add_historical_targets(frame, HORIZON_HOURS)
+    horizon = HORIZON_HOURS
+    data = add_historical_targets(frame, horizon)
     earliest = max(1100, 350 + 5 * 100 + horizon + 72)
     candidates = data.index[earliest:len(data) - horizon]
     if step_hours < horizon:

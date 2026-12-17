@@ -202,20 +202,37 @@ def build_price_only_feature_frame(ohlc: pd.DataFrame) -> tuple[pd.DataFrame, li
     return frame, features
 
 
+def add_historical_targets(frame: pd.DataFrame, horizon_hours: int = HORIZON_HOURS) -> pd.DataFrame:
+    """Attach forward labels; these labels are never used before target_end_time."""
+    data = frame.copy()
+    data["target_end_time"] = pd.Series(data.index, index=data.index).shift(-horizon_hours)
+    future_close = data["Close"].shift(-horizon_hours)
+    data["target"] = np.where(
+        future_close.notna(), (future_close > data["Close"]).astype(float), np.nan
+    )
+    data["target_log_return"] = np.log(future_close / data["Close"])
+    return data
+
+
+def matured_training_rows(data: pd.DataFrame, origin: pd.Timestamp) -> pd.DataFrame:
+    """Return only rows whose complete forward outcome ended before the origin."""
+    return data.loc[data["target_end_time"] < origin].dropna(subset=["target"]).copy()
+
+
+def chronological_split(records: list[dict], development_fraction: float = 0.70):
+    """Split sorted forecast origins; future holdout rows never enter tuning."""
+    ordered = sorted(records, key=lambda row: str(row["timestamp"]))
+    split = int(len(ordered) * development_fraction)
+    return ordered[:split], ordered[split:]
+
+
 def point_in_time_records(frame: pd.DataFrame, features: list[str],
                           spread_pips: float, step_hours: int,
                           max_origins: int | None = None) -> list[dict]:
     """Reconstruct each origin; every training target must have matured earlier."""
     if not np.isfinite(spread_pips) or spread_pips <= 0:
         raise ValueError("Assumed spread must be a positive number of pips.")
-    data = frame.copy()
-    horizon = HORIZON_HOURS
-    data["target_end_time"] = pd.Series(data.index, index=data.index).shift(-horizon)
-    future_close = data["Close"].shift(-horizon)
-    data["target"] = np.where(
-        future_close.notna(), (future_close > data["Close"]).astype(float), np.nan
-    )
-    data["target_log_return"] = np.log(future_close / data["Close"])
+    data = add_historical_targets(frame, HORIZON_HOURS)
     earliest = max(1100, 350 + 5 * 100 + horizon + 72)
     candidates = data.index[earliest:len(data) - horizon]
     if step_hours < horizon:
@@ -225,7 +242,7 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
         selected = selected[:max_origins]
     records: list[dict] = []
     for number, origin in enumerate(selected, start=1):
-        train = data.loc[data["target_end_time"] < origin].dropna(subset=["target"]).copy()
+        train = matured_training_rows(data, origin)
         # The date filter above is the key point-in-time guard: even though
         # features/targets were vectorized once, no immature outcome enters fit.
         if len(train) < 900 or train["target"].nunique() < 2:
@@ -293,8 +310,7 @@ def point_in_time_records(frame: pd.DataFrame, features: list[str],
 def tune_on_development(records: list[dict], prices: pd.DataFrame,
                         commission: float | None, buy_swap: float | None,
                         sell_swap: float | None) -> tuple[float, float, dict]:
-    split = max(1, int(len(records) * 0.70))
-    development, holdout = records[:split], records[split:]
+    development, holdout = chronological_split(records, 0.70)
     if len(development) < 30 or len(holdout) < 10:
         raise RuntimeError(
             f"Need at least 30 development and 10 later holdout origins; "
@@ -395,8 +411,7 @@ def main_cli() -> None:
         args.buy_swap_total_pips if costs_complete else None,
         args.sell_swap_total_pips if costs_complete else None,
     )
-    split = max(1, int(len(records) * 0.70))
-    holdout_records = records[split:]
+    _development_records, holdout_records = chronological_split(records, 0.70)
     holdout = backtest_atr_forecasts(
         holdout_records, prices, stop_atr=stop, target_atr=target,
         commission_round_turn_pips=args.commission_round_turn_pips if costs_complete else None,

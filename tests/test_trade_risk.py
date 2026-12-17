@@ -113,7 +113,7 @@ def test_strength_groups_compare_all_strategies_on_identical_origins_and_account
     }]
     result = backtest_atr_forecasts(
         records, frame, commission_round_turn_pips=0.8,
-        buy_swap_total_pips=0.2, sell_swap_total_pips=0.4,
+        buy_swap_pips_per_24h=0.2, sell_swap_pips_per_24h=0.4,
     )
     group = result["strength_breakdown"]["moderate"]
     assert group["origin_count"] == 1
@@ -124,7 +124,8 @@ def test_strength_groups_compare_all_strategies_on_identical_origins_and_account
     buy_trade = result["metrics_always_buy"]["all"]
     trade = result["trades"]
     model = next(row for row in trade if row["strategy"] == "model")
-    assert np.isclose(model["net_pips"], model["gross_pips"] - 0.8 - 0.2)
+    assert np.isclose(model["net_pips"], model["gross_pips"] - 0.8 - model["swap_charge_pips_prorated"])
+    assert np.isclose(model["swap_charge_pips_prorated"], 0.2 * model["holding_hours_actual"] / 24.0)
     assert result["cost_assumptions"]["spread_accounting"].startswith("Spread is included once")
     assert result["cost_assumptions"]["net_metrics_available"] is True
 

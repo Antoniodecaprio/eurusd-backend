@@ -2830,7 +2830,24 @@ def backtest(req: ShortTermRequest):
             source_errors.append(f"Yahoo Finance: {str(exc)[:160]}")
     if historical.empty:
         return {"status": "unavailable", "message": "Historical H1 data is unavailable.", "source_errors": source_errors}
-    result = backtest_atr_forecasts(records, historical, holding_hours=72, stop_atr=1.0, target_atr=1.5)
+    def _optional_cost_env(name):
+        raw = os.getenv(name)
+        if raw is None or not raw.strip():
+            return None
+        value = float(raw)
+        if not np.isfinite(value):
+            raise ValueError(f"{name} must be a finite number of pips.")
+        return value
+
+    commission_pips = _optional_cost_env("BACKTEST_COMMISSION_ROUND_TURN_PIPS")
+    buy_swap_pips = _optional_cost_env("BACKTEST_BUY_SWAP_TOTAL_PIPS")
+    sell_swap_pips = _optional_cost_env("BACKTEST_SELL_SWAP_TOTAL_PIPS")
+    result = backtest_atr_forecasts(
+        records, historical, holding_hours=72, stop_atr=1.0, target_atr=1.5,
+        commission_round_turn_pips=commission_pips,
+        buy_swap_total_pips=buy_swap_pips,
+        sell_swap_total_pips=sell_swap_pips,
+    )
     result["historical_candle_source"] = "Twelve Data" if TWELVE_DATA_KEY and not source_errors else "Yahoo Finance EURUSD=X"
     result["request_forecast_days"] = req.forecast_days
     return {"status": "success", "schema_version": "1.0", "data": result}

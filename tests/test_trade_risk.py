@@ -69,7 +69,7 @@ def test_wilder_atr_uses_all_first_fourteen_completed_true_ranges():
     idx = pd.date_range("2026-01-01", periods=14, freq="D", tz="UTC")
     frame = pd.DataFrame({"High": 1.11, "Low": 1.09, "Close": 1.10}, index=idx)
     assert wilder_atr(frame.iloc[:13], period=14) is None
-    assert wilder_atr(frame, period=14) == 0.02
+    assert np.isclose(wilder_atr(frame, period=14), 0.02)
 
 
 def test_backtest_applies_stop_first_when_one_hour_touches_both_levels():

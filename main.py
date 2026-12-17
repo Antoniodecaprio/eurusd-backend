@@ -2840,13 +2840,13 @@ def backtest(req: ShortTermRequest):
         return value
 
     commission_pips = _optional_cost_env("BACKTEST_COMMISSION_ROUND_TURN_PIPS")
-    buy_swap_pips = _optional_cost_env("BACKTEST_BUY_SWAP_TOTAL_PIPS")
-    sell_swap_pips = _optional_cost_env("BACKTEST_SELL_SWAP_TOTAL_PIPS")
+    buy_swap_pips = _optional_cost_env("BACKTEST_BUY_SWAP_PIPS_PER_24H")
+    sell_swap_pips = _optional_cost_env("BACKTEST_SELL_SWAP_PIPS_PER_24H")
     result = backtest_atr_forecasts(
         records, historical, holding_hours=72, stop_atr=1.0, target_atr=1.5,
         commission_round_turn_pips=commission_pips,
-        buy_swap_total_pips=buy_swap_pips,
-        sell_swap_total_pips=sell_swap_pips,
+        buy_swap_pips_per_24h=buy_swap_pips,
+        sell_swap_pips_per_24h=sell_swap_pips,
     )
     result["historical_candle_source"] = "Twelve Data" if TWELVE_DATA_KEY and not source_errors else "Yahoo Finance EURUSD=X"
     result["request_forecast_days"] = req.forecast_days

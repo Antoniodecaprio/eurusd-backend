@@ -143,3 +143,23 @@ def test_backtest_does_not_report_net_results_without_explicit_commission_and_bo
     assert result["cost_assumptions"]["net_metrics_available"] is False
     assert result["metrics_all_leans"]["total_net_pips"] is None
     assert result["metrics_all_leans"]["total_gross_pips"] is not None
+
+
+def test_backtest_includes_h1_bar_opened_at_exact_forecast_timestamp():
+    timestamp = pd.Timestamp("2026-01-01 13:00", tz="UTC")
+    idx = pd.date_range("2026-01-01 13:00", periods=74, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "Open": np.full(len(idx), 1.10010),
+        "High": np.full(len(idx), 1.10300),
+        "Low": np.full(len(idx), 1.09700),
+        "Close": np.full(len(idx), 1.10010),
+    }, index=idx)
+    record = {
+        "timestamp": timestamp.isoformat(), "directional_lean": "BUY",
+        "lean_validation_status": "unproven", "quote_bid": 1.10000,
+        "quote_ask": 1.10010, "daily_atr_14": 0.001,
+    }
+    result = backtest_atr_forecasts([record], frame)
+    assert result["metrics_all_leans"]["trade_count"] == 1
+    assert result["trades"][0]["exit_reason"] == "stop_loss"
+    assert result["trades"][0]["exit_timestamp"] == "2026-01-01T14:00:00+00:00"

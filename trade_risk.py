@@ -301,7 +301,10 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
         # All strategies start from the same timestamp list. Wait for a full
         # holding window before opening another origin, even if one strategy
         # exits early; this avoids strategy-dependent sample selection.
-        first_full = timestamp.floor("h") + pd.Timedelta(hours=1)
+        # Yahoo/Twelve Data H1 timestamps label candle opens. A candle opened
+        # at the forecast timestamp is fully observable one hour later; do not
+        # skip it when the forecast timestamp is exactly on the hour.
+        first_full = timestamp.ceil("h")
         future = frame.loc[frame.index >= first_full]
         if future.empty or not (future.index >= expiry).any():
             skipped["not_matured"] += 1

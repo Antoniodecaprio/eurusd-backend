@@ -329,18 +329,25 @@ def tune_on_development(records: list[dict], prices: pd.DataFrame,
             buy_swap_total_pips=buy_swap, sell_swap_total_pips=sell_swap,
         )
         model_metrics = result["metrics_model_lean"]["all"]
-        score = model_metrics["expectancy_net_pips"]
-        score_basis = "net_pips" if score is not None else "gross_pips"
-        if score is None:
-            score = model_metrics["expectancy_gross_pips"]
+        buy_metrics = result["metrics_always_buy"]["all"]
+        sell_metrics = result["metrics_always_sell"]["all"]
+        score_basis = "net_pips" if model_metrics["expectancy_net_pips"] is not None else "gross_pips"
+        model_score = model_metrics["expectancy_net_pips"] if score_basis == "net_pips" else model_metrics["expectancy_gross_pips"]
+        buy_score = buy_metrics["expectancy_net_pips"] if score_basis == "net_pips" else buy_metrics["expectancy_gross_pips"]
+        sell_score = sell_metrics["expectancy_net_pips"] if score_basis == "net_pips" else sell_metrics["expectancy_gross_pips"]
+        best_baseline = max(value for value in (buy_score, sell_score) if value is not None) if buy_score is not None or sell_score is not None else None
+        relative_edge = float(model_score - best_baseline) if model_score is not None and best_baseline is not None else None
         development_scores.append({
             "stop_atr": stop, "target_atr": target,
-            "score_pips_per_trade": score, "score_basis": score_basis,
+            "model_expectancy_pips_per_trade": model_score,
+            "best_baseline_expectancy_pips_per_trade": best_baseline,
+            "model_minus_best_baseline_pips_per_trade": relative_edge,
+            "score_basis": score_basis,
             "trades": model_metrics["trade_count"],
         })
-        if score is not None and model_metrics["trade_count"] >= 20:
-            if best is None or float(score) > best[2]:
-                best = (stop, target, float(score))
+        if relative_edge is not None and model_metrics["trade_count"] >= 20:
+            if best is None or relative_edge > best[2]:
+                best = (stop, target, float(relative_edge))
     if best is None:
         raise RuntimeError("No ATR multiplier pair had 20 development model trades.")
     return best[0], best[1], {
@@ -348,7 +355,8 @@ def tune_on_development(records: list[dict], prices: pd.DataFrame,
         "holdout_origin_count": len(holdout),
         "development_fraction": 0.70,
         "selected_stop_atr": best[0], "selected_target_atr": best[1],
-        "selection_score": best[2], "grid_scores": development_scores,
+        "selection_objective": "maximize_model_expectancy_minus_best_of_always_buy_or_always_sell_on_development_period",
+        "selection_score_pips_per_trade": best[2], "grid_scores": development_scores,
         "holdout_rule": "The later chronological 30% is not used in multiplier selection.",
     }
 

@@ -50,9 +50,11 @@ def download_twelvedata_history(path: Path, start: str, end: str,
     if end_ts <= start_ts:
         raise ValueError("--end must be later than --start")
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_ohlc(path) if path.exists() else pd.DataFrame()
+    existing = load_ohlc(path, minimum_rows=1) if path.exists() else pd.DataFrame()
     pieces = [existing] if not existing.empty else []
     cursor = start_ts
+    if not existing.empty and existing.index.min() <= start_ts and existing.index.max() >= start_ts:
+        cursor = max(start_ts, existing.index.max() + pd.Timedelta(hours=1))
     session = requests.Session()
     while cursor < end_ts:
         chunk_end = min(cursor + pd.Timedelta(days=chunk_days), end_ts)
@@ -100,7 +102,7 @@ def download_twelvedata_history(path: Path, start: str, end: str,
     return load_ohlc(path)
 
 
-def load_ohlc(path: Path) -> pd.DataFrame:
+def load_ohlc(path: Path, minimum_rows: int = 2500) -> pd.DataFrame:
     frame = pd.read_csv(path)
     time_col = "timestamp" if "timestamp" in frame.columns else "datetime"
     if time_col not in frame.columns:
@@ -122,7 +124,7 @@ def load_ohlc(path: Path) -> pd.DataFrame:
         & (frame["Low"] <= frame[["Open", "High", "Close"]].min(axis=1))
     )
     frame = frame.loc[valid]
-    if len(frame) < 2500:
+    if len(frame) < minimum_rows:
         raise ValueError(
             f"Only {len(frame)} valid H1 bars found. The reconstruction needs "
             "a multi-year history with enough matured training observations."

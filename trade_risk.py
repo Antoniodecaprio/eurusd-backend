@@ -65,7 +65,7 @@ def completed_daily_ohlc(hourly_ohlc: pd.DataFrame, as_of=None) -> pd.DataFrame:
 
 def wilder_atr(ohlc: pd.DataFrame, period: int = 14) -> float | None:
     """Wilder ATR seeded from period completed true ranges."""
-    if period < 1 or not isinstance(ohlc, pd.DataFrame) or len(ohlc) <= period:
+    if period < 1 or not isinstance(ohlc, pd.DataFrame) or len(ohlc) < period:
         return None
     if any(c not in ohlc for c in ("High", "Low", "Close")):
         return None
@@ -80,8 +80,9 @@ def wilder_atr(ohlc: pd.DataFrame, period: int = 14) -> float | None:
     tr[0] = high[0] - low[0]
     for i in range(1, len(ohlc)):
         tr[i] = max(high[i] - low[i], abs(high[i] - close[i-1]), abs(low[i] - close[i-1]))
-    atr = float(np.mean(tr[1:period+1]))
-    for value in tr[period+1:]:
+    # Seed Wilder ATR from the first 14 completed true ranges.
+    atr = float(np.mean(tr[:period]))
+    for value in tr[period:]:
         atr = ((period - 1) * atr + float(value)) / period
     return atr if np.isfinite(atr) and atr > 0 else None
 

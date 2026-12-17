@@ -199,7 +199,8 @@ def _simulate_atr_trade(side: str, timestamp: pd.Timestamp, bid: float, ask: flo
         return None
     spread = ask - bid
     exit_price = exit_reason = exit_time = None
-    for bar_time, bar in future.iterrows():
+    bars_before_expiry = future.loc[future.index < expiry]
+    for bar_time, bar in bars_before_expiry.iterrows():
         exit_price, exit_reason = _exit_touch(
             side, bar, spread, levels["stop_loss"], levels["take_profit"]
         )
@@ -301,7 +302,7 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
         # holding window before opening another origin, even if one strategy
         # exits early; this avoids strategy-dependent sample selection.
         first_full = timestamp.floor("h") + pd.Timedelta(hours=1)
-        future = frame.loc[(frame.index >= first_full) & (frame.index <= expiry)]
+        future = frame.loc[frame.index >= first_full]
         if future.empty or not (future.index >= expiry).any():
             skipped["not_matured"] += 1
             continue
@@ -367,6 +368,9 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
         "gross_break_even_win_rate_before_costs": float(stop_atr / (stop_atr + target_atr)),
         "origin_count": len(origins),
         "metrics_model_lean": grouped_metrics(model_trades),
+        "metrics_all_leans": _metrics(model_trades),
+        "metrics_validated_leans": _metrics([row for row in model_trades if row["validation_status"] == "validated"]),
+        "metrics_unproven_leans": _metrics([row for row in model_trades if row["validation_status"] != "validated"]),
         "metrics_always_buy": grouped_metrics(buy_trades),
         "metrics_always_sell": grouped_metrics(sell_trades),
         "strength_breakdown": groups_output,

@@ -1112,70 +1112,65 @@ def _fetch_supabase_journal(limit=20, offset=0, order="timestamp.desc"):
     return payload
 
 def save_journal_record(record):
-    if _supabase_is_configured():
-        try:
-            spot = record.get("spot")
-            probability = record.get("prob_up")
-            database_record = {
-                "timestamp": record.get("timestamp"),
-                "spot_price": spot,
-                "prob_up": probability,
-                "signal": record.get("signal"),
-                "target_price": record.get("target"),
-                "stop_loss": record.get("stop"),
-                "mtf_trend": record.get("mtf_trend"),
-                "regime": record.get("regime"),
-                "adx": record.get("adx"),
-                "current_price": spot,
-                "forecast_days": record.get("forecast_days"),
-                "probability_up": probability,
-                "symbol": "EUR/USD",
-                "payload": {"legacy_record": record},
-            }
-            url = f"{SUPABASE_URL}/rest/v1/forecast_journal"
-            response = requests.post(
-                url,
-                headers=_supabase_headers("return=minimal"),
-                json=database_record,
-                timeout=10,
-            )
-            response.raise_for_status()
-            logger.info("Forecast journal record saved to Supabase")
-            return
-        except Exception:
-            logger.exception("Supabase journal write failed; using local CSV fallback")
-
-    log_forecast_to_csv(record)
+    """Persist to Supabase without allowing journal faults to fail the forecast."""
+    if not _supabase_is_configured():
+        logger.error("Forecast journal unavailable: Supabase is not configured")
+        return False
+    try:
+        spot = record.get("spot")
+        probability = record.get("prob_up")
+        database_record = {
+            "timestamp": record.get("timestamp"),
+            "spot_price": spot,
+            "prob_up": probability,
+            "signal": record.get("signal"),
+            "target_price": record.get("target"),
+            "stop_loss": record.get("stop"),
+            "mtf_trend": record.get("mtf_trend"),
+            "regime": record.get("regime"),
+            "adx": record.get("adx"),
+            "current_price": spot,
+            "forecast_days": record.get("forecast_days"),
+            "probability_up": probability,
+            "symbol": "EUR/USD",
+            "payload": {"legacy_record": record},
+        }
+        url = f"{SUPABASE_URL}/rest/v1/forecast_journal"
+        response = requests.post(
+            url, headers=_supabase_headers("return=minimal"),
+            json=database_record, timeout=10,
+        )
+        response.raise_for_status()
+        logger.info("Forecast journal record saved to Supabase")
+        return True
+    except Exception:
+        logger.exception("Supabase journal write failed; forecast will continue without journal persistence")
+        return False
 
 def get_journal_rows(limit=None):
-    if _supabase_is_configured():
-        try:
-            if limit is not None:
-                db_rows = _fetch_supabase_journal(
-                    limit=limit, offset=0, order="timestamp.desc"
-                )
-                return [_legacy_row_from_supabase(row) for row in reversed(db_rows)]
-
-            all_rows = []
-            page_size = 1000
-            max_rows = 50000
-            while len(all_rows) < max_rows:
-                db_rows = _fetch_supabase_journal(
-                    limit=min(page_size, max_rows - len(all_rows)),
-                    offset=len(all_rows),
-                    order="timestamp.asc",
-                )
-                all_rows.extend(_legacy_row_from_supabase(row) for row in db_rows)
-                if len(db_rows) < page_size:
-                    break
-            if len(all_rows) >= max_rows:
-                logger.warning("Journal export reached the 50,000-row safety limit")
-            return all_rows
-        except Exception:
-            logger.exception("Supabase journal read failed; trying local CSV fallback")
-
-    rows = _read_local_journal()
-    return rows[-limit:] if limit is not None else rows
+    if not _supabase_is_configured():
+        raise RuntimeError("Durable forecast journal unavailable: Supabase is not configured")
+    try:
+        if limit is not None:
+            db_rows = _fetch_supabase_journal(limit=limit, offset=0, order="timestamp.desc")
+            return [_legacy_row_from_supabase(row) for row in reversed(db_rows)]
+        all_rows = []
+        page_size = 1000
+        max_rows = 50000
+        while len(all_rows) < max_rows:
+            db_rows = _fetch_supabase_journal(
+                limit=min(page_size, max_rows - len(all_rows)),
+                offset=len(all_rows), order="timestamp.asc",
+            )
+            all_rows.extend(_legacy_row_from_supabase(row) for row in db_rows)
+            if len(db_rows) < page_size:
+                break
+        if len(all_rows) >= max_rows:
+            logger.warning("Journal export reached the 50,000-row safety limit")
+        return all_rows
+    except Exception as exc:
+        logger.exception("Supabase journal read failed; refusing ephemeral CSV fallback")
+        raise RuntimeError("Durable forecast journal read failed") from exc
 
 def build_journal_csv_response(rows):
     output = io.StringIO()
@@ -2474,7 +2469,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_take_profit": atr_take_profit, "risk_level_status": risk_level_status,
             "candle_timestamp_utc": candle_meta.get("last_candle_timestamp_utc")
         }
-        save_journal_record(journal_record)
+        journal_saved = save_journal_record(journal_record)
 
         last_signal = get_last_signal()
 
@@ -2594,6 +2589,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "lean_strength": lean_fields.get("lean_strength"),
             "lean_validation_status": lean_fields.get("lean_validation_status"),
             "lean_status": lean_fields.get("lean_status"),
+            "journal_saved": journal_saved,
+            "journal_warning": None if journal_saved else "Forecast calculated, but journal persistence failed. This forecast was not saved.",
             "trade_ready": trade_ready,
             "execution_blockers": execution_blockers,
             "daily_atr_14": daily_atr_14,

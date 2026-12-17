@@ -38,3 +38,25 @@ def test_historical_development_and_holdout_split_is_chronological():
     assert set(row["timestamp"] for row in development).isdisjoint(
         row["timestamp"] for row in holdout
     )
+
+
+def test_offline_cli_exposes_cost_flags_used_by_the_evaluator(monkeypatch):
+    import contextlib
+    import io
+    import sys
+
+    from scripts.reconstruct_historical_forecasts import main_cli
+
+    monkeypatch.setattr(sys, "argv", ["reconstruct_historical_forecasts.py", "--help"])
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            main_cli()
+    except SystemExit as exc:
+        assert exc.code == 0
+    help_text = output.getvalue()
+    assert "--commission-round-turn-pips" in help_text
+    assert "--buy-swap-pips-per-24h" in help_text
+    assert "--sell-swap-pips-per-24h" in help_text
+    assert "--buy-swap-total-pips" not in help_text
+    assert "--sell-swap-total-pips" not in help_text

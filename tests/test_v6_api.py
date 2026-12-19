@@ -11,6 +11,12 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_health_accepts_head_for_free_uptime_monitors(self):
+        response = self.client.head("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response.headers.get("content-type"), "application/json")
+
     def test_status_enables_research_forecasts_but_disables_execution(self):
         data = self.client.get("/v6/status").json()
         self.assertFalse(data["mt5_execution_enabled"])

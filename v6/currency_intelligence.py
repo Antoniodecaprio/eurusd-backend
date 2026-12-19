@@ -562,6 +562,10 @@ def _merge_slow_context(
 ) -> pd.DataFrame:
     if reference is None or reference.empty:
         return features
+    # Build the slow-context block off-frame and concatenate once. Repeated
+    # column insertion fragmented the feature frame and caused avoidable
+    # copies during the subsequent rolling-feature and model-matrix stages.
+    additions: dict[str, np.ndarray] = {}
     for column in reference.columns:
         series = pd.to_numeric(reference[column], errors="coerce").dropna().sort_index()
         if series.empty:
@@ -580,11 +584,17 @@ def _merge_slow_context(
             )
         joined = joined.where(age_days <= maximum_age_days)
         if joined.notna().sum() >= 80:
-            features[column] = joined.to_numpy(dtype=float)
-            features[f"{column}_age_days"] = age_days.where(
+            additions[column] = joined.to_numpy(dtype=float)
+            additions[f"{column}_age_days"] = age_days.where(
                 age_days <= maximum_age_days
             ).to_numpy(dtype=float)
-    return features
+    if not additions:
+        return features
+    return pd.concat(
+        [features, pd.DataFrame(additions, index=index)],
+        axis=1,
+        copy=False,
+    )
 
 
 
@@ -817,11 +827,13 @@ def build_currency_features(
     # Preserve official slow context and its age; it is never treated as intraday data.
     # Expired monthly rate spreads must remain missing until the common
     # optional-feature handling below adds an explicit missingness flag.
-    for column in list(features.columns):
-        if column.startswith("ecb_") or column.startswith("fred_"):
-            if column.startswith("fred_us_minus_euro_"):
-                continue
-            features[column] = features[column].fillna(0.0)
+    official_columns = [
+        column for column in features.columns
+        if (column.startswith("ecb_") or column.startswith("fred_"))
+        and not column.startswith("fred_us_minus_euro_")
+    ]
+    if official_columns:
+        features.loc[:, official_columns] = features[official_columns].fillna(0.0)
     features = features.replace([np.inf, -np.inf], np.nan)
     required = [
         "eur_strength_return", "usd_strength_return", "relative_strength_return",
@@ -832,11 +844,19 @@ def build_currency_features(
     # Optional diagnostic features can be undefined in quiet markets. Preserve
     # a missingness flag and use a neutral value rather than discarding the latest bar.
     optional_columns = [column for column in features.columns if column not in required]
-    for column in optional_columns:
-        if features[column].isna().any():
-            features[f"{column}_missing"] = features[column].isna().astype(float)
-            features[column] = features[column].fillna(0.0)
-    features = features.replace([np.inf, -np.inf], 0.0)
+    missing_flags = {
+        f"{column}_missing": features[column].isna().to_numpy(dtype=float)
+        for column in optional_columns if features[column].isna().any()
+    }
+    if missing_flags:
+        features = pd.concat(
+            [features, pd.DataFrame(missing_flags, index=features.index)],
+            axis=1,
+            copy=False,
+        )
+    if optional_columns:
+        features = features.fillna(value={column: 0.0 for column in optional_columns})
+    features = features.replace([np.inf, -np.inf], 0.0).copy()
     if features.empty or features.index[-1] != index[-1]:
         raise CurrencyIntelligenceError("latest_currency_features_not_synchronized")
     latest = features.iloc[-1]

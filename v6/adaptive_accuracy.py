@@ -255,7 +255,8 @@ def adaptive_accuracy_validation(
             key = f"drift_shrinkage={best_shrinkage:.2f};volatility_window={best_vol_window}"
             selected_counts[key] = selected_counts.get(key, 0) + 1
             selected_by_origin.append({
-                "forecast_origin": timestamps[outer].isoformat(),
+                "forecast_origin": timestamps[outer - 1].isoformat(),
+                "target_timestamp": timestamps[outer + horizon - 1].isoformat(),
                 "drift_shrinkage": float(best_shrinkage),
                 "volatility_window": int(best_vol_window),
             })

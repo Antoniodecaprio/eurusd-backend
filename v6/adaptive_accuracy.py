@@ -3,11 +3,38 @@
 Hyperparameters are selected using an inner chronological validation segment
 inside each outer training prefix. The selected configuration is then scored
 on the next unseen horizon. No production model is mutated or promoted.
+
+Performance design
+------------------
+A candidate forecast made from ``logs[:t]`` depends only on the data before
+``t``. It does not depend on which outer origin is scoring it, and the drift
+and volatility statistics inside it do not depend on the horizon (the horizon
+only scales them in closed form). The previous implementation nevertheless
+rebuilt every forecast from scratch (``np.diff``, ``np.quantile``, ``np.var``
+on overlapping slices) for each outer origin, candidate and inner origin, which
+was roughly 65,000 scalar forecasts for one default H1 run.
+
+This version
+
+1. computes the horizon-independent statistics once per origin, vectorised;
+2. builds every candidate forecast, price error and Brier input once per
+   (horizon, origin) as arrays;
+3. reuses those arrays for candidate scoring, probability calibration and the
+   random-walk baseline (which is simply the zero-drift row of the same grid).
+
+The candidate grid, horizons, inner/outer validation origins, selection rule,
+calibration, leakage protection and response schema are unchanged. The
+transcendental functions still come from ``math`` so probabilities and prices
+match the scalar reference bit for bit; see
+``test_adaptive_accuracy_equivalence.py`` for the comparison against the
+previous implementation.
 """
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from math import erf, exp, log, sqrt
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -20,6 +47,14 @@ router = APIRouter()
 PIP = 0.0001
 DRIFT_SHRINKAGES = (0.0, 0.25, 0.5, 0.75, 1.0)
 VOLATILITY_WINDOWS = (50, 100, 200)
+DRIFT_WINDOW = 200
+INNER_START_FRACTION = 0.55
+INNER_MIN_START = 200
+MAX_INNER_ORIGINS = 80
+MIN_INNER_ORIGINS = 10
+_SQRT2 = sqrt(2.0)
+_WINSOR_QUANTILES = (0.05, 0.95)
+_CHUNK_ROWS = 1024  # bounds temporary memory when gathering rolling windows
 
 
 def _normal_cdf(value: float) -> float:
@@ -27,7 +62,12 @@ def _normal_cdf(value: float) -> float:
 
 
 def _forecast(train: np.ndarray, horizon: int, shrinkage: float, vol_window: int) -> tuple[float, float, float]:
-    """Return log-price mean, variance and raw probability above current price."""
+    """Return log-price mean, variance and raw probability above current price.
+
+    Scalar reference implementation. The fast path below reproduces it in bulk;
+    this version is still used for origins that do not yet have a full window
+    of history and by the equivalence tests.
+    """
     returns = np.diff(train)
     if len(returns) < 30:
         raise ValueError("insufficient_returns")
@@ -87,6 +127,7 @@ def _calibrate(probability: float, calibration: dict[str, Any]) -> float:
 
 def _candidate_score(logs: np.ndarray, origins: list[int], horizon: int,
                      shrinkage: float, vol_window: int) -> dict[str, float]:
+    """Scalar reference scorer. No longer on the hot path; kept for tests and audits."""
     errors, briers = [], []
     for origin in origins:
         mean, variance, probability = _forecast(logs[:origin], horizon, shrinkage, vol_window)
@@ -99,6 +140,140 @@ def _candidate_score(logs: np.ndarray, origins: list[int], horizon: int,
         "brier": float(np.mean(briers)),
         "n": int(len(errors)),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Bulk (vectorised) forecast machinery
+# --------------------------------------------------------------------------- #
+
+def _apply(func: Callable[[float], float], values: np.ndarray) -> np.ndarray:
+    """Apply a ``math`` function element-wise so results equal the scalar reference exactly."""
+    flat = np.ascontiguousarray(values, dtype=float).ravel()
+    out = np.fromiter(map(func, flat.tolist()), dtype=float, count=flat.size)
+    return out.reshape(np.shape(values))
+
+
+def _origin_statistics(returns: np.ndarray, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Horizon-independent forecast inputs for every origin, computed in bulk.
+
+    For the training set ``logs[:origin]`` (whose returns are
+    ``returns[:origin - 1]``) this returns:
+
+    * ``drift_mean``      - mean of the last ``DRIFT_WINDOW`` returns, shape (K,)
+    * ``robust_variance`` - winsorised per-bar variance for each volatility
+      window, shape (len(VOLATILITY_WINDOWS), K)
+    * ``short``           - origins without a full window of history. Their
+      values here are placeholders; the caller fills them with the scalar
+      ``_forecast`` so edge-case behaviour is unchanged.
+    """
+    n_returns = origins - 1
+    widest = max(DRIFT_WINDOW, *VOLATILITY_WINDOWS)
+    short = n_returns < widest
+    drift_mean = np.zeros(len(origins))
+    robust_variance = np.ones((len(VOLATILITY_WINDOWS), len(origins)))
+    full = np.flatnonzero(~short)
+    windows = sorted(set(VOLATILITY_WINDOWS) | {DRIFT_WINDOW})
+    for start in range(0, len(full), _CHUNK_ROWS):
+        rows = full[start:start + _CHUNK_ROWS]
+        ends = n_returns[rows]
+        for window in windows:
+            # Row i is returns[ends[i] - window : ends[i]], i.e. only data before the origin.
+            sample = np.ascontiguousarray(returns[(ends - window)[:, None] + np.arange(window)])
+            if window == DRIFT_WINDOW:
+                drift_mean[rows] = sample.mean(axis=1)
+            if window in VOLATILITY_WINDOWS:
+                lo, hi = np.quantile(sample, _WINSOR_QUANTILES, axis=1)
+                robust = np.clip(sample, lo[:, None], hi[:, None])
+                robust_variance[VOLATILITY_WINDOWS.index(window), rows] = robust.var(axis=1, ddof=1)
+    return drift_mean, robust_variance, short
+
+
+@dataclass
+class _CandidateTables:
+    """Every candidate forecast for one horizon.
+
+    ``S`` rows are drift shrinkages (grid first, then a zero-drift row if the
+    grid does not already contain one), ``W`` the volatility windows and ``K``
+    the sorted forecast origins (training set ``logs[:origin]``).
+    """
+
+    origins: np.ndarray          # (K,)
+    mean_log: np.ndarray         # (S, K)  forecast log price
+    variance: np.ndarray         # (W, K)  forecast variance over the horizon
+    probability: np.ndarray      # (S, W, K) raw P(price above last observation)
+    predicted_price: np.ndarray  # (S, K)
+    error_pips: np.ndarray       # (S, K)  |forecast - realised| in pips
+    actual_price: np.ndarray     # (K,)
+    outcome: np.ndarray          # (K,)    1.0 if the target is above the last observation
+
+    def positions(self, origins: Any) -> np.ndarray:
+        origins = np.asarray(origins)
+        pos = np.searchsorted(self.origins, origins)
+        clipped = np.minimum(pos, len(self.origins) - 1)
+        if not np.array_equal(self.origins[clipped], origins):
+            raise RuntimeError("origin_missing_from_candidate_table")
+        return pos
+
+
+def _candidate_tables(
+    logs: np.ndarray,
+    returns: np.ndarray,
+    origins: np.ndarray,
+    horizon: int,
+    drift_mean: np.ndarray,
+    robust_variance: np.ndarray,
+    short: np.ndarray,
+    shrinkages: list[float],
+) -> _CandidateTables:
+    last = logs[origins - 1]
+    actual_log = logs[origins + horizon - 1]
+    with np.errstate(all="ignore"):
+        drift = drift_mean[None, :] * np.asarray(shrinkages, dtype=float)[:, None]
+        mean_log = last[None, :] + horizon * drift
+        variance = robust_variance * horizon
+        # Same degenerate-variance fallback as the scalar reference (rare: flat price feeds).
+        degenerate = ~np.isfinite(variance) | (variance <= 1e-14)
+        for j, k in zip(*np.nonzero(degenerate)):
+            n = int(origins[k]) - 1
+            sample = returns[n - min(VOLATILITY_WINDOWS[j], n):n]
+            variance[j, k] = max(float(np.var(sample, ddof=1)) * horizon, 1e-14)
+        z = (mean_log[:, None, :] - last[None, None, :]) / np.sqrt(variance)[None, :, :]
+        probability = np.clip(0.5 * (1.0 + _apply(erf, z / _SQRT2)), 1e-6, 1 - 1e-6)
+
+    for k in np.flatnonzero(short):
+        train = logs[:origins[k]]
+        for si, shrinkage in enumerate(shrinkages):
+            for wi, window in enumerate(VOLATILITY_WINDOWS):
+                m, v, p = _forecast(train, horizon, shrinkage, window)
+                mean_log[si, k], variance[wi, k], probability[si, wi, k] = m, v, p
+
+    predicted_price = _apply(exp, mean_log)
+    actual_price = _apply(exp, actual_log)
+    return _CandidateTables(
+        origins=origins,
+        mean_log=mean_log,
+        variance=variance,
+        probability=probability,
+        predicted_price=predicted_price,
+        error_pips=np.abs(predicted_price - actual_price[None, :]) / PIP,
+        actual_price=actual_price,
+        outcome=(actual_log > last).astype(float),
+    )
+
+
+def _plan_origins(n_logs: int, horizon: int, minimum_training_candles: int,
+                  max_origins: int) -> tuple[list[int], list[tuple[int, np.ndarray]]]:
+    """Outer origins and, for each, its inner validation origins (no model evaluation)."""
+    outer_origins = list(range(minimum_training_candles, n_logs - horizon + 1, horizon))
+    if len(outer_origins) > max_origins:
+        stride = int(np.ceil(len(outer_origins) / max_origins))
+        outer_origins = outer_origins[::stride]
+    plan = []
+    for outer in outer_origins:
+        inner_start = max(INNER_MIN_START, int(outer * INNER_START_FRACTION))
+        inner = np.arange(inner_start, outer - horizon + 1, horizon)[-MAX_INNER_ORIGINS:]
+        plan.append((outer, inner))
+    return outer_origins, plan
 
 
 def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
@@ -153,6 +328,10 @@ def _reliability(records: list[dict[str, float]], bins: int = 10) -> list[dict[s
     return output
 
 
+def _ms(seconds: float) -> float:
+    return round(seconds * 1000.0, 1)
+
+
 def adaptive_accuracy_validation(
     candles: pd.DataFrame,
     timeframe: str,
@@ -162,6 +341,8 @@ def adaptive_accuracy_validation(
     horizons: list[int] | None = None,
 ) -> dict[str, Any]:
     """Nested walk-forward tuning, probability calibration and untouched outer scoring."""
+    clock = time.perf_counter
+    started = clock()
     tf = timeframe.upper()
     defaults = {"M15": [1, 4, 16], "H1": [1, 4, 12, 24], "H4": [1, 2, 6], "D1": [1, 5, 10]}
     if tf not in defaults:
@@ -180,16 +361,39 @@ def adaptive_accuracy_validation(
     if len(prices) <= minimum_training_candles + 30:
         raise ForecastModelError("insufficient_history_for_nested_validation")
     logs = np.log(prices)
+    returns = np.diff(logs)
     selected_horizons = sorted(set(int(h) for h in (horizons or defaults[tf])))
     if not selected_horizons or any(h < 1 or h > 168 for h in selected_horizons):
         raise ValueError("invalid_horizons")
 
+    # 1. Plan every outer/inner origin. Bookkeeping only: nothing is forecast yet.
+    plans = {h: _plan_origins(len(logs), h, minimum_training_candles, max_origins)
+             for h in selected_horizons}
+    needed: dict[int, np.ndarray] = {}
+    for h, (_, plan) in plans.items():
+        usable = [np.append(inner, outer) for outer, inner in plan if len(inner) >= MIN_INNER_ORIGINS]
+        if usable:
+            needed[h] = np.unique(np.concatenate(usable))
+    planned_at = clock()
+
+    # 2. Horizon-independent statistics, once per distinct origin across all horizons.
+    all_origins = np.empty(0, dtype=int)
+    if needed:
+        all_origins = np.unique(np.concatenate(list(needed.values())))
+        drift_mean, robust_variance, short = _origin_statistics(returns, all_origins)
+    statistics_at = clock()
+
+    # The random-walk baseline is the zero-drift row of the same grid.
+    shrinkages = list(DRIFT_SHRINKAGES)
+    if 0.0 not in shrinkages:
+        shrinkages.append(0.0)
+    baseline_row = shrinkages.index(0.0)
+    n_grid, n_windows = len(DRIFT_SHRINKAGES), len(VOLATILITY_WINDOWS)
+    table_seconds = scoring_seconds = 0.0
+
     horizon_output: dict[str, Any] = {}
     for horizon in selected_horizons:
-        outer_origins = list(range(minimum_training_candles, len(logs) - horizon + 1, horizon))
-        if len(outer_origins) > max_origins:
-            stride = int(np.ceil(len(outer_origins) / max_origins))
-            outer_origins = outer_origins[::stride]
+        outer_origins, plan = plans[horizon]
         adaptive_records: list[dict[str, float]] = []
         baseline_records: list[dict[str, float]] = []
         selected_counts: dict[str, int] = {}
@@ -197,60 +401,64 @@ def adaptive_accuracy_validation(
         calibration_methods: dict[str, int] = {}
         tuning_failures = 0
 
-        for outer in outer_origins:
-            prefix = logs[:outer]
-            inner_start = max(200, int(len(prefix) * 0.55))
-            inner_origins = list(range(inner_start, len(prefix) - horizon + 1, horizon))
-            if len(inner_origins) > 80:
-                inner_origins = inner_origins[-80:]
-            if len(inner_origins) < 10:
+        # 3. Every candidate forecast for this horizon, built once.
+        tables = None
+        if horizon in needed:
+            lap = clock()
+            rows = np.searchsorted(all_origins, needed[horizon])
+            tables = _candidate_tables(
+                logs, returns, needed[horizon], horizon,
+                drift_mean[rows], robust_variance[:, rows], short[rows], shrinkages,
+            )
+            table_seconds += clock() - lap
+
+        lap = clock()
+        for outer, inner in plan:
+            if len(inner) < MIN_INNER_ORIGINS:
                 tuning_failures += 1
                 continue
 
-            candidates = []
-            for shrinkage in DRIFT_SHRINKAGES:
-                for vol_window in VOLATILITY_WINDOWS:
-                    score = _candidate_score(
-                        prefix, inner_origins, horizon, shrinkage, vol_window
-                    )
-                    candidates.append((score["mae_pips"], score["brier"],
-                                       shrinkage, vol_window, score["n"]))
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            _, _, best_shrinkage, best_vol_window, inner_n = candidates[0]
+            # Inner chronological validation: every inner target precedes `outer`.
+            pos = tables.positions(inner)
+            mae = np.take(tables.error_pips[:n_grid], pos, axis=1).mean(axis=1)
+            brier = np.square(np.take(tables.probability[:n_grid], pos, axis=2)
+                              - tables.outcome[pos]).mean(axis=2)
+            # Candidates are ordered (shrinkage, window) as before; lexsort is stable, so ties
+            # resolve exactly like the original sort on (MAE, Brier).
+            order = np.lexsort((brier.reshape(-1), np.repeat(mae, n_windows)))
+            best_i, best_j = divmod(int(order[0]), n_windows)
+            best_shrinkage = DRIFT_SHRINKAGES[best_i]
+            best_vol_window = VOLATILITY_WINDOWS[best_j]
 
-            # Calibrator is fitted only on the inner validation forecasts, all of
-            # which precede the outer test target.
-            raw_probs, rw_raw_probs, inner_outcomes = [], [], []
-            for inner in inner_origins:
-                _, _, p = _forecast(prefix[:inner], horizon, best_shrinkage, best_vol_window)
-                _, _, rw_p = _forecast(prefix[:inner], horizon, 0.0, best_vol_window)
-                raw_probs.append(p)
-                rw_raw_probs.append(rw_p)
-                inner_outcomes.append(float(prefix[inner + horizon - 1] > prefix[inner - 1]))
-            calibration = _platt_fit(raw_probs, inner_outcomes)
-            rw_calibration = _platt_fit(rw_raw_probs, inner_outcomes)
+            # Calibrators are fitted only on inner validation forecasts, all of which
+            # precede the outer test target. They reuse the grid's forecasts.
+            inner_outcomes = tables.outcome[pos]
+            calibration = _platt_fit(tables.probability[best_i, best_j, pos], inner_outcomes)
+            rw_calibration = _platt_fit(tables.probability[baseline_row, best_j, pos], inner_outcomes)
             for fitted_calibration in (calibration, rw_calibration):
                 method = fitted_calibration["method"]
                 calibration_methods[method] = calibration_methods.get(method, 0) + 1
 
-            mean, variance, raw_probability = _forecast(
-                prefix, horizon, best_shrinkage, best_vol_window
-            )
-            probability = _calibrate(raw_probability, calibration)
-            actual_log = float(logs[outer + horizon - 1])
+            # Untouched outer scoring.
+            k = int(tables.positions([outer])[0])
+            actual_price = float(tables.actual_price[k])
+            outcome = float(tables.outcome[k])
             adaptive_records.append({
-                "actual_price": exp(actual_log), "predicted_price": exp(mean),
-                "mean_log": mean, "variance": variance,
-                "probability": probability,
-                "outcome": float(actual_log > prefix[-1]),
+                "actual_price": actual_price,
+                "predicted_price": float(tables.predicted_price[best_i, k]),
+                "mean_log": float(tables.mean_log[best_i, k]),
+                "variance": float(tables.variance[best_j, k]),
+                "probability": _calibrate(float(tables.probability[best_i, best_j, k]), calibration),
+                "outcome": outcome,
             })
-            rw_mean, rw_variance, rw_raw_probability = _forecast(prefix, horizon, 0.0, best_vol_window)
-            rw_probability = _calibrate(rw_raw_probability, rw_calibration)
             baseline_records.append({
-                "actual_price": exp(actual_log), "predicted_price": exp(rw_mean),
-                "mean_log": rw_mean, "variance": rw_variance,
-                "probability": rw_probability,
-                "outcome": float(actual_log > prefix[-1]),
+                "actual_price": actual_price,
+                "predicted_price": float(tables.predicted_price[baseline_row, k]),
+                "mean_log": float(tables.mean_log[baseline_row, k]),
+                "variance": float(tables.variance[best_j, k]),
+                "probability": _calibrate(float(tables.probability[baseline_row, best_j, k]),
+                                          rw_calibration),
+                "outcome": outcome,
             })
             key = f"drift_shrinkage={best_shrinkage:.2f};volatility_window={best_vol_window}"
             selected_counts[key] = selected_counts.get(key, 0) + 1
@@ -263,6 +471,8 @@ def adaptive_accuracy_validation(
 
         adaptive_metrics = _metrics(adaptive_records)
         baseline_metrics = _metrics(baseline_records)
+        scoring_seconds += clock() - lap
+
         def skill(metric: str) -> float | None:
             a, b = adaptive_metrics.get(metric), baseline_metrics.get(metric)
             return float(1 - a / b) if a is not None and b is not None and b > 0 else None
@@ -306,6 +516,13 @@ def adaptive_accuracy_validation(
         "last_timestamp": timestamps[-1].isoformat(),
         "promotion_policy": "research_only_no_automatic_production_promotion",
         "trading_enabled": False,
+        "timings_ms": {
+            "origin_planning": _ms(planned_at - started),
+            "rolling_statistics": _ms(statistics_at - planned_at),
+            "candidate_forecasts": _ms(table_seconds),
+            "selection_calibration_scoring": _ms(scoring_seconds),
+            "validation_total": _ms(clock() - started),
+        },
     }
 
 
@@ -320,9 +537,11 @@ def get_adaptive_accuracy(
     if tf not in BAR_MINUTES:
         raise HTTPException(status_code=422, detail="unsupported_timeframe")
     try:
+        started = time.perf_counter()
         candles, metadata = fetch_timeframe(
             tf, minimum_candles=minimum_training_candles + 100
         )
+        fetched = time.perf_counter()
         quality = metadata.get("quality", {})
         if quality.get("ready") is False or quality.get("stale") is True:
             raise ForecastModelError("market_data_quality_gate_failed")
@@ -338,6 +557,8 @@ def get_adaptive_accuracy(
             "limitations": metadata.get("limitations", []),
         }
         result["trading_enabled"] = False
+        result["timings_ms"]["data_fetch"] = _ms(fetched - started)
+        result["timings_ms"]["endpoint_total"] = _ms(time.perf_counter() - started)
         return result
     except ForecastModelError as exc:
         raise HTTPException(status_code=422, detail={

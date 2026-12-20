@@ -194,4 +194,14 @@ def get_arima_backtest_job(job_id: str):
                 status_code=404,
                 detail="ARIMA research job not found; the Render process may have restarted or the job expired.",
             )
-        return dict(job)
+        snapshot = dict(job)
+        if job.get("status") in {"queued", "running"}:
+            start_value = job.get("started_at") or job.get("created_at")
+            try:
+                started = datetime.fromisoformat(str(start_value).replace("Z", "+00:00"))
+                snapshot["elapsed_ms"] = max(
+                    0.0, round((datetime.now(timezone.utc) - started).total_seconds() * 1000.0, 3)
+                )
+            except (TypeError, ValueError):
+                snapshot["elapsed_ms"] = None
+        return snapshot

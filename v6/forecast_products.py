@@ -60,17 +60,17 @@ def summarise_simulated_paths(
         quantile: quantile_values[index]
         for index, quantile in enumerate(quantile_levels)
     }
-    means = np.mean(values, axis=0)
-    probabilities_up = np.mean(values > reference_price, axis=0)
-    probabilities_down = np.mean(values < reference_price, axis=0)
     rows = []
     for j, timestamp in enumerate(iso_times):
+        prices = values[:, j]
+        # Keep these reductions column-wise to preserve the exact floating-point
+        # readings from the previous implementation; only quantiles are batched.
         row = {
             "timestamp": timestamp,
             "median_price": float(quantiles_by_level[0.5][j]),
-            "mean_price": float(means[j]),
-            "probability_up": float(probabilities_up[j]),
-            "probability_down": float(probabilities_down[j]),
+            "mean_price": float(np.mean(prices)),
+            "probability_up": float(np.mean(prices > reference_price)),
+            "probability_down": float(np.mean(prices < reference_price)),
             "simulation_count": int(values.shape[0]),
         }
         for level in levels:

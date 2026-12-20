@@ -9,6 +9,7 @@ from v6.research_models import (
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
     _msm_expectation, ARIMA_CANDIDATE_PQ, _select_arima_differencing_order,
     _tar_setar_predictive_paths, _msm_conditional_innovation_diagnostics,
+    _arima_candidate_specs,
     _msm_expectation_python, _msm_expectation_numba_kernel, _MSM_NUMBA_AVAILABLE,
 )
 

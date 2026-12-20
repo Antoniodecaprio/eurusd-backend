@@ -306,6 +306,12 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 4)
         self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
+        level_specs = _arima_candidate_specs(0)
+        integrated_specs = _arima_candidate_specs(1)
+        self.assertEqual(len(level_specs), 4)
+        self.assertTrue(all(spec[3] == "c" for spec in level_specs))
+        self.assertEqual(len(integrated_specs), 8)
+        self.assertEqual({spec[3] for spec in integrated_specs}, {"n", "t"})
 
     def test_arima_differencing_is_selected_before_aicc_order_search(self):
         with (
@@ -455,13 +461,19 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("residual_excess_kurtosis", diagnostics)
         self.assertIn("evidence_warnings", diagnostics)
         self.assertIn("aicc_ensemble", diagnostics)
-        self.assertEqual(diagnostics["candidate_orders_searched"], 4)
+        self.assertEqual(
+            diagnostics["candidate_orders_searched"],
+            len(_arima_candidate_specs(diagnostics["order"][1])),
+        )
         self.assertEqual(len({order[1] for order in diagnostics["candidate_orders"]}), 1)
         self.assertIn("differencing_selection", diagnostics)
-        self.assertEqual(diagnostics["candidate_orders_searched"], len(ARIMA_CANDIDATE_PQ))
-        self.assertEqual(diagnostics["candidate_search_profile"], "four_specification_aicc_grid_fixed_d_v3")
+        self.assertEqual(diagnostics["candidate_orders_searched"], len(diagnostics["candidate_orders"]))
+        self.assertEqual(diagnostics["candidate_search_profile"], "bounded_aicc_grid_with_drift_challenger_v4")
         self.assertEqual(diagnostics["candidate_maxiter"], 40)
-        self.assertEqual(len(diagnostics["candidate_fit_summaries"]), 4)
+        self.assertEqual(len(diagnostics["candidate_fit_summaries"]), diagnostics["candidate_orders_searched"])
+        if diagnostics["order"][1] == 1:
+            self.assertIn(diagnostics["selected_trend"], {"n", "t"})
+            self.assertEqual(diagnostics["drift_candidate_count"], 4)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
         self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
         if diagnostics["garch_challenger_status"] == "available":

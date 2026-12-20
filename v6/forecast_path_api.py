@@ -214,15 +214,20 @@ def timestamped_forecast_path(
         # Add path-local momentum separately from probability relative to the
         # origin. These are empirical model-conditional frequencies, not
         # calibrated real-world probabilities.
+        stage_started = perf_counter()
         previous_prices = np.column_stack((np.full(simulations, reference), paths[:, :-1]))
+        step_changes = paths - previous_prices
+        step_probability_up = np.mean(step_changes > 0, axis=0)
+        step_probability_down = np.mean(step_changes < 0, axis=0)
+        step_medians = np.median(step_changes, axis=0)
+        path_quantiles = np.quantile(paths, [0.05, 0.95], axis=0)
+        path_dispersion = (path_quantiles[1] - path_quantiles[0]) * 10000.0
         for step, row in enumerate(summary["path"]):
-            step_changes = paths[:, step] - previous_prices[:, step]
-            row["probability_next_bar_up"] = float(np.mean(step_changes > 0))
-            row["probability_next_bar_down"] = float(np.mean(step_changes < 0))
-            row["median_step_change_pips"] = float(np.median(step_changes) * 10000.0)
-            row["path_dispersion_pips_90"] = float(
-                (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
-            )
+            row["probability_next_bar_up"] = float(step_probability_up[step])
+            row["probability_next_bar_down"] = float(step_probability_down[step])
+            row["median_step_change_pips"] = float(step_medians[step] * 10000.0)
+            row["path_dispersion_pips_90"] = float(path_dispersion[step])
+        runtime_stages_ms["path_dynamics_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
 
         stage_started = perf_counter()
         technical = build_technical_context(frame)

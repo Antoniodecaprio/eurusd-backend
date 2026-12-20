@@ -1331,7 +1331,7 @@ def backtest_arima_rolling_origin(
                 "arima_median": median,
                 "arima_absolute_error": abs(median - actual),
                 "arima_squared_error": (median - actual) ** 2,
-                "arima_direction_correct": bool((median >= spot) == realized_up),
+                "arima_direction_correct": bool((median > spot) == realized_up),
                 "arima_probability_up": probability_up,
                 "arima_realized_up": realized_up,
                 "arima_brier_score": (probability_up - float(realized_up)) ** 2,
@@ -1352,7 +1352,7 @@ def backtest_arima_rolling_origin(
                 "random_walk_forecast": spot,
                 "random_walk_absolute_error": abs(spot - actual),
                 "random_walk_squared_error": (spot - actual) ** 2,
-                "random_walk_direction_correct": bool(actual >= spot) if actual != spot else True,
+                "random_walk_direction_correct": None,
                 "garch_median": garch_median,
                 "garch_absolute_error": abs(garch_median - actual) if garch_median is not None else None,
             })
@@ -1373,10 +1373,19 @@ def backtest_arima_rolling_origin(
         errors = np.asarray([row[f"{prefix}_absolute_error"] for row in rows], dtype=float)
         squared = np.asarray([row[f"{prefix}_squared_error"] for row in rows], dtype=float)
         direction_key = f"{prefix}_direction_correct"
+        direction_values = [
+            row[direction_key] for row in rows
+            if row.get(direction_key) is not None
+        ]
         result = {
             "mae": float(np.mean(errors)),
             "rmse": float(np.sqrt(np.mean(squared))),
-            "directional_accuracy": float(np.mean([row[direction_key] for row in rows])),
+            # A zero-drift random walk predicts no direction. Do not score its
+            # unchanged spot forecast as a directional call (which inflated it
+            # to 100% whenever the realized move was non-zero).
+            "directional_accuracy": (
+                float(np.mean(direction_values)) if direction_values else None
+            ),
         }
         return result
 
@@ -1444,6 +1453,40 @@ def backtest_arima_rolling_origin(
         "interpretation": (
             "Research diagnostic only. Small samples are noisy; no model promotion "
             "or forecast-weight changes are made from this backtest."
+        ),
+    }
+
+
+
+def backtest_arima_multiple_horizons(
+    prices: Any, horizons_bars: Any = (24, 72, 168), *,
+    max_origins: int = 6, min_train: int = 600,
+) -> dict[str, Any]:
+    """Run comparable ARIMA-vs-random-walk validation at several horizons.
+
+    Each horizon is evaluated independently with non-overlapping origins.
+    Results are not pooled across horizons because forecast difficulty and
+    target intervals differ. This is a research diagnostic, not promotion logic.
+    """
+    horizons = tuple(dict.fromkeys(int(value) for value in horizons_bars))
+    if not horizons or len(horizons) > 4 or any(value < 1 or value > 1000 for value in horizons):
+        raise ValueError("arima_multi_horizon_invalid_horizons")
+    results = {}
+    for horizon in horizons:
+        results[str(horizon)] = backtest_arima_rolling_origin(
+            prices, horizon_bars=horizon, max_origins=max_origins,
+            min_train=min_train,
+        )
+    available = [item for item in results.values() if item.get("status") == "available"]
+    return {
+        "status": "available" if available else "unavailable",
+        "method": "independent_non_overlapping_rolling_origins_per_horizon",
+        "horizons_bars": list(horizons),
+        "max_origins_per_horizon": int(max_origins),
+        "results_by_horizon": results,
+        "interpretation": (
+            "Compare models within each horizon only. Small samples are noisy; "
+            "do not promote models or change ensemble weights from this diagnostic."
         ),
     }
 

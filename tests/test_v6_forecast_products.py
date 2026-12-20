@@ -50,10 +50,16 @@ class ForecastProductsTests(unittest.TestCase):
             self.assertEqual(row["mean_price"], float(np.mean(prices)))
             self.assertEqual(row["probability_up"], float(np.mean(prices > 1.08)))
             self.assertEqual(row["probability_down"], float(np.mean(prices < 1.08)))
-            self.assertEqual(row["lower_50"], float(np.quantile(prices, 0.25)))
-            self.assertEqual(row["upper_50"], float(np.quantile(prices, 0.75)))
-            self.assertEqual(row["lower_90"], float(np.quantile(prices, 0.05)))
-            self.assertEqual(row["upper_90"], float(np.quantile(prices, 0.95)))
+            for level in (0.50, 0.90):
+                tail = (1.0 - level) / 2.0
+                self.assertEqual(
+                    row[f"lower_{int(level * 100)}"],
+                    float(np.quantile(prices, tail)),
+                )
+                self.assertEqual(
+                    row[f"upper_{int(level * 100)}"],
+                    float(np.quantile(prices, 1.0 - tail)),
+                )
 
     def test_trade_plan_uses_first_touch_and_costs(self):
         result = derive_trade_plan(

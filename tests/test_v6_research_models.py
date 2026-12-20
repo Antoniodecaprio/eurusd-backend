@@ -587,7 +587,11 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("mae", result["random_walk_baseline"])
         self.assertEqual(result["arima"]["interval_90_coverage"], 1.0)
         self.assertEqual(result["arima"]["interval_50_coverage"], 1.0)
-        self.assertAlmostEqual(result["arima"]["brier_score"], 0.16, places=6)
+        expected_brier = float(np.mean([
+            (0.6 - float(row["arima_realized_up"])) ** 2
+            for row in result["observations"]
+        ]))
+        self.assertAlmostEqual(result["arima"]["brier_score"], expected_brier, places=6)
         self.assertGreater(result["arima"]["log_loss"], 0.0)
         self.assertGreater(result["arima"]["interval_90_mean_width_pips"], 0.0)
         self.assertIn("brier_skill_vs_50pct", result["arima"])

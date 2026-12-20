@@ -33,6 +33,28 @@ class ForecastProductsTests(unittest.TestCase):
         self.assertGreaterEqual(row["probability_up"], 0)
         self.assertLessEqual(row["probability_up"], 1)
 
+    def test_vectorized_path_summary_matches_columnwise_reference(self):
+        rng = np.random.default_rng(20261220)
+        paths = 1.08 * np.exp(np.cumsum(
+            rng.normal(0.00001, 0.00015, size=(2500, 12)), axis=1
+        ))
+        timestamps = pd.date_range(
+            "2026-12-10T00:00:00Z", periods=12, freq="1h"
+        ).tolist()
+        result = summarise_simulated_paths(
+            paths, timestamps=timestamps, reference_price=1.08
+        )
+        for column, row in enumerate(result["path"]):
+            prices = paths[:, column]
+            self.assertEqual(row["median_price"], float(np.quantile(prices, 0.5)))
+            self.assertEqual(row["mean_price"], float(np.mean(prices)))
+            self.assertEqual(row["probability_up"], float(np.mean(prices > 1.08)))
+            self.assertEqual(row["probability_down"], float(np.mean(prices < 1.08)))
+            self.assertEqual(row["lower_50"], float(np.quantile(prices, 0.25)))
+            self.assertEqual(row["upper_50"], float(np.quantile(prices, 0.75)))
+            self.assertEqual(row["lower_90"], float(np.quantile(prices, 0.05)))
+            self.assertEqual(row["upper_90"], float(np.quantile(prices, 0.95)))
+
     def test_trade_plan_uses_first_touch_and_costs(self):
         result = derive_trade_plan(
             self.paths, timestamps=self.timestamps, reference_price=1.08,

@@ -585,6 +585,8 @@ class ResearchModelTests(unittest.TestCase):
         self.assertTrue(result["origins_non_overlapping"])
         self.assertIn("mae", result["arima"])
         self.assertIn("mae", result["random_walk_baseline"])
+        # The zero-drift random walk is a price baseline, not a directional call.
+        self.assertIsNone(result["random_walk_baseline"]["directional_accuracy"])
         self.assertEqual(result["arima"]["interval_90_coverage"], 1.0)
         self.assertEqual(result["arima"]["interval_50_coverage"], 1.0)
         expected_brier = float(np.mean([
@@ -595,6 +597,34 @@ class ResearchModelTests(unittest.TestCase):
         self.assertGreater(result["arima"]["log_loss"], 0.0)
         self.assertGreater(result["arima"]["interval_90_mean_width_pips"], 0.0)
         self.assertIn("brier_skill_vs_50pct", result["arima"])
+
+    def test_arima_multi_horizon_backtest_runs_independent_horizon_evaluations(self):
+        from v6.research_models import backtest_arima_multiple_horizons
+        prices = synthetic_prices(n=1200)
+        def fake_backtest(values, horizon_bars, *, max_origins, min_train):
+            return {
+                "status": "available",
+                "horizon_bars": horizon_bars,
+                "successful_origins": max_origins,
+            }
+        with patch("v6.research_models.backtest_arima_rolling_origin", side_effect=fake_backtest) as runner:
+            result = backtest_arima_multiple_horizons(
+                prices, horizons_bars=(24, 72, 168), max_origins=4
+            )
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["horizons_bars"], [24, 72, 168])
+        self.assertEqual(runner.call_count, 3)
+        self.assertEqual(
+            [result["results_by_horizon"][str(h)]["horizon_bars"] for h in (24, 72, 168)],
+            [24, 72, 168],
+        )
+
+    def test_arima_multi_horizon_backtest_rejects_excessive_or_empty_horizons(self):
+        from v6.research_models import backtest_arima_multiple_horizons
+        with self.assertRaisesRegex(ValueError, "invalid_horizons"):
+            backtest_arima_multiple_horizons(synthetic_prices(), horizons_bars=())
+        with self.assertRaisesRegex(ValueError, "invalid_horizons"):
+            backtest_arima_multiple_horizons(synthetic_prices(), horizons_bars=(1, 2, 3, 4, 5))
 
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()

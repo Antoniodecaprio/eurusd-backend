@@ -206,5 +206,58 @@ class ForecastProductsTests(unittest.TestCase):
             )
 
 
+    def test_vectorized_first_touch_matches_ordered_reference_loop(self):
+        rng = np.random.default_rng(20261220)
+        count, steps, entry = 2000, 96, 1.08
+        increments = rng.normal(0.0, 0.00012, size=(count, steps))
+        paths = entry * np.exp(np.cumsum(increments, axis=1))
+        previous = np.column_stack((np.full(count, entry), paths[:, :-1]))
+        highs = np.maximum(previous, paths) + rng.uniform(0.0, 0.00008, size=paths.shape)
+        lows = np.minimum(previous, paths) - rng.uniform(0.0, 0.00008, size=paths.shape)
+        timestamps = pd.date_range("2026-12-10T00:00:00Z", periods=steps, freq="1h").tolist()
+
+        for direction in ("BUY", "SELL"):
+            for use_ohlc in (False, True):
+                kwargs = {"high_paths": highs, "low_paths": lows} if use_ohlc else {}
+                actual = derive_trade_plan(
+                    paths, timestamps=timestamps, reference_price=entry,
+                    direction=direction, entry_price=entry, stop_pips=12,
+                    target_pips=18, round_trip_cost_pips=1.2, **kwargs,
+                )
+
+                reference_counts = {
+                    "tp_first": 0, "sl_first": 0,
+                    "ambiguous": 0, "unresolved": 0,
+                }
+                for path_index, path in enumerate(paths):
+                    outcome = "unresolved"
+                    for step, price in enumerate(path):
+                        if use_ohlc:
+                            high, low = highs[path_index, step], lows[path_index, step]
+                            tp_hit = high >= entry + 0.0018 if direction == "BUY" else low <= entry - 0.0018
+                            sl_hit = low <= entry - 0.0012 if direction == "BUY" else high >= entry + 0.0012
+                        else:
+                            tp_hit = price >= entry + 0.0018 if direction == "BUY" else price <= entry - 0.0018
+                            sl_hit = price <= entry - 0.0012 if direction == "BUY" else price >= entry + 0.0012
+                        if tp_hit and sl_hit:
+                            outcome = "ambiguous"
+                            break
+                        if tp_hit:
+                            outcome = "tp_first"
+                            break
+                        if sl_hit:
+                            outcome = "sl_first"
+                            break
+                    reference_counts[outcome] += 1
+
+                for key, reference_key in (
+                    ("probability_tp_before_sl", "tp_first"),
+                    ("probability_sl_before_tp", "sl_first"),
+                    ("probability_ambiguous", "ambiguous"),
+                    ("probability_unresolved", "unresolved"),
+                ):
+                    self.assertEqual(actual[key], reference_counts[reference_key] / count)
+
+
 if __name__ == "__main__":
     unittest.main()

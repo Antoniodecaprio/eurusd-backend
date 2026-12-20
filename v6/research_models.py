@@ -828,6 +828,21 @@ ARIMA_CANDIDATE_PQ = ((0, 1), (1, 0), (1, 1), (2, 0))
 ARIMA_MAXITER = 40
 
 
+def _arima_candidate_specs(differencing_order: int) -> tuple[tuple[int, int, int, str], ...]:
+    """Return a bounded ARIMA grid, including drift when first-differenced.
+
+    A constant is valid for stationary levels (d=0). For d=1, statsmodels
+    represents a constant mean in first differences as a linear time trend
+    in levels (trend='t'). Both drift and zero-drift specifications are
+    evaluated rather than assuming EUR/USD has exactly zero expected return.
+    """
+    d = int(differencing_order)
+    if d not in (0, 1):
+        raise ValueError("arima_unsupported_differencing_order")
+    trends = ("c",) if d == 0 else ("n", "t")
+    return tuple((p, d, q, trend) for p, q in ARIMA_CANDIDATE_PQ for trend in trends)
+
+
 def _select_arima_differencing_order(sample: np.ndarray) -> tuple[int, dict[str, Any]]:
     """Choose d from stationarity tests; reserve AICc for p/q selection."""
     try:
@@ -1011,14 +1026,13 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 
         differencing_order, differencing_diagnostics = _select_arima_differencing_order(sample)
-        candidate_orders = tuple((p, differencing_order, q) for p, q in ARIMA_CANDIDATE_PQ)
+        candidate_specs = _arima_candidate_specs(differencing_order)
         candidates = []
         candidate_summaries: list[dict[str, Any]] = []
         failures = 0
-        for p, d, q in candidate_orders:
+        for p, d, q, trend in candidate_specs:
             candidate_started = perf_counter()
-            summary: dict[str, Any] = {"order": [p, d, q]}
-            trend = "c" if d == 0 else "n"
+            summary: dict[str, Any] = {"order": [p, d, q], "trend": trend}
             try:
                 fitted_candidate = ARIMA(
                     sample, order=(p, d, q), trend=trend,
@@ -1039,7 +1053,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                     summary["status"] = "optimizer_not_converged"
                 else:
                     aicc = aic + (2.0 * k * (k + 1)) / (n - k - 1)
-                    candidates.append((float(aicc), (p, d, q), fitted_candidate))
+                    candidates.append((float(aicc), (p, d, q), trend, fitted_candidate))
                     summary.update({"status": "converged", "aicc": float(aicc)})
             except Exception as exc:
                 failures += 1
@@ -1051,14 +1065,14 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             raise ValueError("arima_no_converged_candidate")
 
         candidates.sort(key=lambda item: item[0])
-        aicc, order, fitted = candidates[0]
+        aicc, order, selected_trend, fitted = candidates[0]
 
         # AICc comparisons across different differencing orders can be difficult
         # to interpret. Average only nearby specifications with the same d.
         eligible = [
             item for item in candidates
             if item[1][1] == order[1] and item[0] - aicc <= 8.0
-        ][:5]
+        ][:8]
         raw_weights = np.asarray(
             [np.exp(-0.5 * min(item[0] - aicc, 1400.0)) for item in eligible],
             dtype=float,
@@ -1066,7 +1080,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         raw_weights /= max(float(raw_weights.sum()), 1e-300)
 
         forecast_components = []
-        for weight, (candidate_aicc, candidate_order, candidate_fit) in zip(raw_weights, eligible):
+        for weight, (candidate_aicc, candidate_order, candidate_trend, candidate_fit) in zip(raw_weights, eligible):
             try:
                 prediction = candidate_fit.get_forecast(steps=int(horizon_bars))
                 candidate_mean = float(np.asarray(prediction.predicted_mean)[-1])
@@ -1078,6 +1092,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
                         "mean": candidate_mean,
                         "variance": candidate_variance,
                         "order": candidate_order,
+                        "trend": candidate_trend,
                         "aicc": float(candidate_aicc),
                     })
             except Exception:
@@ -1187,6 +1202,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
 
         ensemble_diagnostics = [{
             "order": list(item["order"]),
+            "trend": item["trend"],
             "aicc": item["aicc"],
             "delta_aicc": float(item["aicc"] - aicc),
             "weight": item["weight"],
@@ -1198,10 +1214,12 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "order": list(order),
             "selection_criterion": "AICc",
             "selected_aicc": float(aicc),
-            "candidate_orders_searched": len(candidate_orders),
-            "candidate_orders": [list(item) for item in candidate_orders],
-            "candidate_search_profile": "four_specification_aicc_grid_fixed_d_v3",
+            "candidate_orders_searched": len(candidate_specs),
+            "candidate_orders": [list(item) for item in candidate_specs],
+            "candidate_search_profile": "bounded_aicc_grid_with_drift_challenger_v4",
             "candidate_maxiter": ARIMA_MAXITER,
+            "selected_trend": selected_trend,
+            "drift_candidate_count": int(sum(spec[3] == "t" for spec in candidate_specs)),
             "candidate_fit_summaries": candidate_summaries,
             "differencing_selection": differencing_diagnostics,
             "converged_candidates": len(candidates),

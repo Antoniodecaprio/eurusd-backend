@@ -57,11 +57,6 @@ class V6RuntimeGuardTests(unittest.TestCase):
         self.assertEqual(completed["result"], {"value": "recovered"})
         self.assertEqual(len(attempts), 2)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
     def test_heavy_middleware_calls_wrapped_app_once(self):
         import asyncio
         from contextlib import contextmanager
@@ -138,3 +133,7 @@ if __name__ == "__main__":
         body = json.loads(messages[1]["body"].decode("utf-8"))
         self.assertEqual(body["detail"]["status"], "busy")
         self.assertIn((b"retry-after", b"30"), messages[0]["headers"])
+
+
+if __name__ == "__main__":
+    unittest.main()

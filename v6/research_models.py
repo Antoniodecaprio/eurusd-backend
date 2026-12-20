@@ -1309,6 +1309,14 @@ def backtest_arima_rolling_origin(
             median = float(forecast["median"])
             lower = float(forecast["interval_90"]["lower"])
             upper = float(forecast["interval_90"]["upper"])
+            interval_50 = forecast.get("interval_50", {})
+            lower_50 = float(interval_50["lower"]) if interval_50.get("lower") is not None else None
+            upper_50 = float(interval_50["upper"]) if interval_50.get("upper") is not None else None
+            probability_up = float(forecast["probability_up"])
+            if not np.isfinite(probability_up) or not 0.0 <= probability_up <= 1.0:
+                raise ValueError("arima_probability_up_invalid")
+            realized_up = bool(actual > spot)
+            clipped_probability = float(np.clip(probability_up, 1e-6, 1.0 - 1e-6))
             garch = forecast.get("diagnostics", {}).get("garch_challenger", {})
             garch_median = (
                 float(garch["median"])
@@ -1323,8 +1331,24 @@ def backtest_arima_rolling_origin(
                 "arima_median": median,
                 "arima_absolute_error": abs(median - actual),
                 "arima_squared_error": (median - actual) ** 2,
-                "arima_direction_correct": bool((median >= spot) == (actual >= spot)),
+                "arima_direction_correct": bool((median >= spot) == realized_up),
+                "arima_probability_up": probability_up,
+                "arima_realized_up": realized_up,
+                "arima_brier_score": (probability_up - float(realized_up)) ** 2,
+                "arima_log_loss": -(
+                    float(realized_up) * np.log(clipped_probability)
+                    + (1.0 - float(realized_up)) * np.log(1.0 - clipped_probability)
+                ),
+                "arima_50_interval_covered": (
+                    bool(lower_50 <= actual <= upper_50)
+                    if lower_50 is not None and upper_50 is not None else None
+                ),
+                "arima_50_interval_width_pips": (
+                    float((upper_50 - lower_50) * 10000.0)
+                    if lower_50 is not None and upper_50 is not None else None
+                ),
                 "arima_90_interval_covered": bool(lower <= actual <= upper),
+                "arima_90_interval_width_pips": float((upper - lower) * 10000.0),
                 "random_walk_forecast": spot,
                 "random_walk_absolute_error": abs(spot - actual),
                 "random_walk_squared_error": (spot - actual) ** 2,
@@ -1360,6 +1384,35 @@ def backtest_arima_rolling_origin(
     baseline_metrics = metrics("random_walk")
     arima_metrics["interval_90_coverage"] = float(np.mean([
         row["arima_90_interval_covered"] for row in rows
+    ]))
+    arima_metrics["brier_score"] = float(np.mean([
+        row["arima_brier_score"] for row in rows
+    ]))
+    arima_metrics["log_loss"] = float(np.mean([
+        row["arima_log_loss"] for row in rows
+    ]))
+    arima_metrics["mean_probability_up"] = float(np.mean([
+        row["arima_probability_up"] for row in rows
+    ]))
+    arima_metrics["observed_up_frequency"] = float(np.mean([
+        row["arima_realized_up"] for row in rows
+    ]))
+    arima_metrics["brier_skill_vs_50pct"] = float(
+        1.0 - arima_metrics["brier_score"] / 0.25
+    )
+    arima_metrics["log_loss_skill_vs_50pct"] = float(
+        1.0 - arima_metrics["log_loss"] / np.log(2.0)
+    )
+    interval_50_rows = [row for row in rows if row["arima_50_interval_covered"] is not None]
+    if interval_50_rows:
+        arima_metrics["interval_50_coverage"] = float(np.mean([
+            row["arima_50_interval_covered"] for row in interval_50_rows
+        ]))
+        arima_metrics["interval_50_mean_width_pips"] = float(np.mean([
+            row["arima_50_interval_width_pips"] for row in interval_50_rows
+        ]))
+    arima_metrics["interval_90_mean_width_pips"] = float(np.mean([
+        row["arima_90_interval_width_pips"] for row in rows
     ]))
     garch_rows = [row for row in rows if row["garch_absolute_error"] is not None]
     garch_metrics = None

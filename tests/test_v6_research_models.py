@@ -626,6 +626,34 @@ class ResearchModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid_horizons"):
             backtest_arima_multiple_horizons(synthetic_prices(), horizons_bars=(1, 2, 3, 4, 5))
 
+    def test_v6_arima_backtest_route_uses_h1_closes_and_returns_source_quality(self):
+        import pandas as pd
+        from v6_app import arima_backtest
+        frame = pd.DataFrame(
+            {"close": np.linspace(1.07, 1.09, 800)},
+            index=pd.date_range("2025-01-01", periods=800, freq="h", tz="UTC"),
+        )
+        quality = {"ready": True, "candle_count": 800, "source": "test research feed"}
+        expected = {"status": "available", "horizons_bars": [24, 72]}
+        with patch("v6.market_data.fetch_timeframe", return_value=(frame, {"source": "test research feed", "quality": quality, "retrieved_at_utc": "2026-12-20T00:00:00Z"})), \
+             patch("v6.research_models.backtest_arima_multiple_horizons", return_value=expected) as backtest:
+            result = arima_backtest(horizons="24,72", max_origins=3)
+        self.assertEqual(result["source"], "test research feed")
+        self.assertEqual(result["data_quality"], quality)
+        self.assertEqual(result["available_candles"], 800)
+        self.assertEqual(result["result"], expected)
+        backtest.assert_called_once()
+        np.testing.assert_allclose(
+            backtest.call_args.args[0], frame["close"].to_numpy(dtype=float)
+        )
+
+    def test_v6_arima_backtest_route_rejects_invalid_horizons(self):
+        from fastapi import HTTPException
+        from v6_app import arima_backtest
+        with self.assertRaises(HTTPException) as raised:
+            arima_backtest(horizons="24,not-a-number", max_origins=3)
+        self.assertEqual(raised.exception.status_code, 400)
+
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()
         result = diagnose_arima_order_stability(prices, (1, 0, 1))

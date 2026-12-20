@@ -571,7 +571,9 @@ class ResearchModelTests(unittest.TestCase):
             return {
                 "status": "available",
                 "median": spot * 1.001,
+                "interval_50": {"lower": spot * 0.995, "upper": spot * 1.005},
                 "interval_90": {"lower": spot * 0.99, "upper": spot * 1.01},
+                "probability_up": 0.6,
                 "diagnostics": {"garch_challenger": {"status": "unavailable"}},
             }
         with patch("v6.research_models.fit_arima", side_effect=fake_arima):
@@ -584,6 +586,11 @@ class ResearchModelTests(unittest.TestCase):
         self.assertIn("mae", result["arima"])
         self.assertIn("mae", result["random_walk_baseline"])
         self.assertEqual(result["arima"]["interval_90_coverage"], 1.0)
+        self.assertEqual(result["arima"]["interval_50_coverage"], 1.0)
+        self.assertAlmostEqual(result["arima"]["brier_score"], 0.16, places=6)
+        self.assertGreater(result["arima"]["log_loss"], 0.0)
+        self.assertGreater(result["arima"]["interval_90_mean_width_pips"], 0.0)
+        self.assertIn("brier_skill_vs_50pct", result["arima"])
 
     def test_arima_expensive_order_stability_is_opt_in(self):
         prices = synthetic_prices()

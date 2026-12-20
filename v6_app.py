@@ -498,6 +498,58 @@ def market_snapshot_lite(
     return result
 
 
+@app.get("/v6/research/arima-backtest")
+def arima_backtest(
+    horizons: str = Query("24,72", description="Comma-separated H1 horizons in bars; up to three values"),
+    max_origins: int = Query(3, ge=2, le=6, description="Non-overlapping test origins per horizon"),
+):
+    """Run an opt-in, multi-horizon ARIMA vs random-walk walk-forward study."""
+    from v6.market_data import fetch_timeframe
+    from v6.research_models import backtest_arima_multiple_horizons
+
+    try:
+        requested_horizons = tuple(dict.fromkeys(
+            int(part.strip()) for part in horizons.split(",") if part.strip()
+        ))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Horizons must be comma-separated integers") from exc
+    if not requested_horizons or len(requested_horizons) > 3 or any(
+        horizon < 1 or horizon > 720 for horizon in requested_horizons
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide one to three H1 horizons between 1 and 720 bars",
+        )
+
+    try:
+        candles, metadata = fetch_timeframe("H1", minimum_candles=600)
+        prices = candles["close"].to_numpy(dtype=float)
+        result = backtest_arima_multiple_horizons(
+            prices,
+            horizons_bars=requested_horizons,
+            max_origins=max_origins,
+            min_train=600,
+        )
+        return {
+            "service": "eurusd-v6",
+            "research_only": True,
+            "trading_enabled": False,
+            "symbol": "EURUSD=X",
+            "timeframe": "H1",
+            "source": metadata.get("source"),
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "data_quality": metadata.get("quality"),
+            "available_candles": int(len(prices)),
+            "result": result,
+        }
+    except Exception as exc:
+        logger.exception("ARIMA rolling-origin research failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"ARIMA research failed: {type(exc).__name__}",
+        ) from exc
+
+
 @app.get("/v6/provider-evidence")
 def provider_evidence(
     timeframe: str = Query("M15", description="M15 or H1"),

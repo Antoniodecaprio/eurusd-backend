@@ -47,21 +47,36 @@ def summarise_simulated_paths(
     levels = sorted(set(float(v) for v in confidence_levels))
     if not levels or any(v <= 0 or v >= 1 for v in levels):
         raise ForecastProductError("confidence_levels_must_be_between_zero_and_one")
+    # Compute every requested empirical quantile across the simulation
+    # matrix in one NumPy operation instead of repeatedly scanning each column.
+    # Axis-wise quantiles preserve the same order statistics and values.
+    quantile_levels = sorted({
+        0.5,
+        *[(1.0 - level) / 2.0 for level in levels],
+        *[1.0 - (1.0 - level) / 2.0 for level in levels],
+    })
+    quantile_values = np.quantile(values, quantile_levels, axis=0)
+    quantiles_by_level = {
+        quantile: quantile_values[index]
+        for index, quantile in enumerate(quantile_levels)
+    }
+    means = np.mean(values, axis=0)
+    probabilities_up = np.mean(values > reference_price, axis=0)
+    probabilities_down = np.mean(values < reference_price, axis=0)
     rows = []
     for j, timestamp in enumerate(iso_times):
-        prices = values[:, j]
         row = {
             "timestamp": timestamp,
-            "median_price": float(np.quantile(prices, 0.5)),
-            "mean_price": float(np.mean(prices)),
-            "probability_up": float(np.mean(prices > reference_price)),
-            "probability_down": float(np.mean(prices < reference_price)),
+            "median_price": float(quantiles_by_level[0.5][j]),
+            "mean_price": float(means[j]),
+            "probability_up": float(probabilities_up[j]),
+            "probability_down": float(probabilities_down[j]),
             "simulation_count": int(values.shape[0]),
         }
         for level in levels:
             tail = (1.0-level)/2.0
-            row[f"lower_{int(level*100)}"] = float(np.quantile(prices, tail))
-            row[f"upper_{int(level*100)}"] = float(np.quantile(prices, 1.0-tail))
+            row[f"lower_{int(level*100)}"] = float(quantiles_by_level[tail][j])
+            row[f"upper_{int(level*100)}"] = float(quantiles_by_level[1.0-tail][j])
         rows.append(row)
     return {
         "status": "research_forecast_path",

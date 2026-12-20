@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -172,8 +173,12 @@ def timestamped_forecast_path(
     tf = timeframe.strip().upper()
     if tf not in BAR_MINUTES:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
+    runtime_started = perf_counter()
+    runtime_stages_ms: dict[str, float] = {}
     try:
+        stage_started = perf_counter()
         candles, metadata = fetch_timeframe(tf, minimum_candles=300)
+        runtime_stages_ms["market_data_fetch_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         frame = candles.sort_index()
         if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
             raise ForecastModelError("market_timestamps_must_be_unique_and_chronological")
@@ -185,19 +190,27 @@ def timestamped_forecast_path(
         if len(prices) < 120:
             raise ForecastModelError("insufficient_valid_completed_closes")
         reference = float(prices[-1])
+        stage_started = perf_counter()
         fit = fit_adaptive(prices)
+        runtime_stages_ms["model_fit_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
+        stage_started = perf_counter()
         paths = simulate_adaptive_paths(
             fit, reference_price=reference, steps=horizon_bars,
             simulations=simulations, seed=seed,
         )
+        runtime_stages_ms["path_simulation_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         origin = completed_bar_close_time(frame.index[-1], tf)
         future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
+        stage_started = perf_counter()
         summary = summarise_simulated_paths(
             paths, timestamps=future_times, reference_price=reference,
         )
+        runtime_stages_ms["path_summary_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
+        stage_started = perf_counter()
         factor_scenarios = build_factor_scenarios(
             frame, fit, summary["path"], reference,
         )
+        runtime_stages_ms["factor_scenarios_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         # Add path-local momentum separately from probability relative to the
         # origin. These are empirical model-conditional frequencies, not
         # calibrated real-world probabilities.
@@ -211,7 +224,9 @@ def timestamped_forecast_path(
                 (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
             )
 
+        stage_started = perf_counter()
         technical = build_technical_context(frame)
+        runtime_stages_ms["technical_context_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         # Use completed-candle ATR for barriers. This is more interpretable than
         # multiplying one-bar innovation sigma by the entire forecast horizon.
         atr_pips = float(technical["volatility"]["atr_14_pips"])
@@ -222,15 +237,18 @@ def timestamped_forecast_path(
             float(reference - entry_buffer_pips / 10000.0),
             float(reference + entry_buffer_pips / 10000.0),
         ]
+        stage_started = perf_counter()
         high_paths, low_paths = simulate_ohlc_excursions(
             paths, frame, reference_price=reference, seed=seed,
         )
+        runtime_stages_ms["ohlc_excursion_simulation_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         for step, row in enumerate(summary["path"]):
             row["median_high_price"] = float(np.median(high_paths[:, step]))
             row["median_low_price"] = float(np.median(low_paths[:, step]))
             row["high_price_90"] = float(np.quantile(high_paths[:, step], 0.90))
             row["low_price_10"] = float(np.quantile(low_paths[:, step], 0.10))
         plans = {}
+        stage_started = perf_counter()
         for direction in ("BUY", "SELL"):
             plans[direction] = derive_trade_plan(
                 paths, timestamps=future_times, reference_price=reference,
@@ -241,6 +259,7 @@ def timestamped_forecast_path(
                 minimum_net_reward_risk=1.25,
                 high_paths=high_paths, low_paths=low_paths,
             )
+        runtime_stages_ms["trade_plan_first_touch_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         terminal = summary["path"][-1]
         recent_window = summary["path"][-max(2, int(np.ceil(horizon_bars * 0.25))):]
         recent_up_persistence = float(np.mean([row["probability_next_bar_up"] for row in recent_window]))
@@ -289,6 +308,10 @@ def timestamped_forecast_path(
         }
         return {
             "status": "success",
+            "runtime_diagnostics": {
+                "stage_timings_ms": runtime_stages_ms,
+                "total_ms": round((perf_counter() - runtime_started) * 1000.0, 3),
+            },
             "symbol": "EUR/USD",
             "timeframe": tf,
             "forecast_origin": origin.isoformat(),

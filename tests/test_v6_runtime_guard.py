@@ -137,4 +137,4 @@ if __name__ == "__main__":
         self.assertEqual(messages[0]["status"], 503)
         body = json.loads(messages[1]["body"].decode("utf-8"))
         self.assertEqual(body["detail"]["status"], "busy")
-        self.assertEqual(messages[0]["headers"][0][0], b"retry-after")
+        self.assertIn((b"retry-after", b"30"), messages[0]["headers"])

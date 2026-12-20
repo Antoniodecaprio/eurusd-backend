@@ -1475,13 +1475,18 @@ def backtest_arima_multiple_horizons(
     # workers. Statsmodels/SciPy may import compiled extensions on first use;
     # doing that concurrently can contend on Python's module import lock.
     from concurrent.futures import ThreadPoolExecutor
-    from scipy.linalg import cython_blas  # noqa: F401
-    from scipy.stats import t as student_t  # noqa: F401
-    from statsmodels.tsa.arima.model import ARIMA  # noqa: F401
-    from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch  # noqa: F401
+    try:
+        from scipy.linalg import cython_blas  # noqa: F401
+        from scipy.stats import t as student_t  # noqa: F401
+        from statsmodels.tsa.arima.model import ARIMA  # noqa: F401
+        from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch  # noqa: F401
+    except Exception:
+        # Preserve the existing per-origin unavailable result if an optional
+        # research dependency is absent or cannot be imported in this runtime.
+        pass
     try:
         from arch import arch_model  # noqa: F401
-    except ImportError:
+    except Exception:
         pass
 
     # Horizons are independent experiments. Run at most two concurrently to

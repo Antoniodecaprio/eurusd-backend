@@ -62,7 +62,7 @@ def estimate_forecast_path_mb(simulations: int, horizon_bars: int) -> float:
 
 
 class HeavyGateRejected(RuntimeError):
-    def __init__(self, reason: str, *, status: str = "busy_or_memory_pressure", retry_after: int = 30):
+    def __init__(self, reason: str, *, status: str = "busy", retry_after: int = 30):
         self.status_code = 503
         self.retry_after = max(1, int(retry_after))
         self.payload = {
@@ -231,5 +231,3 @@ class HeavyRouteGateMiddleware:
             )
             await response(scope, receive, send)
 
-
-        await self.app(scope, receive, send)

@@ -61,6 +61,9 @@ class ResearchJobRegistry:
                         "message": (str(exc) or type(exc).__name__)[:240],
                         "is_value_error": isinstance(exc, ValueError),
                     }
+                    if isinstance(exc, HeavyGateRejected):
+                        error["payload"] = dict(exc.payload)
+                        error["retry_after_seconds"] = exc.retry_after
                     with _LOCK:
                         if job.get("result") is None:
                             job["error"] = error

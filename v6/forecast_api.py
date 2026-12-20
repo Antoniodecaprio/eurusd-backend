@@ -365,8 +365,10 @@ def msm_rolling_backtest(
             "trading_enabled": False,
         }
         if error.get("type") == "HeavyGateRejected":
-            detail["status"] = "busy_or_memory_pressure"
-            raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "30"})
+            gate_payload = error.get("payload") or {}
+            detail.update(gate_payload)
+            retry_after = int(error.get("retry_after_seconds") or gate_payload.get("retry_after_seconds") or 30)
+            raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": str(retry_after)})
         raise HTTPException(status_code=422 if error.get("is_value_error") else 502, detail=detail)
     if view["result"] is None:
         return JSONResponse(

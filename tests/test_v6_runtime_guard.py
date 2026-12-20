@@ -60,3 +60,81 @@ class V6RuntimeGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_heavy_middleware_calls_wrapped_app_once(self):
+        import asyncio
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from v6.runtime_guard import HeavyRouteGateMiddleware
+
+        class PassGate:
+            @contextmanager
+            def reserve(self, name, estimate):
+                yield
+
+        class App:
+            def __init__(self):
+                self.calls = 0
+
+            async def __call__(self, scope, receive, send):
+                self.calls += 1
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"{}"})
+
+        app = App()
+        messages = []
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http", "method": "GET",
+            "path": "/v6/walk-forward-model-validation",
+            "query_string": b"",
+        }
+        with patch("v6.runtime_guard.HEAVY", PassGate()):
+            asyncio.run(HeavyRouteGateMiddleware(app)(scope, receive, send))
+        self.assertEqual(app.calls, 1)
+        self.assertEqual(messages[0]["status"], 200)
+
+    def test_heavy_middleware_returns_retryable_503_when_busy(self):
+        import asyncio
+        import json
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from v6.runtime_guard import HeavyGateRejected, HeavyRouteGateMiddleware
+
+        class BusyGate:
+            @contextmanager
+            def reserve(self, name, estimate):
+                raise HeavyGateRejected("heavy_slot_occupied:test")
+                yield
+
+        class App:
+            def __init__(self):
+                self.calls = 0
+
+            async def __call__(self, scope, receive, send):
+                self.calls += 1
+
+        app = App()
+        messages = []
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http", "method": "GET",
+            "path": "/v6/adaptive-accuracy",
+            "query_string": b"",
+        }
+        with patch("v6.runtime_guard.HEAVY", BusyGate()):
+            asyncio.run(HeavyRouteGateMiddleware(app)(scope, receive, send))
+        self.assertEqual(app.calls, 0)
+        self.assertEqual(messages[0]["status"], 503)
+        body = json.loads(messages[1]["body"].decode("utf-8"))
+        self.assertEqual(body["detail"]["status"], "busy")
+        self.assertEqual(messages[0]["headers"][0][0], b"retry-after")

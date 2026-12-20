@@ -11,8 +11,9 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 
-from .market_data import fetch_timeframe
+from .market_cache import fetch_timeframe
 from .probabilistic_forecast import ForecastModelError, build_forecast, fit_adaptive
 from .outcome_probabilities import outcome_probabilities
 from .walk_forward import walk_forward_validation
@@ -245,7 +246,7 @@ def refresh_currency_derived_forecast(
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
         refresh_started = __import__("time").perf_counter()
-        candles, metadata = fetch_timeframe(tf, minimum_candles=900)
+        candles, metadata = fetch_timeframe(tf, minimum_candles=900, fresh=True)
         market_fetch_ms = round((__import__("time").perf_counter() - refresh_started) * 1000, 2)
         from .currency_store import load_currency_forecast, save_currency_forecast
         cached = load_currency_forecast(timeframe=tf, horizon_bars=horizon_bars)
@@ -324,10 +325,12 @@ def msm_rolling_backtest(
     horizon_bars: int = Query(72, ge=1, le=240),
     origins: int = Query(8, ge=2, le=8),
 ):
-    """Opt-in full-workload MSM vs random-walk evaluation on completed H1 candles."""
-    try:
+    """Run the complete MSM rolling-origin workload asynchronously and cache its result."""
+    from .job_runner import RESEARCH_JOBS, default_research_ttl_seconds
+
+    def compute() -> dict:
         minimum_candles = 2501 + origins * horizon_bars
-        candles, metadata = fetch_timeframe("H1", minimum_candles=minimum_candles)
+        candles, metadata = fetch_timeframe("H1", minimum_candles=minimum_candles, fresh=True)
         frame = candles.copy().sort_index()
         prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
         prices = prices[np.isfinite(prices) & (prices > 0)]
@@ -336,18 +339,56 @@ def msm_rolling_backtest(
             min_train=2501, step_bars=horizon_bars,
         )
         result["data"] = {
-            "source": metadata.get("source"),
-            "timeframe": "H1",
+            "source": metadata.get("source"), "timeframe": "H1",
             "candle_count": int(len(prices)),
             "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
         }
         result["trading_enabled"] = False
         return result
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)[:240]) from exc
-    except Exception as exc:
-        logger.exception("MSM rolling-origin research failed")
-        raise HTTPException(status_code=502, detail=f"MSM research failure: {type(exc).__name__}") from exc
+
+    ttl = default_research_ttl_seconds()
+    view = RESEARCH_JOBS.request(
+        ("msm", horizon_bars, origins), "msm-rolling-backtest",
+        compute, ttl_seconds=ttl,
+    )
+    workload = {
+        "min_train": 2501, "origins": origins, "horizon_bars": horizon_bars,
+        "step_bars": horizon_bars, "reduced": False,
+    }
+    if view["state"] == "failed" and view["result"] is None:
+        error = view["error"] or {}
+        detail = {
+            "status": "msm_research_unavailable",
+            "reason": error.get("message") or "msm_research_failed",
+            "error_type": error.get("type"), "workload": workload,
+            "trading_enabled": False,
+        }
+        if error.get("type") == "HeavyGateRejected":
+            detail["status"] = "busy_or_memory_pressure"
+            raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "30"})
+        raise HTTPException(status_code=422 if error.get("is_value_error") else 502, detail=detail)
+    if view["result"] is None:
+        return JSONResponse(
+            status_code=202, headers={"Retry-After": "10"},
+            content={
+                "status": "computing", "reason": "msm_full_workload_running_in_background",
+                "job": {"started_at": view["started_at"], "elapsed_seconds": view["elapsed_seconds"]},
+                "workload": workload, "retry_after_seconds": 10,
+                "note": "Full workload; nothing was reduced. Poll the same URL until status is no longer computing.",
+                "trading_enabled": False,
+            },
+        )
+    result = dict(view["result"])
+    result["cache"] = {
+        "status": "stale_refreshing" if view["stale"] and view["refreshing"] else ("stale" if view["stale"] else "fresh"),
+        "computed_at": view["computed_at"], "age_seconds": view["age_seconds"],
+        "ttl_seconds": ttl, "refreshing": view["refreshing"],
+        "refresh_error": view["refresh_error"],
+        "compute_duration_seconds": view["duration_seconds"], "workload": workload,
+    }
+    return result
+
+
 
 
 @router.get("/v6/research/arima-rolling-backtest")
@@ -577,7 +618,7 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 type(lease_exc).__name__,
             )
 
-        candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        candles, metadata = fetch_timeframe("H1", minimum_candles=400, fresh=True)
         intelligence_status = {"snapshot": "unavailable", "focus": "unavailable"}
         try:
             from .intelligence.data_fabric import build_data_snapshot, snapshot_payload
@@ -709,7 +750,7 @@ def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
     _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import settle_matured
     try:
-        candles, _metadata = fetch_timeframe("H1", minimum_candles=120)
+        candles, _metadata = fetch_timeframe("H1", minimum_candles=120, fresh=True)
         return settle_matured(candles)
     except Exception as exc:
         logger.exception("Forecast Arena settlement failed")

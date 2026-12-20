@@ -27,12 +27,13 @@ def build_factor_scenarios(
     fit: dict[str, Any],
     baseline_path: list[dict[str, Any]],
     reference_price: float,
+    technical: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if candles is None or candles.empty or not baseline_path:
         raise ValueError("scenario_generation_requires_candles_and_baseline_path")
     if not np.isfinite(reference_price) or reference_price <= 0:
         raise ValueError("scenario_reference_price_must_be_positive")
-    technical = build_technical_context(candles)
+    technical = technical if technical is not None else build_technical_context(candles)
     close = pd.to_numeric(candles["close"], errors="coerce").dropna()
     log_returns = np.diff(np.log(close.to_numpy(dtype=float)))
     if len(log_returns) < 60:
@@ -48,12 +49,30 @@ def build_factor_scenarios(
     trend = technical["trend"]
     momentum = technical["momentum"]
     volatility = technical["volatility"]
-    atr_fraction = float(volatility["atr_fraction"])
-    ema20, ema50, ema200 = trend.get("ema_20"), trend.get("ema_50"), trend.get("ema_200")
-    macd_hist = momentum.get("macd_histogram")
-    rsi = momentum.get("rsi_14")
-    adx = trend.get("adx_14")
-    pdi, mdi = trend.get("plus_di_14"), trend.get("minus_di_14")
+    missing_inputs: list[str] = []
+    non_finite_inputs: list[str] = []
+
+    def _indicator(container: dict[str, Any], key: str) -> float | None:
+        value = container.get(key)
+        if value is None:
+            missing_inputs.append(key)
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            non_finite_inputs.append(key)
+            return None
+        if not np.isfinite(number):
+            non_finite_inputs.append(key)
+            return None
+        return number
+
+    atr_fraction = _indicator(volatility, "atr_fraction")
+    ema20, ema50, ema200 = _indicator(trend, "ema_20"), _indicator(trend, "ema_50"), _indicator(trend, "ema_200")
+    macd_hist = _indicator(momentum, "macd_histogram")
+    rsi = _indicator(momentum, "rsi_14")
+    adx = _indicator(trend, "adx_14")
+    pdi, mdi = _indicator(trend, "plus_di_14"), _indicator(trend, "minus_di_14")
 
     # Build a structural score from distinct evidence families. No single
     # indicator is allowed to dominate, and ADX scales conviction, not direction.
@@ -67,6 +86,8 @@ def build_factor_scenarios(
     structure_score = float(np.tanh(1.5 * raw_structure)) * (0.30 + 0.70 * trend_strength)
     # A modest bounded adjustment: up to 0.25 innovation sigma per bar.
     trend_drift = float(np.clip(structure_score * 0.25 * sigma, -0.25 * sigma, 0.25 * sigma))
+    if not (np.isfinite(structure_score) and np.isfinite(trend_drift) and np.isfinite(trend_strength)):
+        raise ValueError("scenario_structure_not_finite")
 
     base_prices = np.asarray([float(row["median_price"]) for row in baseline_path], dtype=float)
     if not np.isfinite(base_prices).all() or np.any(base_prices <= 0):
@@ -230,6 +251,11 @@ def build_factor_scenarios(
             "minus_di_14": mdi,
             "momentum_score": structure_score,
             "momentum_log_adjustment_per_bar": trend_drift,
+        },
+        "input_integrity": {
+            "missing_indicator_inputs": missing_inputs,
+            "non_finite_indicator_inputs": non_finite_inputs,
+            "treated_as": "missing (the existing None handling applies)",
         },
         "excluded_factors": [
             "FRED macro levels are excluded until point-in-time release availability and incremental walk-forward skill are verified.",

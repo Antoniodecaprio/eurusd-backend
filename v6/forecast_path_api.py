@@ -7,6 +7,8 @@ position sizing or order execution is implied.
 from __future__ import annotations
 
 import logging
+import math
+from time import perf_counter
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
 from time import perf_counter
@@ -16,7 +18,7 @@ import pandas as pd
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Query
 
-from .market_data import fetch_timeframe
+from .market_cache import fetch_timeframe
 from .probabilistic_forecast import BAR_MINUTES, ForecastModelError, fit_adaptive
 from .forecast_products import (
     derive_trade_plan,
@@ -25,6 +27,7 @@ from .forecast_products import (
 )
 from .technical_context import build_technical_context
 from .scenario_forecasts import build_factor_scenarios
+from .runtime_guard import HEAVY, HeavyGateRejected, estimate_forecast_path_mb
 
 logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
@@ -161,6 +164,69 @@ def simulate_adaptive_paths(
     return paths
 
 
+class _GateFailure(ForecastModelError):
+    def __init__(self, reason: str, **extra: Any):
+        super().__init__(reason)
+        self.extra = extra
+
+
+def _json_safe(value: Any, counter: dict) -> Any:
+    if isinstance(value, dict):
+        return {key: _json_safe(item, counter) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item, counter) for item in value]
+    if isinstance(value, np.ndarray):
+        return _json_safe(value.tolist(), counter)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        value = float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            counter["n"] += 1
+            return None
+        return value
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    return value
+
+
+def _section_error(exc: BaseException) -> str:
+    if isinstance(exc, ValueError):
+        return (str(exc) or type(exc).__name__)[:240]
+    return f"unexpected_error:{type(exc).__name__}"
+
+
+def _timestamp_alignment(origin: pd.Timestamp, quality: dict) -> dict:
+    reported = quality.get("last_candle_close_utc")
+    try:
+        stamp = pd.Timestamp(reported)
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+        difference = float((origin - stamp).total_seconds())
+        return {
+            "forecast_origin": origin.isoformat(), "last_candle_close_utc": stamp.isoformat(),
+            "aligned": abs(difference) < 1.0, "difference_seconds": difference,
+        }
+    except (TypeError, ValueError):
+        return {
+            "forecast_origin": origin.isoformat(), "last_candle_close_utc": reported,
+            "aligned": None, "difference_seconds": None,
+        }
+
+
+def _validate_factor_path(result: Any, expected_steps: int) -> None:
+    combined = result.get("combined_factors_prediction") if isinstance(result, dict) else None
+    path = combined.get("path") if isinstance(combined, dict) else None
+    if not isinstance(path, list) or len(path) != expected_steps:
+        raise ForecastModelError("combined_factor_path_missing_or_wrong_length")
+    for row in path:
+        price = row.get("median_price") if isinstance(row, dict) else None
+        if (not isinstance(price, (int, float)) or isinstance(price, bool)
+                or not math.isfinite(float(price)) or float(price) <= 0):
+            raise ForecastModelError("combined_factor_path_contains_invalid_price")
+
 @router.get("/v6/forecast-path")
 def timestamped_forecast_path(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
@@ -169,229 +235,350 @@ def timestamped_forecast_path(
     seed: Optional[int] = Query(None, description="Optional reproducibility seed for research"),
     round_trip_cost_pips: float = Query(1.2, ge=0, le=20),
 ):
-    """Return timestamped median path, empirical bands and conditional trade plan."""
+    """Return the baseline distribution while isolating non-essential output sections."""
     tf = timeframe.strip().upper()
     if tf not in BAR_MINUTES:
-        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
-    runtime_started = perf_counter()
-    runtime_stages_ms: dict[str, float] = {}
+        raise HTTPException(status_code=400, detail={
+            "status": "bad_request", "reason": "Use M15, H1, H4 or D1", "trading_enabled": False,
+        })
+    request_started = perf_counter()
+    timings: dict[str, float] = {}
+    section_status: dict[str, dict] = {}
+    stage = "fetch_and_gate"
     try:
         stage_started = perf_counter()
         candles, metadata = fetch_timeframe(tf, minimum_candles=300)
-        runtime_stages_ms["market_data_fetch_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
         frame = candles.sort_index()
+        quality = metadata.get("quality") or {}
         if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
-            raise ForecastModelError("market_timestamps_must_be_unique_and_chronological")
-        quality = (metadata.get("quality") or {})
+            raise _GateFailure("market_timestamps_must_be_unique_and_chronological")
         if quality.get("ready") is False or quality.get("stale") is True:
-            raise ForecastModelError("market_data_quality_gate_failed")
+            raise _GateFailure(
+                "market_data_quality_gate_failed",
+                data_quality={key: quality.get(key) for key in (
+                    "ready", "stale", "age_seconds", "last_candle_close_utc",
+                    "reasons", "session_boundary", "candle_count",
+                    "missing_interval_interpretation",
+                )},
+                source=metadata.get("source"),
+            )
         prices = frame["close"].to_numpy(dtype=float)
         prices = prices[np.isfinite(prices) & (prices > 0)]
         if len(prices) < 120:
-            raise ForecastModelError("insufficient_valid_completed_closes")
+            raise _GateFailure("insufficient_valid_completed_closes", valid_closes=int(len(prices)))
         reference = float(prices[-1])
-        stage_started = perf_counter()
-        fit = fit_adaptive(prices)
-        runtime_stages_ms["model_fit_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        stage_started = perf_counter()
-        paths = simulate_adaptive_paths(
-            fit, reference_price=reference, steps=horizon_bars,
-            simulations=simulations, seed=seed,
-        )
-        runtime_stages_ms["path_simulation_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        origin = completed_bar_close_time(frame.index[-1], tf)
-        future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
-        stage_started = perf_counter()
-        summary = summarise_simulated_paths(
-            paths, timestamps=future_times, reference_price=reference,
-        )
-        runtime_stages_ms["path_summary_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        stage_started = perf_counter()
-        factor_scenarios = build_factor_scenarios(
-            frame, fit, summary["path"], reference,
-        )
-        runtime_stages_ms["factor_scenarios_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        # Add path-local momentum separately from probability relative to the
-        # origin. These are empirical model-conditional frequencies, not
-        # calibrated real-world probabilities.
-        stage_started = perf_counter()
-        previous_prices = np.column_stack((np.full(simulations, reference), paths[:, :-1]))
-        step_changes = paths - previous_prices
-        step_probability_up = np.mean(step_changes > 0, axis=0)
-        step_probability_down = np.mean(step_changes < 0, axis=0)
-        step_medians = np.median(step_changes, axis=0)
-        path_quantiles = np.quantile(paths, [0.05, 0.95], axis=0)
-        path_dispersion = (path_quantiles[1] - path_quantiles[0]) * 10000.0
-        for step, row in enumerate(summary["path"]):
-            row["probability_next_bar_up"] = float(step_probability_up[step])
-            row["probability_next_bar_down"] = float(step_probability_down[step])
-            row["median_step_change_pips"] = float(step_medians[step] * 10000.0)
-            row["path_dispersion_pips_90"] = float(path_dispersion[step])
-        runtime_stages_ms["path_dynamics_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
+        timings["fetch_and_gate"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
-        stage_started = perf_counter()
-        technical = build_technical_context(frame)
-        runtime_stages_ms["technical_context_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        # Use completed-candle ATR for barriers. This is more interpretable than
-        # multiplying one-bar innovation sigma by the entire forecast horizon.
-        atr_pips = float(technical["volatility"]["atr_14_pips"])
-        stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
-        target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
-        entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
-        entry_zone = [
-            float(reference - entry_buffer_pips / 10000.0),
-            float(reference + entry_buffer_pips / 10000.0),
-        ]
-        stage_started = perf_counter()
-        high_paths, low_paths = simulate_ohlc_excursions(
-            paths, frame, reference_price=reference, seed=seed,
-        )
-        runtime_stages_ms["ohlc_excursion_simulation_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        for step, row in enumerate(summary["path"]):
-            row["median_high_price"] = float(np.median(high_paths[:, step]))
-            row["median_low_price"] = float(np.median(low_paths[:, step]))
-            row["high_price_90"] = float(np.quantile(high_paths[:, step], 0.90))
-            row["low_price_10"] = float(np.quantile(low_paths[:, step], 0.10))
-        plans = {}
-        stage_started = perf_counter()
-        for direction in ("BUY", "SELL"):
-            plans[direction] = derive_trade_plan(
-                paths, timestamps=future_times, reference_price=reference,
-                direction=direction, entry_price=reference,
-                stop_pips=stop_pips, target_pips=target_pips,
-                round_trip_cost_pips=round_trip_cost_pips,
-                minimum_tp_before_sl_probability=0.60,
-                minimum_net_reward_risk=1.25,
-                high_paths=high_paths, low_paths=low_paths,
+        stage = "fit_and_simulate"
+        with HEAVY.reserve("forecast-path", estimate_forecast_path_mb(simulations, horizon_bars)):
+            stage_started = perf_counter()
+            fit = fit_adaptive(prices)
+            paths = simulate_adaptive_paths(
+                fit, reference_price=reference, steps=horizon_bars,
+                simulations=simulations, seed=seed,
             )
-        runtime_stages_ms["trade_plan_first_touch_ms"] = round((perf_counter() - stage_started) * 1000.0, 3)
-        terminal = summary["path"][-1]
-        recent_window = summary["path"][-max(2, int(np.ceil(horizon_bars * 0.25))):]
-        recent_up_persistence = float(np.mean([row["probability_next_bar_up"] for row in recent_window]))
-        midpoint = max(1, horizon_bars // 2)
-        first_leg = paths[:, midpoint - 1] - reference
-        second_leg = paths[:, -1] - paths[:, midpoint - 1]
-        non_flat = (np.abs(first_leg) > 1e-12) & (np.abs(second_leg) > 1e-12)
-        path_reversal_probability = (
-            float(np.mean(first_leg[non_flat] * second_leg[non_flat] < 0))
-            if non_flat.any() else None
-        )
-        # Hard fail-closed gate: this endpoint's probabilities and first-touch
-        # estimates are explicitly uncalibrated. A candidate may be displayed for
-        # research, but it must not become a directional call until chronological
-        # walk-forward path and first-touch calibration has been certified.
-        calibration_gate_passed = False
-        selected = None
-        signal = "HOLD"
-        signal_gate_status = "blocked_until_out_of_sample_calibration"
-        candidate_diagnostics = {}
-        for candidate_direction, candidate in plans.items():
-            rule = candidate["decision_rule"]
-            rejection_reasons = []
-            if candidate["probability_tp_before_sl"] < rule["minimum_tp_before_sl_probability"]:
-                rejection_reasons.append("tp_probability_below_threshold")
-            if candidate["net_reward_risk"] < rule["minimum_net_reward_risk"]:
-                rejection_reasons.append("net_reward_risk_below_threshold")
-            if candidate["target_distance_pips"] - candidate["round_trip_cost_assumption_pips"] <= 0:
-                rejection_reasons.append("net_reward_non_positive")
-            candidate_diagnostics[candidate_direction] = {
-                "status": candidate["status"],
-                "rejection_reasons": rejection_reasons,
+            origin = completed_bar_close_time(frame.index[-1], tf)
+            future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
+            summary = summarise_simulated_paths(
+                paths, timestamps=future_times, reference_price=reference,
+            )
+            timings["fit_simulate_and_summarise"] = round((perf_counter() - stage_started) * 1000.0, 1)
+
+            stage = "technical_context"
+            stage_started = perf_counter()
+            technical = None
+            try:
+                technical = build_technical_context(frame)
+                section_status["technical_context"] = {"status": "available"}
+            except Exception as exc:
+                section_status["technical_context"] = {
+                    "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                }
+                logger.warning("forecast-path technical context unavailable: %s", _section_error(exc))
+            timings["technical_context"] = round((perf_counter() - stage_started) * 1000.0, 1)
+
+            stage = "factor_scenarios"
+            stage_started = perf_counter()
+            factor_scenarios = None
+            try:
+                if technical is None:
+                    raise ForecastModelError("technical_context_unavailable")
+                factor_scenarios = build_factor_scenarios(
+                    frame, fit, summary["path"], reference, technical=technical,
+                )
+                _validate_factor_path(factor_scenarios, horizon_bars)
+                section_status["factor_scenarios"] = {"status": "available"}
+            except Exception as exc:
+                section_status["factor_scenarios"] = {
+                    "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                }
+                logger.warning("forecast-path factor scenarios unavailable: %s", _section_error(exc))
+            timings["factor_scenarios"] = round((perf_counter() - stage_started) * 1000.0, 1)
+
+            stage = "path_dynamics"
+            stage_started = perf_counter()
+            try:
+                rows = summary["path"]
+                for step, row in enumerate(rows):
+                    previous = reference if step == 0 else paths[:, step - 1]
+                    changes = paths[:, step] - previous
+                    row["probability_next_bar_up"] = float(np.mean(changes > 0))
+                    row["probability_next_bar_down"] = float(np.mean(changes < 0))
+                    row["median_step_change_pips"] = float(np.median(changes) * 10000.0)
+                    row["path_dispersion_pips_90"] = float(
+                        (np.quantile(paths[:, step], 0.95) - np.quantile(paths[:, step], 0.05)) * 10000.0
+                    )
+                terminal = rows[-1]
+                recent_rows = rows[-max(2, int(np.ceil(horizon_bars * 0.25))):]
+                recent_up = float(np.mean([row["probability_next_bar_up"] for row in recent_rows]))
+                midpoint = max(1, horizon_bars // 2)
+                first_leg = paths[:, midpoint - 1] - reference
+                second_leg = paths[:, -1] - paths[:, midpoint - 1]
+                non_flat = (np.abs(first_leg) > 1e-12) & (np.abs(second_leg) > 1e-12)
+                reversal = float(np.mean(first_leg[non_flat] * second_leg[non_flat] < 0)) if non_flat.any() else None
+                path_dynamics = {
+                    "terminal_median_change_pips": float((terminal["median_price"] - reference) * 10000.0),
+                    "terminal_probability_up": terminal["probability_up"],
+                    "average_probability_next_bar_up": float(np.mean([row["probability_next_bar_up"] for row in rows])),
+                    "recent_probability_next_bar_up": recent_up,
+                    "probability_half_path_reversal": reversal,
+                    "trade_direction_persistence_gate": {"buy_minimum": 0.52, "sell_maximum": 0.48},
+                    "interpretation": "conditional simulation path statistics; not calibrated live-market probabilities",
+                }
+                section_status["path_dynamics"] = {"status": "available"}
+            except Exception as exc:
+                recent_up = None
+                path_dynamics = None
+                section_status["path_dynamics"] = {
+                    "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                }
+            timings["path_dynamics"] = round((perf_counter() - stage_started) * 1000.0, 1)
+
+            stage = "trade_plan"
+            stage_started = perf_counter()
+            trade_data = None
+            try:
+                if technical is None:
+                    raise ForecastModelError("technical_context_unavailable")
+                atr_pips = float(technical["volatility"]["atr_14_pips"])
+                if not math.isfinite(atr_pips) or atr_pips <= 0:
+                    raise ForecastModelError("atr_not_estimable")
+                stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
+                target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
+                entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
+                entry_zone = [
+                    float(reference - entry_buffer_pips / 10000.0),
+                    float(reference + entry_buffer_pips / 10000.0),
+                ]
+                high_paths, low_paths = simulate_ohlc_excursions(
+                    paths, frame, reference_price=reference, seed=seed,
+                )
+                plans = {}
+                for direction in ("BUY", "SELL"):
+                    plans[direction] = derive_trade_plan(
+                        paths, timestamps=future_times, reference_price=reference,
+                        direction=direction, entry_price=reference,
+                        stop_pips=stop_pips, target_pips=target_pips,
+                        round_trip_cost_pips=round_trip_cost_pips,
+                        minimum_tp_before_sl_probability=0.60,
+                        minimum_net_reward_risk=1.25,
+                        high_paths=high_paths, low_paths=low_paths,
+                    )
+                for step, row in enumerate(summary["path"]):
+                    row.update({
+                        "median_high_price": float(np.median(high_paths[:, step])),
+                        "median_low_price": float(np.median(low_paths[:, step])),
+                        "high_price_90": float(np.quantile(high_paths[:, step], 0.90)),
+                        "low_price_10": float(np.quantile(low_paths[:, step], 0.10)),
+                    })
+                trade_data = {
+                    "plans": plans, "entry_zone": entry_zone,
+                    "entry_buffer_pips": entry_buffer_pips,
+                    "stop_pips": stop_pips, "target_pips": target_pips,
+                }
+                section_status["trade_plan"] = {"status": "available"}
+            except Exception as exc:
+                section_status["trade_plan"] = {
+                    "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                }
+                logger.warning("forecast-path trade plan unavailable: %s", _section_error(exc))
+            timings["trade_plan"] = round((perf_counter() - stage_started) * 1000.0, 1)
+
+            terminal = summary["path"][-1]
+            signal = "HOLD"
+            signal_gate_status = "blocked_until_out_of_sample_calibration"
+            block_reason = "uncalibrated_simulation_probabilities_and_first_touch_estimates"
+            plans = trade_data["plans"] if trade_data else {}
+            candidate_diagnostics = {}
+            for direction, candidate in plans.items():
+                rule = candidate["decision_rule"]
+                rejected = []
+                if candidate["probability_tp_before_sl"] < rule["minimum_tp_before_sl_probability"]:
+                    rejected.append("tp_probability_below_threshold")
+                if candidate["net_reward_risk"] < rule["minimum_net_reward_risk"]:
+                    rejected.append("net_reward_risk_below_threshold")
+                if candidate["target_distance_pips"] - candidate["round_trip_cost_assumption_pips"] <= 0:
+                    rejected.append("net_reward_non_positive")
+                candidate_diagnostics[direction] = {
+                    "status": candidate["status"], "rejection_reasons": rejected,
+                }
+            decision_diagnostics = {
+                "terminal_probability_up": float(terminal["probability_up"]),
+                "recent_probability_next_bar_up": recent_up,
+                "terminal_buy_gate_passed": bool(terminal["probability_up"] >= 0.55),
+                "terminal_sell_gate_passed": bool(terminal["probability_up"] <= 0.45),
+                "persistence_buy_gate_passed": None if recent_up is None else bool(recent_up >= 0.52),
+                "persistence_sell_gate_passed": None if recent_up is None else bool(recent_up <= 0.48),
+                "candidate_diagnostics": candidate_diagnostics,
+                "selected_direction": None, "calibration_gate_passed": False,
+                "signal_gate_status": signal_gate_status, "signal_block_reason": block_reason,
             }
-        decision_diagnostics = {
-            "terminal_probability_up": float(terminal["probability_up"]),
-            "recent_probability_next_bar_up": recent_up_persistence,
-            "terminal_buy_gate_passed": bool(terminal["probability_up"] >= 0.55),
-            "terminal_sell_gate_passed": bool(terminal["probability_up"] <= 0.45),
-            "persistence_buy_gate_passed": bool(recent_up_persistence >= 0.52),
-            "persistence_sell_gate_passed": bool(recent_up_persistence <= 0.48),
-            "candidate_diagnostics": candidate_diagnostics,
-            "selected_direction": selected["direction"] if selected else None,
-            "calibration_gate_passed": calibration_gate_passed,
-            "signal_gate_status": signal_gate_status,
-            "signal_block_reason": "uncalibrated_simulation_probabilities_and_first_touch_estimates",
-        }
-        return {
-            "status": "success",
-            "runtime_diagnostics": {
-                "stage_timings_ms": runtime_stages_ms,
-                "total_ms": round((perf_counter() - runtime_started) * 1000.0, 3),
-            },
-            "symbol": "EUR/USD",
-            "timeframe": tf,
-            "forecast_origin": origin.isoformat(),
-            "reference_price": reference,
-            "reference_basis": "latest_completed_research_feed_close_not_broker_executable_quote",
-            "selected_model": fit["model"],
-            "model_selection_reason": fit.get("selection_reason"),
-            "fit_diagnostics": fit.get("diagnostics"),
-            "forecast_path": summary["path"],
-            "factor_scenarios": factor_scenarios,
-            "terminal_directional_probability": {
-                "up": terminal["probability_up"],
-                "down": terminal["probability_down"],
-            },
-            "path_dynamics": {
-                "terminal_median_change_pips": float((terminal["median_price"] - reference) * 10000.0),
-                "terminal_probability_up": terminal["probability_up"],
-                "average_probability_next_bar_up": float(np.mean([r["probability_next_bar_up"] for r in summary["path"]])),
-                "recent_probability_next_bar_up": recent_up_persistence,
-                "probability_half_path_reversal": path_reversal_probability,
-                "trade_direction_persistence_gate": {"buy_minimum": 0.52, "sell_maximum": 0.48},
-                "interpretation": "conditional simulation path statistics; not calibrated live-market probabilities",
-            },
-            "technical_context": technical,
-            "decision_diagnostics": decision_diagnostics,
-            "trade_plan": {
-                "signal": signal,
-                "status": "provisional_research_candidate" if selected else "no_trade",
-                "signal_gate_status": signal_gate_status,
-                "signal_block_reason": "uncalibrated_simulation_probabilities_and_first_touch_estimates",
-                "selected": selected,
-                "candidates": plans,
-                "entry_zone_reference": entry_zone,
-                "entry_zone_half_width_pips": entry_buffer_pips,
-                "entry_note": "Research-feed reference zone, not an executable order. Recheck live broker bid/ask, spread and slippage; wait if price is outside the zone.",
-                "barrier_basis": "completed_candle_ATR_14",
-                "stop_distance_pips": stop_pips,
-                "target_distance_pips": target_pips,
-                "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
-                "intrabar_sequence": "same_candle_double_touches_are_ambiguous_and_not_counted_as_tp_first",
-            },
-            "simulation": {
-                "count": simulations,
-                "seed": seed,
-                "method": (
-                    "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
-                    if _usable_innovation_residuals(fit).size
-                    else "conditional_adaptive_model_with_gaussian_innovations"
-                ),
-                "limitations": [
-                    "Moving-block bootstrap preserves empirical innovation tails and short blocks of dependence, but is not a fitted GARCH or stochastic-volatility model.",
-                    "Future candle ranges are generated from paired historical ATR-normalised wick excursions; they are not tick paths and do not identify intrabar ordering.",
-                    "Indicators are descriptive context and are not independent votes or calibrated probabilities.",
-                ],
-            },
-            "calibration_status": "unverified_until_chronological_walk_forward_path_and_first_touch_scoring",
-            "future_ohlc_method": "paired_empirical_upper_lower_wick_excursions_scaled_by_latest_completed_atr",
-            "data": {
-                "source": metadata.get("source"),
-                "quality": quality,
-                "last_completed_candle": quality.get("last_candle_close_utc"),
-                "limitations": metadata.get("limitations", []),
-            },
-            "trading_enabled": False,
-        }
+            if trade_data:
+                trade_plan = {
+                    "signal": signal, "status": "provisional_research_candidate" if any(
+                        item["status"] == "candidate" for item in plans.values()
+                    ) else "no_trade",
+                    "availability": "available", "signal_gate_status": signal_gate_status,
+                    "signal_block_reason": block_reason, "selected": None, "candidates": plans,
+                    "entry_zone_reference": trade_data["entry_zone"],
+                    "entry_zone_half_width_pips": trade_data["entry_buffer_pips"],
+                    "entry_note": "Research-feed reference zone, not executable. Recheck broker bid/ask, spread and slippage.",
+                    "barrier_basis": "completed_candle_ATR_14",
+                    "stop_distance_pips": trade_data["stop_pips"],
+                    "target_distance_pips": trade_data["target_pips"],
+                    "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
+                    "intrabar_sequence": "same_candle_double_touches_are_ambiguous_and_not_counted_as_tp_first",
+                }
+            else:
+                trade_plan = {
+                    "signal": signal, "status": "unavailable", "availability": "unavailable",
+                    "reason": section_status["trade_plan"]["reason"],
+                    "signal_gate_status": signal_gate_status,
+                    "signal_block_reason": block_reason, "selected": None, "candidates": {},
+                }
+
+            if factor_scenarios is None:
+                reason = section_status["factor_scenarios"]["reason"]
+                factor_scenarios_out = {
+                    "status": "unavailable", "reason": reason,
+                    "combined_factors_prediction": None, "factor_scenarios": [],
+                    "factor_contributions": None,
+                    "validation_status": "not_yet_walk_forward_validated",
+                    "notes": [
+                        "Factor scenarios unavailable; baseline forecast_path is unaffected.",
+                        "Do not present baseline forecast_path as factor-combined.",
+                    ],
+                }
+                factor_status = {
+                    "available": False, "status": "unavailable", "reason": reason,
+                    "location": "factor_scenarios.combined_factors_prediction.path",
+                    "validated": False, "calibration": None, "macro_weight": None,
+                    "degraded_inputs": [], "is_fallback": False,
+                    "note": "forecast_path is the baseline model only.",
+                }
+            else:
+                factor_scenarios_out = factor_scenarios
+                contributions = factor_scenarios.get("factor_contributions") or {}
+                integrity = contributions.get("input_integrity") or {}
+                degraded = (
+                    list(integrity.get("non_finite_indicator_inputs", []))
+                    + list(integrity.get("missing_indicator_inputs", []))
+                )
+                factor_status = {
+                    "available": True,
+                    "status": "available_degraded_inputs" if degraded else "available_unvalidated",
+                    "reason": None,
+                    "location": "factor_scenarios.combined_factors_prediction.path",
+                    "validated": False,
+                    "calibration": (factor_scenarios.get("combined_factors_prediction") or {}).get("calibration"),
+                    "macro_weight": contributions.get("macro_weight"),
+                    "degraded_inputs": degraded,
+                    "is_fallback": False,
+                    "note": "Research estimate; not walk-forward validated; macro weight is zero by design.",
+                }
+
+            unavailable = [key for key, value in section_status.items() if value["status"] != "available"]
+            counter = {"n": 0}
+            timings["total"] = round((perf_counter() - request_started) * 1000.0, 1)
+            response = {
+                "status": "success", "symbol": "EUR/USD", "timeframe": tf,
+                "forecast_origin": origin.isoformat(), "reference_price": reference,
+                "reference_basis": "latest_completed_research_feed_close_not_broker_executable_quote",
+                "selected_model": fit["model"],
+                "model_selection_reason": fit.get("selection_reason"),
+                "fit_diagnostics": fit.get("diagnostics"),
+                "forecast_path": summary["path"],
+                "factor_scenarios": factor_scenarios_out,
+                "factor_forecast_status": factor_status,
+                "terminal_directional_probability": {
+                    "up": terminal["probability_up"], "down": terminal["probability_down"],
+                },
+                "path_dynamics": path_dynamics,
+                "technical_context": technical,
+                "decision_diagnostics": decision_diagnostics,
+                "trade_plan": trade_plan,
+                "section_status": section_status,
+                "unavailable_sections": unavailable,
+                "completeness": "partial" if unavailable else "complete",
+                "degraded": bool(unavailable), "stage_timings_ms": timings,
+                "runtime_diagnostics": {
+                    "stage_timings_ms": timings, "total_ms": timings["total"],
+                    "heavy_work": HEAVY.snapshot(),
+                },
+                "simulation": {
+                    "count": simulations, "seed": seed,
+                    "method": (
+                        "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
+                        if _usable_innovation_residuals(fit).size
+                        else "conditional_adaptive_model_with_gaussian_innovations"
+                    ),
+                    "limitations": [
+                        "Moving-block bootstrap is not a fitted GARCH or stochastic-volatility model.",
+                        "Future candle ranges are empirical ATR-normalised wick excursions, not tick paths.",
+                        "Indicators are descriptive research inputs, not independently calibrated probabilities.",
+                    ],
+                },
+                "calibration_status": "unverified_until_chronological_walk_forward_path_and_first_touch_scoring",
+                "future_ohlc_method": "paired_empirical_upper_lower_wick_excursions_scaled_by_latest_completed_atr",
+                "data": {
+                    "source": metadata.get("source"), "quality": quality,
+                    "last_completed_candle": quality.get("last_candle_close_utc"),
+                    "limitations": metadata.get("limitations", []), "cache": metadata.get("cache"),
+                },
+                "trading_enabled": False,
+            }
+            response = _json_safe(response, counter)
+            response["data_integrity"] = {
+                "non_finite_values_nulled": counter["n"],
+                "timestamp_alignment": _timestamp_alignment(origin, quality),
+            }
+            return response
+    except HeavyGateRejected as rejection:
+        raise HTTPException(
+            status_code=rejection.status_code, detail=rejection.payload,
+            headers={"Retry-After": str(rejection.retry_after)},
+        ) from rejection
+    except HTTPException:
+        raise
     except ForecastModelError as exc:
-        raise HTTPException(status_code=422, detail={
-            "status": "forecast_unavailable", "reason": str(exc),
-            "forecast_available": False, "trading_enabled": False,
-        }) from exc
+        detail = {
+            "status": "forecast_unavailable", "reason": str(exc)[:240],
+            "stage": stage, "forecast_available": False, "trading_enabled": False,
+        }
+        detail.update(getattr(exc, "extra", {}))
+        raise HTTPException(status_code=422, detail=detail) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail={
+            "status": "forecast_unavailable", "reason": str(exc)[:240],
+            "stage": stage, "forecast_available": False, "trading_enabled": False,
+        }) from exc
     except Exception as exc:
-        logger.exception("Timestamped forecast path failed")
-        raise HTTPException(status_code=502, detail=f"Forecast path failure: {type(exc).__name__}") from exc
+        logger.exception("Timestamped forecast path failed at stage %s", stage)
+        raise HTTPException(status_code=502, detail={
+            "status": "forecast_error", "reason": f"forecast_path_failure:{type(exc).__name__}",
+            "stage": stage, "forecast_available": False, "trading_enabled": False,
+        }) from exc
+
 
 
 

@@ -13,7 +13,7 @@ import time
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-from v6.market_data import fetch_market_snapshot
+from v6.market_cache import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
 from v6.forecast_api import router as forecast_router
 from v6.forecast_path_api import router as forecast_path_router
@@ -23,6 +23,9 @@ from v6.intelligence.api import router as intelligence_router
 from v6.aire.api import router as aire_readonly_router
 from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
+from v6 import scheduler_state
+from v6.ops_api import router as ops_router
+from v6.runtime_guard import HEAVY, PROCESS_STARTED_AT, memory_limit, rss_mb, uptime_seconds, boot_log_line
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -44,6 +47,14 @@ _aire_scheduler_state: dict[str, Any] = {
     "control_plane": "Render V6 staging process",
     "cadence": "Daily at 02:30 UTC while the instance is awake; catch up on the next instance wake.",
 }
+scheduler_state.init("aire_reflection", **_aire_scheduler_state)
+scheduler_state.init(
+    "currency_forecast", status="initializing",
+    reason="Currency forecast scheduler has not completed startup.",
+    next_action="Check the V6 Render process startup log.",
+    last_attempt_at=None, last_success_at=None, next_run_at=None,
+    control_plane="V6 Render staging process", cadence="Hourly at :02 while the instance is awake.",
+)
 
 
 def _parse_utc_timestamp(value: Any) -> datetime | None:
@@ -75,13 +86,14 @@ def _next_aire_reflection_run(now: datetime) -> datetime:
 
 
 def _aire_scheduler_snapshot() -> dict[str, Any]:
-    with _aire_scheduler_state_lock:
-        return dict(_aire_scheduler_state)
+    scheduler_state.init("aire_reflection", **_aire_scheduler_state)
+    return scheduler_state.snapshot("aire_reflection")
 
 
 def _set_aire_scheduler_state(**updates: Any) -> None:
     with _aire_scheduler_state_lock:
         _aire_scheduler_state.update(updates)
+    scheduler_state.update("aire_reflection", **updates)
 
 
 def _run_due_aire_reflection(secret: str) -> bool:
@@ -201,9 +213,12 @@ def _currency_forecast_scheduler() -> None:
 
     secret = os.getenv("V6_CURRENCY_REFRESH_SECRET", "").strip()
     if not secret:
+        scheduler_state.update("currency_forecast", status="awaiting_credentials", reason="V6_CURRENCY_REFRESH_SECRET is not configured.", next_action="Configure the existing V6 currency refresh secret in Render.")
         logger.warning("Currency forecast scheduler not started: refresh secret missing")
         return
+    scheduler_state.update("currency_forecast", status="operational", reason=None)
     while True:
+        scheduler_state.update("currency_forecast", status="synchronizing", last_attempt_at=datetime.now(timezone.utc).isoformat())
         try:
             result = refresh_currency_derived_forecast(secret, "H1", 72)
             if isinstance(result, dict):
@@ -224,8 +239,14 @@ def _currency_forecast_scheduler() -> None:
                     timings.get("total_refresh_ms"),
                 )
             else:
+                scheduler_state.update("currency_forecast", status="degraded", reason="non_object_refresh_response")
                 logger.warning("Scheduled currency forecast refresh returned a non-object response")
-        except Exception:
+            if isinstance(result, dict) and result.get("status") in {"refreshed", "available", "success"}:
+                scheduler_state.update("currency_forecast", status="operational", reason=None, last_success_at=datetime.now(timezone.utc).isoformat(), last_result=result.get("status"))
+            elif isinstance(result, dict):
+                scheduler_state.update("currency_forecast", status="awaiting_data" if result.get("status") in {"warming", "awaiting_data"} else "degraded", reason=str(result.get("reason") or result.get("status") or "refresh_not_confirmed")[:200], last_result=result.get("status"))
+        except Exception as exc:
+            scheduler_state.update("currency_forecast", status="degraded", reason=f"refresh_error:{type(exc).__name__}")
             logger.exception("Scheduled currency forecast refresh failed")
         now = datetime.now(timezone.utc)
         next_run = now.replace(minute=2, second=0, microsecond=0)
@@ -264,10 +285,12 @@ app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
 app.include_router(arima_jobs_router)
+app.include_router(ops_router)
 
 
 @app.on_event("startup")
 def start_background_currency_scheduler() -> None:
+    logger.info(boot_log_line())
     _start_currency_forecast_scheduler()
     _start_aire_reflection_scheduler()
 
@@ -317,6 +340,15 @@ def status():
         "aire_scheduler_state": _aire_scheduler_snapshot()["status"],
         "aire_scheduler_configuration_source": "V6 Render staging process; daily 02:30 UTC while awake with catch-up on the next instance wake",
         "aire_scheduler_details": _aire_scheduler_snapshot(),
+        "currency_forecast_scheduler": scheduler_state.snapshot("currency_forecast"),
+        "process": {
+            "started_at_utc": PROCESS_STARTED_AT.isoformat(),
+            "uptime_seconds": round(uptime_seconds(), 1),
+            "rss_mb": None if rss_mb() is None else round(rss_mb(), 1),
+            "memory_limit_mb": round(memory_limit()[0], 1),
+        },
+        "heavy_work": HEAVY.snapshot(),
+        "flags_note": "Enabled flags describe configuration; observed scheduler and process state are reported separately.",
         "aire_reflection_enabled": True,
         "stacked_intelligence_enabled": True,
         "intelligence_memory": "supabase_persistent_snapshots",
@@ -450,6 +482,7 @@ def market_quality():
         "service": "eurusd-v6",
         "version": app.version,
         "retrieved_at_utc": result.get("retrieved_at_utc"),
+        "cache": result.get("cache"),
         "symbol": result.get("symbol"),
         "source": result.get("source"),
         "overall_status": (
@@ -552,6 +585,50 @@ def arima_backtest(
         ) from exc
 
 
+def _persist_provider_evidence(result: dict[str, Any]) -> float:
+    """Persist each provider independently and report confirmed save outcomes."""
+    started = time.perf_counter()
+    try:
+        from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
+        from v6.intelligence.store import IntelligenceStore
+        snapshots = build_provider_data_snapshots(result)
+        memory = IntelligenceStore()
+    except Exception as exc:
+        logger.exception("Provider evidence memory persistence unavailable")
+        result["intelligence_memory_status"] = "unavailable"
+        result["intelligence_memory_error"] = type(exc).__name__
+        return (time.perf_counter() - started) * 1000.0
+    result["_intelligence_snapshot_ids"] = []
+    if not snapshots:
+        result["intelligence_memory_status"] = "no_provider_observations"
+        result["intelligence_memory_detail"] = {"providers": {}, "expected_providers": 2}
+        return (time.perf_counter() - started) * 1000.0
+    detail = {}
+    for name, snapshot in snapshots.items():
+        try:
+            saved = memory.save_snapshot(snapshot_payload(snapshot))
+            state = "persisted" if saved else "already_present_or_not_confirmed"
+        except Exception as exc:
+            detail[name] = {"snapshot_id": snapshot.snapshot_id, "status": "failed", "error": type(exc).__name__}
+            continue
+        result["_intelligence_snapshot_ids"].append(snapshot.snapshot_id)
+        detail[name] = {"snapshot_id": snapshot.snapshot_id, "status": state}
+    failed = sum(item["status"] == "failed" for item in detail.values())
+    saved = sum(item["status"] == "persisted" for item in detail.values())
+    overall = (
+        "unavailable" if failed == len(detail)
+        else "partial" if failed
+        else "persisted" if saved == len(detail)
+        else "already_present_or_not_confirmed"
+    )
+    result["intelligence_memory_status"] = overall
+    result["intelligence_memory_detail"] = {
+        "providers": detail, "observed_provider_count": len(detail),
+        "expected_providers": 2, "partial_observations": len(detail) < 2,
+    }
+    return (time.perf_counter() - started) * 1000.0
+
+
 @app.get("/v6/provider-evidence")
 def provider_evidence(
     timeframe: str = Query("M15", description="M15 or H1"),
@@ -561,24 +638,12 @@ def provider_evidence(
     if requested not in {"M15", "H1"}:
         raise HTTPException(status_code=400, detail="Use M15 or H1")
     try:
+        fetch_started = time.perf_counter()
         result = fetch_provider_evidence(requested)
-        # Full source observations are an internal persistence payload, not a
-        # mobile API response. Preserve both feeds independently in V6 memory.
-        try:
-            from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
-            from v6.intelligence.store import IntelligenceStore
-            source_snapshots = build_provider_data_snapshots(result)
-            result["_intelligence_snapshot_ids"] = []
-            memory = IntelligenceStore()
-            for snapshot in source_snapshots.values():
-                memory.save_snapshot(snapshot_payload(snapshot))
-                result["_intelligence_snapshot_ids"].append(snapshot.snapshot_id)
-            result["intelligence_memory_status"] = "persisted" if source_snapshots else "no_provider_observations"
-        except Exception as memory_exc:
-            logger.exception("Provider evidence memory persistence unavailable")
-            result["intelligence_memory_status"] = "unavailable"
-            result["intelligence_memory_error"] = type(memory_exc).__name__
+        fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
+        persistence_ms = _persist_provider_evidence(result)
         result.pop("_source_snapshots", None)
+        result["timings_ms"] = {"provider_fetch_ms": round(fetch_ms, 1), "persistence_ms": round(persistence_ms, 1)}
         return result
     except Exception as exc:
         logger.exception("Unexpected provider evidence failure")

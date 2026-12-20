@@ -22,6 +22,7 @@ from v6.aire import AIRE_VERSION, MODEL_SPECS
 from v6.intelligence.api import router as intelligence_router
 from v6.aire.api import router as aire_readonly_router
 from v6.macro_live import router as macro_live_router
+from v6.arima_jobs import router as arima_jobs_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -262,6 +263,7 @@ app.include_router(adaptive_accuracy_router)
 app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
+app.include_router(arima_jobs_router)
 
 
 @app.on_event("startup")

@@ -241,7 +241,7 @@ def _currency_forecast_scheduler() -> None:
             else:
                 scheduler_state.update("currency_forecast", status="degraded", reason="non_object_refresh_response")
                 logger.warning("Scheduled currency forecast refresh returned a non-object response")
-            if isinstance(result, dict) and result.get("status") in {"refreshed", "available", "success"}:
+            if isinstance(result, dict) and result.get("status") in {"refreshed", "available", "success", "unchanged", "cached", "already_current"}:
                 scheduler_state.update("currency_forecast", status="operational", reason=None, last_success_at=datetime.now(timezone.utc).isoformat(), last_result=result.get("status"))
             elif isinstance(result, dict):
                 scheduler_state.update("currency_forecast", status="awaiting_data" if result.get("status") in {"warming", "awaiting_data"} else "degraded", reason=str(result.get("reason") or result.get("status") or "refresh_not_confirmed")[:200], last_result=result.get("status"))

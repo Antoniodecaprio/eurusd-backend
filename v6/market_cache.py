@@ -60,6 +60,8 @@ def _coalesced(key: tuple, ttl: float, producer, *, fresh: bool = False):
                 age = max(0.0, now - cached[0])
                 return _copy(cached[1]), {
                     "status": "hit", "age_seconds": round(age, 2), "ttl_seconds": ttl,
+                    "scope": "process_request_coalescing_cache",
+                    "age_semantics": "time since this process cached the response; not source candle age",
                 }
             event = _INFLIGHT.get(key)
             if event is None:
@@ -73,7 +75,11 @@ def _coalesced(key: tuple, ttl: float, producer, *, fresh: bool = False):
                 value = producer()
                 with _LOCK:
                     _CACHE[key] = (monotonic(), _copy(value))
-                return _copy(value), {"status": "miss", "age_seconds": 0.0, "ttl_seconds": ttl}
+                return _copy(value), {
+                    "status": "miss", "age_seconds": 0.0, "ttl_seconds": ttl,
+                    "scope": "process_request_coalescing_cache",
+                    "age_semantics": "time since this process cached the response; not source candle age",
+                }
             finally:
                 with _LOCK:
                     _INFLIGHT.pop(key, None)

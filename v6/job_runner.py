@@ -34,9 +34,15 @@ class ResearchJobRegistry:
                 return self._view(job, "complete", age, ttl_seconds, stale=False, refreshing=False)
             if running:
                 return self._view(job, "computing" if result is None else "stale", age, ttl_seconds, stale=stale, refreshing=True)
+            # A failed first run must be visible to one polling response. The next
+            # request may retry; do not silently relaunch forever on every poll.
+            if result is None and job.get("future") and job["future"].done() and job.get("error"):
+                if not job.get("failure_reported", False):
+                    job["failure_reported"] = True
+                    return self._view(job, "failed", age, ttl_seconds, stale=False, refreshing=False)
             job.update({
                 "name": name, "started_at": self._now(), "started_monotonic": now,
-                "error": None, "refresh_error": None,
+                "error": None, "refresh_error": None, "failure_reported": False,
             })
 
             def run():
@@ -58,10 +64,12 @@ class ResearchJobRegistry:
                     with _LOCK:
                         if job.get("result") is None:
                             job["error"] = error
+                            job["completed_monotonic"] = monotonic()
+                            job["duration_seconds"] = round(monotonic() - job["started_monotonic"], 3)
                         else:
+                            # Keep the old successful vintage's original age and
+                            # computed_at; a failed refresh must not make stale data fresh.
                             job["refresh_error"] = error
-                        job["completed_monotonic"] = monotonic()
-                        job["duration_seconds"] = round(monotonic() - job["started_monotonic"], 3)
 
             job["future"] = _EXECUTOR.submit(run)
             return self._view(job, "computing" if result is None else "stale", age, ttl_seconds, stale=stale, refreshing=True)

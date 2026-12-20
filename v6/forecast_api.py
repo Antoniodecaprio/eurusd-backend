@@ -5,7 +5,8 @@ import logging
 import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as _dt_time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 import numpy as np
@@ -785,29 +786,92 @@ def arena_leaderboard_endpoint(
         raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc
 
 
+_ARENA_LOOKBACK_DAYS = 4
+_ARENA_STALL_OPEN_HOURS = 13.0
+
+
+def _aire_utc(value) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _aire_fx_closed_hours(start: datetime, end: datetime) -> float:
+    """Weekly FX closure, Friday 17:00 to Sunday 17:00 New York, inside [start,end]."""
+    if end <= start:
+        return 0.0
+    ny = ZoneInfo("America/New_York")
+    day = start.astimezone(ny).date() - timedelta(days=7)
+    last = end.astimezone(ny).date() + timedelta(days=7)
+    closed = 0.0
+    while day <= last:
+        if day.weekday() == 4:
+            close = datetime.combine(day, _dt_time(17, 0), tzinfo=ny)
+            reopen = datetime.combine(day + timedelta(days=2), _dt_time(17, 0), tzinfo=ny)
+            low, high = max(start, close), min(end, reopen)
+            if high > low:
+                closed += (high - low).total_seconds() / 3600.0
+        day += timedelta(days=1)
+    return closed
+
+
+def _aire_fx_open_hours(start: datetime, end: datetime) -> float:
+    total = max(0.0, (end - start).total_seconds() / 3600.0)
+    return max(0.0, total - _aire_fx_closed_hours(start, end))
+
+
+def _aire_record_issued_at(record) -> Optional[datetime]:
+    if not isinstance(record, dict):
+        return None
+    payload = record.get("payload") or record.get("forecast") or {}
+    embedded = payload.get("issued_at") if isinstance(payload, dict) else None
+    return _aire_utc(record.get("issued_at")) or _aire_utc(embedded)
+
+
 @router.get("/v6/aire/health")
 def aire_health():
-    """Read-only operational overview for AIRE, its scheduler and every registered model."""
+    """Report observed Arena, reflection, currency and model state."""
     try:
+        from . import scheduler_state
         from .aire.store import AIREStore
         from .forecast_arena import arena_history
+        from .runtime_guard import PROCESS_STARTED_AT, uptime_seconds
+
         store = AIREStore()
         observed = store.model_health()
         model_rows = _build_aire_model_health_rows(observed)
         latest_reflection = store.latest_reflection()
         latest_arena = None
+        latest_issued = None
         history_error = None
         try:
-            history = arena_history(days=2, limit=1)
+            history = arena_history(days=_ARENA_LOOKBACK_DAYS, limit=50)
             records = history.get("records") or []
-            latest_arena = records[0] if records else None
+            dated = [
+                (stamp, record)
+                for record in records
+                if (stamp := _aire_record_issued_at(record)) is not None
+            ]
+            if dated:
+                latest_issued, latest_arena = max(dated, key=lambda item: item[0])
+            elif records:
+                latest_arena = records[0]
         except Exception as exc:
             history_error = type(exc).__name__
 
+        now = datetime.now(timezone.utc)
+        open_hours = (
+            None if latest_issued is None
+            else round(_aire_fx_open_hours(latest_issued, now), 1)
+        )
         latest_payload = (latest_arena or {}).get("payload") or (latest_arena or {}).get("forecast") or {}
         latest_cycle_id = (
             (latest_arena or {}).get("cycle_id")
-            or latest_payload.get("cycle_id")
+            or (latest_payload.get("cycle_id") if isinstance(latest_payload, dict) else None)
             or (latest_arena or {}).get("id")
         )
         telemetry_complete = bool(latest_cycle_id) and all(
@@ -818,8 +882,17 @@ def aire_health():
             scheduler_status = "degraded"
             scheduler_reason = f"latest_arena_cycle_lookup_failed:{history_error}"
         elif not latest_arena:
-            scheduler_status = "awaiting_data"
-            scheduler_reason = "No recent immutable Arena forecast vintage was found."
+            scheduler_status = "stalled"
+            scheduler_reason = (
+                f"no_arena_vintage_in_last_{_ARENA_LOOKBACK_DAYS}_days: "
+                "the Arena trigger has not produced a forecast or has not run"
+            )
+        elif open_hours is not None and open_hours > _ARENA_STALL_OPEN_HOURS:
+            scheduler_status = "stalled"
+            scheduler_reason = (
+                f"latest_arena_vintage_is_{open_hours}_fx_open_hours_old "
+                f"(threshold {_ARENA_STALL_OPEN_HOURS:g}; weekend closure excluded)"
+            )
         elif not telemetry_complete:
             scheduler_status = "degraded"
             scheduler_reason = "The latest Arena forecast does not yet have telemetry for every registered model."
@@ -827,32 +900,79 @@ def aire_health():
             scheduler_status = "operational"
             scheduler_reason = None
 
-        model_health_status = (
-            "degraded"
-            if any(item.get("health") in {"degraded", "failed", "awaiting_data"} for item in model_rows)
-            else "available"
-        )
+        health_values = [item.get("health") for item in model_rows]
+        degraded_count = sum(value in {"degraded", "failed"} for value in health_values)
+        awaiting_count = sum(value == "awaiting_data" for value in health_values)
+        if degraded_count:
+            model_health_status = "degraded"
+        elif awaiting_count:
+            model_health_status = "awaiting_data"
+        else:
+            model_health_status = "available"
+
+        next_actions = {
+            "stalled": (
+                "Check the Arena GitHub Actions workflow run history, then restore its trigger; "
+                "re-check this endpoint after a new vintage is stored."
+            ),
+            "degraded": "Complete missing model telemetry for the latest Arena cycle, then run AIRE reflection.",
+        }
+        issued_at = latest_issued.isoformat() if latest_issued else (latest_arena or {}).get("issued_at")
+        reflection_state = scheduler_state.snapshot("aire_reflection") or {"status": "not_started_in_this_process"}
+        currency_state = scheduler_state.snapshot("currency_forecast") or {"status": "not_started_in_this_process"}
         return {
-            "service": "EUR/USD AIRE", "status": "available",
-            "model_health": {"status": model_health_status, "model_count": len(model_rows), "models": model_rows},
+            "service": "EUR/USD AIRE",
+            "status": "available",
+            "model_health": {
+                "status": model_health_status, "model_count": len(model_rows),
+                "degraded_count": degraded_count, "awaiting_data_count": awaiting_count,
+                "models": model_rows,
+            },
             "latest_reflection": latest_reflection,
-            "autonomous_scheduler_enabled": True,
+            "autonomous_scheduler_enabled": scheduler_status == "operational",
+            "autonomous_scheduler_evidence": "newest_stored_arena_vintage_and_model_telemetry",
             "scheduler_status": scheduler_status,
-            "scheduler_control_plane": "GitHub Actions",
+            "scheduler_control_plane": (
+                "GitHub Actions for Arena cycles; Render V6 process threads for AIRE reflection "
+                "and the hourly currency refit"
+            ),
+            "scheduler_control_plane_note": (
+                "GitHub Actions run history is not queried by this service; Arena status is inferred "
+                "from immutable stored vintages and model telemetry."
+            ),
             "scheduler_workflow": ".github/workflows/forecast-arena.yml",
-            "scheduler_last_arena_cycle_issued_at": (latest_arena or {}).get("issued_at"),
+            "scheduler_last_arena_cycle_issued_at": issued_at,
             "scheduler_last_reflection_generated_at": (latest_reflection or {}).get("generated_at"),
             "scheduler_reason": scheduler_reason,
-            "scheduler_next_action": (
-                "Complete missing model telemetry for the latest Arena cycle, then run AIRE reflection."
-                if scheduler_status == "degraded"
-                else "Continue scheduled Arena cycles and daily AIRE reflection."
+            "scheduler_next_action": next_actions.get(
+                scheduler_status, "Continue scheduled Arena cycles and the daily AIRE reflection."
             ),
-            "automatic_model_promotion": False, "trading_enabled": False,
+            "arena_cycle_trigger": {
+                "status": scheduler_status, "reason": scheduler_reason,
+                "latest_vintage_issued_at": issued_at,
+                "fx_open_hours_since_latest_vintage": open_hours,
+                "stall_threshold_fx_open_hours": _ARENA_STALL_OPEN_HOURS,
+                "lookback_days": _ARENA_LOOKBACK_DAYS, "cadence_hours": 6,
+            },
+            "reflection_scheduler": reflection_state,
+            "currency_forecast_scheduler": currency_state,
+            "process": {
+                "started_at_utc": PROCESS_STARTED_AT.isoformat(),
+                "uptime_seconds": round(uptime_seconds(), 1),
+                "note": "In-process scheduler state is lost when this process restarts or a free instance spins down.",
+            },
+            "automatic_model_promotion": False,
+            "trading_enabled": False,
         }
     except Exception as exc:
         logger.exception("AIRE health read failed")
-        raise HTTPException(status_code=503, detail=f"AIRE health unavailable: {type(exc).__name__}") from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "aire_health_unavailable", "reason": type(exc).__name__,
+                "trading_enabled": False,
+            },
+        ) from exc
 
 
 

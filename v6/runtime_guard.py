@@ -51,10 +51,11 @@ def boot_log_line() -> str:
 
 
 def estimate_forecast_path_mb(simulations: int, horizon_bars: int) -> float:
-    # Main path, first-touch masks and sampled OHLC excursions coexist at peak.
-    # Reserve 4.5 float64 matrices plus workspace; never silently shrink the request.
+    # Claude's supplied harness measured 41-421 MB additional RSS across the
+    # documented request sizes. That is roughly 11.5-12.2 matrix-equivalents.
+    # Use 13x plus 32 MB workspace and refuse rather than silently shrink a job.
     matrix_mb = max(0, int(simulations)) * max(0, int(horizon_bars)) * 8 / (1024.0 * 1024.0)
-    return 72.0 + 4.5 * matrix_mb
+    return 32.0 + 13.0 * matrix_mb
 
 
 class HeavyGateRejected(RuntimeError):

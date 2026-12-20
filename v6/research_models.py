@@ -1471,12 +1471,41 @@ def backtest_arima_multiple_horizons(
     horizons = tuple(dict.fromkeys(int(value) for value in horizons_bars))
     if not horizons or len(horizons) > 4 or any(value < 1 or value > 1000 for value in horizons):
         raise ValueError("arima_multi_horizon_invalid_horizons")
-    results = {}
-    for horizon in horizons:
-        results[str(horizon)] = backtest_arima_rolling_origin(
-            prices, horizon_bars=horizon, max_origins=max_origins,
-            min_train=min_train,
-        )
+    # Warm native numerical imports on the request thread before starting
+    # workers. Statsmodels/SciPy may import compiled extensions on first use;
+    # doing that concurrently can contend on Python's module import lock.
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy.linalg import cython_blas  # noqa: F401
+    from scipy.stats import t as student_t  # noqa: F401
+    from statsmodels.tsa.arima.model import ARIMA  # noqa: F401
+    from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch  # noqa: F401
+    try:
+        from arch import arch_model  # noqa: F401
+    except ImportError:
+        pass
+
+    # Horizons are independent experiments. Run at most two concurrently to
+    # overlap the numerical fitting work without changing training windows,
+    # candidate specifications, iteration limits, seeds, or scoring formulas.
+    with ThreadPoolExecutor(
+        max_workers=min(2, len(horizons)),
+        thread_name_prefix="eurusd-arima-horizon",
+    ) as pool:
+        futures = {
+            horizon: pool.submit(
+                backtest_arima_rolling_origin,
+                prices,
+                horizon_bars=horizon,
+                max_origins=max_origins,
+                min_train=min_train,
+            )
+            for horizon in horizons
+        }
+        # Collect in caller-specified order so the API response stays stable.
+        results = {
+            str(horizon): futures[horizon].result()
+            for horizon in horizons
+        }
     available = [item for item in results.values() if item.get("status") == "available"]
     return {
         "status": "available" if available else "unavailable",

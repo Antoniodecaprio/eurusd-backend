@@ -40,6 +40,9 @@ class ArimaResearchJobTests(unittest.TestCase):
         self.assertEqual(repeated["job_id"], started["job_id"])
         self.assertTrue(repeated["deduplicated"])
         self.assertEqual(started["storage_scope"], "current_render_process")
+        queued = jobs.get_arima_backtest_job(started["job_id"])
+        self.assertIn("elapsed_ms", queued)
+        self.assertGreaterEqual(queued["elapsed_ms"], 0)
 
         candles = pd.DataFrame({
             "close": np.linspace(1.07, 1.09, 650),

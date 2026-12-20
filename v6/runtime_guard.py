@@ -196,12 +196,8 @@ class HeavyRouteGateMiddleware:
             origins = cls._number(query, "max_origins", 100)
             horizon = cls._number(query, "horizon_bars", 24)
             return "outcome-validation", 40.0 + 0.002 * simulations + 0.35 * origins + 0.02 * horizon
-        if path == "/v6/arena/run":
-            return "arena-forecast-cycle", 100.0
-        if path == "/v6/arena/settle":
-            return "arena-settlement", 48.0
-        if path == "/v6/aire/reflect":
-            return "aire-manual-reflection", 80.0
+        # Authenticated mutation endpoints enforce their own secret and lease
+        # checks before doing work. Do not let admission control mask a 401/409.
         return None
 
     async def __call__(self, scope, receive, send):

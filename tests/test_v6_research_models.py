@@ -49,6 +49,32 @@ def test_macro_monthly_alignment_lags_cpi_by_one_observation_month():
 
 
 class ResearchModelTests(unittest.TestCase):
+    def test_arima_horizons_execute_concurrently_and_keep_requested_order(self):
+        from threading import Barrier
+        from v6.research_models import backtest_arima_multiple_horizons
+
+        barrier = Barrier(2, timeout=5)
+
+        def fake_backtest(prices, *, horizon_bars, max_origins, min_train):
+            barrier.wait()
+            return {
+                "status": "available",
+                "horizon_bars": horizon_bars,
+                "requested_origins": max_origins,
+                "min_train": min_train,
+            }
+
+        with patch("v6.research_models.backtest_arima_rolling_origin", side_effect=fake_backtest):
+            result = backtest_arima_multiple_horizons(
+                np.array([1.08, 1.081]), horizons_bars=(72, 24),
+                max_origins=3, min_train=600,
+            )
+
+        self.assertEqual(list(result["results_by_horizon"]), ["72", "24"])
+        self.assertEqual(result["results_by_horizon"]["72"]["horizon_bars"], 72)
+        self.assertEqual(result["results_by_horizon"]["24"]["horizon_bars"], 24)
+        self.assertEqual(result["results_by_horizon"]["24"]["requested_origins"], 3)
+
     def test_arena_msm_preserves_full_fit_workload(self):
         quick = {"status": "available", "median": 1.08, "diagnostics": {}}
         with patch("v6.research_models.fit_msm", return_value=quick) as fit, \

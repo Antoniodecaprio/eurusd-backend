@@ -197,33 +197,38 @@ def derive_trade_plan(
             raise ForecastProductError("simulated_high_low_paths_must_be_finite_and_ordered")
     else:
         highs = lows = None
-    # First sampled timestamp is the first possible decision point after origin.
-    outcomes = []
-    for path_index, path in enumerate(values):
-        outcome = "unresolved"
-        for step, price in enumerate(path):
-            if use_ohlc:
-                high, low = highs[path_index, step], lows[path_index, step]
-                tp_hit = high >= target if direction == "BUY" else low <= target
-                sl_hit = low <= stop if direction == "BUY" else high >= stop
-            else:
-                tp_hit = price >= target if direction == "BUY" else price <= target
-                sl_hit = price <= stop if direction == "BUY" else price >= stop
-            if tp_hit and sl_hit:
-                outcome = "ambiguous"
-                break
-            if tp_hit:
-                outcome = "tp_first"
-                break
-            if sl_hit:
-                outcome = "sl_first"
-                break
-        outcomes.append(outcome)
-    count = len(outcomes)
-    p_tp = outcomes.count("tp_first") / count
-    p_sl = outcomes.count("sl_first") / count
-    p_ambiguous = outcomes.count("ambiguous") / count
-    p_unresolved = outcomes.count("unresolved") / count
+    # Vectorise the first-touch scan across all paths. The first event in
+    # each row is identical to the original ordered Python loop: a same-bar
+    # double touch remains ambiguous, and later touches are ignored.
+    if use_ohlc:
+        if direction == "BUY":
+            tp_hits = highs >= target
+            sl_hits = lows <= stop
+        else:
+            tp_hits = lows <= target
+            sl_hits = highs >= stop
+    elif direction == "BUY":
+        tp_hits = values >= target
+        sl_hits = values <= stop
+    else:
+        tp_hits = values <= target
+        sl_hits = values >= stop
+
+    any_event = tp_hits | sl_hits
+    has_event = np.any(any_event, axis=1)
+    first_event_index = np.argmax(any_event, axis=1)
+    rows = np.arange(values.shape[0])
+    first_tp = tp_hits[rows, first_event_index] & has_event
+    first_sl = sl_hits[rows, first_event_index] & has_event
+    ambiguous_count = int(np.count_nonzero(first_tp & first_sl))
+    tp_count = int(np.count_nonzero(first_tp & ~first_sl))
+    sl_count = int(np.count_nonzero(first_sl & ~first_tp))
+    count = int(values.shape[0])
+    unresolved_count = count - ambiguous_count - tp_count - sl_count
+    p_tp = tp_count / count
+    p_sl = sl_count / count
+    p_ambiguous = ambiguous_count / count
+    p_unresolved = unresolved_count / count
     net_reward = target_pips-round_trip_cost_pips
     net_risk = stop_pips+round_trip_cost_pips
     rr = net_reward/net_risk if net_risk > 0 else float("-inf")

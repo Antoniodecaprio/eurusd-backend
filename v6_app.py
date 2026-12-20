@@ -25,7 +25,7 @@ from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
 from v6 import scheduler_state
 from v6.ops_api import router as ops_router
-from v6.runtime_guard import HEAVY, PROCESS_STARTED_AT, memory_limit, rss_mb, uptime_seconds, boot_log_line
+from v6.runtime_guard import HEAVY, HeavyGateRejected, HeavyRouteGateMiddleware, PROCESS_STARTED_AT, memory_limit, rss_mb, uptime_seconds, boot_log_line
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
@@ -96,11 +96,19 @@ def _set_aire_scheduler_state(**updates: Any) -> None:
     scheduler_state.update("aire_reflection", **updates)
 
 
-def _run_due_aire_reflection(secret: str) -> bool:
+def _scheduler_startup_delay_seconds() -> float:
+    """Let the waking instance serve its initial page load before scheduled refits."""
+    raw = os.getenv("V6_SCHEDULER_STARTUP_DELAY_SECONDS", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else 20.0
+    except ValueError:
+        return 20.0
+
+
+def _run_due_aire_reflection(secret: str) -> float | None:
     """Run at most one append-only AIRE reflection per UTC date.
 
-    Returns True when the scheduler should retry soon (lease contention or a
-    transient failure), otherwise False until the next daily window.
+    Returns seconds until a retry is warranted, or None until the next daily window.
     """
     now = datetime.now(timezone.utc)
     try:
@@ -118,7 +126,7 @@ def _run_due_aire_reflection(secret: str) -> bool:
                 next_action="The scheduler will check again at 02:30 UTC; a sleeping free instance catches up on its next wake.",
                 last_reflection_generated_at=latest_stamp.isoformat() if latest_stamp else None,
             )
-            return False
+            return None
 
         _set_aire_scheduler_state(
             status="synchronizing",
@@ -126,7 +134,8 @@ def _run_due_aire_reflection(secret: str) -> bool:
             next_action="Wait for the guarded reflection and database write to finish.",
             last_attempt_at=now.isoformat(),
         )
-        result = trigger_daily_reflection(cron_secret=secret)
+        with HEAVY.reserve("aire-reflection-scheduler", 80.0):
+            result = trigger_daily_reflection(cron_secret=secret)
         state = str(result.get("status", "unknown")) if isinstance(result, dict) else "unknown"
         if state == "recorded":
             report = result.get("report") or {}
@@ -143,25 +152,39 @@ def _run_due_aire_reflection(secret: str) -> bool:
                 report.get("report_id"),
                 report.get("evidence_count"),
             )
-            return False
+            return None
         if state == "skipped":
             reason = str(result.get("reason", "reflection_skipped"))
+            if "lease" in reason.lower():
+                _set_aire_scheduler_state(
+                    status="synchronizing", reason=reason,
+                    next_action="Retry after the existing AIRE database lease has expired or been released.",
+                )
+                logger.info("AIRE daily reflection skipped (lease) reason=%s", reason)
+                return 900.0
             _set_aire_scheduler_state(
-                status="synchronizing",
-                reason=reason,
-                next_action="Retry after the existing AIRE database lease has expired or been released.",
+                status="waiting_for_evidence", reason=reason,
+                next_action="Waiting for matured Forecast Arena outcomes; the next evidence check is in 6 hours.",
             )
-            logger.info("AIRE daily reflection skipped reason=%s", reason)
-            return True
+            logger.info("AIRE daily reflection waiting for evidence reason=%s", reason)
+            return 21600.0
 
-        reason = str(result.get("reason", "reflection_not_recorded"))
+        reason = str(result.get("reason", "reflection_not_recorded")) if isinstance(result, dict) else "reflection_not_recorded"
         _set_aire_scheduler_state(
             status="degraded",
             reason=reason,
             next_action="Inspect the reflection endpoint and Supabase lease/report writes; the scheduler will retry.",
         )
         logger.error("AIRE daily reflection did not record status=%s reason=%s", state, reason)
-        return True
+        return 900.0
+    except HeavyGateRejected as rejection:
+        reason = f"heavy_gate_{rejection.payload.get('status', 'rejected')}"
+        _set_aire_scheduler_state(
+            status="synchronizing", reason=reason,
+            next_action="Another heavy computation holds the slot or memory is tight; retrying in 5 minutes.",
+        )
+        logger.warning("AIRE reflection deferred: %s", reason)
+        return 300.0
     except Exception as exc:
         reason = f"aire_reflection_scheduler_error:{type(exc).__name__}"
         _set_aire_scheduler_state(
@@ -170,10 +193,10 @@ def _run_due_aire_reflection(secret: str) -> bool:
             next_action="Inspect Render logs and Supabase connectivity; the scheduler will retry in 15 minutes.",
         )
         logger.exception("AIRE daily reflection scheduler failed")
-        return True
+        return 900.0
 
 
-def _aire_reflection_scheduler() -> None:
+def _aire_reflection_scheduler(_sleep=time.sleep, _max_loops: int | None = None) -> None:
     """Daily guarded reflection; catches up after a sleeping Render Free instance wakes."""
     secret = os.getenv("V6_ARENA_CRON_SECRET", "").strip()
     if not secret:
@@ -185,12 +208,17 @@ def _aire_reflection_scheduler() -> None:
         logger.warning("AIRE reflection scheduler not started: V6_ARENA_CRON_SECRET missing")
         return
 
+    _sleep(_scheduler_startup_delay_seconds())
+    loops = 0
     while True:
-        retry = _run_due_aire_reflection(secret)
+        retry_seconds = _run_due_aire_reflection(secret)
         now = datetime.now(timezone.utc)
-        next_run = now + timedelta(minutes=15) if retry else _next_aire_reflection_run(now)
-        _set_aire_scheduler_state(next_run_at=next_run.isoformat())
-        time.sleep(max(1.0, (next_run - now).total_seconds()))
+        next_run = now + timedelta(seconds=retry_seconds) if retry_seconds else _next_aire_reflection_run(now)
+        _set_aire_scheduler_state(next_run_at=next_run.isoformat(), last_heartbeat_at=now.isoformat())
+        loops += 1
+        if _max_loops is not None and loops >= _max_loops:
+            return
+        _sleep(max(1.0, (next_run - now).total_seconds()))
 
 
 def _start_aire_reflection_scheduler() -> None:
@@ -207,7 +235,7 @@ def _start_aire_reflection_scheduler() -> None:
     thread.start()
 
 
-def _currency_forecast_scheduler() -> None:
+def _currency_forecast_scheduler(_sleep=time.sleep, _max_loops: int | None = None) -> None:
     """Refresh H1 currency research off the request path after each completed bar."""
     from v6.forecast_api import refresh_currency_derived_forecast
 
@@ -216,11 +244,15 @@ def _currency_forecast_scheduler() -> None:
         scheduler_state.update("currency_forecast", status="awaiting_credentials", reason="V6_CURRENCY_REFRESH_SECRET is not configured.", next_action="Configure the existing V6 currency refresh secret in Render.")
         logger.warning("Currency forecast scheduler not started: refresh secret missing")
         return
+    _sleep(_scheduler_startup_delay_seconds())
     scheduler_state.update("currency_forecast", status="operational", reason=None)
+    loops = 0
     while True:
-        scheduler_state.update("currency_forecast", status="synchronizing", last_attempt_at=datetime.now(timezone.utc).isoformat())
+        attempted = datetime.now(timezone.utc)
+        scheduler_state.update("currency_forecast", status="synchronizing", reason=None, last_attempt_at=attempted.isoformat())
         try:
-            result = refresh_currency_derived_forecast(secret, "H1", 72)
+            with HEAVY.reserve("currency-forecast-refresh-scheduler", 120.0):
+                result = refresh_currency_derived_forecast(secret, "H1", 72)
             if isinstance(result, dict):
                 diagnostics = result.get("diagnostics") or {}
                 timings = result.get("refresh_stage_timings_ms") or {}
@@ -245,14 +277,22 @@ def _currency_forecast_scheduler() -> None:
                 scheduler_state.update("currency_forecast", status="operational", reason=None, last_success_at=datetime.now(timezone.utc).isoformat(), last_result=result.get("status"))
             elif isinstance(result, dict):
                 scheduler_state.update("currency_forecast", status="awaiting_data" if result.get("status") in {"warming", "awaiting_data"} else "degraded", reason=str(result.get("reason") or result.get("status") or "refresh_not_confirmed")[:200], last_result=result.get("status"))
+        except HeavyGateRejected as rejection:
+            reason = f"heavy_gate_{rejection.payload.get('status', 'rejected')}"
+            scheduler_state.update("currency_forecast", status="degraded", reason=reason, last_result="deferred")
+            logger.warning("Scheduled currency forecast refresh deferred: %s", reason)
         except Exception as exc:
-            scheduler_state.update("currency_forecast", status="degraded", reason=f"refresh_error:{type(exc).__name__}")
+            scheduler_state.update("currency_forecast", status="degraded", reason=f"refresh_error:{type(exc).__name__}", last_result="error")
             logger.exception("Scheduled currency forecast refresh failed")
         now = datetime.now(timezone.utc)
         next_run = now.replace(minute=2, second=0, microsecond=0)
         if next_run <= now:
             next_run += timedelta(hours=1)
-        time.sleep(max(1.0, (next_run - now).total_seconds()))
+        scheduler_state.update("currency_forecast", next_run_at=next_run.isoformat(), last_heartbeat_at=now.isoformat())
+        loops += 1
+        if _max_loops is not None and loops >= _max_loops:
+            return
+        _sleep(max(1.0, (next_run - now).total_seconds()))
 
 
 def _start_currency_forecast_scheduler() -> None:
@@ -286,6 +326,10 @@ app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
 app.include_router(arima_jobs_router)
 app.include_router(ops_router)
+
+# Registered before CORS so CORS remains the outer middleware and its headers
+# are preserved on 503 admission-control responses.
+app.add_middleware(HeavyRouteGateMiddleware)
 
 
 @app.on_event("startup")

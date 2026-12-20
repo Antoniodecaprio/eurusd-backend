@@ -6,7 +6,10 @@ from datetime import datetime, timezone
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 from typing import Any, Iterator
+from urllib.parse import parse_qs
 import os
+
+from starlette.responses import JSONResponse
 
 PROCESS_STARTED_AT = datetime.now(timezone.utc)
 
@@ -142,9 +145,91 @@ HEAVY = HeavyWorkGate()
 
 
 class HeavyRouteGateMiddleware:
-    """Optional ASGI middleware hook; route-level reservations remain authoritative."""
+    """Serialize known heavy research routes and reject requests that exceed live memory."""
+
+    _HANDLED_IN_ROUTE = {"/v6/forecast-path", "/v6/research/msm-rolling-backtest"}
+
     def __init__(self, app):
         self.app = app
 
+    @staticmethod
+    def _number(query: dict, name: str, default: int) -> int:
+        try:
+            return int(query.get(name, [str(default)])[0])
+        except (TypeError, ValueError, IndexError):
+            return default
+
+    @classmethod
+    def _reservation(cls, path: str, query: dict) -> tuple[str, float] | None:
+        if path in cls._HANDLED_IN_ROUTE:
+            return None
+        if path == "/v6/walk-forward-model-validation":
+            origins = cls._number(query, "max_origins", 100)
+            training = cls._number(query, "minimum_training_candles", 300)
+            return "walk-forward-model-validation", 40.0 + 0.15 * origins + 0.005 * training
+        if path == "/v6/walk-forward-tar-validation":
+            simulations = cls._number(query, "simulation_count", 20000)
+            bootstrap = cls._number(query, "bootstrap_replicates", 2000)
+            origins = cls._number(query, "max_origins", 20)
+            # Conservative request-size estimate; high sample counts are rejected
+            # with 503 when the live process cannot reserve them, never truncated.
+            return "walk-forward-tar-validation", 45.0 + 0.001 * simulations + 0.002 * bootstrap + 0.15 * origins
+        if path == "/v6/walk-forward-path-backtest":
+            simulations = cls._number(query, "simulations", 500)
+            horizon = cls._number(query, "horizon_bars", 24)
+            origins = cls._number(query, "max_origins", 20)
+            return "walk-forward-path-backtest", estimate_forecast_path_mb(simulations, horizon) + 0.25 * origins
+        if path == "/v6/adaptive-accuracy":
+            origins = cls._number(query, "max_origins", 80)
+            training = cls._number(query, "minimum_training_candles", 400)
+            return "adaptive-accuracy-validation", 48.0 + 0.25 * origins + 0.004 * training
+        if path == "/v6/research/arima-rolling-backtest":
+            origins = cls._number(query, "origins", 3)
+            horizon = cls._number(query, "horizon_bars", 72)
+            return "arima-rolling-backtest", 64.0 + 12.0 * origins + 0.25 * horizon
+        if path == "/v6/outcome-probabilities":
+            simulations = cls._number(query, "simulations", 20000)
+            horizon = cls._number(query, "horizon_bars", 24)
+            return "outcome-probabilities", estimate_forecast_path_mb(simulations, horizon)
+        if path == "/v6/outcome-validation":
+            simulations = cls._number(query, "simulations", 3000)
+            origins = cls._number(query, "max_origins", 100)
+            horizon = cls._number(query, "horizon_bars", 24)
+            return "outcome-validation", 40.0 + 0.002 * simulations + 0.35 * origins + 0.02 * horizon
+        if path == "/v6/arena/run":
+            return "arena-forecast-cycle", 100.0
+        if path == "/v6/arena/settle":
+            return "arena-settlement", 48.0
+        if path == "/v6/aire/reflect":
+            return "aire-manual-reflection", 80.0
+        return None
+
     async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "GET").upper()
+        if method not in {"GET", "POST"}:
+            await self.app(scope, receive, send)
+            return
+        query_string = scope.get("query_string", b"")
+        query = parse_qs(query_string.decode("utf-8", errors="ignore")) if query_string else {}
+        reservation = self._reservation(path, query)
+        if reservation is None:
+            await self.app(scope, receive, send)
+            return
+        name, estimate_mb = reservation
+        try:
+            with HEAVY.reserve(name, estimate_mb):
+                await self.app(scope, receive, send)
+        except HeavyGateRejected as rejection:
+            response = JSONResponse(
+                status_code=rejection.status_code,
+                content={"detail": rejection.payload},
+                headers={"Retry-After": str(rejection.retry_after)},
+            )
+            await response(scope, receive, send)
+
+
         await self.app(scope, receive, send)

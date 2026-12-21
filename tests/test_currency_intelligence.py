@@ -72,6 +72,27 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertTrue(np.isnan(strength.iloc[1]))
         self.assertTrue(np.isnan(breadth.iloc[1]))
 
+    def test_robust_cross_section_avoids_all_nan_runtime_warnings(self):
+        import warnings
+
+        matrix = pd.DataFrame({
+            "a": [0.1, np.nan, 0.2],
+            "b": [0.2, np.nan, np.nan],
+            "c": [-0.1, np.nan, np.nan],
+        })
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            strength, dispersion, breadth = _robust_cross_section(matrix, 2)
+
+        self.assertEqual(len(caught), 0)
+        self.assertAlmostEqual(strength.iloc[0], (0.1 + 0.2 - 0.1) / 3.0)
+        self.assertAlmostEqual(dispersion.iloc[0], np.std([0.1, 0.2, -0.1]))
+        self.assertAlmostEqual(breadth.iloc[0], 2.0 / 3.0)
+        self.assertTrue(np.isnan(strength.iloc[1]))
+        self.assertTrue(np.isnan(dispersion.iloc[1]))
+        self.assertTrue(np.isnan(breadth.iloc[1]))
+        self.assertTrue(np.isnan(strength.iloc[2]))
+
     def test_biquote_epoch_milliseconds_are_parsed(self):
         start = 1735689600000
         payload = {"bars": [

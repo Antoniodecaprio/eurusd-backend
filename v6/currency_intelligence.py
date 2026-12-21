@@ -527,24 +527,31 @@ def fetch_currency_inputs(
 
 def _robust_cross_section(matrix: pd.DataFrame, minimum: int) -> tuple[pd.Series, pd.Series, pd.Series]:
     values = matrix.to_numpy(dtype=float)
-    counts = np.isfinite(values).sum(axis=1)
-    with np.errstate(all="ignore"):
-        medians = np.nanmedian(values, axis=1)
-        deviations = np.abs(values - medians[:, None])
-        mad = np.nanmedian(deviations, axis=1)
-    lower = medians - 3.0 * np.maximum(mad, 1e-12)
-    upper = medians + 3.0 * np.maximum(mad, 1e-12)
-    clipped = np.minimum(np.maximum(values, lower[:, None]), upper[:, None])
-    with np.errstate(all="ignore"):
-        means = np.nanmean(clipped, axis=1)
-        dispersion = np.nanstd(values, axis=1)
-        breadth_values = np.where(np.isfinite(values), (values > 0).astype(float), np.nan)
-        breadth = np.nanmean(breadth_values, axis=1)
+    finite = np.isfinite(values)
+    counts = finite.sum(axis=1)
     valid = counts >= int(minimum)
+
+    # Work only on rows that meet the basket-coverage requirement. Besides
+    # avoiding NumPy's all-NaN RuntimeWarnings, this preserves the intended
+    # missing-data contract: insufficient rows remain NaN and never enter
+    # cross-sectional statistics.
+    means = np.full(len(matrix), np.nan, dtype=float)
+    dispersion = np.full(len(matrix), np.nan, dtype=float)
+    breadth = np.full(len(matrix), np.nan, dtype=float)
+    for row_index in np.flatnonzero(valid):
+        row = values[row_index, finite[row_index]]
+        median = float(np.median(row))
+        mad = float(np.median(np.abs(row - median)))
+        clipped = np.clip(row, median - 3.0 * max(mad, 1e-12),
+                          median + 3.0 * max(mad, 1e-12))
+        means[row_index] = float(np.mean(clipped))
+        dispersion[row_index] = float(np.std(row))
+        breadth[row_index] = float(np.mean(row > 0.0))
+
     return (
-        pd.Series(np.where(valid, means, np.nan), index=matrix.index),
-        pd.Series(np.where(valid, dispersion, np.nan), index=matrix.index),
-        pd.Series(np.where(valid, breadth, np.nan), index=matrix.index),
+        pd.Series(means, index=matrix.index),
+        pd.Series(dispersion, index=matrix.index),
+        pd.Series(breadth, index=matrix.index),
     )
 
 

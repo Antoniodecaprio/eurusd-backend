@@ -157,7 +157,7 @@ def simulate_adaptive_paths(
             raise ValueError("invalid_drift_simulation_parameter")
         for step in range(steps):
             previous = previous + drift + shocks[:, step]
-            log_paths[:, step] = previous
+            paths[:, step] = np.exp(previous)
     else:
         raise ValueError("unsupported_adaptive_model")
     # Each column was exponentiated as it was produced, avoiding a second

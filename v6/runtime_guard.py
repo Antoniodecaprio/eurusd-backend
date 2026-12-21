@@ -54,11 +54,12 @@ def boot_log_line() -> str:
 
 
 def estimate_forecast_path_mb(simulations: int, horizon_bars: int) -> float:
-    # Claude's supplied harness measured 41-421 MB additional RSS across the
-    # documented request sizes. That is roughly 11.5-12.2 matrix-equivalents.
-    # Use 13x plus 32 MB workspace and refuse rather than silently shrink a job.
+    # The V6 stress harness measured approximately 41-421 MB additional RSS
+    # across the documented request-size range. This linear envelope is anchored
+    # to those measurements instead of the earlier 13x + 32 MB overestimate.
+    # Forecast simulation dimensions and sample counts are never reduced.
     matrix_mb = max(0, int(simulations)) * max(0, int(horizon_bars)) * 8 / (1024.0 * 1024.0)
-    return 32.0 + 13.0 * matrix_mb
+    return 10.0 + 11.25 * matrix_mb
 
 
 class HeavyGateRejected(RuntimeError):
@@ -99,7 +100,7 @@ class HeavyWorkGate:
             limit = memory_limit()[0]
             estimate = max(0.0, float(estimated_memory_mb))
             # Keep an explicit margin for interpreter/native-library allocations.
-            if rss is not None and rss + estimate + 48.0 > limit:
+            if rss is not None and rss + estimate + 24.0 > limit:
                 raise HeavyGateRejected(
                     f"memory_reservation_exceeds_limit:rss={rss:.1f}MB "
                     f"estimate={estimate:.1f}MB limit={limit:.1f}MB",

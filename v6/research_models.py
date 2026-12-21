@@ -18,12 +18,14 @@ import numpy as np
 import pandas as pd
 import requests
 
-try:
-    from numba import njit as _numba_njit
-    _MSM_NUMBA_AVAILABLE = True
-except Exception:  # Keep model importable; diagnostics expose the fallback.
-    _numba_njit = None
-    _MSM_NUMBA_AVAILABLE = False
+# Numba/LLVM is optional and is intentionally not imported at API startup.
+# The adaptive forecast path uses the NumPy reference implementation and must
+# stay within the small Render memory budget. Enable JIT only on a deployment
+# with sufficient spare RAM by setting V6_ENABLE_MSM_NUMBA=1.
+_MSM_NUMBA_AVAILABLE = False
+_MSM_NUMBA_LOAD_ATTEMPTED = False
+_MSM_NUMBA_IMPORT_LOCK = threading.Lock()
+_msm_expectation_numba_kernel = None
 
 
 def _cdf(z: float) -> float:
@@ -208,117 +210,148 @@ def _msm_expectation_python(returns: np.ndarray, means: np.ndarray, variances: n
     return float(scales.sum()), np.exp(log_alpha), gamma, xi_sum
 
 
-if _MSM_NUMBA_AVAILABLE:
-    @_numba_njit(nogil=True, cache=False)
-    def _msm_logaddexp_numba(left, right):
-        """Stable scalar logaddexp used inside the compiled forward/backward pass."""
-        if left == -np.inf:
-            return right
-        if right == -np.inf:
-            return left
-        if left < right:
-            left, right = right, left
-        return left + np.log1p(np.exp(right - left))
+def _msm_logaddexp_numba(left, right):
+    """Stable scalar logaddexp used inside the compiled forward/backward pass."""
+    if left == -np.inf:
+        return right
+    if right == -np.inf:
+        return left
+    if left < right:
+        left, right = right, left
+    return left + np.log1p(np.exp(right - left))
 
 
-    @_numba_njit(nogil=True, cache=False)
-    def _msm_expectation_numba_kernel(
-        returns, means, variances, transition, initial, variance_floor
-    ):
-        """Numba implementation of the unchanged two-state forward/backward E-step."""
-        n = len(returns)
-        log_emission = np.empty((n, 2), dtype=np.float64)
-        for state in range(2):
-            variance = max(float(variances[state]), float(variance_floor))
-            constant = -0.5 * np.log(2.0 * np.pi * variance)
-            mean = float(means[state])
-            for t in range(n):
-                difference = returns[t] - mean
-                log_emission[t, state] = (
-                    constant - 0.5 * difference * difference / variance
-                )
-
-        log_transition = np.empty((2, 2), dtype=np.float64)
-        for i in range(2):
-            for j in range(2):
-                probability = max(float(transition[i, j]), 1e-300)
-                log_transition[i, j] = np.log(probability)
-
-        log_alpha = np.empty((n, 2), dtype=np.float64)
-        scales = np.empty(n, dtype=np.float64)
-        initial_0 = max(float(initial[0]), 1e-300)
-        initial_1 = max(float(initial[1]), 1e-300)
-        raw_0 = np.log(initial_0) + log_emission[0, 0]
-        raw_1 = np.log(initial_1) + log_emission[0, 1]
-        scales[0] = _msm_logaddexp_numba(raw_0, raw_1)
-        log_alpha[0, 0] = raw_0 - scales[0]
-        log_alpha[0, 1] = raw_1 - scales[0]
-
-        # Forward filter: retain the same normalized log probabilities and scales.
-        for t in range(1, n):
-            raw_0 = _msm_logaddexp_numba(
-                log_alpha[t - 1, 0] + log_transition[0, 0],
-                log_alpha[t - 1, 1] + log_transition[1, 0],
-            ) + log_emission[t, 0]
-            raw_1 = _msm_logaddexp_numba(
-                log_alpha[t - 1, 0] + log_transition[0, 1],
-                log_alpha[t - 1, 1] + log_transition[1, 1],
-            ) + log_emission[t, 1]
-            scales[t] = _msm_logaddexp_numba(raw_0, raw_1)
-            log_alpha[t, 0] = raw_0 - scales[t]
-            log_alpha[t, 1] = raw_1 - scales[t]
-
-        # Backward smoother with the same forward scaling constants.
-        log_beta = np.zeros((n, 2), dtype=np.float64)
-        for t in range(n - 2, -1, -1):
-            log_beta[t, 0] = _msm_logaddexp_numba(
-                log_transition[0, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
-                log_transition[0, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
-            ) - scales[t + 1]
-            log_beta[t, 1] = _msm_logaddexp_numba(
-                log_transition[1, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
-                log_transition[1, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
-            ) - scales[t + 1]
-
-        gamma = np.empty((n, 2), dtype=np.float64)
+def _msm_expectation_numba_python_kernel(
+    returns, means, variances, transition, initial, variance_floor
+):
+    """Numba implementation of the unchanged two-state forward/backward E-step."""
+    n = len(returns)
+    log_emission = np.empty((n, 2), dtype=np.float64)
+    for state in range(2):
+        variance = max(float(variances[state]), float(variance_floor))
+        constant = -0.5 * np.log(2.0 * np.pi * variance)
+        mean = float(means[state])
         for t in range(n):
-            gamma_0 = log_alpha[t, 0] + log_beta[t, 0]
-            gamma_1 = log_alpha[t, 1] + log_beta[t, 1]
-            gamma_norm = _msm_logaddexp_numba(gamma_0, gamma_1)
-            gamma[t, 0] = np.exp(gamma_0 - gamma_norm)
-            gamma[t, 1] = np.exp(gamma_1 - gamma_norm)
+            difference = returns[t] - mean
+            log_emission[t, state] = (
+                constant - 0.5 * difference * difference / variance
+            )
 
-        # Expected transition counts, normalized independently at each time.
-        xi_sum = np.zeros((2, 2), dtype=np.float64)
-        for t in range(n - 1):
-            xi_00 = (
-                log_alpha[t, 0] + log_transition[0, 0]
-                + log_emission[t + 1, 0] + log_beta[t + 1, 0]
-            )
-            xi_01 = (
-                log_alpha[t, 0] + log_transition[0, 1]
-                + log_emission[t + 1, 1] + log_beta[t + 1, 1]
-            )
-            xi_10 = (
-                log_alpha[t, 1] + log_transition[1, 0]
-                + log_emission[t + 1, 0] + log_beta[t + 1, 0]
-            )
-            xi_11 = (
-                log_alpha[t, 1] + log_transition[1, 1]
-                + log_emission[t + 1, 1] + log_beta[t + 1, 1]
-            )
-            xi_norm = _msm_logaddexp_numba(
-                _msm_logaddexp_numba(xi_00, xi_01),
-                _msm_logaddexp_numba(xi_10, xi_11),
-            )
-            xi_sum[0, 0] += np.exp(xi_00 - xi_norm)
-            xi_sum[0, 1] += np.exp(xi_01 - xi_norm)
-            xi_sum[1, 0] += np.exp(xi_10 - xi_norm)
-            xi_sum[1, 1] += np.exp(xi_11 - xi_norm)
+    log_transition = np.empty((2, 2), dtype=np.float64)
+    for i in range(2):
+        for j in range(2):
+            probability = max(float(transition[i, j]), 1e-300)
+            log_transition[i, j] = np.log(probability)
 
-        return float(np.sum(scales)), np.exp(log_alpha), gamma, xi_sum
-else:
-    _msm_expectation_numba_kernel = None
+    log_alpha = np.empty((n, 2), dtype=np.float64)
+    scales = np.empty(n, dtype=np.float64)
+    initial_0 = max(float(initial[0]), 1e-300)
+    initial_1 = max(float(initial[1]), 1e-300)
+    raw_0 = np.log(initial_0) + log_emission[0, 0]
+    raw_1 = np.log(initial_1) + log_emission[0, 1]
+    scales[0] = _msm_logaddexp_numba(raw_0, raw_1)
+    log_alpha[0, 0] = raw_0 - scales[0]
+    log_alpha[0, 1] = raw_1 - scales[0]
+
+    # Forward filter: retain the same normalized log probabilities and scales.
+    for t in range(1, n):
+        raw_0 = _msm_logaddexp_numba(
+            log_alpha[t - 1, 0] + log_transition[0, 0],
+            log_alpha[t - 1, 1] + log_transition[1, 0],
+        ) + log_emission[t, 0]
+        raw_1 = _msm_logaddexp_numba(
+            log_alpha[t - 1, 0] + log_transition[0, 1],
+            log_alpha[t - 1, 1] + log_transition[1, 1],
+        ) + log_emission[t, 1]
+        scales[t] = _msm_logaddexp_numba(raw_0, raw_1)
+        log_alpha[t, 0] = raw_0 - scales[t]
+        log_alpha[t, 1] = raw_1 - scales[t]
+
+    # Backward smoother with the same forward scaling constants.
+    log_beta = np.zeros((n, 2), dtype=np.float64)
+    for t in range(n - 2, -1, -1):
+        log_beta[t, 0] = _msm_logaddexp_numba(
+            log_transition[0, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
+            log_transition[0, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
+        ) - scales[t + 1]
+        log_beta[t, 1] = _msm_logaddexp_numba(
+            log_transition[1, 0] + log_emission[t + 1, 0] + log_beta[t + 1, 0],
+            log_transition[1, 1] + log_emission[t + 1, 1] + log_beta[t + 1, 1],
+        ) - scales[t + 1]
+
+    gamma = np.empty((n, 2), dtype=np.float64)
+    for t in range(n):
+        gamma_0 = log_alpha[t, 0] + log_beta[t, 0]
+        gamma_1 = log_alpha[t, 1] + log_beta[t, 1]
+        gamma_norm = _msm_logaddexp_numba(gamma_0, gamma_1)
+        gamma[t, 0] = np.exp(gamma_0 - gamma_norm)
+        gamma[t, 1] = np.exp(gamma_1 - gamma_norm)
+
+    # Expected transition counts, normalized independently at each time.
+    xi_sum = np.zeros((2, 2), dtype=np.float64)
+    for t in range(n - 1):
+        xi_00 = (
+            log_alpha[t, 0] + log_transition[0, 0]
+            + log_emission[t + 1, 0] + log_beta[t + 1, 0]
+        )
+        xi_01 = (
+            log_alpha[t, 0] + log_transition[0, 1]
+            + log_emission[t + 1, 1] + log_beta[t + 1, 1]
+        )
+        xi_10 = (
+            log_alpha[t, 1] + log_transition[1, 0]
+            + log_emission[t + 1, 0] + log_beta[t + 1, 0]
+        )
+        xi_11 = (
+            log_alpha[t, 1] + log_transition[1, 1]
+            + log_emission[t + 1, 1] + log_beta[t + 1, 1]
+        )
+        xi_norm = _msm_logaddexp_numba(
+            _msm_logaddexp_numba(xi_00, xi_01),
+            _msm_logaddexp_numba(xi_10, xi_11),
+        )
+        xi_sum[0, 0] += np.exp(xi_00 - xi_norm)
+        xi_sum[0, 1] += np.exp(xi_01 - xi_norm)
+        xi_sum[1, 0] += np.exp(xi_10 - xi_norm)
+        xi_sum[1, 1] += np.exp(xi_11 - xi_norm)
+
+    return float(np.sum(scales)), np.exp(log_alpha), gamma, xi_sum
+
+def _load_msm_numba_kernel():
+    """Load the optional MSM JIT only when explicitly enabled on a large instance.
+
+    The NumPy implementation remains the default and computes the same
+    forward/backward likelihood and filtered/smoothed probabilities. Keeping
+    Numba out of API startup avoids its LLVM runtime consuming forecast-path
+    memory when the user is not running the MSM research model.
+    """
+    global _MSM_NUMBA_AVAILABLE, _MSM_NUMBA_LOAD_ATTEMPTED
+    global _msm_expectation_numba_kernel, _msm_logaddexp_numba
+
+    enabled = os.getenv("V6_ENABLE_MSM_NUMBA", "0").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return None
+    if _MSM_NUMBA_LOAD_ATTEMPTED:
+        return _msm_expectation_numba_kernel
+
+    with _MSM_NUMBA_IMPORT_LOCK:
+        if _MSM_NUMBA_LOAD_ATTEMPTED:
+            return _msm_expectation_numba_kernel
+        _MSM_NUMBA_LOAD_ATTEMPTED = True
+        try:
+            from numba import njit
+            _msm_logaddexp_numba = njit(nogil=True, cache=False)(_msm_logaddexp_numba)
+            _msm_expectation_numba_kernel = njit(
+                nogil=True, cache=False
+            )(_msm_expectation_numba_python_kernel)
+            _MSM_NUMBA_AVAILABLE = True
+        except Exception:
+            # Preserve the existing reference fallback if the optional runtime
+            # is missing or cannot initialise in this environment.
+            _msm_expectation_numba_kernel = None
+            _MSM_NUMBA_AVAILABLE = False
+    return _msm_expectation_numba_kernel
+
 
 
 def _msm_expectation(
@@ -326,11 +359,12 @@ def _msm_expectation(
     transition: np.ndarray, initial: np.ndarray, variance_floor: float,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """Run the numerically equivalent compiled MSM E-step when available."""
-    if _msm_expectation_numba_kernel is None:
+    kernel = _load_msm_numba_kernel()
+    if kernel is None:
         return _msm_expectation_python(
             returns, means, variances, transition, initial, variance_floor
         )
-    return _msm_expectation_numba_kernel(
+    return kernel(
         np.ascontiguousarray(returns, dtype=np.float64),
         np.ascontiguousarray(means, dtype=np.float64),
         np.ascontiguousarray(variances, dtype=np.float64),

@@ -138,7 +138,10 @@ def simulate_adaptive_paths(
             shocks[:, left:left + width] = residuals[indices]
     else:
         shocks = rng.normal(0.0, np.sqrt(variance), size=(simulations, steps))
-    log_paths = np.empty((simulations, steps), dtype=float)
+    # Store exponentiated levels directly. This removes the full-size log-path
+    # matrix while preserving the same RNG draws, recurrence and per-element
+    # exponential transform as the previous implementation.
+    paths = np.empty((simulations, steps), dtype=float)
     previous = np.full(simulations, np.log(reference_price), dtype=float)
     model = fit.get("model")
     if model == "discrete_ou_ar1":
@@ -147,7 +150,7 @@ def simulate_adaptive_paths(
             raise ValueError("invalid_ou_simulation_parameters")
         for step in range(steps):
             previous = intercept + phi * previous + shocks[:, step]
-            log_paths[:, step] = previous
+            paths[:, step] = np.exp(previous)
     elif model in {"random_walk", "drift"}:
         drift = float(fit.get("drift_per_bar", 0.0))
         if not np.isfinite(drift):
@@ -157,8 +160,8 @@ def simulate_adaptive_paths(
             log_paths[:, step] = previous
     else:
         raise ValueError("unsupported_adaptive_model")
-    with np.errstate(over="raise", invalid="raise"):
-        paths = np.exp(log_paths)
+    # Each column was exponentiated as it was produced, avoiding a second
+    # simulations-by-steps allocation at peak memory.
     if not np.isfinite(paths).all() or (paths <= 0).any():
         raise ValueError("simulated_path_overflow")
     return paths

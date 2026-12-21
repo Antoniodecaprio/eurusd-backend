@@ -138,10 +138,11 @@ def simulate_adaptive_paths(
             shocks[:, left:left + width] = residuals[indices]
     else:
         shocks = rng.normal(0.0, np.sqrt(variance), size=(simulations, steps))
-    # Store exponentiated levels directly. This removes the full-size log-path
-    # matrix while preserving the same RNG draws, recurrence and per-element
-    # exponential transform as the previous implementation.
-    paths = np.empty((simulations, steps), dtype=float)
+    # Reuse the shock matrix as the output buffer. Each shock column is read
+    # before it is overwritten with the resulting price level, so RNG order and
+    # the path recurrence remain unchanged while one full matrix allocation is
+    # eliminated. This is safe for both bootstrap and Gaussian innovations.
+    paths = shocks
     previous = np.full(simulations, np.log(reference_price), dtype=float)
     model = fit.get("model")
     if model == "discrete_ou_ar1":

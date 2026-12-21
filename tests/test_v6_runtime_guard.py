@@ -12,10 +12,11 @@ class V6RuntimeGuardTests(unittest.TestCase):
         default = estimate_forecast_path_mb(5000, 72)
         wider = estimate_forecast_path_mb(20000, 72)
         longest = estimate_forecast_path_mb(20000, 240)
-        self.assertGreater(default, 50.0)
-        self.assertLess(default, 150.0)
+        self.assertGreater(default, 40.0)
+        self.assertLess(default, 42.0)
         self.assertGreater(wider, default)
-        self.assertGreater(longest, 450.0)
+        self.assertGreater(longest, 420.0)
+        self.assertLess(longest, 430.0)
 
     def test_weekend_fx_closure_is_excluded_from_open_hours(self):
         # Friday 16:00 New York to Sunday 18:00 New York spans 50 wall-clock

@@ -115,5 +115,68 @@ class ForecastPathApiTests(unittest.TestCase):
             )
 
 
+    def test_in_place_shock_buffer_preserves_legacy_gaussian_paths_exactly(self):
+        fit = {
+            "model": "random_walk",
+            "innovation_variance": 2.5e-7,
+            "drift_per_bar": 1.2e-5,
+        }
+        simulations, steps, seed = 500, 24, 31415
+        rng = np.random.default_rng(seed)
+        shocks = rng.normal(
+            0.0, np.sqrt(fit["innovation_variance"]),
+            size=(simulations, steps),
+        )
+        log_paths = np.empty((simulations, steps), dtype=float)
+        previous = np.full(simulations, np.log(1.08321), dtype=float)
+        for step in range(steps):
+            previous = previous + fit["drift_per_bar"] + shocks[:, step]
+            log_paths[:, step] = previous
+        expected = np.exp(log_paths)
+
+        actual = simulate_adaptive_paths(
+            fit, reference_price=1.08321, steps=steps,
+            simulations=simulations, seed=seed,
+        )
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_in_place_shock_buffer_preserves_legacy_bootstrap_paths_exactly(self):
+        residuals = np.sin(np.arange(180, dtype=float) / 4.0)
+        fit = {
+            "model": "random_walk",
+            "innovation_variance": 1.7e-7,
+            "drift_per_bar": -8e-6,
+            "innovation_residuals": residuals.tolist(),
+        }
+        simulations, steps, seed = 500, 37, 2718
+        rng = np.random.default_rng(seed)
+        residuals = residuals - float(np.mean(residuals))
+        residuals *= np.sqrt(
+            fit["innovation_variance"] / float(np.var(residuals))
+        )
+        block_length = min(8, max(2, int(round(np.sqrt(residuals.size)))))
+        shocks = np.empty((simulations, steps), dtype=float)
+        blocks = int(np.ceil(steps / block_length))
+        starts = rng.integers(0, residuals.size, size=(simulations, blocks))
+        for block in range(blocks):
+            left = block * block_length
+            width = min(block_length, steps - left)
+            offsets = np.arange(width)
+            indices = (starts[:, block, None] + offsets[None, :]) % residuals.size
+            shocks[:, left:left + width] = residuals[indices]
+        log_paths = np.empty((simulations, steps), dtype=float)
+        previous = np.full(simulations, np.log(1.08321), dtype=float)
+        for step in range(steps):
+            previous = previous + fit["drift_per_bar"] + shocks[:, step]
+            log_paths[:, step] = previous
+        expected = np.exp(log_paths)
+
+        actual = simulate_adaptive_paths(
+            fit, reference_price=1.08321, steps=steps,
+            simulations=simulations, seed=seed,
+        )
+        np.testing.assert_array_equal(actual, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

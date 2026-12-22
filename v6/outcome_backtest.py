@@ -267,7 +267,7 @@ def _calibration_evaluation(
     start = initial
     while start < n:
         end = min(n, start + test_block_size)
-        if n - end < minimum_test_samples and segments:
+        if 0 < n - end < minimum_test_samples and segments:
             segments[-1] = (segments[-1][0], n)
             break
         if end - start < minimum_test_samples:

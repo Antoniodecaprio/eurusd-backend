@@ -65,6 +65,17 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         with self.assertRaises(CurrencyIntelligenceError):
             build_currency_features(self.candles, reduced)
 
+    def test_currency_coverage_failure_reports_timestamp_overlap_diagnostics(self):
+        reduced = {
+            "EURGBP": self.histories["EURGBP"],
+            "USDJPY": self.histories["USDJPY"],
+        }
+        with self.assertRaisesRegex(
+            CurrencyIntelligenceError,
+            "aligned_relative_observations.*pair_overlap_observations",
+        ):
+            build_currency_features(self.candles, reduced)
+
     def test_robust_cross_section_reports_missing_coverage(self):
         matrix = pd.DataFrame({"a": [0.1, np.nan], "b": [0.2, np.nan]})
         strength, dispersion, breadth = _robust_cross_section(matrix, 2)

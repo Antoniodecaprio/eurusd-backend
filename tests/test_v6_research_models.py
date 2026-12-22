@@ -4,6 +4,7 @@ from time import sleep
 from unittest.mock import patch
 import numpy as np
 
+import v6.research_models as research_models
 from v6.research_models import (
     fit_msm, fit_tar_setar, fit_arima, diagnose_arima_order_stability,
     _arima_heavy_tail_distribution, run_new_models, backtest_arima_rolling_origin,
@@ -391,7 +392,7 @@ class ResearchModelTests(unittest.TestCase):
         diagnostics = result["diagnostics"]
         self.assertEqual(
             diagnostics["expectation_backend"],
-            "numba_nopython" if _MSM_NUMBA_AVAILABLE else "python_reference_fallback",
+            "numba_nopython" if research_models._MSM_NUMBA_AVAILABLE else "python_reference_fallback",
         )
         self.assertGreater(diagnostics["expectation_evaluations"], 0)
         self.assertGreater(diagnostics["expectation_seconds"], 0.0)

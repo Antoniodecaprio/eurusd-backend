@@ -26,6 +26,7 @@ import requests
 
 CURRENCY_VALIDATION_ORIGIN_BUDGET = 4
 CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 45
+CURRENCY_MIN_PAIR_HISTORY_BARS = 400
 CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_four_origin_v2"
 
 logger = logging.getLogger("eurusd_v6.currency_intelligence")
@@ -166,18 +167,34 @@ def _fetch_twelve_data_pair(pair: str, timeframe: str) -> tuple[pd.Series, dict[
 
 
 def fetch_pair_history(pair: str, timeframe: str) -> tuple[pd.Series, dict[str, Any]]:
-    """Use BiQuote first, then Twelve Data; no Yahoo-derived fallback."""
+    """Prefer the longest usable BiQuote/Twelve Data history; never use Yahoo fallback."""
     errors = []
+    biquote_series = None
+    biquote_metadata = None
     try:
-        return _fetch_biquote_pair(pair, timeframe)
+        biquote_series, biquote_metadata = _fetch_biquote_pair(pair, timeframe)
+        if len(biquote_series) >= CURRENCY_MIN_PAIR_HISTORY_BARS:
+            return biquote_series, biquote_metadata
+        errors.append(
+            f"biquote:short_history:{len(biquote_series)}"
+        )
     except Exception as exc:
         errors.append(f"biquote:{type(exc).__name__}")
+
     try:
         series, metadata = _fetch_twelve_data_pair(pair, timeframe)
-        metadata["fallback_reason"] = errors
+        metadata["fallback_reason"] = list(errors)
+        if biquote_series is not None and len(biquote_series) > len(series):
+            biquote_metadata["fallback_reason"] = list(errors) + [
+                f"twelve_data:shorter_history:{len(series)}"
+            ]
+            return biquote_series, biquote_metadata
         return series, metadata
     except Exception as exc:
         errors.append(f"twelve_data:{type(exc).__name__}")
+        if biquote_series is not None:
+            biquote_metadata["fallback_reason"] = list(errors)
+            return biquote_series, biquote_metadata
     raise CurrencyIntelligenceError(
         f"pair_unavailable:{pair}:{','.join(errors)}"
     )

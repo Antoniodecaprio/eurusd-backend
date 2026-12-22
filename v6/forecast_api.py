@@ -395,6 +395,8 @@ def msm_rolling_backtest(
                     "started_at": view["started_at"],
                     "queued_at": view.get("queued_at"),
                     "queued_position": view.get("queued_position"),
+                    "queue_wait_seconds": view.get("queue_wait_seconds"),
+                    "max_queue_wait_seconds": view.get("max_queue_wait_seconds"),
                     "elapsed_seconds": view["elapsed_seconds"],
                 },
                 "queue": {

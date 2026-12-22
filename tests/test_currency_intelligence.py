@@ -9,6 +9,7 @@ from v6.currency_intelligence import (
     CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
     _latest_aligned_pair_source_observations,
     _fractional_difference_weights, _fractional_difference_fixed_width,
+    fetch_pair_history,
 )
 
 
@@ -105,6 +106,24 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertTrue(np.isnan(dispersion.iloc[1]))
         self.assertTrue(np.isnan(breadth.iloc[1]))
         self.assertTrue(np.isnan(strength.iloc[2]))
+
+    def test_short_biquote_history_falls_back_to_longer_twelve_data_history(self):
+        short_index = pd.date_range("2026-01-01", periods=167, freq="h", tz="UTC")
+        long_index = pd.date_range("2025-01-01", periods=900, freq="h", tz="UTC")
+        short = pd.Series(np.linspace(1.0, 1.1, len(short_index)), index=short_index)
+        long = pd.Series(np.linspace(1.0, 1.2, len(long_index)), index=long_index)
+        with patch(
+            "v6.currency_intelligence._fetch_biquote_pair",
+            return_value=(short, {"provider": "BiQuote", "observations": len(short)}),
+        ), patch(
+            "v6.currency_intelligence._fetch_twelve_data_pair",
+            return_value=(long, {"provider": "Twelve Data", "observations": len(long)}),
+        ):
+            selected, metadata = fetch_pair_history("USDCHF", "H1")
+
+        self.assertEqual(len(selected), 900)
+        self.assertEqual(metadata["provider"], "Twelve Data")
+        self.assertIn("biquote:short_history:167", metadata["fallback_reason"])
 
     def test_biquote_epoch_milliseconds_are_parsed(self):
         start = 1735689600000

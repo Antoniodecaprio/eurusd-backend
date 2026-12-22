@@ -223,7 +223,7 @@ def _paired_block_bootstrap_brier(
         "probability_candidate_better": float(np.mean(bootstrap_means > 0.0)),
         "interpretation": (
             "Positive improvement means candidate Brier loss is lower than the paired baseline. "
-            "Three non-overlapping 24-bar forecast origins represent approximately 72 H1 bars."
+            "Three horizon-spaced event origins span three forecast horizons."
             if block == 3 else
             "Positive improvement means candidate Brier loss is lower than the paired baseline."
         ),
@@ -244,13 +244,23 @@ def _calibration_evaluation(
                 "forecast_sample_count": int(len(rows)),
                 "baseline_sample_count": int(len(baseline_rows))}
     n = len(rows)
+    previous_origin = None
+    for row, baseline in zip(rows, baseline_rows):
+        if row.get("origin") != baseline.get("origin") or row.get("actual") != baseline.get("actual"):
+            return {"status": "invalid_sample_alignment",
+                    "forecast_sample_count": int(n),
+                    "baseline_sample_count": int(len(baseline_rows))}
+        current_origin = str(row.get("origin") or "")
+        if previous_origin is not None and current_origin <= previous_origin:
+            return {"status": "non_chronological_forecast_rows", "n": int(n)}
+        previous_origin = current_origin
     if n < minimum_samples:
         return {"status": "insufficient_chronological_samples", "n": int(n),
                 "minimum_samples": int(minimum_samples), "calibrated_metrics": None,
                 "note": "No calibrator was fitted and no zero-valued score is substituted."}
 
     initial = min(max(40, int(initial_calibration_samples)), n - minimum_test_samples)
-    test_block_size = max(minimum_test_samples, min(48, n // 4))
+    test_block_size = max(minimum_test_samples, min(48, n // 5))
     segments: list[tuple[int, int]] = []
     start = initial
     while start < n:

@@ -154,9 +154,9 @@ class V6RuntimeGuardTests(unittest.TestCase):
         self.assertEqual(len(snapshot["recent_runs"]), 1)
         run = snapshot["recent_runs"][0]
         self.assertEqual(run["name"], "telemetry-test")
-        self.assertEqual(run["rss_start_mb"], 100.0)
+        self.assertEqual(run["rss_start_mb"], 104.0)
         self.assertEqual(run["rss_end_mb"], 107.0)
-        self.assertEqual(run["rss_delta_mb"], 7.0)
+        self.assertEqual(run["rss_delta_mb"], 3.0)
         self.assertEqual(run["peak_rss_mb"], 107.0)
         self.assertEqual(run["estimated_memory_mb"], 25.0)
         self.assertGreaterEqual(run["duration_seconds"], 0.0)

@@ -31,7 +31,15 @@ class V6RuntimeGuardTests(unittest.TestCase):
         self.assertAlmostEqual(_aire_fx_open_hours(start, end), 24.0, places=6)
 
     def test_failed_background_job_is_reported_before_retry(self):
-        registry = ResearchJobRegistry()
+        from contextlib import contextmanager
+
+        class PassGate:
+            @contextmanager
+            def reserve(self, name, estimate):
+                yield
+
+        # This test verifies job state transitions, not host-specific RSS limits.
+        registry = ResearchJobRegistry(gate=PassGate())
         attempts = []
 
         def producer():

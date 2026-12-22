@@ -4,12 +4,55 @@ import pandas as pd
 from unittest.mock import patch
 
 from v6.outcome_backtest import (
-    _actual_event, _actual_event_ohlc, _score, _fit_multiclass_calibrator, _apply_multiclass_calibrator, _volatility_scaled_barriers, _cusum_event_origins,
+    _actual_event, _actual_event_ohlc, _score, _fit_multiclass_calibrator, _apply_multiclass_calibrator, _paired_block_bootstrap_brier, _calibration_evaluation, _volatility_scaled_barriers, _cusum_event_origins,
     walk_forward_outcome_validation,
 )
 
 
 class OutcomeBacktestTests(unittest.TestCase):
+    def test_paired_block_bootstrap_is_reproducible_and_paired(self):
+        candidate = []
+        baseline = []
+        for i in range(30):
+            actual = ("buy", "sell", "hold")[i % 3]
+            candidate.append({
+                "origin": str(i), "actual": actual,
+                "probabilities": {"buy": 0.8 if actual == "buy" else 0.1,
+                                  "sell": 0.8 if actual == "sell" else 0.1,
+                                  "hold": 0.8 if actual == "hold" else 0.1},
+            })
+            baseline.append({
+                "origin": str(i), "actual": actual,
+                "probabilities": {"buy": 1/3, "sell": 1/3, "hold": 1/3},
+            })
+        first = _paired_block_bootstrap_brier(candidate, baseline, seed=91)
+        second = _paired_block_bootstrap_brier(candidate, baseline, seed=91)
+        self.assertEqual(first, second)
+        self.assertEqual(first["status"], "evaluated")
+        self.assertGreater(first["mean_brier_improvement"], 0.0)
+        self.assertEqual(first["block_length_event_origins"], 3)
+
+    def test_calibration_uses_sequential_non_overlapping_test_windows(self):
+        rows, baseline = [], []
+        for i in range(195):
+            actual = ("buy", "sell", "hold")[i % 3]
+            p = {"buy": 0.2, "sell": 0.2, "hold": 0.2}
+            p[actual] = 0.6
+            rows.append({"origin": f"{i:04d}", "actual": actual, "probabilities": p})
+            baseline.append({
+                "origin": f"{i:04d}", "actual": actual,
+                "probabilities": {"buy": 1/3, "sell": 1/3, "hold": 1/3},
+            })
+        result = _calibration_evaluation(rows, baseline)
+        self.assertEqual(result["status"], "evaluated")
+        self.assertEqual(result["fold_count"], 3)
+        self.assertTrue(result["temporal_integrity"]["each_calibrator_uses_only_rows_before_its_test_block"])
+        folds = result["folds"]
+        self.assertLess(folds[0]["calibration_period"]["last_origin"], folds[0]["evaluation_period"]["first_origin"])
+        self.assertLess(folds[1]["calibration_period"]["last_origin"], folds[1]["evaluation_period"]["first_origin"])
+        self.assertLess(folds[2]["calibration_period"]["last_origin"], folds[2]["evaluation_period"]["first_origin"])
+        self.assertEqual(result["pooled"]["raw_model_test"]["n"], 135)
+
     def test_multiclass_calibrator_requires_minimum_class_support(self):
         rows = [
             {"actual": "buy", "probabilities": {"buy": 0.6, "sell": 0.2, "hold": 0.2}}

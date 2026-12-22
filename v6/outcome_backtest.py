@@ -169,34 +169,111 @@ def _score_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {key: value for key, value in _score(rows).items() if key != "rows"}
 
 
-def _calibration_evaluation(
-    rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]],
-    *, minimum_samples: int = 80,
+def _paired_block_bootstrap_brier(
+    candidate_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    *,
+    block_length: int = 3,
+    replicates: int = 1000,
+    seed: int = 1729,
 ) -> dict[str, Any]:
-    """Fit calibration on earlier OOS forecasts; score only the later untouched block."""
+    """Paired moving-block bootstrap of baseline-minus-candidate Brier loss."""
+    if len(candidate_rows) != len(baseline_rows):
+        return {"status": "invalid_sample_alignment"}
+    n = len(candidate_rows)
+    if n < max(6, 2 * int(block_length)):
+        return {"status": "insufficient_samples", "n": int(n)}
+    names = list(OUTCOME_CLASSES)
+
+    def losses(rows: list[dict[str, Any]]) -> np.ndarray:
+        actual = np.asarray([names.index(row["actual"]) for row in rows], dtype=int)
+        probabilities = np.asarray(
+            [[row["probabilities"][name] for name in names] for row in rows],
+            dtype=float,
+        )
+        one_hot = np.eye(len(names))[actual]
+        return np.sum((probabilities - one_hot) ** 2, axis=1)
+
+    for candidate, baseline in zip(candidate_rows, baseline_rows):
+        if candidate.get("origin") != baseline.get("origin") or candidate.get("actual") != baseline.get("actual"):
+            return {"status": "invalid_paired_observations", "n": int(n)}
+    improvement = losses(baseline_rows) - losses(candidate_rows)
+    block = min(int(block_length), n)
+    starts = np.arange(0, n - block + 1)
+    rng = np.random.default_rng(seed)
+    samples_per_replicate = int(np.ceil(n / block))
+    bootstrap_means = np.empty(int(replicates), dtype=float)
+    for replicate in range(int(replicates)):
+        selected_starts = rng.choice(starts, size=samples_per_replicate, replace=True)
+        indices = np.concatenate([
+            np.arange(start, start + block) for start in selected_starts
+        ])[:n]
+        bootstrap_means[replicate] = float(np.mean(improvement[indices]))
+    return {
+        "status": "evaluated",
+        "n": int(n),
+        "block_length_event_origins": int(block),
+        "block_duration_forecast_horizons": int(block),
+        "replicates": int(replicates),
+        "mean_brier_improvement": float(np.mean(improvement)),
+        "confidence_interval_95": [
+            float(np.quantile(bootstrap_means, 0.025)),
+            float(np.quantile(bootstrap_means, 0.975)),
+        ],
+        "probability_candidate_better": float(np.mean(bootstrap_means > 0.0)),
+        "interpretation": (
+            "Positive improvement means candidate Brier loss is lower than the paired baseline. "
+            "Three non-overlapping 24-bar forecast origins represent approximately 72 H1 bars."
+            if block == 3 else
+            "Positive improvement means candidate Brier loss is lower than the paired baseline."
+        ),
+    }
+
+
+def _calibration_evaluation(
+    rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    *,
+    minimum_samples: int = 80,
+    initial_calibration_samples: int = 60,
+    minimum_test_samples: int = 20,
+) -> dict[str, Any]:
+    """Run sequential calibration folds using only matured earlier OOS forecast rows."""
     if len(rows) != len(baseline_rows):
         return {"status": "invalid_sample_alignment",
                 "forecast_sample_count": int(len(rows)),
                 "baseline_sample_count": int(len(baseline_rows))}
-    if len(rows) < minimum_samples:
-        return {"status": "insufficient_chronological_samples", "n": int(len(rows)),
+    n = len(rows)
+    if n < minimum_samples:
+        return {"status": "insufficient_chronological_samples", "n": int(n),
                 "minimum_samples": int(minimum_samples), "calibrated_metrics": None,
                 "note": "No calibrator was fitted and no zero-valued score is substituted."}
-    split = len(rows) // 2
-    calibration_rows, evaluation_rows = rows[:split], rows[split:]
-    evaluation_baseline = baseline_rows[split:]
-    calibrator = _fit_multiclass_calibrator(calibration_rows)
-    raw_test = _score_summary(evaluation_rows)
-    baseline_test = _score_summary(evaluation_baseline)
-    if calibrator.get("status") == "fitted":
-        calibrated_test = _score_summary(
-            _apply_multiclass_calibrator(evaluation_rows, calibrator)
-        )
-    else:
-        calibrated_test = {"status": "not_available",
-                           "reason": calibrator.get("status"), "n": 0}
 
-    def compare(candidate: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+    initial = min(max(40, int(initial_calibration_samples)), n - minimum_test_samples)
+    test_block_size = max(minimum_test_samples, min(48, n // 4))
+    segments: list[tuple[int, int]] = []
+    start = initial
+    while start < n:
+        end = min(n, start + test_block_size)
+        if n - end < minimum_test_samples and segments:
+            segments[-1] = (segments[-1][0], n)
+            break
+        if end - start < minimum_test_samples:
+            break
+        segments.append((start, end))
+        start = end
+    if not segments:
+        return {"status": "insufficient_rolling_test_windows", "n": int(n),
+                "minimum_test_samples": int(minimum_test_samples),
+                "calibrated_metrics": None}
+
+    folds = []
+    all_raw_test: list[dict[str, Any]] = []
+    all_baseline_test: list[dict[str, Any]] = []
+    all_calibrated_test: list[dict[str, Any]] = []
+    calibrated_baseline_test: list[dict[str, Any]] = []
+
+    def compare(candidate, baseline, candidate_rows, baseline_rows_for_comparison):
         cb, bb = candidate.get("multiclass_brier_score"), baseline.get("multiclass_brier_score")
         cl, bl = candidate.get("multiclass_log_loss"), baseline.get("multiclass_log_loss")
         return {
@@ -206,39 +283,103 @@ def _calibration_evaluation(
                 float(bb - cb) if cb is not None and bb is not None else None,
             "log_loss_difference_vs_historical_frequency":
                 float(cl - bl) if cl is not None and bl is not None else None,
+            "paired_moving_block_bootstrap": _paired_block_bootstrap_brier(
+                candidate_rows, baseline_rows_for_comparison,
+                block_length=3, replicates=1000, seed=1729,
+            ),
         }
 
+    for fold_number, (fold_start, fold_end) in enumerate(segments, start=1):
+        calibration_rows = rows[:fold_start]
+        evaluation_rows = rows[fold_start:fold_end]
+        evaluation_baseline = baseline_rows[fold_start:fold_end]
+        calibrator = _fit_multiclass_calibrator(calibration_rows)
+        raw_test = _score_summary(evaluation_rows)
+        baseline_test = _score_summary(evaluation_baseline)
+        all_raw_test.extend(evaluation_rows)
+        all_baseline_test.extend(evaluation_baseline)
+        if calibrator.get("status") == "fitted":
+            calibrated_rows = _apply_multiclass_calibrator(evaluation_rows, calibrator)
+            calibrated_test = _score_summary(calibrated_rows)
+            all_calibrated_test.extend(calibrated_rows)
+            calibrated_baseline_test.extend(evaluation_baseline)
+            calibrated_comparison = compare(
+                calibrated_test, baseline_test, calibrated_rows, evaluation_baseline
+            )
+        else:
+            calibrated_rows = []
+            calibrated_test = {"status": "not_available",
+                               "reason": calibrator.get("status"), "n": 0}
+            calibrated_comparison = None
+        folds.append({
+            "fold": int(fold_number),
+            "calibration_sample_count": int(len(calibration_rows)),
+            "evaluation_sample_count": int(len(evaluation_rows)),
+            "calibration_period": {
+                "first_origin": calibration_rows[0]["origin"],
+                "last_origin": calibration_rows[-1]["origin"],
+            },
+            "evaluation_period": {
+                "first_origin": evaluation_rows[0]["origin"],
+                "last_origin": evaluation_rows[-1]["origin"],
+            },
+            "calibrator": calibrator,
+            "raw_model_test": raw_test,
+            "calibrated_model_test": calibrated_test,
+            "historical_frequency_baseline_test": baseline_test,
+            "raw_model_comparison": compare(
+                raw_test, baseline_test, evaluation_rows, evaluation_baseline
+            ),
+            "calibrated_model_comparison": calibrated_comparison,
+        })
+
+    raw_pooled = _score_summary(all_raw_test)
+    baseline_pooled = _score_summary(all_baseline_test)
+    calibrated_pooled = (
+        _score_summary(all_calibrated_test) if all_calibrated_test
+        else {"status": "not_available", "reason": "no_fold_calibrator_passed_support", "n": 0}
+    )
+    calibrated_baseline_pooled = (
+        _score_summary(calibrated_baseline_test) if calibrated_baseline_test
+        else {"status": "not_available", "reason": "no_fold_calibrator_passed_support", "n": 0}
+    )
+    raw_comparison = compare(raw_pooled, baseline_pooled, all_raw_test, all_baseline_test)
     calibrated_comparison = (
-        compare(calibrated_test, baseline_test)
-        if calibrated_test.get("status") == "evaluated" else None
+        compare(calibrated_pooled, calibrated_baseline_pooled,
+                all_calibrated_test, calibrated_baseline_test)
+        if all_calibrated_test else None
     )
     return {
-        "status": "evaluated" if calibrated_test.get("status") == "evaluated"
-                  else calibrator.get("status"),
-        "method": calibrator.get("method", "not_fitted"),
-        "calibration_sample_count": int(len(calibration_rows)),
-        "evaluation_sample_count": int(len(evaluation_rows)),
-        "calibration_period": {"first_origin": calibration_rows[0]["origin"],
-                               "last_origin": calibration_rows[-1]["origin"]},
-        "untouched_evaluation_period": {"first_origin": evaluation_rows[0]["origin"],
-                                        "last_origin": evaluation_rows[-1]["origin"]},
-        "calibrator": calibrator,
-        "raw_model_test": raw_test,
-        "calibrated_model_test": calibrated_test,
-        "historical_frequency_baseline_test": baseline_test,
-        "raw_model_comparison": compare(raw_test, baseline_test),
-        "calibrated_model_comparison": calibrated_comparison,
+        "status": "evaluated" if all_calibrated_test else "calibration_not_available",
+        "method": "sequential_regularized_multiclass_temperature_scaling_with_class_bias",
+        "fold_count": int(len(folds)),
+        "initial_calibration_sample_count": int(initial),
+        "test_block_size_target": int(test_block_size),
+        "raw_evaluation_sample_count": int(len(all_raw_test)),
+        "calibrated_evaluation_sample_count": int(len(all_calibrated_test)),
+        "folds": folds,
+        "pooled": {
+            "raw_model_test": raw_pooled,
+            "historical_frequency_baseline_test": baseline_pooled,
+            "calibrated_model_test": calibrated_pooled,
+            "historical_frequency_baseline_on_calibrated_samples": calibrated_baseline_pooled,
+            "raw_model_comparison": raw_comparison,
+            "calibrated_model_comparison": calibrated_comparison,
+        },
         "temporal_integrity": {
             "calibration_predictions_are_expanding_window_out_of_sample": True,
+            "each_calibrator_uses_only_rows_before_its_test_block": True,
             "calibration_origins_precede_evaluation_origins": True,
             "outcome_windows_horizon_spaced": True,
-            "evaluation_labels_used_to_fit_calibrator": False,
+            "evaluation_labels_used_to_fit_same_fold_calibrator": False,
             "evaluation_rows_used_for_hyperparameter_selection": False,
         },
         "promotion_status": "research_only_not_promoted",
-        "note": ("Calibration is fitted only on the earlier half of chronological out-of-sample "
-                 "forecasts. Calibrated metrics use only the later untouched half. Full-sample "
-                 "scores are descriptive and are not calibration evidence."),
+        "note": (
+            "Each rolling fold fits a fresh calibrator only on earlier matured out-of-sample "
+            "forecast rows. Test blocks are sequential and non-overlapping. Pooled calibrated "
+            "scores use only folds whose calibrator passed minimum sample and class support."
+        ),
     }
 
 

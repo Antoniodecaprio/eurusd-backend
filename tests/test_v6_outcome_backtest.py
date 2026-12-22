@@ -4,12 +4,54 @@ import pandas as pd
 from unittest.mock import patch
 
 from v6.outcome_backtest import (
-    _actual_event, _actual_event_ohlc, _score, _volatility_scaled_barriers, _cusum_event_origins,
+    _actual_event, _actual_event_ohlc, _score, _fit_multiclass_calibrator, _apply_multiclass_calibrator, _volatility_scaled_barriers, _cusum_event_origins,
     walk_forward_outcome_validation,
 )
 
 
 class OutcomeBacktestTests(unittest.TestCase):
+    def test_multiclass_calibrator_requires_minimum_class_support(self):
+        rows = [
+            {"actual": "buy", "probabilities": {"buy": 0.6, "sell": 0.2, "hold": 0.2}}
+            for _ in range(50)
+        ]
+        fitted = _fit_multiclass_calibrator(rows)
+        self.assertEqual(fitted["status"], "insufficient_class_support")
+        self.assertNotIn("temperature", fitted)
+
+    def test_multiclass_calibrator_fits_and_preserves_probability_simplex(self):
+        rng = np.random.default_rng(515)
+        rows = []
+        for i in range(90):
+            actual = ("buy", "sell", "hold")[i % 3]
+            raw = np.roll(np.asarray([0.62, 0.23, 0.15], dtype=float), i % 3)
+            raw = np.clip(raw + rng.normal(0.0, 0.015, 3), 0.02, 0.95)
+            raw = raw / raw.sum()
+            rows.append({
+                "actual": actual,
+                "probabilities": dict(zip(("buy", "sell", "hold"), map(float, raw))),
+            })
+        fitted = _fit_multiclass_calibrator(rows)
+        self.assertEqual(fitted["status"], "fitted")
+        calibrated = _apply_multiclass_calibrator(rows, fitted)
+        self.assertEqual(len(calibrated), len(rows))
+        for row in calibrated:
+            values = list(row["probabilities"].values())
+            self.assertTrue(all(0.0 <= value <= 1.0 for value in values))
+            self.assertAlmostEqual(sum(values), 1.0, places=12)
+
+    def test_chronological_calibration_reports_no_sentinel_score_when_sample_is_small(self):
+        rows = [
+            {"origin": f"2026-01-{i+1:02d}", "actual": "hold",
+             "probabilities": {"buy": 0.2, "sell": 0.2, "hold": 0.6}}
+            for i in range(25)
+        ]
+        from v6.outcome_backtest import _calibration_evaluation
+        result = _calibration_evaluation(rows, rows)
+        self.assertEqual(result["status"], "insufficient_chronological_samples")
+        self.assertIsNone(result["calibrated_metrics"])
+        self.assertEqual(result["n"], 25)
+
     def test_close_first_touch_event_labels(self):
         self.assertEqual(_actual_event(np.array([1.1012, 1.0990]), 1.1000, 1.1010, 1.0990), "buy")
         self.assertEqual(_actual_event(np.array([1.0988, 1.1000]), 1.1000, 1.1010, 1.0990), "sell")
@@ -78,7 +120,7 @@ class OutcomeBacktestTests(unittest.TestCase):
             index=pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
         )
         with patch(
-            "v6.outcome_backtest.fit_ou",
+            "v6.outcome_backtest.fit_adaptive",
             return_value={"model": "random_walk"},
         ), patch(
             "v6.outcome_backtest.outcome_probabilities",
@@ -132,7 +174,7 @@ class OutcomeBacktestTests(unittest.TestCase):
             simulations=1000, seed=17, barrier_mode="volatility_scaled",
         )
         with patch(
-            "v6.outcome_backtest.fit_ou",
+            "v6.outcome_backtest.fit_adaptive",
             return_value={"model": "random_walk"},
         ), patch(
             "v6.outcome_backtest.outcome_probabilities",
@@ -194,7 +236,7 @@ class OutcomeBacktestTests(unittest.TestCase):
             index=pd.date_range("2024-01-01", periods=len(prices), freq="h", tz="UTC"),
         )
         with patch(
-            "v6.outcome_backtest.fit_ou",
+            "v6.outcome_backtest.fit_adaptive",
             return_value={"model": "random_walk"},
         ), patch(
             "v6.outcome_backtest.outcome_probabilities",

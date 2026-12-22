@@ -6,7 +6,10 @@ import pandas as pd
 
 
 OUTCOME_CLASSES = ("buy", "sell", "hold")
-from .probabilistic_forecast import ForecastModelError, fit_ou
+from scipy.optimize import minimize
+from scipy.special import logsumexp
+
+from .probabilistic_forecast import ForecastModelError, fit_adaptive
 from .outcome_probabilities import outcome_probabilities
 
 
@@ -87,6 +90,156 @@ def _score(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "rows": rows,
     }
 
+
+
+def _fit_multiclass_calibrator(
+    rows: list[dict[str, Any]],
+    *,
+    minimum_samples: int = 40,
+    minimum_class_samples: int = 5,
+) -> dict[str, Any]:
+    """Fit a regularized temperature-plus-class-bias calibrator on earlier OOS rows only."""
+    if len(rows) < minimum_samples:
+        return {"status": "insufficient_calibration_samples", "n": int(len(rows)),
+                "minimum_samples": int(minimum_samples)}
+    names = list(OUTCOME_CLASSES)
+    actual = np.asarray([names.index(row["actual"]) for row in rows], dtype=int)
+    counts = {name: int(np.sum(actual == i)) for i, name in enumerate(names)}
+    if any(count < minimum_class_samples for count in counts.values()):
+        return {"status": "insufficient_class_support", "n": int(len(rows)),
+                "class_counts": counts, "minimum_class_samples": int(minimum_class_samples)}
+    probabilities = np.asarray(
+        [[row["probabilities"][name] for name in names] for row in rows], dtype=float
+    )
+    if (not np.isfinite(probabilities).all() or np.any(probabilities < 0.0)
+            or np.any(probabilities > 1.0)
+            or not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-6)):
+        return {"status": "invalid_calibration_probabilities", "n": int(len(rows))}
+    log_probabilities = np.log(np.clip(probabilities, 1e-6, 1.0))
+    row_index = np.arange(len(rows))
+
+    def objective(parameters: np.ndarray) -> float:
+        scale = float(np.exp(parameters[0]))
+        biases = np.asarray([parameters[1], parameters[2],
+                             -parameters[1] - parameters[2]], dtype=float)
+        logits = scale * log_probabilities + biases
+        nll = float(np.mean(logsumexp(logits, axis=1) - logits[row_index, actual]))
+        return nll + 0.05 * float(np.sum(parameters ** 2))
+
+    fitted = minimize(
+        objective, np.zeros(3, dtype=float), method="L-BFGS-B",
+        bounds=((-1.0, 1.0), (-0.75, 0.75), (-0.75, 0.75)),
+    )
+    if not fitted.success or not np.isfinite(fitted.fun) or not np.isfinite(fitted.x).all():
+        return {"status": "calibrator_optimization_failed", "n": int(len(rows)),
+                "reason": str(fitted.message)[:200], "class_counts": counts}
+    scale = float(np.exp(fitted.x[0]))
+    biases = [float(fitted.x[1]), float(fitted.x[2]),
+              float(-fitted.x[1] - fitted.x[2])]
+    return {
+        "status": "fitted",
+        "method": "regularized_multiclass_temperature_scaling_with_class_bias",
+        "n": int(len(rows)), "class_counts": counts,
+        "temperature": float(1.0 / scale),
+        "class_bias": dict(zip(names, biases)), "regularization": 0.05,
+    }
+
+
+def _apply_multiclass_calibrator(
+    rows: list[dict[str, Any]], calibrator: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Apply a previously fitted calibrator without refitting on evaluation rows."""
+    if calibrator.get("status") != "fitted":
+        return []
+    names = list(OUTCOME_CLASSES)
+    temperature = float(calibrator["temperature"])
+    biases = np.asarray([calibrator["class_bias"][name] for name in names], dtype=float)
+    result = []
+    for row in rows:
+        raw = np.asarray([row["probabilities"][name] for name in names], dtype=float)
+        logits = np.log(np.clip(raw, 1e-6, 1.0)) / temperature + biases
+        calibrated = np.exp(logits - logsumexp(logits))
+        result.append({**row, "probabilities": {
+            name: float(calibrated[i]) for i, name in enumerate(names)
+        }})
+    return result
+
+
+def _score_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {key: value for key, value in _score(rows).items() if key != "rows"}
+
+
+def _calibration_evaluation(
+    rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]],
+    *, minimum_samples: int = 80,
+) -> dict[str, Any]:
+    """Fit calibration on earlier OOS forecasts; score only the later untouched block."""
+    if len(rows) != len(baseline_rows):
+        return {"status": "invalid_sample_alignment",
+                "forecast_sample_count": int(len(rows)),
+                "baseline_sample_count": int(len(baseline_rows))}
+    if len(rows) < minimum_samples:
+        return {"status": "insufficient_chronological_samples", "n": int(len(rows)),
+                "minimum_samples": int(minimum_samples), "calibrated_metrics": None,
+                "note": "No calibrator was fitted and no zero-valued score is substituted."}
+    split = len(rows) // 2
+    calibration_rows, evaluation_rows = rows[:split], rows[split:]
+    evaluation_baseline = baseline_rows[split:]
+    calibrator = _fit_multiclass_calibrator(calibration_rows)
+    raw_test = _score_summary(evaluation_rows)
+    baseline_test = _score_summary(evaluation_baseline)
+    if calibrator.get("status") == "fitted":
+        calibrated_test = _score_summary(
+            _apply_multiclass_calibrator(evaluation_rows, calibrator)
+        )
+    else:
+        calibrated_test = {"status": "not_available",
+                           "reason": calibrator.get("status"), "n": 0}
+
+    def compare(candidate: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+        cb, bb = candidate.get("multiclass_brier_score"), baseline.get("multiclass_brier_score")
+        cl, bl = candidate.get("multiclass_log_loss"), baseline.get("multiclass_log_loss")
+        return {
+            "brier_skill_vs_historical_frequency":
+                float(1.0 - cb / bb) if cb is not None and bb is not None and bb > 0 else None,
+            "brier_improvement_vs_historical_frequency":
+                float(bb - cb) if cb is not None and bb is not None else None,
+            "log_loss_difference_vs_historical_frequency":
+                float(cl - bl) if cl is not None and bl is not None else None,
+        }
+
+    calibrated_comparison = (
+        compare(calibrated_test, baseline_test)
+        if calibrated_test.get("status") == "evaluated" else None
+    )
+    return {
+        "status": "evaluated" if calibrated_test.get("status") == "evaluated"
+                  else calibrator.get("status"),
+        "method": calibrator.get("method", "not_fitted"),
+        "calibration_sample_count": int(len(calibration_rows)),
+        "evaluation_sample_count": int(len(evaluation_rows)),
+        "calibration_period": {"first_origin": calibration_rows[0]["origin"],
+                               "last_origin": calibration_rows[-1]["origin"]},
+        "untouched_evaluation_period": {"first_origin": evaluation_rows[0]["origin"],
+                                        "last_origin": evaluation_rows[-1]["origin"]},
+        "calibrator": calibrator,
+        "raw_model_test": raw_test,
+        "calibrated_model_test": calibrated_test,
+        "historical_frequency_baseline_test": baseline_test,
+        "raw_model_comparison": compare(raw_test, baseline_test),
+        "calibrated_model_comparison": calibrated_comparison,
+        "temporal_integrity": {
+            "calibration_predictions_are_expanding_window_out_of_sample": True,
+            "calibration_origins_precede_evaluation_origins": True,
+            "outcome_windows_horizon_spaced": True,
+            "evaluation_labels_used_to_fit_calibrator": False,
+            "evaluation_rows_used_for_hyperparameter_selection": False,
+        },
+        "promotion_status": "research_only_not_promoted",
+        "note": ("Calibration is fitted only on the earlier half of chronological out-of-sample "
+                 "forecasts. Calibrated metrics use only the later untouched half. Full-sample "
+                 "scores are descriptive and are not calibration evidence."),
+    }
 
 
 def _volatility_scaled_barriers(
@@ -333,6 +486,8 @@ def walk_forward_outcome_validation(
     if len(origins) > max_origins:
         origins = origins[::int(np.ceil(len(origins) / max_origins))]
     rows, baseline_rows, rejects = [], [], {}
+    selected_model_counts: dict[str, int] = {}
+    adaptive_fallback_reasons: dict[str, int] = {}
     ambiguous_event_count = 0
     baseline_ambiguous_event_origins: set[int] = set()
     for j, origin in enumerate(origins):
@@ -424,7 +579,13 @@ def walk_forward_outcome_validation(
             else:
                 prior_probs = {"buy": 1/3, "sell": 1/3, "hold": 1/3}
 
-            fit = fit_ou(train)
+            fit = fit_adaptive(train)
+            selected_model = str(fit.get("model", "unknown"))
+            selected_model_counts[selected_model] = selected_model_counts.get(selected_model, 0) + 1
+            ou_rejection = fit.get("ou_rejection_reason")
+            if ou_rejection and selected_model != "discrete_ou_ar1":
+                fallback_key = str(ou_rejection).split(":")[0]
+                adaptive_fallback_reasons[fallback_key] = adaptive_fallback_reasons.get(fallback_key, 0) + 1
             predicted = outcome_probabilities(
                 fit, reference_price=ref, origin_price=ref,
                 horizon_bars=horizon_bars, timeframe=timeframe,
@@ -435,6 +596,7 @@ def walk_forward_outcome_validation(
                 "origin": dates[origin - 1].isoformat(),
                 "actual": actual,
                 "probabilities": predicted,
+                "selected_model": selected_model,
                 "barrier_mode": barrier_mode,
                 "event_price_mode": event_price_mode,
                 "target_pips": float(event_target_pips),
@@ -450,6 +612,8 @@ def walk_forward_outcome_validation(
             key = str(exc).split(":")[0]
             rejects[key] = rejects.get(key, 0) + 1
     scored = _score(rows)
+    baseline_scored = _score(baseline_rows)
+    calibration_evaluation = _calibration_evaluation(rows, baseline_rows)
     return {
         "symbol": "EUR/USD", "timeframe": timeframe.upper(),
         "method": (
@@ -502,9 +666,16 @@ def walk_forward_outcome_validation(
                 if barrier_mode == "volatility_scaled" else "not_used"
             ),
         },
-        "origins_attempted": len(origins), "model_rejections": rejects,
+        "origins_attempted": len(origins),
+        "origins_evaluated": len(origins),
+        "successful_forecasts": int(len(rows)),
+        "forecast_coverage_rate": float(len(rows) / len(origins)) if origins else None,
+        "model_rejections": rejects,
+        "selected_model_counts": selected_model_counts,
+        "adaptive_fallback_reasons": adaptive_fallback_reasons,
         "scoring": {k:v for k,v in scored.items() if k != "rows"},
-        "historical_frequency_baseline": {k:v for k,v in _score(baseline_rows).items() if k != "rows"},
+        "historical_frequency_baseline": {k:v for k,v in baseline_scored.items() if k != "rows"},
+        "chronological_calibration_evaluation": calibration_evaluation,
         "baseline_description": "Expanding historical first-touch event-frequency baseline, using only outcomes fully observed before each origin; uniform probabilities used until 20 prior events exist.",
         "scored_forecasts": rows,
         "limitations": [
@@ -516,7 +687,8 @@ def walk_forward_outcome_validation(
             ),
             "Volatility-scaled barriers use trailing realised volatility, not option-implied volatility.",
             "The volatility-scaled barrier target is a research event definition, not a broker stop or take-profit instruction.",
-            "Model probabilities remain Gaussian OU-conditional.",
+            "Model probabilities are conditional on the adaptively selected Gaussian OU, drift or random-walk process.",
+            "Chronological calibration is a research-only challenger; it is not applied to live forecasts or promoted automatically.",
             "Origin outcomes can still be serially dependent; intervals and significance tests are not provided.",
         ],
         "trading_enabled": False,

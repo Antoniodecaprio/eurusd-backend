@@ -260,7 +260,9 @@ def _calibration_evaluation(
                 "note": "No calibrator was fitted and no zero-valued score is substituted."}
 
     initial = min(max(40, int(initial_calibration_samples)), n - minimum_test_samples)
-    test_block_size = max(minimum_test_samples, min(48, n // 5))
+    remaining = n - initial
+    fold_count_target = min(3, max(1, remaining // minimum_test_samples))
+    test_block_size = int(np.ceil(remaining / fold_count_target))
     segments: list[tuple[int, int]] = []
     start = initial
     while start < n:

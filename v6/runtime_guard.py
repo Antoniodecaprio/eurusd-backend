@@ -97,6 +97,7 @@ class HeavyWorkGate:
                 "telemetry_sample_interval_seconds": 2,
             }
 
+    @contextmanager
     def _measure(self, name: str, estimated_memory_mb: float | None,
                  memory_limit_mb: float, admission_wait_seconds: float):
         from threading import Event, Thread

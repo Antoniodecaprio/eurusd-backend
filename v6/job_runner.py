@@ -155,6 +155,9 @@ class ResearchJobRegistry:
             )
 
     def _view(self, job, state, age, ttl, *, stale, refreshing):
+        # Preserve the existing API vocabulary while tracking "running" internally.
+        if state == "running":
+            state = "computing"
         queued_position = None
         if job.get("state") == "queued":
             queued = sorted(

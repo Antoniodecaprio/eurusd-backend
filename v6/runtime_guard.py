@@ -17,6 +17,7 @@ logger = logging.getLogger("eurusd_v6.runtime")
 PROCESS_STARTED_AT = datetime.now(timezone.utc)
 MEMORY_SAFETY_MARGIN_MB = 64.0
 MAX_SINGLE_RESERVATION_FRACTION = 0.5
+DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB = 200.0
 
 
 def rss_mb() -> float | None:

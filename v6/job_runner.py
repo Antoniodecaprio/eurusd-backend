@@ -15,6 +15,7 @@ from .runtime_guard import HEAVY, HeavyGateRejected
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v6-research")
 _LOCK = RLock()
 MAX_QUEUED_RESEARCH_JOBS = 4
+MAX_RESEARCH_QUEUE_WAIT_SECONDS = 300
 DEFAULT_RESEARCH_MEMORY_ESTIMATE_MB = 96.0
 
 
@@ -23,11 +24,13 @@ class ResearchJobRegistry:
         self,
         *,
         max_queued: int = MAX_QUEUED_RESEARCH_JOBS,
+        max_queue_wait_seconds: float = MAX_RESEARCH_QUEUE_WAIT_SECONDS,
         executor: Any = None,
         gate: Any = None,
     ):
         self._jobs: dict[tuple, dict[str, Any]] = {}
         self._max_queued = max(0, int(max_queued))
+        self._max_queue_wait_seconds = max(1.0, float(max_queue_wait_seconds))
         self._executor = executor or _EXECUTOR
         self._gate = gate or HEAVY
         self._queue: list[tuple[int, int, tuple]] = []
@@ -41,7 +44,38 @@ class ResearchJobRegistry:
     def _queued_count(self) -> int:
         return sum(1 for job in self._jobs.values() if job.get("state") == "queued")
 
+    def _expire_queued_locked(self) -> None:
+        now = monotonic()
+        for job in self._jobs.values():
+            queued_at = job.get("queued_monotonic")
+            if (
+                job.get("state") == "queued"
+                and queued_at is not None
+                and now - queued_at >= self._max_queue_wait_seconds
+            ):
+                reason = "research_queue_wait_timeout"
+                payload = {
+                    "status": "busy",
+                    "reason": reason,
+                    "retry_after_seconds": 30,
+                    "trading_enabled": False,
+                }
+                job.update({
+                    "state": "failed",
+                    "error": {
+                        "type": "HeavyGateRejected",
+                        "message": reason,
+                        "is_value_error": False,
+                        "payload": payload,
+                        "retry_after_seconds": 30,
+                    },
+                    "completed_monotonic": now,
+                    "duration_seconds": None,
+                    "failure_reported": False,
+                })
+
     def _dispatch_locked(self) -> None:
+        self._expire_queued_locked()
         if self._running_key is not None:
             return
         while self._queue:
@@ -103,7 +137,9 @@ class ResearchJobRegistry:
         estimated_memory_mb: float = DEFAULT_RESEARCH_MEMORY_ESTIMATE_MB,
     ):
         with _LOCK:
-            job = self._jobs.setdefault(key, {})
+            self._expire_queued_locked()
+            job = self._jobs.setdefault(key, {"_key": key})
+            job.setdefault("_key", key)
             now = monotonic()
             completed_at = job.get("completed_monotonic")
             result = job.get("result")
@@ -134,6 +170,7 @@ class ResearchJobRegistry:
                     "stale": bool(stale), "refreshing": False,
                     "ttl_seconds": ttl_seconds, "queued_jobs": self._queued_count(),
                     "queue_capacity": self._max_queued,
+                    "max_queue_wait_seconds": self._max_queue_wait_seconds,
                     "retry_after_seconds": 30,
                 }
 
@@ -146,6 +183,7 @@ class ResearchJobRegistry:
                 "started_monotonic": None, "error": None,
                 "refresh_error": None, "failure_reported": False,
                 "queued_at": self._now(),
+                "queued_monotonic": monotonic(),
             })
             heapq.heappush(self._queue, (int(priority), self._sequence, key))
             self._dispatch_locked()
@@ -159,15 +197,20 @@ class ResearchJobRegistry:
         if state == "running":
             state = "computing"
         queued_position = None
+        queue_wait_seconds = None
+        if job.get("queued_monotonic") is not None:
+            queue_end = job.get("started_monotonic") or monotonic()
+            queue_wait_seconds = round(
+                max(0.0, queue_end - job["queued_monotonic"]), 1
+            )
         if job.get("state") == "queued":
             queued = sorted(
                 (item[0], item[1], item[2]) for item in self._queue
                 if self._jobs.get(item[2], {}).get("state") == "queued"
             )
             queued_position = next(
-                (index + 1 for index, item in enumerate(queued) if item[2] == next(
-                    (key for key, value in self._jobs.items() if value is job), None
-                )),
+                (index + 1 for index, item in enumerate(queued)
+                 if item[2] == job.get("_key")),
                 None,
             )
         return {
@@ -178,6 +221,8 @@ class ResearchJobRegistry:
             "started_at": job.get("started_at"),
             "queued_at": job.get("queued_at"),
             "queued_position": queued_position,
+            "queue_wait_seconds": queue_wait_seconds,
+            "max_queue_wait_seconds": self._max_queue_wait_seconds,
             "priority": job.get("priority"),
             "estimated_memory_mb": job.get("estimated_memory_mb"),
             "computed_at": job.get("computed_at"),

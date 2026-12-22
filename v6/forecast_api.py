@@ -356,6 +356,20 @@ def msm_rolling_backtest(
         "min_train": 2501, "origins": origins, "horizon_bars": horizon_bars,
         "step_bars": horizon_bars, "reduced": False,
     }
+    if view["state"] == "queue_full" and view["result"] is None:
+        retry_after = int(view.get("retry_after_seconds") or 30)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "research_queue_full",
+                "reason": "research_queue_capacity_reached",
+                "queued_jobs": view.get("queued_jobs"),
+                "queue_capacity": view.get("queue_capacity"),
+                "retry_after_seconds": retry_after,
+                "trading_enabled": False,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
     if view["state"] == "failed" and view["result"] is None:
         error = view["error"] or {}
         detail = {
@@ -374,10 +388,23 @@ def msm_rolling_backtest(
         return JSONResponse(
             status_code=202, headers={"Retry-After": "10"},
             content={
-                "status": "computing", "reason": "msm_full_workload_running_in_background",
-                "job": {"started_at": view["started_at"], "elapsed_seconds": view["elapsed_seconds"]},
+                "status": "queued" if view["state"] == "queued" else "computing",
+                "reason": "msm_full_workload_waiting_for_research_slot" if view["state"] == "queued" else "msm_full_workload_running_in_background",
+                "job": {
+                    "state": view["state"],
+                    "started_at": view["started_at"],
+                    "queued_at": view.get("queued_at"),
+                    "queued_position": view.get("queued_position"),
+                    "elapsed_seconds": view["elapsed_seconds"],
+                },
+                "queue": {
+                    "queued_jobs": view.get("queued_jobs"),
+                    "capacity": view.get("queue_capacity"),
+                    "priority": view.get("priority"),
+                    "estimated_memory_mb": view.get("estimated_memory_mb"),
+                },
                 "workload": workload, "retry_after_seconds": 10,
-                "note": "Full workload; nothing was reduced. Poll the same URL until status is no longer computing.",
+                "note": "Full workload; nothing was reduced. Poll the same URL until status is no longer queued or computing.",
                 "trading_enabled": False,
             },
         )

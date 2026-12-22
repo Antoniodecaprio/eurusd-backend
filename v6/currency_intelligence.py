@@ -874,6 +874,21 @@ def build_currency_features(
         "eur_pair_coverage", "usd_pair_coverage", "eur_breadth", "usd_breadth",
         "relative_momentum_72", "eurusd_momentum_72", "eurusd_volatility_72",
     ]
+    latest_required_missing = [
+        column for column in required
+        if column not in features or pd.isna(features[column].iloc[-1])
+    ] if len(features) else list(required)
+    latest_required_values = {
+        column: (
+            None if column not in features or pd.isna(features[column].iloc[-1])
+            else float(features[column].iloc[-1])
+        )
+        for column in required
+    } if len(features) else {}
+    latest_pair_coverage = {
+        "eur": int(features["eur_pair_coverage"].iloc[-1]) if len(features) and "eur_pair_coverage" in features else 0,
+        "usd": int(features["usd_pair_coverage"].iloc[-1]) if len(features) and "usd_pair_coverage" in features else 0,
+    }
     features = features.dropna(subset=required)
     # Optional diagnostic features can be undefined in quiet markets. Preserve
     # a missingness flag and use a neutral value rather than discarding the latest bar.
@@ -892,7 +907,22 @@ def build_currency_features(
         features = features.fillna(value={column: 0.0 for column in optional_columns})
     features = features.replace([np.inf, -np.inf], 0.0).copy()
     if features.empty or features.index[-1] != index[-1]:
-        raise CurrencyIntelligenceError("latest_currency_features_not_synchronized")
+        diagnostic = {
+            "candle_latest_timestamp": index[-1].isoformat() if len(index) else None,
+            "last_valid_feature_timestamp": features.index[-1].isoformat() if len(features) else None,
+            "latest_required_missing": latest_required_missing,
+            "latest_required_values": latest_required_values,
+            "latest_pair_coverage": latest_pair_coverage,
+            "required_feature_count": len(required),
+            "retained_feature_rows": int(len(features)),
+        }
+        logger.warning(
+            "Latest currency feature row is not synchronized: %s",
+            diagnostic,
+        )
+        raise CurrencyIntelligenceError(
+            "latest_currency_features_not_synchronized:" + str(diagnostic)
+        )
     latest = features.iloc[-1]
     latest_summary = {
         "eur_strength_momentum_24": float(latest["eur_momentum_24"]),

@@ -8,9 +8,12 @@ from time import monotonic
 from typing import Any, Iterator
 from urllib.parse import parse_qs
 import os
+import json
+import logging
 
 from starlette.responses import JSONResponse
 
+logger = logging.getLogger("eurusd_v6.runtime")
 PROCESS_STARTED_AT = datetime.now(timezone.utc)
 
 
@@ -111,6 +114,9 @@ class HeavyWorkGate:
                 current = rss_mb()
                 if current is not None and (peak["rss_mb"] is None or current > peak["rss_mb"]):
                     peak["rss_mb"] = current
+                    with self._lock:
+                        if self._active is not None and self._active.get("name") == name:
+                            self._active["peak_rss_mb"] = round(current, 1)
 
         sampler = Thread(target=sample, name="v6-memory-observer", daemon=True)
         started = monotonic()
@@ -155,6 +161,7 @@ class HeavyWorkGate:
                 self._recent.append(record)
                 self._recent = self._recent[-100:]
                 self._active = None
+            logger.info("v6_resource_run %s", json.dumps(record, sort_keys=True))
 
     @contextmanager
     def reserve(self, name: str, estimated_memory_mb: float = 0.0) -> Iterator[None]:

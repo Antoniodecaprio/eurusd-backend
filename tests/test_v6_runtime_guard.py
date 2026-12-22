@@ -138,3 +138,42 @@ class V6RuntimeGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_heavy_gate_records_completed_run_resource_telemetry(self):
+        from unittest.mock import patch
+        from v6.runtime_guard import HeavyWorkGate
+
+        gate = HeavyWorkGate()
+        readings = iter([100.0, 104.0, 107.0])
+        with patch("v6.runtime_guard.rss_mb", side_effect=lambda: next(readings, 107.0)), \
+             patch("v6.runtime_guard.memory_limit", return_value=(512.0, "test")):
+            with gate.reserve("telemetry-test", 25.0):
+                active = gate.snapshot()
+                self.assertEqual(active["name"], "telemetry-test")
+                self.assertEqual(active["estimated_memory_mb"], 25.0)
+
+        snapshot = gate.snapshot()
+        self.assertEqual(snapshot["status"], "idle")
+        self.assertEqual(len(snapshot["recent_runs"]), 1)
+        run = snapshot["recent_runs"][0]
+        self.assertEqual(run["name"], "telemetry-test")
+        self.assertEqual(run["rss_start_mb"], 100.0)
+        self.assertEqual(run["rss_end_mb"], 107.0)
+        self.assertEqual(run["rss_delta_mb"], 7.0)
+        self.assertEqual(run["peak_rss_mb"], 107.0)
+        self.assertEqual(run["estimated_memory_mb"], 25.0)
+        self.assertGreaterEqual(run["duration_seconds"], 0.0)
+        self.assertEqual(run["error_type"], None)
+
+    def test_heavy_gate_records_failed_run_without_leaking_slot(self):
+        from v6.runtime_guard import HeavyWorkGate
+
+        gate = HeavyWorkGate()
+        with self.assertRaisesRegex(RuntimeError, "expected"):
+            with gate.slot("failed-test"):
+                raise RuntimeError("expected")
+        self.assertEqual(gate.snapshot()["status"], "idle")
+        self.assertEqual(gate.snapshot()["recent_runs"][-1]["error_type"], "RuntimeError")
+        with gate.slot("slot-released"):
+            self.assertEqual(gate.snapshot()["name"], "slot-released")

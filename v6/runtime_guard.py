@@ -15,6 +15,8 @@ from starlette.responses import JSONResponse
 
 logger = logging.getLogger("eurusd_v6.runtime")
 PROCESS_STARTED_AT = datetime.now(timezone.utc)
+MEMORY_SAFETY_MARGIN_MB = 64.0
+MAX_SINGLE_RESERVATION_FRACTION = 0.5
 
 
 def rss_mb() -> float | None:
@@ -173,18 +175,34 @@ class HeavyWorkGate:
                 self._rejections[reason] = self._rejections.get(reason, 0) + 1
             raise HeavyGateRejected(reason)
         try:
-            rss = rss_mb()
             limit = memory_limit()[0]
             estimate = max(0.0, float(estimated_memory_mb))
-            # Observe existing admission policy; do not alter workload dimensions or thresholds.
-            if rss is not None and rss + estimate + 24.0 > limit:
-                reason = (
-                    f"memory_reservation_exceeds_limit:rss={rss:.1f}MB "
-                    f"estimate={estimate:.1f}MB limit={limit:.1f}MB"
+            rejection_reason = None
+            with self._lock:
+                rss = rss_mb()
+                if rss is not None:
+                    available_budget = max(
+                        0.0,
+                        min(
+                            limit * MAX_SINGLE_RESERVATION_FRACTION,
+                            limit - MEMORY_SAFETY_MARGIN_MB - rss,
+                        ),
+                    )
+                    if estimate > available_budget:
+                        rejection_reason = (
+                            f"memory_reservation_exceeds_available_budget:"
+                            f"rss={rss:.1f}MB estimate={estimate:.1f}MB "
+                            f"available_budget={available_budget:.1f}MB "
+                            f"safety_margin={MEMORY_SAFETY_MARGIN_MB:.1f}MB "
+                            f"limit={limit:.1f}MB"
+                        )
+                        self._rejections["memory_pressure"] = (
+                            self._rejections.get("memory_pressure", 0) + 1
+                        )
+            if rejection_reason is not None:
+                raise HeavyGateRejected(
+                    rejection_reason, status="memory_pressure", retry_after=60
                 )
-                with self._lock:
-                    self._rejections["memory_pressure"] = self._rejections.get("memory_pressure", 0) + 1
-                raise HeavyGateRejected(reason, status="memory_pressure", retry_after=60)
             with self._measure(name, estimate, limit, monotonic()-requested_at):
                 yield
         finally:

@@ -169,6 +169,69 @@ def _score_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {key: value for key, value in _score(rows).items() if key != "rows"}
 
 
+def _blend_probability_rows(
+    model_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    alpha: float,
+) -> list[dict[str, Any]]:
+    """Blend model probabilities with the point-in-time historical baseline."""
+    if len(model_rows) != len(baseline_rows):
+        raise ValueError("shrinkage_sample_alignment_invalid")
+    if not np.isfinite(alpha) or not 0.0 <= alpha <= 1.0:
+        raise ValueError("shrinkage_alpha_must_be_between_zero_and_one")
+    names = list(OUTCOME_CLASSES)
+    blended_rows = []
+    for model_row, baseline_row in zip(model_rows, baseline_rows):
+        if (model_row.get("origin") != baseline_row.get("origin")
+                or model_row.get("actual") != baseline_row.get("actual")):
+            raise ValueError("shrinkage_observations_not_paired")
+        probabilities = {
+            name: float(
+                alpha * model_row["probabilities"][name]
+                + (1.0 - alpha) * baseline_row["probabilities"][name]
+            )
+            for name in names
+        }
+        blended_rows.append({**model_row, "probabilities": probabilities})
+    return blended_rows
+
+
+def _select_baseline_shrinkage(
+    calibration_rows: list[dict[str, Any]],
+    calibration_baseline_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Select a conservative model weight using only the earlier calibration block."""
+    if len(calibration_rows) < 40 or len(calibration_rows) != len(calibration_baseline_rows):
+        return {"status": "insufficient_shrinkage_training_sample",
+                "n": int(len(calibration_rows))}
+    grid = (0.70, 0.80, 0.90, 1.00)
+    scores = []
+    for alpha in grid:
+        blended = _blend_probability_rows(
+            calibration_rows, calibration_baseline_rows, alpha
+        )
+        score = _score_summary(blended)
+        if score.get("status") == "evaluated":
+            scores.append({
+                "alpha": float(alpha),
+                "multiclass_brier_score": float(score["multiclass_brier_score"]),
+            })
+    if not scores:
+        return {"status": "shrinkage_selection_failed", "n": int(len(calibration_rows))}
+    # Ties prefer the least-shrunk model, avoiding needless baseline dilution.
+    selected = min(scores, key=lambda item: (
+        item["multiclass_brier_score"], -item["alpha"]
+    ))
+    return {
+        "status": "fitted",
+        "method": "chronological_brier_selected_baseline_shrinkage",
+        "n": int(len(calibration_rows)),
+        "selected_alpha_model_weight": float(selected["alpha"]),
+        "grid": list(grid),
+        "training_scores": scores,
+    }
+
+
 def _paired_block_bootstrap_brier(
     candidate_rows: list[dict[str, Any]],
     baseline_rows: list[dict[str, Any]],
@@ -284,6 +347,8 @@ def _calibration_evaluation(
     all_baseline_test: list[dict[str, Any]] = []
     all_calibrated_test: list[dict[str, Any]] = []
     calibrated_baseline_test: list[dict[str, Any]] = []
+    all_shrinkage_test: list[dict[str, Any]] = []
+    shrinkage_baseline_test: list[dict[str, Any]] = []
 
     def compare(candidate, baseline, candidate_rows, baseline_rows_for_comparison):
         cb, bb = candidate.get("multiclass_brier_score"), baseline.get("multiclass_brier_score")
@@ -323,6 +388,27 @@ def _calibration_evaluation(
             calibrated_test = {"status": "not_available",
                                "reason": calibrator.get("status"), "n": 0}
             calibrated_comparison = None
+
+        shrinkage_fit = _select_baseline_shrinkage(
+            calibration_rows, baseline_rows[:fold_start]
+        )
+        if shrinkage_fit.get("status") == "fitted":
+            shrinkage_rows = _blend_probability_rows(
+                evaluation_rows, evaluation_baseline,
+                shrinkage_fit["selected_alpha_model_weight"],
+            )
+            shrinkage_test = _score_summary(shrinkage_rows)
+            all_shrinkage_test.extend(shrinkage_rows)
+            shrinkage_baseline_test.extend(evaluation_baseline)
+            shrinkage_comparison = compare(
+                shrinkage_test, baseline_test, shrinkage_rows, evaluation_baseline
+            )
+        else:
+            shrinkage_rows = []
+            shrinkage_test = {"status": "not_available",
+                              "reason": shrinkage_fit.get("status"), "n": 0}
+            shrinkage_comparison = None
+
         folds.append({
             "fold": int(fold_number),
             "calibration_sample_count": int(len(calibration_rows)),
@@ -338,11 +424,14 @@ def _calibration_evaluation(
             "calibrator": calibrator,
             "raw_model_test": raw_test,
             "calibrated_model_test": calibrated_test,
+            "baseline_shrinkage": shrinkage_fit,
+            "baseline_shrinkage_test": shrinkage_test,
             "historical_frequency_baseline_test": baseline_test,
             "raw_model_comparison": compare(
                 raw_test, baseline_test, evaluation_rows, evaluation_baseline
             ),
             "calibrated_model_comparison": calibrated_comparison,
+            "baseline_shrinkage_comparison": shrinkage_comparison,
         })
 
     raw_pooled = _score_summary(all_raw_test)
@@ -355,11 +444,24 @@ def _calibration_evaluation(
         _score_summary(calibrated_baseline_test) if calibrated_baseline_test
         else {"status": "not_available", "reason": "no_fold_calibrator_passed_support", "n": 0}
     )
+    shrinkage_pooled = (
+        _score_summary(all_shrinkage_test) if all_shrinkage_test
+        else {"status": "not_available", "reason": "no_fold_shrinkage_fit", "n": 0}
+    )
+    shrinkage_baseline_pooled = (
+        _score_summary(shrinkage_baseline_test) if shrinkage_baseline_test
+        else {"status": "not_available", "reason": "no_fold_shrinkage_fit", "n": 0}
+    )
     raw_comparison = compare(raw_pooled, baseline_pooled, all_raw_test, all_baseline_test)
     calibrated_comparison = (
         compare(calibrated_pooled, calibrated_baseline_pooled,
                 all_calibrated_test, calibrated_baseline_test)
         if all_calibrated_test else None
+    )
+    shrinkage_comparison = (
+        compare(shrinkage_pooled, shrinkage_baseline_pooled,
+                all_shrinkage_test, shrinkage_baseline_test)
+        if all_shrinkage_test else None
     )
     return {
         "status": "evaluated" if all_calibrated_test else "calibration_not_available",
@@ -369,14 +471,18 @@ def _calibration_evaluation(
         "test_block_size_target": int(test_block_size),
         "raw_evaluation_sample_count": int(len(all_raw_test)),
         "calibrated_evaluation_sample_count": int(len(all_calibrated_test)),
+        "shrinkage_evaluation_sample_count": int(len(all_shrinkage_test)),
         "folds": folds,
         "pooled": {
             "raw_model_test": raw_pooled,
             "historical_frequency_baseline_test": baseline_pooled,
             "calibrated_model_test": calibrated_pooled,
             "historical_frequency_baseline_on_calibrated_samples": calibrated_baseline_pooled,
+            "baseline_shrinkage_test": shrinkage_pooled,
+            "historical_frequency_baseline_on_shrinkage_samples": shrinkage_baseline_pooled,
             "raw_model_comparison": raw_comparison,
             "calibrated_model_comparison": calibrated_comparison,
+            "baseline_shrinkage_comparison": shrinkage_comparison,
         },
         "temporal_integrity": {
             "calibration_predictions_are_expanding_window_out_of_sample": True,

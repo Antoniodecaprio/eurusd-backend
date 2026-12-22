@@ -4,12 +4,29 @@ import pandas as pd
 from unittest.mock import patch
 
 from v6.outcome_backtest import (
-    _actual_event, _actual_event_ohlc, _score, _fit_multiclass_calibrator, _apply_multiclass_calibrator, _paired_block_bootstrap_brier, _calibration_evaluation, _volatility_scaled_barriers, _cusum_event_origins,
+    _actual_event, _actual_event_ohlc, _score, _fit_multiclass_calibrator, _apply_multiclass_calibrator, _paired_block_bootstrap_brier, _calibration_evaluation, _blend_probability_rows, _select_baseline_shrinkage, _volatility_scaled_barriers, _cusum_event_origins,
     walk_forward_outcome_validation,
 )
 
 
 class OutcomeBacktestTests(unittest.TestCase):
+    def test_baseline_shrinkage_selects_weight_using_only_calibration_rows(self):
+        rows, baseline = [], []
+        for i in range(60):
+            actual = ("buy", "sell", "hold")[i % 3]
+            probabilities = {"buy": 0.1, "sell": 0.1, "hold": 0.1}
+            probabilities[actual] = 0.8
+            rows.append({"origin": f"{i:04d}", "actual": actual,
+                         "probabilities": probabilities})
+            baseline.append({"origin": f"{i:04d}", "actual": actual,
+                             "probabilities": {"buy": 1/3, "sell": 1/3, "hold": 1/3}})
+        fitted = _select_baseline_shrinkage(rows, baseline)
+        self.assertEqual(fitted["status"], "fitted")
+        self.assertEqual(fitted["selected_alpha_model_weight"], 1.0)
+        blended = _blend_probability_rows(rows, baseline, 0.7)
+        for row in blended:
+            self.assertAlmostEqual(sum(row["probabilities"].values()), 1.0, places=12)
+
     def test_paired_block_bootstrap_is_reproducible_and_paired(self):
         candidate = []
         baseline = []
@@ -52,6 +69,7 @@ class OutcomeBacktestTests(unittest.TestCase):
         self.assertLess(folds[1]["calibration_period"]["last_origin"], folds[1]["evaluation_period"]["first_origin"])
         self.assertLess(folds[2]["calibration_period"]["last_origin"], folds[2]["evaluation_period"]["first_origin"])
         self.assertEqual(result["pooled"]["raw_model_test"]["n"], 135)
+        self.assertEqual(result["pooled"]["baseline_shrinkage_test"]["n"], 135)
 
     def test_multiclass_calibrator_requires_minimum_class_support(self):
         rows = [

@@ -38,7 +38,7 @@ class ResearchJobQueueTests(unittest.TestCase):
         first = registry.request(
             ("first",), "first", lambda: {"job": "first"}, ttl_seconds=60
         )
-        self.assertEqual(first["state"], "running")
+        self.assertEqual(first["state"], "computing")
 
         queued_low = registry.request(
             ("low",), "low", lambda: {"job": "low"},
@@ -84,7 +84,7 @@ class ResearchJobQueueTests(unittest.TestCase):
             ("memory",), "memory", lambda: {"ok": True},
             ttl_seconds=60, estimated_memory_mb=128.0,
         )
-        self.assertEqual(result["state"], "running")
+        self.assertEqual(result["state"], "computing")
         executor.run_next()
         self.assertEqual(gate.reservations, [("research:memory", 128.0)])
 

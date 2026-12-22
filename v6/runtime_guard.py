@@ -76,69 +76,125 @@ class HeavyGateRejected(RuntimeError):
 
 
 class HeavyWorkGate:
+    """Single-slot research gate with low-overhead, observe-only resource telemetry."""
+
     def __init__(self) -> None:
         self._semaphore = BoundedSemaphore(1)
         self._lock = Lock()
         self._active: dict[str, Any] | None = None
+        self._recent: list[dict[str, Any]] = []
+        self._rejections: dict[str, int] = {}
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._active or {
-                "status": "idle", "name": None, "started_at": None,
-                "estimated_memory_mb": None,
-            })
+            return {
+                **(self._active or {
+                    "status": "idle", "name": None, "started_at": None,
+                    "estimated_memory_mb": None,
+                }),
+                "recent_runs": [dict(item) for item in self._recent[-20:]],
+                "rejection_counts": dict(self._rejections),
+                "telemetry_sample_interval_seconds": 2,
+            }
+
+    def _measure(self, name: str, estimated_memory_mb: float | None,
+                 memory_limit_mb: float, admission_wait_seconds: float):
+        from threading import Event, Thread
+
+        rss_start = rss_mb()
+        peak = {"rss_mb": rss_start}
+        stop = Event()
+
+        def sample():
+            while not stop.wait(2.0):
+                current = rss_mb()
+                if current is not None and (peak["rss_mb"] is None or current > peak["rss_mb"]):
+                    peak["rss_mb"] = current
+
+        sampler = Thread(target=sample, name="v6-memory-observer", daemon=True)
+        started = monotonic()
+        with self._lock:
+            self._active = {
+                "status": "running", "name": name,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "estimated_memory_mb": None if estimated_memory_mb is None else round(estimated_memory_mb, 1),
+                "rss_at_start_mb": None if rss_start is None else round(rss_start, 1),
+                "peak_rss_mb": None if rss_start is None else round(rss_start, 1),
+                "memory_limit_mb": round(memory_limit_mb, 1),
+                "admission_wait_seconds": round(admission_wait_seconds, 4),
+            }
+        sampler.start()
+        error_type = None
+        try:
+            yield
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            stop.set()
+            sampler.join(timeout=0.1)
+            rss_end = rss_mb()
+            if rss_end is not None and (peak["rss_mb"] is None or rss_end > peak["rss_mb"]):
+                peak["rss_mb"] = rss_end
+            duration = max(0.0, monotonic() - started)
+            record = {
+                "name": name,
+                "estimated_memory_mb": None if estimated_memory_mb is None else round(estimated_memory_mb, 1),
+                "rss_start_mb": None if rss_start is None else round(rss_start, 1),
+                "rss_end_mb": None if rss_end is None else round(rss_end, 1),
+                "rss_delta_mb": None if rss_start is None or rss_end is None else round(rss_end-rss_start, 1),
+                "peak_rss_mb": None if peak["rss_mb"] is None else round(peak["rss_mb"], 1),
+                "memory_limit_mb": round(memory_limit_mb, 1),
+                "admission_wait_seconds": round(admission_wait_seconds, 4),
+                "duration_seconds": round(duration, 3),
+                "error_type": error_type,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with self._lock:
+                self._recent.append(record)
+                self._recent = self._recent[-100:]
+                self._active = None
 
     @contextmanager
     def reserve(self, name: str, estimated_memory_mb: float = 0.0) -> Iterator[None]:
+        requested_at = monotonic()
         if not self._semaphore.acquire(blocking=False):
             active = self.snapshot()
-            raise HeavyGateRejected(
-                f"heavy_slot_occupied:{active.get('name') or 'another_job'}"
-            )
+            reason = f"heavy_slot_occupied:{active.get('name') or 'another_job'}"
+            with self._lock:
+                self._rejections[reason] = self._rejections.get(reason, 0) + 1
+            raise HeavyGateRejected(reason)
         try:
             rss = rss_mb()
             limit = memory_limit()[0]
             estimate = max(0.0, float(estimated_memory_mb))
-            # Keep an explicit margin for interpreter/native-library allocations.
+            # Observe existing admission policy; do not alter workload dimensions or thresholds.
             if rss is not None and rss + estimate + 24.0 > limit:
-                raise HeavyGateRejected(
+                reason = (
                     f"memory_reservation_exceeds_limit:rss={rss:.1f}MB "
-                    f"estimate={estimate:.1f}MB limit={limit:.1f}MB",
-                    status="memory_pressure",
-                    retry_after=60,
+                    f"estimate={estimate:.1f}MB limit={limit:.1f}MB"
                 )
-            with self._lock:
-                self._active = {
-                    "status": "running", "name": name,
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                    "estimated_memory_mb": round(estimate, 1),
-                    "rss_at_start_mb": None if rss is None else round(rss, 1),
-                    "memory_limit_mb": round(limit, 1),
-                }
-            yield
+                with self._lock:
+                    self._rejections["memory_pressure"] = self._rejections.get("memory_pressure", 0) + 1
+                raise HeavyGateRejected(reason, status="memory_pressure", retry_after=60)
+            with self._measure(name, estimate, limit, monotonic()-requested_at):
+                yield
         finally:
-            with self._lock:
-                self._active = None
             self._semaphore.release()
 
     @contextmanager
     def slot(self, name: str, wait_seconds: float = 0.0) -> Iterator[None]:
+        requested_at = monotonic()
         acquired = self._semaphore.acquire(timeout=max(0.0, float(wait_seconds)))
         if not acquired:
-            raise HeavyGateRejected(f"heavy_slot_wait_timeout:{name}")
+            reason = f"heavy_slot_wait_timeout:{name}"
+            with self._lock:
+                self._rejections[reason] = self._rejections.get(reason, 0) + 1
+            raise HeavyGateRejected(reason)
         try:
-            with self._lock:
-                self._active = {
-                    "status": "running", "name": name,
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                    "estimated_memory_mb": None,
-                    "rss_at_start_mb": None if rss_mb() is None else round(rss_mb(), 1),
-                    "memory_limit_mb": round(memory_limit()[0], 1),
-                }
-            yield
+            with self._measure(name, None, memory_limit()[0], monotonic()-requested_at):
+                yield
         finally:
-            with self._lock:
-                self._active = None
             self._semaphore.release()
 
 

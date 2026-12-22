@@ -136,10 +136,6 @@ class V6RuntimeGuardTests(unittest.TestCase):
         self.assertIn((b"retry-after", b"30"), messages[0]["headers"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
     def test_heavy_gate_records_completed_run_resource_telemetry(self):
         from unittest.mock import patch
         from v6.runtime_guard import HeavyWorkGate
@@ -177,3 +173,7 @@ if __name__ == "__main__":
         self.assertEqual(gate.snapshot()["recent_runs"][-1]["error_type"], "RuntimeError")
         with gate.slot("slot-released"):
             self.assertEqual(gate.snapshot()["name"], "slot-released")
+
+
+if __name__ == "__main__":
+    unittest.main()

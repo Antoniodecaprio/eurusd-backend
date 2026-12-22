@@ -728,8 +728,35 @@ def build_currency_features(
     eur_return = eur_intraday.combine_first(eur_official)
     usd_return = usd_intraday.combine_first(usd_official)
     relative_return = eur_return - usd_return
-    if relative_return.notna().sum() < 400:
-        raise CurrencyIntelligenceError("insufficient_aligned_currency_strength_history")
+    aligned_count = int(relative_return.notna().sum())
+    if aligned_count < 400:
+        pair_overlap = {
+            pair: int(pair_returns[pair].notna().sum())
+            for pair in pair_returns.columns
+        }
+        diagnostics = {
+            "required_aligned_observations": 400,
+            "aligned_relative_observations": aligned_count,
+            "eur_intraday_observations": int(eur_intraday.notna().sum()),
+            "usd_intraday_observations": int(usd_intraday.notna().sum()),
+            "eur_official_observations": int(eur_official.notna().sum()),
+            "usd_official_observations": int(usd_official.notna().sum()),
+            "eur_pairs_available": eur_available,
+            "usd_pairs_available": usd_available,
+            "pair_overlap_observations": pair_overlap,
+            "candle_observations": int(close.notna().sum()),
+            "timeframe": timeframe.upper(),
+            "candle_start": index.min().isoformat() if len(index) else None,
+            "candle_end": index.max().isoformat() if len(index) else None,
+        }
+        logger.warning(
+            "Currency feature coverage insufficient: %s",
+            diagnostics,
+        )
+        raise CurrencyIntelligenceError(
+            "insufficient_aligned_currency_strength_history:"
+            + str(diagnostics)
+        )
     eur_breadth_official = features.get("ecb_eur_breadth", pd.Series(np.nan, index=index))
     usd_breadth_official = features.get("ecb_usd_breadth", pd.Series(np.nan, index=index))
     eur_breadth = eur_intraday_breadth.combine_first(eur_breadth_official)

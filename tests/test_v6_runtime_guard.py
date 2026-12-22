@@ -20,8 +20,14 @@ class V6RuntimeGuardTests(unittest.TestCase):
 
     def test_heavy_admission_respects_memory_headroom_and_half_limit_cap(self):
         from unittest.mock import patch
-        from v6.runtime_guard import HeavyGateRejected, HeavyWorkGate
+        from v6.runtime_guard import (
+            DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB,
+            HeavyGateRejected, HeavyWorkGate,
+        )
 
+        self.assertEqual(DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, 200.0)
+        self.assertGreaterEqual(DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, 163.3)
+        self.assertLess(DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, 256.0)
         gate = HeavyWorkGate()
         with patch("v6.runtime_guard.rss_mb", return_value=300.0), patch(
             "v6.runtime_guard.memory_limit", return_value=(512.0, "test")

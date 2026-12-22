@@ -18,6 +18,35 @@ class V6RuntimeGuardTests(unittest.TestCase):
         self.assertGreater(longest, 420.0)
         self.assertLess(longest, 430.0)
 
+    def test_heavy_admission_respects_memory_headroom_and_half_limit_cap(self):
+        from unittest.mock import patch
+        from v6.runtime_guard import HeavyGateRejected, HeavyWorkGate
+
+        gate = HeavyWorkGate()
+        with patch("v6.runtime_guard.rss_mb", return_value=300.0), patch(
+            "v6.runtime_guard.memory_limit", return_value=(512.0, "test")
+        ):
+            with self.assertRaises(HeavyGateRejected) as caught:
+                with gate.reserve("insufficient-headroom", 149.0):
+                    pass
+        self.assertIn("available_budget=148.0MB", str(caught.exception))
+        self.assertEqual(gate.snapshot()["status"], "idle")
+
+        with patch("v6.runtime_guard.rss_mb", return_value=100.0), patch(
+            "v6.runtime_guard.memory_limit", return_value=(512.0, "test")
+        ):
+            with self.assertRaises(HeavyGateRejected) as capped:
+                with gate.reserve("half-limit-cap", 257.0):
+                    pass
+        self.assertIn("available_budget=256.0MB", str(capped.exception))
+
+        with patch("v6.runtime_guard.rss_mb", return_value=100.0), patch(
+            "v6.runtime_guard.memory_limit", return_value=(512.0, "test")
+        ):
+            with gate.reserve("within-budget", 200.0):
+                self.assertEqual(gate.snapshot()["name"], "within-budget")
+        self.assertEqual(gate.snapshot()["status"], "idle")
+
     def test_weekend_fx_closure_is_excluded_from_open_hours(self):
         # Friday 16:00 New York to Sunday 18:00 New York spans 50 wall-clock
         # hours, of which the Friday 17:00-Sunday 17:00 market closure is 48.

@@ -57,7 +57,9 @@ class CurrencyIntelligenceTests(unittest.TestCase):
     def test_missing_cross_pair_timestamp_is_not_forward_filled(self):
         for pair in ("EURGBP", "EURJPY", "EURCHF"):
             self.histories[pair] = self.histories[pair].drop(self.index[-1])
-        with self.assertRaises(CurrencyIntelligenceError):
+        with self.assertRaisesRegex(
+            CurrencyIntelligenceError, "latest_required_missing"
+        ):
             build_currency_features(self.candles, self.histories)
 
     def test_requires_minimum_currency_basket_coverage(self):

@@ -74,6 +74,41 @@ class ResearchJobQueueTests(unittest.TestCase):
         executor.run_next()
         self.assertEqual(gate.reservations[-1][0], "research:low")
 
+    def test_queued_job_expires_instead_of_waiting_indefinitely(self):
+        from v6.job_runner import ResearchJobRegistry
+
+        executor = DeferredExecutor()
+        gate = RecordingGate()
+        registry = ResearchJobRegistry(
+            max_queued=1,
+            max_queue_wait_seconds=5,
+            executor=executor,
+            gate=gate,
+        )
+        registry.request(
+            ("active",), "active", lambda: {"ok": True}, ttl_seconds=60
+        )
+        queued_key = ("queued",)
+        registry.request(
+            queued_key, "queued", lambda: {"must_not_run": True},
+            ttl_seconds=60,
+        )
+        registry._jobs[queued_key]["queued_monotonic"] -= 6.0
+
+        expired = registry.request(
+            queued_key, "queued", lambda: {"must_not_run": True},
+            ttl_seconds=60,
+        )
+        self.assertEqual(expired["state"], "failed")
+        self.assertEqual(expired["error"]["type"], "HeavyGateRejected")
+        self.assertEqual(
+            expired["error"]["payload"]["reason"],
+            "research_queue_wait_timeout",
+        )
+
+        executor.run_next()
+        self.assertEqual(executor.tasks, [])
+
     def test_job_uses_memory_reservation_before_running_producer(self):
         from v6.job_runner import ResearchJobRegistry
 

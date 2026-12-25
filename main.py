@@ -142,6 +142,9 @@ def forecast_horizon_expiry_utc(candle_timestamp_utc, horizon_candles):
                 remaining -= 1
         if remaining:
             return None
+        # The accepted timestamps above are H1 candle open times. Expiry is
+        # the close of the final forecast candle, one hour after its open.
+        cursor += datetime.timedelta(hours=1)
         return cursor.isoformat(timespec="seconds").replace("+00:00", "Z")
     except (TypeError, ValueError, OverflowError):
         return None

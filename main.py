@@ -2435,7 +2435,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             candle_age_minutes=candle_meta.get("candle_age_minutes"),
         )
 
-        if entry_candidate_gate and execution_entry_price is not None and confirmed_side in ("BUY", "SELL"):
+        if trade_ready and entry_candidate_gate and execution_entry_price is not None and confirmed_side in ("BUY", "SELL"):
             setup_state = {
                 "signal": signal,
                 "setup_type": entry_levels.get("setup_type", "PULLBACK"),

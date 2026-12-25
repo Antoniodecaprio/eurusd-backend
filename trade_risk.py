@@ -554,10 +554,13 @@ def _fx_holiday_liquidity_flag(local_date: dt.date) -> tuple[str, str | None]:
     good_friday = easter - dt.timedelta(days=2)
     easter_monday = easter + dt.timedelta(days=1)
 
+    boxing_day = dt.date(year, 12, 26)
+    if boxing_day.weekday() >= 5:
+        boxing_day += dt.timedelta(days=7 - boxing_day.weekday())
     high_holidays = {
         _observed_weekday(year, 1, 1): "New Year's Day",
         _observed_weekday(year, 12, 25): "Christmas Day",
-        _observed_weekday(year, 12, 26): "Boxing Day",
+        boxing_day: "Boxing Day",
         good_friday: "Good Friday",
     }
     if local_date in high_holidays:

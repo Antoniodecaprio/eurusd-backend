@@ -4,7 +4,7 @@ import pandas as pd
 from trade_risk import (
     backtest_atr_forecasts, completed_daily_ohlc,
     classify_liquidity_risk, directional_lean_fields,
-    trade_levels, wilder_atr, _paired_block_bootstrap_mean_ci,
+    trade_levels, wilder_atr, _paired_block_bootstrap_mean_ci, trade_ready_gate,
 )
 
 
@@ -244,3 +244,13 @@ def test_spread_and_weekend_sessions_raise_liquidity_risk_independently():
     assert wide_spread["risk"] == "HIGH"
     assert weekend["risk"] == "HIGH"
     assert weekend["session_status"] == "weekly_market_closed"
+
+def test_trade_ready_requires_complete_atr_plan_and_low_liquidity():
+    plan = {"entry": 1.1001, "stop_loss": 1.0991, "take_profit": 1.1016}
+    assert trade_ready_gate(True, plan, "LOW")
+    assert not trade_ready_gate(True, plan, "MODERATE")
+    assert not trade_ready_gate(True, plan, "HIGH")
+    assert not trade_ready_gate(True, plan, "UNKNOWN")
+    assert not trade_ready_gate(False, plan, "LOW")
+    assert not trade_ready_gate(True, None, "LOW")
+    assert not trade_ready_gate(True, {}, "LOW")

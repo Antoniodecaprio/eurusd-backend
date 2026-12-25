@@ -128,6 +128,17 @@ def trade_levels(side: str, bid: Any, ask: Any, atr: Any,
             "quote_side_used": "ask" if side == "BUY" else "bid", "label": "indicative"}
 
 
+def trade_ready_gate(entry_candidate_gate: bool, risk_plan: dict | None,
+                     liquidity_risk: Any) -> bool:
+    """Require a valid entry, complete ATR plan and LOW liquidity-risk state."""
+    return bool(
+        entry_candidate_gate
+        and isinstance(risk_plan, dict)
+        and bool(risk_plan)
+        and str(liquidity_risk or "").upper() == "LOW"
+    )
+
+
 def _record_number(record: dict, key: str) -> float | None:
     return _number(record.get(key))
 

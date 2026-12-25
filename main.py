@@ -50,6 +50,7 @@ from macro_math import (
 from trade_risk import (
     directional_lean_fields, daily_atr_from_hourly,
     trade_levels, backtest_atr_forecasts, classify_liquidity_risk,
+    trade_ready_gate,
 )
 from functools import lru_cache
 from concurrent.futures import Future
@@ -2473,8 +2474,19 @@ def get_short_term_forecast(req: ShortTermRequest):
             )
             if entry_candidate_gate and daily_atr_14 is not None else None
         )
+        # Liquidity is independent of the economic calendar. A structurally
+        # valid setup is not trade-ready unless the current liquidity proxy is LOW.
+        liquidity_state = classify_liquidity_risk(
+            now_utc=pd.Timestamp.now(tz="UTC"),
+            quote_available=bool(biquote_quote.get("available")),
+            quote_age_seconds=biquote_quote.get("age_seconds"),
+            spread_pips=biquote_quote.get("spread_pips"),
+            candle_age_minutes=candle_meta.get("candle_age_minutes"),
+        )
         # Entry eligibility and risk-level readiness are separate states.
-        trade_ready = bool(entry_candidate_gate and atr_levels is not None)
+        trade_ready = trade_ready_gate(
+            entry_candidate_gate, atr_levels, liquidity_state.get("risk")
+        )
         execution_blockers = []
         if not validation_pass:
             execution_blockers.append("forecast_validation_not_passed")
@@ -2499,11 +2511,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             execution_blockers.append("no_validated_structure_entry")
         if daily_atr_14 is None:
             execution_blockers.append("daily_atr_unavailable")
+        if liquidity_state.get("risk") != "LOW":
+            execution_blockers.append("liquidity_risk_not_low")
         if horizon_conflict == "Conflicting Horizons":
             execution_blockers.append("macro_horizon_conflict")
-        atr_entry_price = atr_levels.get("entry") if atr_levels else None
-        atr_stop_loss = atr_levels.get("stop_loss") if atr_levels else None
-        atr_take_profit = atr_levels.get("take_profit") if atr_levels else None
+        atr_entry_price = atr_levels.get("entry") if trade_ready and atr_levels else None
+        atr_stop_loss = atr_levels.get("stop_loss") if trade_ready and atr_levels else None
+        atr_take_profit = atr_levels.get("take_profit") if trade_ready and atr_levels else None
         risk_level_status = (
             "indicative_trade_ready" if trade_ready else
             "withheld_feed_mismatch_or_stale_quote"
@@ -2516,18 +2530,12 @@ def get_short_term_forecast(req: ShortTermRequest):
             if execution_entry_price is None else
             "unavailable_daily_atr"
             if daily_atr_14 is None else
+            "unavailable_liquidity_risk"
+            if liquidity_state.get("risk") != "LOW" else
             "unavailable_atr_level_calculation"
         )
         target_price = atr_take_profit if trade_ready else None
         stop_loss = atr_stop_loss if trade_ready else None
-        liquidity_state = classify_liquidity_risk(
-            now_utc=pd.Timestamp.now(tz="UTC"),
-            quote_available=bool(biquote_quote.get("available")),
-            quote_age_seconds=biquote_quote.get("age_seconds"),
-            spread_pips=biquote_quote.get("spread_pips"),
-            candle_age_minutes=candle_meta.get("candle_age_minutes"),
-        )
-
         if trade_ready and entry_candidate_gate and execution_entry_price is not None and confirmed_side in ("BUY", "SELL"):
             setup_state = {
                 "signal": signal,

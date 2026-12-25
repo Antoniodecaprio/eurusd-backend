@@ -62,19 +62,59 @@ def test_atr_and_adx_return_finite_latest_values_on_valid_ohlc():
     assert isinstance(bool(rising.iloc[-1]), bool)
 
 
-def test_entry_level_builder_returns_ordered_positive_candidates():
+def test_entry_level_builder_returns_only_confirmed_directional_candidates():
+    frame = synthetic_ohlc()
+    price = float(frame["Close"].iloc[-1])
+    buy = main.build_forecast_entry_levels(
+        frame, atr=0.001, direction="BUY", current_price=price, spread_pips=1.0
+    )
+    sell = main.build_forecast_entry_levels(
+        frame, atr=0.001, direction="SELL", current_price=price, spread_pips=1.0
+    )
+    assert buy["entry_level_method"] == "confirmed_H1_pivots_plus_ATR"
+    assert buy["entry_structure_valid"] is True
+    assert buy["pullback_buy_price"] > 0
+    assert buy["breakout_buy_price"] > 0
+    assert buy["pullback_sell_price"] is None
+    assert buy["breakout_sell_price"] is None
+    assert sell["entry_structure_valid"] is True
+    assert sell["pullback_sell_price"] > 0
+    assert sell["breakout_sell_price"] > 0
+    assert sell["pullback_buy_price"] is None
+    assert sell["breakout_buy_price"] is None
+    assert buy["entry_buffer_pips"] > 0
+    assert buy["support_reference"] < buy["resistance_reference"]
+
+
+def test_entry_level_builder_withholds_candidates_without_directional_confirmation():
     frame = synthetic_ohlc()
     result = main.build_forecast_entry_levels(
-        frame, atr=0.001, direction="BUY", current_price=float(frame["Close"].iloc[-1]),
-        spread_pips=1.0
+        frame, atr=0.001, direction="HOLD",
+        current_price=float(frame["Close"].iloc[-1]), spread_pips=1.0
     )
-    assert result["entry_level_method"] == "confirmed_H1_pivots_plus_ATR"
-    assert result["pullback_buy_price"] > 0
-    assert result["breakout_buy_price"] > 0
-    assert result["pullback_sell_price"] > 0
-    assert result["breakout_sell_price"] > 0
-    assert result["entry_buffer_pips"] > 0
-    assert result["support_reference"] < result["resistance_reference"]
+    assert result["entry_structure_valid"] is False
+    assert result["entry_structure_status"] == "direction_not_confirmed"
+    assert all(result[key] is None for key in (
+        "buy_price", "sell_price", "pullback_buy_price", "breakout_buy_price",
+        "pullback_sell_price", "breakout_sell_price"
+    ))
+
+
+def test_entry_level_builder_does_not_fallback_to_unconfirmed_range_extremes():
+    idx = pd.date_range("2026-01-01", periods=60, freq="h", tz="UTC")
+    base = np.linspace(1.10, 1.12, len(idx))
+    monotonic = pd.DataFrame({
+        "Open": base, "High": base + 0.0002,
+        "Low": base - 0.0002, "Close": base,
+    }, index=idx)
+    result = main.build_forecast_entry_levels(
+        monotonic, atr=0.001, direction="BUY", current_price=float(base[-1]),
+        spread_pips=0.5
+    )
+    assert result["entry_structure_valid"] is False
+    assert result["entry_structure_status"] == "confirmed_swing_structure_missing"
+    assert result["buy_price"] is None
+    assert result["support_reference"] is None
 
 
 def test_entry_level_builder_fails_closed_on_insufficient_history():

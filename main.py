@@ -46,7 +46,7 @@ from macro_math import (
 )
 from trade_risk import (
     directional_lean_fields, daily_atr_from_hourly,
-    trade_levels, backtest_atr_forecasts,
+    trade_levels, backtest_atr_forecasts, classify_liquidity_risk,
 )
 from functools import lru_cache
 from concurrent.futures import Future
@@ -416,91 +416,109 @@ def update_last_signal(signal):
 
 def build_forecast_entry_levels(df, atr, direction, current_price, spread_pips):
     """
-    Structure-derived H1 entry candidates. Uses only completed candles.
-    Confirmed 5-bar pivots exclude the latest two bars to avoid unconfirmed pivots.
-    These are conditional setup levels, not statistical point-price predictions.
+    Build directional H1 entry candidates only from valid completed candles and
+    confirmed five-bar swing pivots. No range-extreme fallback is permitted.
     """
+    side = str(direction or "").upper()
     empty = {
         "buy_price": None, "sell_price": None, "setup_type": "NONE",
         "pullback_buy_price": None, "breakout_buy_price": None,
         "pullback_sell_price": None, "breakout_sell_price": None,
-        "entry_buffer_pips": None, "entry_level_method": "confirmed_H1_pivots_plus_ATR"
+        "entry_buffer_pips": None,
+        "entry_level_method": "confirmed_H1_pivots_plus_ATR",
+        "entry_structure_valid": False,
+        "entry_structure_status": "unavailable",
+        "support_reference": None, "resistance_reference": None,
     }
-    if len(df) < 30 or atr is None or not np.isfinite(atr) or atr <= 0:
-        return empty
+    if side not in ("BUY", "SELL"):
+        return {**empty, "entry_structure_status": "direction_not_confirmed"}
+    if not isinstance(df, pd.DataFrame) or len(df) < 30:
+        return {**empty, "entry_structure_status": "insufficient_completed_candles"}
+    if atr is None or not np.isfinite(atr) or atr <= 0:
+        return {**empty, "entry_structure_status": "atr_unavailable"}
+    try:
+        price = float(current_price)
+        window = df[["Open", "High", "Low", "Close"]].iloc[-80:].apply(
+            pd.to_numeric, errors="coerce"
+        ).copy()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {**empty, "entry_structure_status": "invalid_ohlc_columns_or_price"}
+    if not np.isfinite(price) or price <= 0 or len(window) < 30:
+        return {**empty, "entry_structure_status": "invalid_price_or_insufficient_history"}
+    values = window[["Open", "High", "Low", "Close"]].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        return {**empty, "entry_structure_status": "invalid_ohlc_values"}
+    valid_rows = (
+        (window["High"] >= window[["Open", "Low", "Close"]].max(axis=1))
+        & (window["Low"] <= window[["Open", "High", "Close"]].min(axis=1))
+    )
+    if not bool(valid_rows.all()):
+        return {**empty, "entry_structure_status": "invalid_candle_structure"}
 
-    window = df.iloc[-80:].copy()
-    highs = window["High"].astype(float).to_numpy()
-    lows = window["Low"].astype(float).to_numpy()
+    highs = window["High"].to_numpy(dtype=float)
+    lows = window["Low"].to_numpy(dtype=float)
     pivot_highs, pivot_lows = [], []
-    # A pivot is used only after two candles have formed to its right.
+    # Each pivot is confirmed only after two completed candles to its right.
     for i in range(2, len(window) - 2):
-        if highs[i] >= max(highs[i-2:i+3]) and highs[i] > max(highs[i-2:i]):
+        if highs[i] > max(highs[i-2:i]) and highs[i] >= max(highs[i+1:i+3]):
             pivot_highs.append(float(highs[i]))
-        if lows[i] <= min(lows[i-2:i+3]) and lows[i] < min(lows[i-2:i]):
+        if lows[i] < min(lows[i-2:i]) and lows[i] <= min(lows[i+1:i+3]):
             pivot_lows.append(float(lows[i]))
 
-    prior = window.iloc[:-2]
-    if not pivot_highs:
-        pivot_highs = [float(prior["High"].tail(20).max())]
-    if not pivot_lows:
-        pivot_lows = [float(prior["Low"].tail(20).min())]
+    # Both sides of the current price must be supported by confirmed pivots.
+    # Do not substitute unconfirmed 20-bar extrema when a pivot is missing.
+    resistances = sorted({value for value in pivot_highs if value > price})
+    supports = sorted(
+        {value for value in pivot_lows if value < price}, reverse=True
+    )
+    if not resistances or not supports:
+        return {**empty, "entry_structure_status": "confirmed_swing_structure_missing"}
 
-    resistances = sorted(set(x for x in pivot_highs if x > current_price))
-    supports = sorted(set(x for x in pivot_lows if x < current_price), reverse=True)
-    if not resistances:
-        resistances = [float(prior["High"].tail(20).max())]
-    if not supports:
-        supports = [float(prior["Low"].tail(20).min())]
-
-    resistance = next((x for x in resistances if x > current_price), None)
-    support = next((x for x in supports if x < current_price), None)
-    if resistance is None or support is None:
-        return empty
-
-    pullback_buy = support + 0.10 * atr
-    breakout_buy = resistance + 0.05 * atr
-    pullback_sell = resistance - 0.10 * atr
-    breakout_sell = support - 0.05 * atr
-
-    spread_price = (float(spread_pips or 0.0)) / 10000.0
-    # Do not publish an entry when transaction costs consume too much of the
-    # volatility budget. Never clamp the buffer below the actual spread.
+    resistance = resistances[0]
+    support = supports[0]
+    spread_value = 0.0 if spread_pips is None else float(spread_pips)
+    if not np.isfinite(spread_value) or spread_value < 0:
+        return {**empty, "entry_structure_status": "invalid_spread"}
+    spread_price = spread_value / 10000.0
     if spread_price >= 0.25 * atr:
-        return empty
+        return {**empty, "entry_structure_status": "spread_dominates_atr"}
     buffer = max(0.20 * atr, 1.5 * spread_price)
     if buffer > 0.45 * atr:
-        return empty
+        return {**empty, "entry_structure_status": "entry_buffer_excessive"}
 
-    result = dict(empty)
-    result.update({
-        "pullback_buy_price": round(pullback_buy, 5),
-        "breakout_buy_price": round(breakout_buy, 5),
-        "pullback_sell_price": round(pullback_sell, 5),
-        "breakout_sell_price": round(breakout_sell, 5),
+    result = {
+        **empty,
+        "entry_structure_valid": True,
+        "entry_structure_status": "confirmed_swing_structure",
         "entry_buffer_pips": round(buffer * 10000.0, 1),
         "support_reference": round(support, 5),
-        "resistance_reference": round(resistance, 5)
-    })
-
-    if direction == "BUY":
-        breakout_distance = abs(breakout_buy - current_price) / atr
-        pullback_distance = abs(current_price - pullback_buy) / atr
-        # Prefer a breakout only when price is genuinely close to resistance;
-        # otherwise wait for a pullback to confirmed support.
+        "resistance_reference": round(resistance, 5),
+    }
+    if side == "BUY":
+        pullback_buy = support + 0.10 * atr
+        breakout_buy = resistance + 0.05 * atr
+        result["pullback_buy_price"] = round(pullback_buy, 5)
+        result["breakout_buy_price"] = round(breakout_buy, 5)
+        breakout_distance = abs(breakout_buy - price) / atr
+        pullback_distance = abs(price - pullback_buy) / atr
         if breakout_distance <= 0.35:
             result.update({"buy_price": round(breakout_buy, 5), "setup_type": "BREAKOUT"})
         elif pullback_distance <= 1.50:
             result.update({"buy_price": round(pullback_buy, 5), "setup_type": "PULLBACK"})
-    elif direction == "SELL":
-        breakout_distance = abs(current_price - breakout_sell) / atr
-        pullback_distance = abs(pullback_sell - current_price) / atr
+    else:
+        pullback_sell = resistance - 0.10 * atr
+        breakout_sell = support - 0.05 * atr
+        result["pullback_sell_price"] = round(pullback_sell, 5)
+        result["breakout_sell_price"] = round(breakout_sell, 5)
+        breakout_distance = abs(price - breakout_sell) / atr
+        pullback_distance = abs(pullback_sell - price) / atr
         if breakout_distance <= 0.35:
             result.update({"sell_price": round(breakout_sell, 5), "setup_type": "BREAKOUT"})
         elif pullback_distance <= 1.50:
             result.update({"sell_price": round(pullback_sell, 5), "setup_type": "PULLBACK"})
+    if result["setup_type"] == "NONE":
+        result["entry_structure_status"] = "confirmed_structure_no_nearby_entry"
     return result
-
 
 def save_active_entry_setup(setup):
     try:
@@ -2315,9 +2333,13 @@ def get_short_term_forecast(req: ShortTermRequest):
         ):
             signal = "HOLD"
 
-        if biquote_quote.get("available") and feed_consistency:
+        # Entry candidates require a current, internally consistent quote,
+        # a confirmed direction, and valid completed-candle swing structure.
+        quote_gate_passed = bool(biquote_quote.get("available") and feed_consistency)
+        confirmed_side = signal if signal in ("BUY", "SELL") else None
+        if quote_gate_passed and confirmed_side:
             entry_levels = build_forecast_entry_levels(
-                df, current_atr, signal, current_price,
+                df, current_atr, confirmed_side, current_price,
                 biquote_quote.get("spread_pips", 0.0)
             )
         else:
@@ -2325,31 +2347,41 @@ def get_short_term_forecast(req: ShortTermRequest):
                 "buy_price": None, "sell_price": None, "setup_type": "NONE",
                 "pullback_buy_price": None, "breakout_buy_price": None,
                 "pullback_sell_price": None, "breakout_sell_price": None,
-                "entry_buffer_pips": None, "entry_level_method": "withheld_feed_gate",
+                "entry_buffer_pips": None, "entry_level_method": "withheld_quote_or_direction_gate",
+                "entry_structure_valid": False,
+                "entry_structure_status": (
+                    "quote_unavailable_or_inconsistent" if not quote_gate_passed
+                    else "direction_not_confirmed"
+                ),
                 "support_reference": None, "resistance_reference": None,
             }
         buy_price = entry_levels.get("buy_price")
         sell_price = entry_levels.get("sell_price")
-        execution_entry_price = buy_price if signal == "BUY" else sell_price if signal == "SELL" else None
-
-        if execution_entry_price is None and signal in ("BUY", "SELL"):
-            # A directional view without a defensible nearby structure level is not an entry instruction.
+        execution_entry_price = (
+            buy_price if confirmed_side == "BUY"
+            else sell_price if confirmed_side == "SELL" else None
+        )
+        entry_candidate_gate = bool(
+            quote_gate_passed
+            and confirmed_side in ("BUY", "SELL")
+            and entry_levels.get("entry_structure_valid") is True
+            and entry_levels.get("setup_type") in ("PULLBACK", "BREAKOUT")
+            and execution_entry_price is not None
+        )
+        if confirmed_side and not entry_candidate_gate:
             signal = "HOLD"
             execution_entry_price = None
 
-        risk_side = (
-            signal if signal in ("BUY", "SELL")
-            else lean_fields.get("directional_lean")
-        ) if biquote_quote.get("available") and feed_consistency else None
-        atr_levels = trade_levels(
-            risk_side, live_bid, live_ask, daily_atr_14,
-            stop_atr=1.0, target_atr=1.5, tick_size=0.00001
-        ) if risk_side in ("BUY", "SELL") else None
-        # Existing trade gates remain intact; a fresh D1-ATR risk plan is also required.
-        if signal in ("BUY", "SELL") and atr_levels is None:
-            signal = "HOLD"
-            execution_entry_price = None
-        trade_ready = bool(signal in ("BUY", "SELL") and execution_entry_price is not None and atr_levels is not None)
+        # ATR levels are never generated from directional_lean alone.
+        atr_levels = (
+            trade_levels(
+                confirmed_side, live_bid, live_ask, daily_atr_14,
+                stop_atr=1.0, target_atr=1.5, tick_size=0.00001
+            )
+            if entry_candidate_gate and daily_atr_14 is not None else None
+        )
+        # Entry eligibility and risk-level readiness are separate states.
+        trade_ready = bool(entry_candidate_gate and atr_levels is not None)
         execution_blockers = []
         if not validation_pass:
             execution_blockers.append("forecast_validation_not_passed")
@@ -2363,12 +2395,17 @@ def get_short_term_forecast(req: ShortTermRequest):
             )
         elif not feed_consistency:
             execution_blockers.append("feed_price_mismatch")
-        if execution_entry_price is None:
+        if confirmed_side is None:
+            execution_blockers.append(
+                "model_unavailable" if lean_fields.get("directional_lean") is None
+                else "no_directional_confirmation"
+            )
+        if quote_gate_passed and confirmed_side and entry_levels.get("entry_structure_valid") is not True:
+            execution_blockers.append("invalid_candle_structure")
+        if confirmed_side and execution_entry_price is None:
             execution_blockers.append("no_validated_structure_entry")
         if daily_atr_14 is None:
             execution_blockers.append("daily_atr_unavailable")
-        if risk_side is None:
-            execution_blockers.append("model_unavailable")
         if horizon_conflict == "Conflicting Horizons":
             execution_blockers.append("macro_horizon_conflict")
         atr_entry_price = atr_levels.get("entry") if atr_levels else None
@@ -2377,14 +2414,28 @@ def get_short_term_forecast(req: ShortTermRequest):
         risk_level_status = (
             "indicative_trade_ready" if trade_ready else
             "withheld_feed_mismatch_or_stale_quote"
-            if not biquote_quote.get("available") or not feed_consistency else
-            "reference_only" if atr_levels else
-            "unavailable_quote_or_daily_atr"
+            if not quote_gate_passed else
+            "unavailable_no_directional_confirmation"
+            if confirmed_side is None else
+            "unavailable_no_valid_candle_structure"
+            if entry_levels.get("entry_structure_valid") is not True else
+            "unavailable_no_nearby_structure_entry"
+            if execution_entry_price is None else
+            "unavailable_daily_atr"
+            if daily_atr_14 is None else
+            "unavailable_atr_level_calculation"
         )
         target_price = atr_take_profit if trade_ready else None
         stop_loss = atr_stop_loss if trade_ready else None
+        liquidity_state = classify_liquidity_risk(
+            now_utc=pd.Timestamp.now(tz="UTC"),
+            quote_available=bool(biquote_quote.get("available")),
+            quote_age_seconds=biquote_quote.get("age_seconds"),
+            spread_pips=biquote_quote.get("spread_pips"),
+            candle_age_minutes=candle_meta.get("candle_age_minutes"),
+        )
 
-        if signal in ("BUY", "SELL") and execution_entry_price is not None:
+        if entry_candidate_gate and execution_entry_price is not None and confirmed_side in ("BUY", "SELL"):
             setup_state = {
                 "signal": signal,
                 "setup_type": entry_levels.get("setup_type", "PULLBACK"),
@@ -2578,11 +2629,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             "atr_take_profit": atr_take_profit,
             "risk_level_status": risk_level_status,
             "risk_levels_label": "indicative" if atr_levels else "unavailable",
-            "risk_level_reference_only": not trade_ready and atr_levels is not None,
+            "risk_level_reference_only": False,
             "risk_level_method": "D1_Wilder_ATR14_stop_1.0_target_1.5",
             "buy_price_basis": "Forecast H1 structure entry level" if buy_price is not None else "Unavailable",
             "sell_price_basis": "Forecast H1 structure entry level" if sell_price is not None else "Unavailable",
             "entry_setup_type": entry_levels.get("setup_type", "NONE"),
+            "entry_structure_valid": bool(entry_levels.get("entry_structure_valid", False)),
+            "entry_structure_status": entry_levels.get("entry_structure_status", "unavailable"),
             "entry_level_method": entry_levels.get("entry_level_method"),
             "pullback_buy_price": entry_levels.get("pullback_buy_price"),
             "breakout_buy_price": entry_levels.get("breakout_buy_price"),
@@ -2660,6 +2713,13 @@ def get_short_term_forecast(req: ShortTermRequest):
             "macro_bias": macro_bias,
             "whale_trap_detected": bool(df['net_sweep'].iloc[-1] != 0),
             "event_risk": event_risk,
+            "economic_event_risk": event_risk,
+            "economic_event_risk_reason": calendar_state.get("reason"),
+            "liquidity_risk": liquidity_state["risk"],
+            "liquidity_risk_reason": liquidity_state["reason"],
+            "liquidity_session_status": liquidity_state["session_status"],
+            "liquidity_holiday_name": liquidity_state["holiday_name"],
+            "liquidity_risk_method": liquidity_state["method"],
             "dxy_available": dxy_available,
             "dxy_correlation": float(df['dxy_corr'].iloc[-1]) if dxy_available and not pd.isna(df['dxy_corr'].iloc[-1]) else None,
             "trend_direction": "Up" if current_trend == 1 else "Down" if current_trend == -1 else "Unknown",
@@ -2676,7 +2736,7 @@ def get_short_term_forecast(req: ShortTermRequest):
             # Model validity is independent of whether the optional live quote
             # provider is available. Quote mismatch still blocks BUY/SELL.
             "forecast_valid": bool(validation_pass),
-            "signal_eligible": bool(signal in ("BUY", "SELL") and execution_entry_price is not None),
+            "signal_eligible": bool(entry_candidate_gate),
             "calendar_source": "maintained_BLS_release_dates_plus_Fed_ECB_policy_dates",
             "calendar_last_reviewed_utc": "2026-12-02",
             "tp_sl_available": target_price is not None and stop_loss is not None,
@@ -2756,7 +2816,14 @@ def get_short_term_forecast(req: ShortTermRequest):
             "calibrated_validation_log_loss": None,
             "calibrated_validation_sample_count": 0,
             "macro_bias": "Unavailable", "whale_trap_detected": False,
-            "event_risk": "UNKNOWN", "dxy_available": False, "dxy_correlation": None,
+            "event_risk": "UNKNOWN", "economic_event_risk": "UNKNOWN",
+            "economic_event_risk_reason": "Economic calendar was unavailable.",
+            "liquidity_risk": "UNKNOWN",
+            "liquidity_risk_reason": "Forecast calculation failed; market liquidity could not be assessed.",
+            "liquidity_session_status": "unknown", "liquidity_holiday_name": None,
+            "liquidity_risk_method": "unavailable",
+            "entry_structure_valid": False, "entry_structure_status": "unavailable",
+            "dxy_available": False, "dxy_correlation": None,
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,
             "recommended_position_size_pct": None, "model_weights": {"xgb": 0.5, "rf": 0.5},
             "forecast_horizon_type": "trading_candles", "forecast_horizon_candles": req.forecast_days * 24,

@@ -713,3 +713,38 @@ def test_fred_vintage_export_paginates_long_daily_series(monkeypatch):
     assert all(call["series_id"] == "DGS10" for call in calls)
     assert all(call["observation_start"] == "1998-01-01" for call in calls)
     assert all(call["observation_end"] == "2026-12-31" for call in calls)
+
+
+def test_scheduled_forecast_oidc_claims_are_pinned_to_repository_branch_and_workflow():
+    claims = {
+        "repository": "Antoniodecaprio/eurusd-backend",
+        "ref": "refs/heads/main",
+        "workflow_ref": (
+            "Antoniodecaprio/eurusd-backend/"
+            ".github/workflows/scheduled-eurusd-forecast.yml@refs/heads/main"
+        ),
+    }
+    assert main._scheduled_forecast_claims_are_trusted(claims)
+    for key, value in (
+        ("repository", "another/repository"),
+        ("ref", "refs/heads/feature"),
+        ("workflow_ref", "another/workflow.yml@refs/heads/main"),
+    ):
+        altered = dict(claims)
+        altered[key] = value
+        assert not main._scheduled_forecast_claims_are_trusted(altered)
+    assert not main._scheduled_forecast_claims_are_trusted({})
+
+
+def test_forecast_horizon_expiry_skips_the_weekend_fx_closure():
+    expiry = main.forecast_horizon_expiry_utc("2026-12-25T20:00:00Z", 2)
+    assert expiry == "2026-12-27T23:00:00Z"
+    local = pd.Timestamp(expiry).tz_convert("America/New_York")
+    assert local.weekday() == 6
+    assert local.hour == 18
+
+
+def test_forecast_horizon_expiry_rejects_missing_or_invalid_inputs():
+    assert main.forecast_horizon_expiry_utc(None, 72) is None
+    assert main.forecast_horizon_expiry_utc("not-a-time", 72) is None
+    assert main.forecast_horizon_expiry_utc("2026-12-25T20:00:00Z", 0) is None

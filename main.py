@@ -24,6 +24,8 @@ import logging
 import time
 import csv
 from zoneinfo import ZoneInfo
+from jwt import PyJWKClient
+from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError
 import io
 import json
 from statsmodels.tsa.stattools import adfuller
@@ -53,6 +55,96 @@ from concurrent.futures import Future
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+GITHUB_OIDC_AUDIENCE = "eurusd-v44-scheduler"
+GITHUB_OIDC_REPOSITORY = "Antoniodecaprio/eurusd-backend"
+GITHUB_OIDC_REF = "refs/heads/main"
+GITHUB_OIDC_WORKFLOW_REF = (
+    "Antoniodecaprio/eurusd-backend/"
+    ".github/workflows/scheduled-eurusd-forecast.yml@refs/heads/main"
+)
+_GITHUB_OIDC_JWKS = PyJWKClient(
+    f"{GITHUB_OIDC_ISSUER}/.well-known/jwks",
+    cache_jwk_set=True,
+    lifespan=3600,
+)
+
+
+def _scheduled_forecast_claims_are_trusted(claims):
+    """Pin scheduled work to this repository, protected branch and workflow."""
+    return bool(
+        isinstance(claims, dict)
+        and claims.get("repository") == GITHUB_OIDC_REPOSITORY
+        and claims.get("ref") == GITHUB_OIDC_REF
+        and claims.get("workflow_ref") == GITHUB_OIDC_WORKFLOW_REF
+    )
+
+
+def _verify_scheduled_forecast_oidc_token(token):
+    """Verify a short-lived GitHub Actions OIDC token without shared static secrets."""
+    if not isinstance(token, str) or not token or len(token) > 20000:
+        raise HTTPException(status_code=403, detail="Missing or invalid scheduled-workflow identity.")
+    try:
+        signing_key = _GITHUB_OIDC_JWKS.get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=GITHUB_OIDC_AUDIENCE,
+            issuer=GITHUB_OIDC_ISSUER,
+            leeway=60,
+            options={"require": ["exp", "iat", "iss", "aud"]},
+        )
+    except PyJWKClientConnectionError as exc:
+        logger.warning("GitHub Actions OIDC key retrieval failed: %s", exc)
+        raise HTTPException(status_code=503, detail="Scheduled-workflow identity verification is temporarily unavailable.") from exc
+    except InvalidTokenError as exc:
+        raise HTTPException(status_code=403, detail="Scheduled-workflow identity token was rejected.") from exc
+    except Exception as exc:
+        logger.exception("Unexpected GitHub Actions OIDC verification failure")
+        raise HTTPException(status_code=503, detail="Scheduled-workflow identity verification failed.") from exc
+    if not _scheduled_forecast_claims_are_trusted(claims):
+        raise HTTPException(status_code=403, detail="This repository, branch or workflow is not authorized to trigger forecasts.")
+    return claims
+
+
+def forecast_horizon_expiry_utc(candle_timestamp_utc, horizon_candles):
+    """Return the expected end of H1 trading bars using the standard FX 24x5 week.
+
+    Weekend closure follows 17:00 America/New_York Friday to 17:00 Sunday.
+    Bank holidays are not modeled here; the separate liquidity-risk gate handles
+    holidays and the UI also requires a fresh snapshot, quote and completed candle.
+    """
+    try:
+        parsed = pd.to_datetime(candle_timestamp_utc, utc=True, errors="coerce")
+        count = int(horizon_candles)
+        if pd.isna(parsed) or count <= 0 or count > 24 * 7:
+            return None
+        cursor = parsed.to_pydatetime().astimezone(datetime.timezone.utc)
+        remaining = count
+        iterations = 0
+        fx_tz = ZoneInfo("America/New_York")
+        while remaining > 0 and iterations < count * 3 + 72:
+            cursor += datetime.timedelta(hours=1)
+            iterations += 1
+            local = cursor.astimezone(fx_tz)
+            weekday = local.weekday()
+            market_closed = (
+                weekday == 5
+                or (weekday == 6 and local.hour < 17)
+                or (weekday == 4 and local.hour >= 17)
+            )
+            if not market_closed:
+                remaining -= 1
+        if remaining:
+            return None
+        return cursor.isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 warnings.filterwarnings('ignore')
 
 app = FastAPI(title="EUR/USD Quant Forecaster", version="4.4.0")
@@ -2728,6 +2820,10 @@ def get_short_term_forecast(req: ShortTermRequest):
             "model_weights": probability_metrics["model_weights"],
             "forecast_horizon_type": "trading_candles",
             "forecast_horizon_candles": periods_ahead,
+            "forecast_horizon_expiry_utc": forecast_horizon_expiry_utc(
+                candle_meta.get("last_candle_timestamp_utc"), periods_ahead
+            ),
+            "forecast_horizon_expiry_method": "standard_FX_24x5_New_York_session; bank_holidays_not_in_expiry_calendar",
             "forecast_horizon_requested_days": req.forecast_days,
             "atr_value": current_atr,
             "history": history,
@@ -2827,6 +2923,8 @@ def get_short_term_forecast(req: ShortTermRequest):
             "trend_direction": "Unknown", "estimated_zscore_half_life_hours": None,
             "recommended_position_size_pct": None, "model_weights": {"xgb": 0.5, "rf": 0.5},
             "forecast_horizon_type": "trading_candles", "forecast_horizon_candles": req.forecast_days * 24,
+            "forecast_horizon_expiry_utc": None,
+            "forecast_horizon_expiry_method": "unavailable_calculation_failed",
             "forecast_horizon_requested_days": req.forecast_days, "atr_value": None,
             "history": [],
             "market_structure": {"status": "unavailable", "method": "OHLC_price_action_proxies", "forecast_role": "advisory_context_only_not_used_to_change_probability_or_signal"},
@@ -2884,11 +2982,10 @@ def trigger_scheduled_short_term_forecast(
     authorization: str | None = Header(default=None),
 ):
     """Authenticated, non-blocking trigger used by the scheduled GitHub workflow."""
-    expected = os.getenv("SCHEDULED_FORECAST_TOKEN", "")
-    if not expected:
-        raise HTTPException(status_code=503, detail="Scheduled forecast trigger is not configured.")
-    if not authorization or not hmac.compare_digest(authorization, f"Bearer {expected}"):
-        raise HTTPException(status_code=403, detail="Invalid scheduled forecast credentials.")
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=403, detail="A GitHub Actions OIDC bearer token is required.")
+    _verify_scheduled_forecast_oidc_token(token.strip())
     if not _SCHEDULED_FORECAST_LOCK.acquire(blocking=False):
         return {"status": "already_running"}
     background_tasks.add_task(_run_scheduled_short_term_forecast)

@@ -12,3 +12,4 @@ statsmodels>=0.14,<1.0
 pydantic>=2.6,<3.0
 openpyxl>=3.1,<4
 pypdf>=5,<7
+PyJWT[crypto]>=2.10,<3

@@ -1,6 +1,9 @@
 """Directional lean and ATR-based risk levels for EUR/USD."""
 from __future__ import annotations
 from typing import Any
+import calendar
+import datetime as dt
+from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
@@ -503,4 +506,164 @@ def backtest_atr_forecasts(records: list[dict], hourly_ohlc: pd.DataFrame,
             "Research replay only; results do not validate model probability or establish profitability.",
         ],
         "minimum_sample_for_interpretation": 100,
+    }
+
+
+def _easter_sunday(year: int) -> dt.date:
+    """Gregorian Easter date, used only to flag major FX-centre holidays."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(year, month, day)
+
+
+def _observed_weekday(year: int, month: int, day: int) -> dt.date:
+    """US-style weekday observation for fixed-date bank holidays."""
+    value = dt.date(year, month, day)
+    if value.weekday() == 5:
+        return value - dt.timedelta(days=1)
+    if value.weekday() == 6:
+        return value + dt.timedelta(days=1)
+    return value
+
+
+def _nth_weekday(year: int, month: int, weekday: int, occurrence: int) -> dt.date:
+    first = dt.date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + dt.timedelta(days=offset + 7 * (occurrence - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
+    last_day = calendar.monthrange(year, month)[1]
+    value = dt.date(year, month, last_day)
+    return value - dt.timedelta(days=(value.weekday() - weekday) % 7)
+
+
+def _fx_holiday_liquidity_flag(local_date: dt.date) -> tuple[str, str | None]:
+    """Return a conservative USD/EUR-centre holiday flag; not an event calendar."""
+    year = local_date.year
+    easter = _easter_sunday(year)
+    good_friday = easter - dt.timedelta(days=2)
+    easter_monday = easter + dt.timedelta(days=1)
+
+    high_holidays = {
+        _observed_weekday(year, 1, 1): "New Year's Day",
+        _observed_weekday(year, 12, 25): "Christmas Day",
+        _observed_weekday(year, 12, 26): "Boxing Day",
+        good_friday: "Good Friday",
+    }
+    if local_date in high_holidays:
+        return "HIGH", high_holidays[local_date]
+
+    thanksgiving = _nth_weekday(year, 11, 3, 4)
+    moderate_holidays = {
+        dt.date(year, 12, 24): "Christmas Eve",
+        dt.date(year, 12, 31): "New Year's Eve",
+        dt.date(year, 5, 1): "Labour Day (Europe)",
+        easter_monday: "Easter Monday",
+        _observed_weekday(year, 7, 4): "US Independence Day",
+        _last_weekday(year, 5, 0): "US Memorial Day",
+        _nth_weekday(year, 9, 0, 1): "US Labor Day",
+        thanksgiving: "US Thanksgiving",
+        thanksgiving + dt.timedelta(days=1): "US post-Thanksgiving session",
+    }
+    if local_date in moderate_holidays:
+        return "MODERATE", moderate_holidays[local_date]
+    return "LOW", None
+
+
+def classify_liquidity_risk(
+    now_utc=None,
+    quote_available: bool | None = None,
+    quote_age_seconds: Any = None,
+    spread_pips: Any = None,
+    candle_age_minutes: Any = None,
+) -> dict:
+    """Classify session/liquidity conditions independently of scheduled event risk.
+
+    Holiday and FX-session warnings are rule-based calendar proxies. Spread and
+    quote age are observable feed-quality proxies, not a consolidated spot-FX
+    order-book measurement. Missing quote evidence never becomes LOW risk.
+    """
+    stamp = pd.Timestamp.now(tz="UTC") if now_utc is None else pd.Timestamp(now_utc)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    new_york = stamp.to_pydatetime().astimezone(ZoneInfo("America/New_York"))
+    local_date = new_york.date()
+    holiday_level, holiday_name = _fx_holiday_liquidity_flag(local_date)
+
+    reasons: list[str] = []
+    risk_order = {"LOW": 0, "UNKNOWN": 0, "MODERATE": 1, "HIGH": 2}
+    risk = holiday_level
+    session_status = "normal_session"
+
+    if holiday_level == "HIGH":
+        session_status = "major_holiday"
+        reasons.append(
+            f"{holiday_name} is a major USD/EUR financial-centre holiday; "
+            "thin or very limited EUR/USD liquidity is expected."
+        )
+    elif holiday_level == "MODERATE":
+        session_status = "reduced_liquidity_session"
+        reasons.append(
+            f"{holiday_name} can reduce participation across major USD/EUR centres."
+        )
+
+    # FX normally closes Friday 17:00 New York and reopens Sunday 17:00 New York.
+    weekday, hour = new_york.weekday(), new_york.hour
+    if weekday == 5 or (weekday == 6 and hour < 17) or (weekday == 4 and hour >= 17):
+        risk = "HIGH"
+        session_status = "weekly_market_closed"
+        reasons.append("The standard OTC FX weekend closure/reopen window is active.")
+    elif weekday == 6 and hour >= 17 and risk_order[risk] < risk_order["MODERATE"]:
+        risk = "MODERATE"
+        session_status = "weekly_reopening"
+        reasons.append("The weekly FX session has just reopened; liquidity may be uneven.")
+
+    spread = _number(spread_pips)
+    quote_age = _number(quote_age_seconds)
+    candle_age = _number(candle_age_minutes)
+
+    if spread is not None:
+        if spread > 2.0:
+            risk = "HIGH"
+            reasons.append(f"The indicative spread is wide ({spread:.2f} pips).")
+        elif spread > 1.0 and risk_order[risk] < risk_order["MODERATE"]:
+            risk = "MODERATE"
+            reasons.append(f"The indicative spread is elevated ({spread:.2f} pips).")
+
+    if quote_available is True and quote_age is not None:
+        if quote_age > 45.0:
+            if risk_order[risk] < risk_order["MODERATE"]:
+                risk = "MODERATE"
+            reasons.append(f"The indicative quote is old ({quote_age:.0f} seconds).")
+        elif quote_age > 30.0 and risk_order[risk] < risk_order["MODERATE"]:
+            risk = "MODERATE"
+            reasons.append(f"The indicative quote is ageing ({quote_age:.0f} seconds).")
+    elif quote_available is not True and risk_order[risk] < risk_order["MODERATE"]:
+        risk = "UNKNOWN"
+        session_status = "quote_unavailable"
+        reasons.append("A fresh indicative quote is unavailable, so normal liquidity cannot be confirmed.")
+
+    if candle_age is not None and candle_age > 90.0 and risk_order[risk] < risk_order["MODERATE"]:
+        risk = "MODERATE"
+        reasons.append(f"The latest completed H1 candle is ageing ({candle_age:.0f} minutes).")
+
+    if not reasons:
+        reasons.append("No holiday, session, spread or freshness warning was detected by the available proxies.")
+
+    return {
+        "risk": risk,
+        "reason": " ".join(reasons),
+        "session_status": session_status,
+        "holiday_name": holiday_name,
+        "method": "rule_based_holiday_fx_session_and_indicative_spread_freshness_proxies",
+        "order_book_observed": False,
     }

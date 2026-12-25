@@ -2571,7 +2571,9 @@ def get_short_term_forecast(req: ShortTermRequest):
                 setup_state["entry_alerted"] = bool(previous_setup.get("entry_alerted", False))
                 setup_state["created_at"] = previous_setup.get("created_at", setup_state["created_at"])
             save_active_entry_setup(setup_state)
-        elif signal == "HOLD":
+        else:
+            # Any failed execution gate invalidates the prior active setup,
+            # even when the directional model still leans BUY or SELL.
             try:
                 if os.path.exists(ENTRY_STATE_FILE):
                     os.remove(ENTRY_STATE_FILE)

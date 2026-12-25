@@ -24,6 +24,7 @@ import logging
 import time
 import csv
 from zoneinfo import ZoneInfo
+import jwt
 from jwt import PyJWKClient
 from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError
 import io

@@ -5,6 +5,7 @@ from trade_risk import (
     backtest_atr_forecasts, completed_daily_ohlc,
     classify_liquidity_risk, directional_lean_fields,
     trade_levels, wilder_atr, _paired_block_bootstrap_mean_ci, trade_ready_gate,
+    execution_alert_signal,
 )
 
 
@@ -254,3 +255,10 @@ def test_trade_ready_requires_complete_atr_plan_and_low_liquidity():
     assert not trade_ready_gate(False, plan, "LOW")
     assert not trade_ready_gate(True, None, "LOW")
     assert not trade_ready_gate(True, {}, "LOW")
+
+def test_execution_alerts_never_emit_buy_or_sell_without_trade_readiness():
+    assert execution_alert_signal("BUY", False) == "HOLD"
+    assert execution_alert_signal("SELL", False) == "HOLD"
+    assert execution_alert_signal("HOLD", True) == "HOLD"
+    assert execution_alert_signal("BUY", True) == "BUY"
+    assert execution_alert_signal("SELL", True) == "SELL"

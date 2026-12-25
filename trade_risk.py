@@ -139,6 +139,12 @@ def trade_ready_gate(entry_candidate_gate: bool, risk_plan: dict | None,
     )
 
 
+def execution_alert_signal(signal: Any, trade_ready: bool) -> str:
+    """Only expose BUY/SELL to execution alerts after all trade-readiness gates pass."""
+    side = str(signal or "").upper()
+    return side if bool(trade_ready) and side in ("BUY", "SELL") else "HOLD"
+
+
 def _record_number(record: dict, key: str) -> float | None:
     return _number(record.get(key))
 

@@ -50,7 +50,7 @@ from macro_math import (
 from trade_risk import (
     directional_lean_fields, daily_atr_from_hourly,
     trade_levels, backtest_atr_forecasts, classify_liquidity_risk,
-    trade_ready_gate,
+    trade_ready_gate, execution_alert_signal,
 )
 from functools import lru_cache
 from concurrent.futures import Future
@@ -2603,26 +2603,34 @@ def get_short_term_forecast(req: ShortTermRequest):
         journal_saved = False  # save after assembling the complete response snapshot
 
         last_signal = get_last_signal()
+        alert_signal = execution_alert_signal(signal, trade_ready)
 
-        if signal != last_signal:
-            if signal in ["BUY", "SELL"]:
-                tp_str = f"{target_price:.5f}" if target_price is not None else "N/A"
-                sl_str = f"{stop_loss:.5f}" if stop_loss is not None else "N/A"
+        if alert_signal != last_signal:
+            if alert_signal in ["BUY", "SELL"]:
+                # trade_ready guarantees that the entry, stop and target are complete.
+                tp_str = f"{target_price:.5f}"
+                sl_str = f"{stop_loss:.5f}"
                 bss_str = f"{bss*100:.1f}%" if bss is not None else "N/A"
 
                 alert_msg = (
-                    f"NEW {signal} {entry_levels.get('setup_type', 'ENTRY')} SETUP - EUR/USD\n"
+                    f"NEW {alert_signal} {entry_levels.get('setup_type', 'ENTRY')} SETUP - EUR/USD\n"
                     f"Forecast entry: {execution_entry_price:.5f}\n"
                     f"Live indicative Bid/Ask: {live_bid if live_bid is not None else 'N/A'} / {live_ask if live_ask is not None else 'N/A'}\n"
                     f"Target: {tp_str} | Stop: {sl_str}\n"
                     f"Directional probability up: {p_up_pure*100:.1f}% | Brier skill: {bss_str}\n"
-                    "Telegram monitor will send preparation and level-touch alerts. Verify Headway MT5 price before execution."
+                    "Trade-readiness gates passed. Verify Headway MT5 price before execution."
                 )
                 send_telegram_alert(alert_msg)
-            elif signal == "HOLD" and last_signal in ["BUY", "SELL"]:
-                send_telegram_alert(f"🔔 *Trade Closed / Signal Faded* 🔔\nEUR/USD is now back to HOLD.")
+            elif last_signal in ["BUY", "SELL"] and signal in ["BUY", "SELL"]:
+                send_telegram_alert(
+                    f"⚠️ *EUR/USD setup suspended* ⚠️\n"
+                    f"Directional model side remains {signal}, but the execution gates are no longer satisfied. "
+                    f"Liquidity risk: {liquidity_state.get('risk', 'UNKNOWN')}. No trade-ready entry is available."
+                )
+            elif last_signal in ["BUY", "SELL"]:
+                send_telegram_alert(f"🔔 *Trade signal faded* 🔔\nEUR/USD returned to HOLD. No active trade-ready setup remains.")
 
-            update_last_signal(signal)
+            update_last_signal(alert_signal)
 
         raw_response = {
             "current_price": current_price,

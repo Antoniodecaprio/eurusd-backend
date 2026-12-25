@@ -3,8 +3,8 @@ import pandas as pd
 
 from trade_risk import (
     backtest_atr_forecasts, completed_daily_ohlc,
-    directional_lean_fields, trade_levels, wilder_atr,
-    _paired_block_bootstrap_mean_ci,
+    classify_liquidity_risk, directional_lean_fields,
+    trade_levels, wilder_atr, _paired_block_bootstrap_mean_ci,
 )
 
 
@@ -188,3 +188,59 @@ def test_paired_block_bootstrap_ci_refuses_small_or_invalid_samples():
     assert _paired_block_bootstrap_mean_ci([0.1] * 29)["status"] == "insufficient_sample"
     invalid = _paired_block_bootstrap_mean_ci([0.1, np.nan, 0.2])
     assert invalid["status"] == "unavailable_invalid_differences"
+
+
+
+def test_christmas_liquidity_risk_is_high_even_with_low_spread_and_fresh_quote():
+    result = classify_liquidity_risk(
+        now_utc="2026-12-25T12:00:00Z",
+        quote_available=True,
+        quote_age_seconds=5,
+        spread_pips=0.4,
+        candle_age_minutes=60,
+    )
+    assert result["risk"] == "HIGH"
+    assert result["holiday_name"] == "Christmas Day"
+    assert result["session_status"] == "major_holiday"
+    assert result["order_book_observed"] is False
+    assert "major USD/EUR financial-centre holiday" in result["reason"]
+
+
+def test_normal_session_needs_fresh_quote_before_liquidity_can_be_low():
+    normal = classify_liquidity_risk(
+        now_utc="2026-01-14T15:00:00Z",
+        quote_available=True,
+        quote_age_seconds=10,
+        spread_pips=0.4,
+        candle_age_minutes=60,
+    )
+    missing_quote = classify_liquidity_risk(
+        now_utc="2026-01-14T15:00:00Z",
+        quote_available=False,
+        quote_age_seconds=None,
+        spread_pips=None,
+        candle_age_minutes=60,
+    )
+    assert normal["risk"] == "LOW"
+    assert missing_quote["risk"] == "UNKNOWN"
+    assert missing_quote["session_status"] == "quote_unavailable"
+
+
+def test_spread_and_weekend_sessions_raise_liquidity_risk_independently():
+    wide_spread = classify_liquidity_risk(
+        now_utc="2026-01-14T15:00:00Z",
+        quote_available=True,
+        quote_age_seconds=5,
+        spread_pips=2.5,
+        candle_age_minutes=60,
+    )
+    weekend = classify_liquidity_risk(
+        now_utc="2026-01-10T15:00:00Z",
+        quote_available=False,
+        quote_age_seconds=None,
+        spread_pips=None,
+        candle_age_minutes=None,
+    )
+    assert wide_spread["risk"] == "HIGH"
+    assert weekend["risk"] == "HIGH"
+    assert weekend["session_status"] == "weekly_market_closed"

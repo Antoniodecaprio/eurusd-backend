@@ -229,4 +229,5 @@ def load_synthetic_candles(
     rows = [by_time[key] for key in sorted(by_time)]
     if model_eligible_only:
         rows = [row for row in rows if row.get("model_eligible") is True]
-    return rows
+    requested = max(1, min(int(limit), 5000))
+    return rows[-requested:]

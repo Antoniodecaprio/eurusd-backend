@@ -9,11 +9,14 @@ import logging
 import os
 import sys
 import json
+import gc
+import asyncio
 import threading
 import time
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
 
 from v6.market_cache import fetch_market_snapshot
 from v6.provider_comparison import fetch_provider_evidence
@@ -450,6 +453,23 @@ app.include_router(ops_router)
 # are preserved on 503 admission-control responses.
 app.add_middleware(HeavyRouteGateMiddleware)
 
+async def _profile_forecast_path_after_response(existing_background=None):
+    """Sample RSS after the response is sent, then after an explicit collection."""
+    if existing_background is not None:
+        await existing_background()
+    await asyncio.sleep(2)
+    _log_v6_memory_profile("forecast_path_after_response_2s_pre_gc")
+    collected = gc.collect()
+    record = {
+        "stage": "forecast_path_after_gc",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "rss_mb": rss_mb(),
+        "gc_collected": collected,
+        "trading_enabled": False,
+    }
+    logger.info("v6_forecast_path_profile %s", json.dumps(record, sort_keys=True))
+
+
 if _MEM_PROFILE_ENABLED:
     @app.middleware("http")
     async def _v6_memory_profile_middleware(request, call_next):
@@ -461,6 +481,8 @@ if _MEM_PROFILE_ENABLED:
         stage = stage_by_path.get(request.url.path)
         if stage:
             _log_v6_memory_profile_once(stage)
+        if request.url.path == "/v6/forecast-path":
+            response.background = BackgroundTask(_profile_forecast_path_after_response, response.background)
         return response
 
 

@@ -92,9 +92,12 @@ class SyntheticCaptureService:
             "last_tick_received_at": None,
             "last_tick_by_symbol": {},
             "ticks_received": 0,
+            "ticks_received_by_symbol": {symbol: 0 for symbol in DEFAULT_SYMBOLS},
             "ticks_rejected": 0,
             "out_of_order_ticks": 0,
             "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
+            "historical_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
+            "live_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
             "route_rejection_counts": {"GBP": {}, "JPY": {}, "CHF": {}},
             "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
@@ -139,6 +142,15 @@ class SyntheticCaptureService:
             result = dict(self._state)
             result["last_tick_by_symbol"] = dict(self._state["last_tick_by_symbol"])
             result["route_observations"] = dict(self._state["route_observations"])
+            result["historical_route_observations"] = dict(
+                self._state["historical_route_observations"]
+            )
+            result["live_route_observations"] = dict(
+                self._state["live_route_observations"]
+            )
+            result["ticks_received_by_symbol"] = dict(
+                self._state["ticks_received_by_symbol"]
+            )
             result["route_rejection_counts"] = {
                 route: dict(counts)
                 for route, counts in self._state["route_rejection_counts"].items()
@@ -427,6 +439,7 @@ class SyntheticCaptureService:
         with self._lock:
             for route, observations in route_paths.items():
                 self._state["route_observations"][route] += len(observations)
+                self._state["historical_route_observations"][route] += len(observations)
 
     def _accept_live_tick(self, symbol: str, payload: dict[str, Any]) -> None:
         received_at = datetime.now(timezone.utc)
@@ -444,6 +457,7 @@ class SyntheticCaptureService:
             return
         with self._lock:
             self._state["ticks_received"] += 1
+            self._state["ticks_received_by_symbol"][symbol] += 1
             self._state["last_tick_received_at"] = received_at.isoformat()
             self._state["last_tick_by_symbol"][symbol] = {
                 "event_timestamp": quote.timestamp.isoformat(),
@@ -544,6 +558,7 @@ class SyntheticCaptureService:
                         self._route_seen[route_name], key=lambda item: item[1]
                     )[-2000:])
                 self._state["route_observations"][route_name] += 1
+                self._state["live_route_observations"][route_name] += 1
                 bucket_keys = []
                 for timeframe, seconds in TIMEFRAMES.items():
                     start = _bucket_start(synthetic.timestamp, seconds)
@@ -705,12 +720,18 @@ class SyntheticCaptureService:
                         state = self.status()
                         LOGGER.info(
                             "Synthetic FX capture heartbeat connected=%s ticks=%d rejected=%d "
-                            "routes=%s route_rejections=%s raw_archive_dropped=%d open_buckets=%d",
+                            "ticks_by_symbol=%s live_routes=%s historical_routes=%s "
+                            "route_rejections=%s raw_snapshots=%d candle_snapshots=%d "
+                            "archive_dropped=%d open_buckets=%d",
                             state["connected"],
                             state["ticks_received"],
                             state["ticks_rejected"],
-                            state["route_observations"],
+                            state["ticks_received_by_symbol"],
+                            state["live_route_observations"],
+                            state["historical_route_observations"],
                             state["route_rejection_counts"],
+                            state["raw_tick_snapshots_saved_or_confirmed"],
+                            state["synthetic_candle_snapshots_saved_or_confirmed"],
                             state["raw_archive_buffer_dropped_quotes"],
                             state["open_bucket_count"],
                         )

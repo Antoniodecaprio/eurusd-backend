@@ -133,10 +133,26 @@ def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSna
             continue
         frame["candle_open_utc"] = pd.to_datetime(frame["candle_open_utc"], utc=True)
         frame = frame.set_index("candle_open_utc")[["open", "high", "low", "close"]]
+        provider_detail = providers.get(provider) or {}
+        # Snapshot provenance must use that provider's original fetch time,
+        # not the current comparison-request time. A cached frame must retain
+        # its source age when persisted to the intelligence fabric.
+        source_fetched_at = (
+            provider_detail.get("source_fetched_at_utc")
+            or rows[-1].get("retrieved_at_utc")
+            or evidence.get("retrieved_at_utc")
+        )
+        quality = dict(provider_detail.get("quality") or {})
+        quality.update({
+            "freshness_status": provider_detail.get("freshness_status"),
+            "cache_status": provider_detail.get("cache_status"),
+            "cache_age_seconds": provider_detail.get("cache_age_seconds"),
+            "stale_cache_fallback": bool(provider_detail.get("stale_cache_fallback")),
+        })
         metadata = {
             "source": provider,
-            "retrieved_at_utc": evidence.get("retrieved_at_utc"),
-            "quality": (providers.get(provider) or {}).get("quality") or {},
+            "retrieved_at_utc": source_fetched_at,
+            "quality": quality,
         }
         result[provider] = build_data_snapshot(
             frame, metadata, symbol=str(evidence.get("symbol", "EUR/USD")),

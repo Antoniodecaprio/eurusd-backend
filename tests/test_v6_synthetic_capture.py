@@ -163,6 +163,31 @@ class SyntheticCaptureTests(unittest.TestCase):
             self.assertEqual(archived[(route, "M15")][0]["observation_count"], 3)
 
 
+
+    def test_raw_archive_overflow_is_counted_when_memory_buffer_is_capped(self):
+        service = SyntheticCaptureService(enabled=False)
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        service._raw_buffer["EURGBP"] = [
+            FXQuote(
+                "EUR", "GBP", .855, .8552,
+                start - timedelta(seconds=index + 1),
+                "BiQuote:ScoreCM.com",
+                start - timedelta(seconds=index + 1),
+            )
+            for index in range(250)
+        ]
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP",
+            "bid": .8551,
+            "ask": .8553,
+            "timestamp": start.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(len(service._raw_buffer["EURGBP"]), 250)
+        self.assertEqual(state["raw_archive_buffer_overflow_events"], 1)
+        self.assertEqual(state["raw_archive_buffer_dropped_quotes"], 1)
+
     def test_raw_tick_batch_is_requeued_after_archive_failure(self):
         service = SyntheticCaptureService(enabled=False)
         stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)

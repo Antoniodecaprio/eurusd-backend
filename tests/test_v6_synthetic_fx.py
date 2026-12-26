@@ -132,6 +132,51 @@ class SyntheticFXTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticFXError, "availability times"):
             route_agreement({"GBP": first, "JPY": second})
 
+
+    def test_same_second_verified_tick_updates_select_latest_receipt(self):
+        quotes = [
+            self.q("EUR", "GBP", .8550, .8552, seconds=0, source="ScoreCM.com", available_seconds=.05),
+            self.q("EUR", "GBP", .8551, .8553, seconds=0, source="ScoreCM.com", available_seconds=.15),
+            self.q("GBP", "USD", 1.2700, 1.2702, seconds=0, source="ScoreCM.com", available_seconds=.10),
+        ]
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"), FXQuoteBook(quotes),
+            as_of=self.t0 + timedelta(seconds=.2),
+            max_component_age=timedelta(seconds=1),
+            max_component_skew=timedelta(seconds=0),
+        )
+        self.assertAlmostEqual(result.bid, .8551 * 1.2700)
+        self.assertEqual(result.available_at, self.t0 + timedelta(seconds=.15))
+        self.assertTrue(result.availability_timestamps_verified)
+
+    def test_same_event_timestamp_updates_can_form_distinct_candle_observations(self):
+        quotes = [
+            self.q("EUR", "GBP", .8550, .8552, source="ScoreCM.com", available_seconds=.05),
+            self.q("EUR", "GBP", .8551, .8553, source="ScoreCM.com", available_seconds=.15),
+            self.q("GBP", "USD", 1.2700, 1.2702, source="ScoreCM.com", available_seconds=.05),
+            self.q("GBP", "USD", 1.2701, 1.2703, source="ScoreCM.com", available_seconds=.15),
+        ]
+        book = FXQuoteBook(quotes)
+        first = reconstruct_cross(
+            ("EUR", "GBP", "USD"), book,
+            as_of=self.t0 + timedelta(seconds=.1),
+            max_component_age=timedelta(seconds=1),
+            max_component_skew=timedelta(0),
+        )
+        second = reconstruct_cross(
+            ("EUR", "GBP", "USD"), book,
+            as_of=self.t0 + timedelta(seconds=.2),
+            max_component_age=timedelta(seconds=1),
+            max_component_skew=timedelta(0),
+        )
+        candles = aggregate_synthetic_candles(
+            [first, second], timeframe="M15", minimum_observations=2
+        )
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(candles[0]["observation_count"], 2)
+        self.assertEqual(candles[0]["unique_event_seconds"], 1)
+        self.assertEqual(candles[0]["same_second_update_count"], 1)
+
     def test_stale_component_is_rejected(self):
         quotes = [
             self.q("EUR", "GBP", 0.855, 0.856),

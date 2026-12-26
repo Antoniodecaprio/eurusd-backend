@@ -50,6 +50,7 @@ _INFLIGHT: dict[tuple[str, int], Event] = {}
 _CONDITION = Condition()
 _COOLDOWN_UNTIL = 0.0
 _COOLDOWN_REASON: str | None = None
+_COOLDOWN_DETAIL: str | None = None
 _429_STREAK = 0
 _REQUEST_TIMES: deque[float] = deque()
 _DAILY_REQUEST_DATE = datetime.now(timezone.utc).date()
@@ -81,8 +82,13 @@ def _retry_after_seconds(response: Any) -> float | None:
             return None
 
 
-def _start_cooldown(seconds: float | None = None, *, reason: str = "rate_limit") -> float:
-    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK
+def _start_cooldown(
+    seconds: float | None = None,
+    *,
+    reason: str = "rate_limit",
+    detail: str | None = None,
+) -> float:
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL, _COOLDOWN_DETAIL, _429_STREAK
     with _CONDITION:
         if reason == "rate_limit":
             _429_STREAK += 1
@@ -96,6 +102,8 @@ def _start_cooldown(seconds: float | None = None, *, reason: str = "rate_limit")
         duration = max(0.0, seconds) if seconds is not None else backoff
         _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + duration)
         _COOLDOWN_REASON = reason
+        if detail:
+            _COOLDOWN_DETAIL = " ".join(detail.split())[:220]
         return duration
 
 
@@ -115,7 +123,10 @@ def _reserve_request_slot() -> None:
         daily_limit = _limit_from_env("TWELVE_DATA_DAILY_LIMIT", 800)
         if per_minute and len(_REQUEST_TIMES) >= per_minute:
             retry = max(1, int(60.0 - (now_mono - _REQUEST_TIMES[0])))
-            duration = _start_cooldown(retry, reason="local_budget")
+            duration = _start_cooldown(
+                retry, reason="local_budget",
+                detail="local Twelve Data per-minute request budget reached",
+            )
             raise TwelveDataRateLimitError(
                 f"local Twelve Data minute budget reached; retry in {int(duration)}s"
             )
@@ -125,6 +136,7 @@ def _reserve_request_slot() -> None:
             with _CONDITION:
                 _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + duration)
                 _COOLDOWN_REASON = "local_daily_limit"
+                _COOLDOWN_DETAIL = "local Twelve Data Basic daily request budget reached"
             raise TwelveDataRateLimitError("local Twelve Data daily Basic-plan budget reached")
         _REQUEST_TIMES.append(now_mono)
         _DAILY_REQUEST_COUNT += 1
@@ -190,13 +202,16 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
 
     if response.status_code == 429:
         retry_after = _retry_after_seconds(response)
-        cooldown = _start_cooldown(retry_after, reason="rate_limit")
         detail = _response_message(response)
         used = _credit_header(response, "api-credits-used")
         left = _credit_header(response, "api-credits-left")
         usage = (
             f"; api_credits_used={used}; api_credits_left={left}"
             if used is not None or left is not None else ""
+        )
+        cooldown = _start_cooldown(
+            retry_after, reason="rate_limit",
+            detail=f"{detail or 'provider quota reached'}{usage}",
         )
         raise TwelveDataRateLimitError(
             f"Twelve Data HTTP 429; {detail or 'provider quota reached'}"
@@ -226,7 +241,9 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
             "rate limit", "too many requests", "run out of api credits",
             "api credits per minute", "daily limit",
         )):
-            cooldown = _start_cooldown(reason="rate_limit")
+            cooldown = _start_cooldown(
+                reason="rate_limit", detail=f"Twelve Data quota response {code}: {message[:140]}"
+            )
             raise TwelveDataRateLimitError(
                 f"Twelve Data quota response {code}: {message[:140]}; "
                 f"cooldown {int(cooldown)}s"
@@ -327,9 +344,15 @@ def fetch_candles(
                     return _copy_with_cache_metadata(
                         cached[1], cache_status="stale_if_error",
                         cache_age_seconds=cached_age or 0.0,
-                        last_error=f"provider cooldown active ({int(remaining)}s)",
+                        last_error=(
+                            _COOLDOWN_DETAIL
+                            or f"provider cooldown active ({int(remaining)}s)"
+                        ),
                     )
-                message = f"Twelve Data cooldown active ({int(remaining)}s remaining)"
+                message = (
+                    f"Twelve Data cooldown active ({int(remaining)}s remaining)"
+                    + (f"; last error: {_COOLDOWN_DETAIL}" if _COOLDOWN_DETAIL else "")
+                )
                 if _COOLDOWN_REASON in {"rate_limit", "local_budget", "local_daily_limit"}:
                     raise TwelveDataRateLimitError(message)
                 raise TwelveDataCooldownError(message)
@@ -357,6 +380,7 @@ def fetch_candles(
                             monotonic() + _TRANSIENT_COOLDOWN_SECONDS,
                         )
                         _COOLDOWN_REASON = "transient_failure"
+                    _COOLDOWN_DETAIL = f"{type(exc).__name__}: {exc}"[:220]
                 can_use_stale = allow_stale and isinstance(
                     exc, (TwelveDataRateLimitError, TwelveDataTransportError)
                 )
@@ -387,6 +411,7 @@ def reset_cache_for_tests() -> None:
         _INFLIGHT.clear()
         _COOLDOWN_UNTIL = 0.0
         _COOLDOWN_REASON = None
+        _COOLDOWN_DETAIL = None
         _429_STREAK = 0
         _REQUEST_TIMES.clear()
         _DAILY_REQUEST_DATE = datetime.now(timezone.utc).date()

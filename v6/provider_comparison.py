@@ -119,6 +119,80 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
     return rows, quality.as_dict()
 
 
+def _pairwise_series_metrics(
+    left_rows: dict[str, dict[str, Any]],
+    right_rows: dict[str, dict[str, Any]],
+    common: list[str],
+    tolerance_pips: float,
+) -> dict[str, Any]:
+    """Summarise full aligned OHLC differences without merging source prices.
+
+    Signed differences use left provider minus right provider. Percentiles use
+    the nearest-rank empirical definition, keeping the result deterministic.
+    """
+    if not common:
+        return {
+            "close_difference_metrics": None,
+            "ohlc_difference_metrics": None,
+            "largest_ohlc_divergences": {},
+        }
+
+    ohlc_metrics: dict[str, dict[str, float]] = {}
+    largest: dict[str, list[dict[str, Any]]] = {}
+    by_field: dict[str, list[dict[str, Any]]] = {}
+    for field in ("open", "high", "low", "close"):
+        samples = []
+        for timestamp in common:
+            signed = (
+                left_rows[timestamp][field] - right_rows[timestamp][field]
+            ) / TIMEFRAME_PIPS
+            samples.append({
+                "candle_open_utc": timestamp,
+                "signed_difference_pips": float(signed),
+                "absolute_difference_pips": float(abs(signed)),
+            })
+        absolute = sorted(item["absolute_difference_pips"] for item in samples)
+        n = len(absolute)
+        median = (
+            absolute[n // 2] if n % 2
+            else (absolute[n // 2 - 1] + absolute[n // 2]) / 2.0
+        )
+        p90 = absolute[max(0, min(n - 1, int((0.90 * n + 0.999999999)) - 1))]
+        ohlc_metrics[field] = {
+            "mean_signed_difference_pips": float(
+                sum(item["signed_difference_pips"] for item in samples) / n
+            ),
+            "mean_absolute_difference_pips": float(sum(absolute) / n),
+            "median_absolute_difference_pips": float(median),
+            "p90_absolute_difference_pips": float(p90),
+            "max_absolute_difference_pips": float(absolute[-1]),
+        }
+        by_field[field] = samples
+        largest[field] = sorted(
+            samples,
+            key=lambda item: item["absolute_difference_pips"],
+            reverse=True,
+        )[:3]
+
+    close_samples = by_field["close"]
+    close_metrics = dict(ohlc_metrics["close"])
+    above = sum(
+        item["absolute_difference_pips"] > tolerance_pips
+        for item in close_samples
+    )
+    close_metrics.update({
+        "deviation_tolerance_pips": float(tolerance_pips),
+        "above_tolerance_count": int(above),
+        "above_tolerance_pct": float(100.0 * above / len(close_samples)),
+        "difference_convention": "left provider minus right provider",
+    })
+    return {
+        "close_difference_metrics": close_metrics,
+        "ohlc_difference_metrics": ohlc_metrics,
+        "largest_ohlc_divergences": largest,
+    }
+
+
 def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                             yahoo_frame: pd.DataFrame | None,
                             timeframe: str, *,
@@ -222,23 +296,30 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             right_rows = {row["candle_open_utc"]: row for row in full_rows[right_name]}
             common = sorted(set(left_rows).intersection(right_rows))
             latest_diff = None
+            latest_signed_diff = None
+            series_metrics = _pairwise_series_metrics(
+                left_rows, right_rows, common, tolerance
+            )
             if common:
                 latest = common[-1]
-                latest_diff = abs(
+                latest_signed_diff = (
                     left_rows[latest]["close"] - right_rows[latest]["close"]
                 ) / TIMEFRAME_PIPS
+                latest_diff = abs(latest_signed_diff)
             pairwise.append({
                 "providers": [left_name, right_name],
                 "status": "compared" if common else "no_matching_candles",
                 "matched_candles": len(common),
                 "latest_matched_candle_open_utc": common[-1] if common else None,
                 "latest_close_difference_pips": latest_diff,
+                "latest_signed_close_difference_pips": latest_signed_diff,
                 "deviation_tolerance_pips": tolerance if latest_diff is not None else None,
                 "deviation_status": (
                     "not_comparable" if latest_diff is None else
                     "within_tolerance" if latest_diff <= tolerance else
                     "above_tolerance"
                 ),
+                **series_metrics,
             })
 
     preference = [
@@ -276,8 +357,12 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         "matched_candles": 0,
         "latest_matched_candle_open_utc": None,
         "latest_close_difference_pips": None,
+        "latest_signed_close_difference_pips": None,
         "deviation_tolerance_pips": None,
         "deviation_status": "not_comparable",
+        "close_difference_metrics": None,
+        "ohlc_difference_metrics": None,
+        "largest_ohlc_divergences": {},
     }
     comparison = {
         "status": comparison_status,

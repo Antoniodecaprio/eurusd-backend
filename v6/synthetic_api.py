@@ -89,7 +89,7 @@ def synthetic_fx_candles(
         raise HTTPException(status_code=400, detail="Use M15, H1 or H4.")
     try:
         rows = load_synthetic_candles(
-            selected_route, tf, limit=100,
+            selected_route, tf, limit=limit,
             model_eligible_only=model_eligible_only,
         )
     except Exception as exc:
@@ -163,9 +163,11 @@ def synthetic_fx_challenger(
         direct_frame, direct_metadata = fetch_timeframe(
             tf, minimum_candles=min(300, direct_limit)
         )
+        if direct_frame is not None and not direct_frame.empty:
+            direct_frame = direct_frame.tail(direct_limit)
         route_rows = {
             route: load_synthetic_candles(
-                route, tf, limit=100, model_eligible_only=True
+                route, tf, limit=min(2000, direct_limit), model_eligible_only=True
             )
             for route in ("GBP", "JPY", "CHF")
         }

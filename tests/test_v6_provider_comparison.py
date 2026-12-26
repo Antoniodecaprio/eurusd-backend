@@ -117,6 +117,34 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertIn("BiQuote", result["configured_providers"])
         self.assertEqual(result["retrieval_state"], "partial")
 
+
+    def test_biquote_raw_candles_are_redacted_but_quality_and_comparison_are_retained(self):
+        from v6.provider_comparison import redact_biquote_raw_observations
+
+        result = {
+            "providers": {
+                "BiQuote": {
+                    "observations": [{"close": 1.0801}],
+                    "total_observations": 42,
+                    "observations_returned": 1,
+                    "quality": {"ready": True},
+                },
+                "Twelve Data": {
+                    "observations": [{"close": 1.0802}],
+                    "total_observations": 42,
+                },
+            },
+            "comparison": {"matched_candles": 38},
+        }
+        returned = redact_biquote_raw_observations(result)
+        self.assertEqual(returned["providers"]["BiQuote"]["observations"], [])
+        self.assertEqual(returned["providers"]["BiQuote"]["total_observations"], 42)
+        self.assertEqual(returned["providers"]["BiQuote"]["observations_returned"], 0)
+        self.assertTrue(returned["providers"]["BiQuote"]["observations_redacted"])
+        self.assertTrue(returned["providers"]["BiQuote"]["quality"]["ready"])
+        self.assertEqual(returned["providers"]["Twelve Data"]["observations"][0]["close"], 1.0802)
+        self.assertEqual(returned["comparison"]["matched_candles"], 38)
+
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         left = self.frame(starts, [1.10, 1.10, 1.10, 1.10])

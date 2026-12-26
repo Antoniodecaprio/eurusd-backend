@@ -40,6 +40,8 @@ def _provider_lineage(provider: str, metadata: dict[str, Any]) -> tuple[str, tup
         return "twelve_data", (), "provider_declared"
     if "yahoo" in name:
         return "yahoo_finance", (), "provider_declared"
+    if "oanda" in name:
+        return "oanda_v20", (), "provider_declared"
     if "biquote" in name:
         return "unknown_biquote_lineage", (), "unknown"
     return "unknown:" + (name or "unspecified"), (), "unknown"

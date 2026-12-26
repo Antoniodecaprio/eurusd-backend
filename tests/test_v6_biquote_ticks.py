@@ -23,6 +23,13 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertEqual(quote.source, "BiQuote:ScoreCM.com")
         self.assertEqual(quote.available_at, receipt)
 
+    def test_parse_tick_rejects_payload_symbol_mismatch(self):
+        with self.assertRaisesRegex(BiQuoteError, "symbol_mismatch"):
+            parse_tick("EURGBP", {
+                "symbol": "GBPUSD", "bid": 1.27, "ask": 1.2702,
+                "timestamp": "2026-12-26T12:00:00Z",
+            })
+
     def test_parse_tick_marks_missing_upstream_source_as_unverified_label(self):
         quote = parse_tick("GBPUSD", {
             "bid": 1.27, "ask": 1.2702,

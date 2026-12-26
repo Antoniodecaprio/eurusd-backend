@@ -1,7 +1,9 @@
 """Read-only API for synthetic FX capture, archive review and forecast challenges."""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
+import hmac
+import os
 import pandas as pd
 
 from .runtime_guard import HEAVY, HeavyGateRejected
@@ -11,6 +13,42 @@ from .synthetic_forecast import fit_synthetic_challenger
 from .synthetic_validation import compare_candle_series
 
 router = APIRouter()
+
+
+def _assert_synthetic_research_access(token: str | None) -> None:
+    """Keep licensed derived quote data behind an app-to-backend secret."""
+    expected = os.getenv("V6_SYNTHETIC_API_KEY", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="synthetic_research_access_not_configured",
+        )
+    if not token or not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="synthetic_research_access_denied")
+
+
+def _safe_capture_status(state: dict) -> dict:
+    """Remove quote prices from unauthenticated status telemetry."""
+    result = dict(state)
+    result["last_tick_by_symbol"] = {
+        symbol: {
+            key: value.get(key)
+            for key in ("event_timestamp", "available_at", "source")
+        }
+        for symbol, value in (state.get("last_tick_by_symbol") or {}).items()
+    }
+    result["last_route_diagnostics"] = {
+        route: {
+            key: value.get(key)
+            for key in (
+                "event_timestamp", "available_at", "component_skew_ms",
+                "max_component_age_ms", "availability_timestamps_verified",
+                "source_signature",
+            )
+        }
+        for route, value in (state.get("last_route_diagnostics") or {}).items()
+    }
+    return result
 
 
 def _direct_candle_records(frame: pd.DataFrame) -> list[dict]:
@@ -60,7 +98,7 @@ def synthetic_fx_status():
     from .synthetic_capture import get_capture_service
     return {
         "status": "available",
-        "capture": get_capture_service().status(),
+        "capture": _safe_capture_status(get_capture_service().status()),
         "architecture": {
             "routes": {
                 "GBP": "EUR/GBP × GBP/USD",
@@ -82,7 +120,9 @@ def synthetic_fx_candles(
     timeframe: str = Query("M15"),
     limit: int = Query(500, ge=1, le=2000),
     model_eligible_only: bool = Query(False),
+    x_v6_synthetic_key: str | None = Header(None),
 ):
+    _assert_synthetic_research_access(x_v6_synthetic_key)
     selected_route = _validated_route(route)
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4"}:
@@ -116,7 +156,9 @@ def synthetic_fx_compare(
     route: str = Query("GBP"),
     timeframe: str = Query("M15"),
     limit: int = Query(1000, ge=1, le=2000),
+    x_v6_synthetic_key: str | None = Header(None),
 ):
+    _assert_synthetic_research_access(x_v6_synthetic_key)
     selected_route = _validated_route(route)
     tf = _validated_timeframe(timeframe)
     try:
@@ -157,7 +199,9 @@ def synthetic_fx_challenger(
     timeframe: str = Query("M15"),
     horizon_bars: int = Query(4, ge=1, le=240),
     direct_limit: int = Query(2000, ge=300, le=5000),
+    x_v6_synthetic_key: str | None = Header(None),
 ):
+    _assert_synthetic_research_access(x_v6_synthetic_key)
     tf = _validated_timeframe(timeframe)
     try:
         direct_frame, direct_metadata = fetch_timeframe(

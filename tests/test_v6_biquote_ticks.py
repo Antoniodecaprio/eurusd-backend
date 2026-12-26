@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from v6.biquote_ticks import (
     BiQuoteError,
+    BiQuoteSignalRConnection,
     decode_signalr_frames,
     parse_history,
     parse_tick,
@@ -62,6 +63,28 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertEqual(metadata["same_second_collisions_collapsed"], 1)
         self.assertFalse(metadata["availability_timestamps_verified"])
         self.assertEqual(metadata["history_scope"], "provider_recent_tick_window_max_1000_not_full_archive")
+
+
+    def test_boolean_bid_ask_values_are_rejected(self):
+        with self.assertRaisesRegex(BiQuoteError, "boolean_invalid"):
+            parse_tick("EURGBP", {
+                "bid": True, "ask": .856,
+                "timestamp": "2026-12-26T12:00:00Z",
+            })
+
+    def test_signalr_client_ping_uses_json_protocol_type_six(self):
+        class FakeWebSocket:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, payload):
+                self.sent.append(payload)
+
+        socket = FakeWebSocket()
+        connection = BiQuoteSignalRConnection(socket, ("EURGBP",))
+        connection.ping()
+        self.assertEqual(socket.sent, ['{"type": 6}\\x1e'])
+        self.assertGreater(connection.last_client_ping_monotonic, 0)
 
     def test_signalr_frames_decode_and_ignore_other_messages(self):
         frames = decode_signalr_frames(

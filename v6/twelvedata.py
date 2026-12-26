@@ -172,7 +172,7 @@ def _credit_header(response: Any, name: str) -> int | None:
 
 
 def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
-    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL, _429_STREAK
     api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
     if not api_key:
         raise TwelveDataError("TWELVE_DATA_KEY is not configured")

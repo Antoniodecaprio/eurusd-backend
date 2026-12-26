@@ -379,10 +379,27 @@ def fit_synthetic_challenger(
     enough_oos = n_oos >= minimum_oos_origins
     current_probability = None
     current_origin = common_index[-1]
-    # The newest direct candle must have a fully aligned certified synthetic
-    # feature row. Otherwise do not call an older prediction "current".
+    now_utc = pd.Timestamp.now(tz="UTC")
+    current_input_age_seconds = max(
+        0.0, (now_utc - current_origin).total_seconds()
+    )
+    # Historical OOS scores remain valid research diagnostics when the latest
+    # direct candle is stale, but no current probability should be emitted.
+    # These limits are operational freshness thresholds, not market calendars.
+    maximum_current_input_age_seconds = {
+        "M15": 60.0 * 60.0,
+        "H1": 4.0 * 60.0 * 60.0,
+    }[tf]
+    current_input_fresh = (
+        current_input_age_seconds <= maximum_current_input_age_seconds
+    )
+    current_probability_status = (
+        "stale_direct_input" if not current_input_fresh
+        else "current_feature_alignment_unavailable"
+    )
     if (
         enough_oos
+        and current_input_fresh
         and current_origin == direct.index[-1]
         and int(matured.sum()) >= minimum_training_size
     ):
@@ -394,6 +411,11 @@ def fit_synthetic_challenger(
                 y_values[full_train].astype(int),
                 x_aug_frame.iloc[-1].to_numpy(dtype=float).reshape(1, -1),
             )
+            current_probability_status = "available_research_challenger_only"
+    elif not enough_oos:
+        current_probability_status = "insufficient_oos_origins"
+    elif int(matured.sum()) < minimum_training_size:
+        current_probability_status = "insufficient_matured_training"
 
     brier_improvement = (
         base_scores["brier_score"] - augmented_scores["brier_score"]
@@ -420,7 +442,11 @@ def fit_synthetic_challenger(
             "log_loss_difference_hac": logloss_hac,
         },
         "current_synthetic_challenger_probability_up": current_probability,
+        "current_probability_status": current_probability_status,
         "current_probability_origin": current_origin.isoformat(),
+        "current_input_age_seconds": current_input_age_seconds,
+        "maximum_current_input_age_seconds": maximum_current_input_age_seconds,
+        "current_input_fresh": current_input_fresh,
         "data_diagnostics": data_diagnostics,
         "interpretation": (
             "Paired chronological research comparison. New synthetic features are not "

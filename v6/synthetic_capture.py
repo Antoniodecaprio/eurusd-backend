@@ -499,13 +499,6 @@ class SyntheticCaptureService:
             self._state["ticks_received"] += 1
             self._state["ticks_received_by_symbol"][symbol] += 1
             self._state["last_tick_received_at"] = received_at.isoformat()
-            self._state["last_tick_by_symbol"][symbol] = {
-                "event_timestamp": quote.timestamp.isoformat(),
-                "available_at": received_at.isoformat(),
-                "source": quote.source,
-                "bid": quote.bid,
-                "ask": quote.ask,
-            }
             raw_buffer = self._raw_buffer[symbol]
             same_second_index = next(
                 (index for index in range(len(raw_buffer) - 1, -1, -1)
@@ -535,6 +528,13 @@ class SyntheticCaptureService:
                 self._state["out_of_order_ticks"] += 1
                 return
             self._latest[symbol] = quote
+            self._state["last_tick_by_symbol"][symbol] = {
+                "event_timestamp": quote.timestamp.isoformat(),
+                "available_at": received_at.isoformat(),
+                "source": quote.source,
+                "bid": quote.bid,
+                "ask": quote.ask,
+            }
             self._history[symbol].append(quote)
             if len(self._history[symbol]) > MAX_QUOTES_PER_SYMBOL:
                 dropped = len(self._history[symbol]) - MAX_QUOTES_PER_SYMBOL

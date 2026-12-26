@@ -38,14 +38,20 @@ PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0}
 _YAHOO_CACHE_TTL_SECONDS = {"M15": 60, "H1": 300}
 _YAHOO_COOLDOWN_BASE_SECONDS = 60
 _YAHOO_COOLDOWN_MAX_SECONDS = 900
+_YAHOO_TRANSIENT_COOLDOWN_SECONDS = 30
 _YAHOO_CACHE: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
 _YAHOO_CACHE_LOCK = threading.Lock()  # single-flight: only one Yahoo fetch at a time
 _YAHOO_COOLDOWN_UNTIL = 0.0
+_YAHOO_COOLDOWN_REASON: str | None = None
 _YAHOO_429_STREAK = 0
 
 
 class YahooRateLimitError(RuntimeError):
     """Yahoo explicitly rate-limited this process; do not fail over immediately."""
+
+
+class YahooProviderCooldownError(RuntimeError):
+    """A transient Yahoo failure is cooling down; suppress repeated retrievals."""
 
 
 def _retry_after_seconds(response: Any) -> float | None:
@@ -298,7 +304,7 @@ def _fetch_twelve(tf: str) -> pd.DataFrame:
 
 def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
     """Fetch one Yahoo chart response; do not multiply requests after HTTP 429."""
-    global _YAHOO_COOLDOWN_UNTIL, _YAHOO_429_STREAK
+    global _YAHOO_COOLDOWN_UNTIL, _YAHOO_COOLDOWN_REASON, _YAHOO_429_STREAK
     params = {"interval": interval, "range": period, "events": "history"}
     headers = {
         "User-Agent": (
@@ -322,6 +328,7 @@ def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
                 cooldown = retry_after if retry_after is not None else backoff
                 _YAHOO_COOLDOWN_UNTIL = max(_YAHOO_COOLDOWN_UNTIL,
                                             time.monotonic() + cooldown)
+                _YAHOO_COOLDOWN_REASON = "rate_limit"
                 raise YahooRateLimitError(
                     f"Yahoo HTTP 429; cooldown {int(cooldown)}s; "
                     "no immediate alternate-host retry"
@@ -362,6 +369,7 @@ def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
             frame.attrs["retrieved_at_utc"] = frame.attrs["source_fetched_at_utc"]
             _YAHOO_429_STREAK = 0
             _YAHOO_COOLDOWN_UNTIL = 0.0
+            _YAHOO_COOLDOWN_REASON = None
             return frame
         except YahooRateLimitError:
             raise
@@ -378,7 +386,7 @@ def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
 
 def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
     """Cached, single-flight Yahoo fetch with a process-wide 429 circuit breaker."""
-    global _YAHOO_COOLDOWN_UNTIL
+    global _YAHOO_COOLDOWN_UNTIL, _YAHOO_COOLDOWN_REASON
     key = (tf.upper(), interval, period)
     with _YAHOO_CACHE_LOCK:
         now = time.monotonic()
@@ -399,12 +407,12 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
                 frame.attrs["cache_status"] = "stale_if_error"
                 frame.attrs["cache_age_seconds"] = round(cached_age or 0.0, 2)
                 frame.attrs["stale_cache_fallback"] = True
-                frame.attrs["last_fetch_error"] = f"Yahoo rate-limit cooldown active ({remaining}s)"
+                frame.attrs["last_fetch_error"] = f"Yahoo provider cooldown active ({remaining}s)"
                 return frame
-            raise YahooRateLimitError(
-                f"Yahoo rate-limit cooldown active ({remaining}s remaining); "
-                "no cached candles are available"
-            )
+            message = f"Yahoo provider cooldown active ({remaining}s remaining); no cached candles are available"
+            if _YAHOO_COOLDOWN_REASON == "rate_limit":
+                raise YahooRateLimitError(message)
+            raise YahooProviderCooldownError(message)
         try:
             frame = _fetch_yahoo_uncached(tf, interval, period)
         except YahooRateLimitError as exc:
@@ -415,6 +423,21 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
                 frame.attrs["cache_age_seconds"] = round(cached_age or 0.0, 2)
                 frame.attrs["stale_cache_fallback"] = True
                 frame.attrs["last_fetch_error"] = str(exc)[:180]
+                return frame
+            raise
+        except Exception as exc:
+            _YAHOO_COOLDOWN_UNTIL = max(
+                _YAHOO_COOLDOWN_UNTIL,
+                time.monotonic() + _YAHOO_TRANSIENT_COOLDOWN_SECONDS,
+            )
+            _YAHOO_COOLDOWN_REASON = "transient_failure"
+            if cached:
+                frame = cached[1].copy(deep=True)
+                frame.attrs = dict(cached[1].attrs)
+                frame.attrs["cache_status"] = "stale_if_error"
+                frame.attrs["cache_age_seconds"] = round(cached_age or 0.0, 2)
+                frame.attrs["stale_cache_fallback"] = True
+                frame.attrs["last_fetch_error"] = f"{type(exc).__name__}: {exc}"[:180]
                 return frame
             raise
         frame.attrs["cache_status"] = "miss"

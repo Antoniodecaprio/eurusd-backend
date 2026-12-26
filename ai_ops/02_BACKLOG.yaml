@@ -16,10 +16,10 @@ policy:
 
 tasks:
   - id: T01
-    title: Fix Render 512 MiB memory pressure causing Validation 503
+    title: Render 512 MiB memory pressure — bounded partial closure
     area: backend/runtime-and-validation
     priority: P0
-    status: ACTIVE
+    status: BOUNDED_PARTIAL_FIX
     error: "memory_reservation_exceeds_available_budget: rss=497.5MB estimate=52.6MB available_budget=0.0MB safety_margin=64.0MB limit=512.0MB"
     description: >
       Establish the root cause of persistent high baseline RSS and the validation
@@ -37,11 +37,28 @@ tasks:
       - Journal, diagnostics and this task lock include test evidence and commit SHA.
     screenshot_needed: false
 
+  - id: T01b
+    title: Sustained-load RSS accumulation investigation
+    area: backend/runtime-and-validation
+    priority: P1
+    status: BLOCKED_BY_LOCK
+    description: >
+      Reproduce or falsify accumulated-RSS hypothesis for the historical 497.5 MB
+      forecast-path peak. On one fresh instance, run 10–20 sequential H1/48/5000
+      forecast-path requests and record RSS before/after each request and after
+      collection. Estimate growth rate and identify retention source. Fix retained
+      accumulation only if demonstrated.
+    done_when:
+      - Accumulation is reproduced and a bounded fix is verified with a repeated-run test; or
+      - No accumulation is observed through N=20 and the complete per-request RSS series is logged.
+    screenshot_needed: false
+
   - id: T02
     title: Fix Provider Audit infinite CONNECTING state
     area: backend/provider-audit
     priority: P0
-    status: BLOCKED
+    status: IN_PROGRESS
+    note: Existing commit b3683eff is partial pre-work, not promoted or verified.
     description: Add strict timeout, bounded retry, persisted partial state and explicit terminal success/error state.
     done_when: Endpoint returns completed or bounded timeout payload; UI exits CONNECTING.
     screenshot_needed: true

@@ -15,11 +15,17 @@ def test_fetches_bid_and_ask_and_returns_midpoint(monkeypatch):
     def candle(open_, high, low, close):
         return SimpleNamespace(timestamp=stamp, open=open_, high=high, low=low, close=close)
 
+    session = SimpleNamespace(send=Mock(return_value="sent"))
     duka = SimpleNamespace(
+        create_session=Mock(return_value=session),
         TimeUnit=SimpleNamespace(MINUTE="minute", HOUR="hour", DAY="day"),
         OfferSide=SimpleNamespace(BID="bid", ASK="ask"),
     )
     def fetch_candles(**kwargs):
+        request = SimpleNamespace(headers={})
+        assert kwargs["create_session"]().send(request) == "sent"
+        assert request.headers["Origin"] == "https://chart.dukascopy.com"
+        assert request.headers["Referer"] == "https://chart.dukascopy.com"
         if kwargs["offer_side"] == "bid":
             return [candle(1.1000, 1.1010, 1.0990, 1.1005)]
         return [candle(1.1002, 1.1012, 1.0992, 1.1007)]
@@ -39,6 +45,7 @@ def test_fetches_bid_and_ask_and_returns_midpoint(monkeypatch):
     assert frame.attrs["historical_only"] is True
     assert frame.attrs["realtime_stream"] is False
     assert duka.fetch_candles.call_count == 2
+    assert duka.create_session.call_count == 2
     provider.reset_cache_for_tests()
 
 

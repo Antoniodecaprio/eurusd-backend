@@ -65,11 +65,35 @@ def test_fetches_and_sorts_only_completed_midpoint_candles(mock_get):
     assert list(frame.columns[:4]) == ["Open", "High", "Low", "Close"]
     assert frame.attrs["source"] == "OANDA v20 (practice)"
     assert frame.attrs["price_component"] == "mid"
+    assert "Volume" not in frame.columns
+    assert frame["PriceCount"].tolist() == [98, 123]
+    assert frame.attrs["activity_measure_column"] == "PriceCount"
+    assert frame.attrs["activity_measure_semantics"] == "price_count"
+    assert frame.attrs["activity_measure_definition"] == "number of prices created during the candle"
+    assert frame.attrs["volume_semantics"] == "not_traded_volume"
+    assert frame.attrs["traded_volume_available"] is False
+    assert frame.attrs["centralized_traded_volume_available"] is False
     assert "api-fxpractice.oanda.com" in mock_get.call_args.args[0]
     assert mock_get.call_args.kwargs["params"]["granularity"] == "H1"
     assert mock_get.call_args.kwargs["params"]["price"] == "M"
     assert mock_get.call_args.kwargs["headers"]["Authorization"] == "Bearer test-token"
 
+
+
+@patch("v6.oanda.requests.get")
+def test_missing_or_invalid_oanda_price_count_is_not_fabricated_as_zero(mock_get):
+    payload = _payload()
+    payload["candles"][0]["volume"] = "not-a-count"
+    payload["candles"][2].pop("volume")
+    response = _response()
+    response.json.return_value = payload
+    mock_get.return_value = response
+    env = {"OANDA_API_TOKEN": "test-token", "OANDA_ACCOUNT_ID": "test-account"}
+    with patch.dict("os.environ", env):
+        frame = provider.fetch_candles("H1")
+    assert frame["PriceCount"].isna().all()
+    assert "Volume" not in frame.columns
+    assert frame.attrs["traded_volume_available"] is False
 
 def test_missing_credentials_are_rejected():
     with patch.dict("os.environ", {}, clear=True):

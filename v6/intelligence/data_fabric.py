@@ -148,6 +148,11 @@ def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSna
             "cache_status": provider_detail.get("cache_status"),
             "cache_age_seconds": provider_detail.get("cache_age_seconds"),
             "stale_cache_fallback": bool(provider_detail.get("stale_cache_fallback")),
+            # Persist the source's declared price basis and activity semantics
+            # alongside the observations. In particular, never lose the fact
+            # that BiQuote tickVolume is quote updates, not traded volume, or
+            # that Dukascopy midpoint candles were formed from same-time ticks.
+            "provider_data_semantics": dict(provider_detail.get("data_semantics") or {}),
         })
         metadata = {
             "source": provider,

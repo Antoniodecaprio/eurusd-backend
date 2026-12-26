@@ -19,8 +19,15 @@ class SyntheticFXTests(unittest.TestCase):
     def setUp(self):
         self.t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
 
-    def q(self, base, quote, bid, ask, seconds=0, source="feed-a"):
-        return FXQuote(base, quote, bid, ask, self.t0 + timedelta(seconds=seconds), source)
+    def q(self, base, quote, bid, ask, seconds=0, source="feed-a", available_seconds=None):
+        available_at = (
+            None if available_seconds is None
+            else self.t0 + timedelta(seconds=available_seconds)
+        )
+        return FXQuote(
+            base, quote, bid, ask, self.t0 + timedelta(seconds=seconds),
+            source, available_at,
+        )
 
     def test_gbp_route_preserves_executable_bid_ask_and_uses_latest_event_time(self):
         quotes = [
@@ -75,6 +82,54 @@ class SyntheticFXTests(unittest.TestCase):
         )
         self.assertGreaterEqual(result.timestamp, max(q.timestamp for q in quotes))
         self.assertLessEqual(result.timestamp, self.t0 + timedelta(seconds=.25))
+
+
+    def test_late_received_quote_is_not_used_before_its_availability_time(self):
+        quotes = [
+            self.q("EUR", "GBP", .855, .856, available_seconds=1.0),
+            self.q("GBP", "USD", 1.27, 1.28, available_seconds=0.0),
+        ]
+        with self.assertRaisesRegex(SyntheticFXError, "missing non-future"):
+            reconstruct_cross(
+                ("EUR", "GBP", "USD"), quotes,
+                as_of=self.t0 + timedelta(seconds=0.5),
+                max_component_age=timedelta(seconds=2),
+                max_component_skew=timedelta(seconds=1),
+            )
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"), quotes,
+            as_of=self.t0 + timedelta(seconds=1.0),
+            max_component_age=timedelta(seconds=2),
+            max_component_skew=timedelta(seconds=1),
+        )
+        self.assertEqual(result.available_at, self.t0 + timedelta(seconds=1))
+        self.assertTrue(result.availability_timestamps_verified)
+
+    def test_event_time_fallback_is_marked_unverified_for_historical_replay(self):
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [self.q("EUR", "GBP", .855, .856), self.q("GBP", "USD", 1.27, 1.28)],
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        self.assertEqual(result.available_at, self.t0)
+        self.assertFalse(result.availability_timestamps_verified)
+
+    def test_route_agreement_rejects_asynchronous_availability_times(self):
+        first = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [self.q("EUR", "GBP", .855, .856, available_seconds=0),
+             self.q("GBP", "USD", 1.27, 1.28, available_seconds=0)],
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        second = reconstruct_cross(
+            ("EUR", "JPY", "USD"),
+            [self.q("EUR", "JPY", 160, 160.1, available_seconds=1),
+             self.q("USD", "JPY", 147, 147.1, available_seconds=1)],
+            as_of=self.t0 + timedelta(seconds=1), max_component_age=timedelta(seconds=2),
+            max_component_skew=timedelta(0),
+        )
+        with self.assertRaisesRegex(SyntheticFXError, "availability times"):
+            route_agreement({"GBP": first, "JPY": second})
 
     def test_stale_component_is_rejected(self):
         quotes = [

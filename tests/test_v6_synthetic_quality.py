@@ -15,6 +15,8 @@ class SyntheticQualityTests(unittest.TestCase):
             "max_component_age_ms": 1500,
             "max_component_skew_ms": 500,
             "max_component_receipt_skew_ms": 500,
+            "spread_high": 0.00030,
+            "spread_close": 0.00020,
             "availability_timestamps_verified": True,
             "source_mix_changed": False,
             "source_signatures": ["BiQuote:ScoreCM.com+BiQuote:ScoreCM.com"],
@@ -55,6 +57,31 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertFalse(result["model_eligible"])
         self.assertIn(
             "component_receipt_timestamp_skew_missing",
+            result["quality_reasons"],
+        )
+
+
+    def test_synthetic_spread_above_policy_rejects_candle(self):
+        candle = self.candle()
+        candle["spread_high"] = 0.00080
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn(
+            "synthetic_bid_ask_spread_exceeds_policy",
+            result["quality_reasons"],
+        )
+        self.assertAlmostEqual(
+            result["coverage"]["maximum_observed_spread_pips"], 8.0
+        )
+
+    def test_missing_spread_is_not_silently_model_eligible(self):
+        candle = self.candle()
+        candle.pop("spread_high")
+        candle.pop("spread_close")
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn(
+            "synthetic_bid_ask_spread_missing_or_invalid",
             result["quality_reasons"],
         )
 

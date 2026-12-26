@@ -68,14 +68,10 @@ def compare_candle_series(
 
     a, b = index(left), index(right)
     common = sorted(set(a).intersection(b))
-    fields: dict[str, dict[str, float]] = {}
-    for field in ("open", "high", "low", "close"):
+    fields: dict[str, dict[str, float]] | None = {} if common else None
+    for field in (("open", "high", "low", "close") if common else ()):
         errors = [(a[t][field] - b[t][field]) / pip_size for t in common]
         absolute = [abs(x) for x in errors]
-        if not errors:
-            fields[field] = {"bias_pips": 0.0, "mae_pips": 0.0, "rmse_pips": 0.0,
-                             "median_absolute_error_pips": 0.0, "p90_absolute_error_pips": 0.0}
-            continue
         fields[field] = {
             "bias_pips": sum(errors) / len(errors),
             "mae_pips": sum(absolute) / len(absolute),
@@ -88,6 +84,7 @@ def compare_candle_series(
             ),
         }
     return {
+        "status": "compared" if common else "no_exact_timestamp_matches",
         "matched_candles": len(common),
         "left_candles": len(a),
         "right_candles": len(b),
@@ -105,6 +102,7 @@ def score_directional_probabilities(
     *,
     bins: int = 10,
     epsilon: float = 1e-12,
+    baseline_probability: float | None = None,
 ) -> dict[str, object]:
     """Return Brier score, log loss, climatology skill and reliability bins.
 
@@ -115,6 +113,10 @@ def score_directional_probabilities(
         raise SyntheticValidationError("probabilities and outcomes must have equal non-zero length")
     if bins < 1 or not (0 < epsilon < 0.5):
         raise SyntheticValidationError("invalid bin count or log-loss epsilon")
+    if baseline_probability is not None:
+        baseline_probability = float(baseline_probability)
+        if not isfinite(baseline_probability) or not 0 <= baseline_probability <= 1:
+            raise SyntheticValidationError("baseline_probability must be finite and in [0, 1]")
     ps: list[float] = []
     ys: list[int] = []
     for p, y in zip(probabilities, outcomes):
@@ -133,8 +135,16 @@ def score_directional_probabilities(
         y * log(p) + (1 - y) * log(1 - p)
         for p, y in zip(clipped, ys)
     ) / n
-    baseline_brier = sum((prevalence - y) ** 2 for y in ys) / n
-    skill = 1.0 - brier / baseline_brier if baseline_brier > 0 else None
+    # The test-set prevalence is known only after outcomes mature. It must not
+    # be used as a real-time forecast baseline. Accept a baseline fixed at origin.
+    baseline_brier = (
+        sum((baseline_probability - y) ** 2 for y in ys) / n
+        if baseline_probability is not None else None
+    )
+    skill = (
+        1.0 - brier / baseline_brier
+        if baseline_brier is not None and baseline_brier > 0 else None
+    )
     calibration = []
     for i in range(bins):
         lower, upper = i / bins, (i + 1) / bins
@@ -147,12 +157,26 @@ def score_directional_probabilities(
             "mean_predicted_probability": sum(p for p, _ in members) / len(members) if members else None,
             "observed_frequency": sum(y for _, y in members) / len(members) if members else None,
         })
+    nonempty_bins = [row for row in calibration if row["count"] > 0]
+    ece = sum(
+        row["count"] / n
+        * abs(row["mean_predicted_probability"] - row["observed_frequency"])
+        for row in nonempty_bins
+    )
+    max_calibration_error = max(
+        (abs(row["mean_predicted_probability"] - row["observed_frequency"])
+         for row in nonempty_bins),
+        default=None,
+    )
     return {
         "observations": n,
         "up_prevalence": prevalence,
+        "baseline_probability": baseline_probability,
         "brier_score": brier,
         "log_loss": logloss,
         "brier_skill_vs_climatology": skill,
+        "expected_calibration_error": ece,
+        "max_calibration_error": max_calibration_error,
         "calibration_bins": calibration,
     }
 
@@ -163,22 +187,41 @@ def rolling_origin_splits(
     minimum_training_size: int,
     horizon: int,
     step: int | None = None,
+    label_horizon: int | None = None,
+    purge_gap: int | None = None,
 ) -> list[dict[str, int]]:
-    """Create expanding-window folds with strict train-before-test ordering."""
+    """Create expanding folds and purge training labels that reach the test origin.
+
+    horizon is the test-block length. label_horizon is the number of future bars
+    needed to resolve each training target. For an H-bar return target, a
+    training row at t is usable at origin T only when t+H <= T. At least H-1
+    rows immediately before the test origin must therefore be excluded.
+    """
     if n_observations < 1 or minimum_training_size < 1 or horizon < 1:
         raise SyntheticValidationError("sample size, training size and horizon must be positive")
+    target_horizon = horizon if label_horizon is None else label_horizon
+    if target_horizon < 1:
+        raise SyntheticValidationError("label_horizon must be positive")
+    minimum_gap = target_horizon - 1
+    gap = minimum_gap if purge_gap is None else purge_gap
+    if gap < minimum_gap:
+        raise SyntheticValidationError("purge_gap cannot be smaller than label_horizon - 1")
     stride = horizon if step is None else step
     if stride < 1:
         raise SyntheticValidationError("step must be positive")
     folds = []
-    origin = minimum_training_size
+    origin = minimum_training_size + gap
     while origin + horizon <= n_observations:
-        folds.append({
-            "train_start": 0,
-            "train_end_exclusive": origin,
-            "test_start": origin,
-            "test_end_exclusive": origin + horizon,
-        })
+        train_end = origin - gap
+        if train_end >= minimum_training_size:
+            folds.append({
+                "train_start": 0,
+                "train_end_exclusive": train_end,
+                "test_start": origin,
+                "test_end_exclusive": origin + horizon,
+                "purge_gap": gap,
+                "label_horizon": target_horizon,
+            })
         origin += stride
     return folds
 

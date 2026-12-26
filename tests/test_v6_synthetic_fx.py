@@ -198,6 +198,14 @@ class SyntheticFXTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticFXError, "ambiguous"):
             reconstruct_cross(("EUR", "GBP", "USD"), quotes, as_of=self.t0)
 
+
+    def test_unknown_provider_provenance_is_rejected(self):
+        with self.assertRaisesRegex(SyntheticFXError, "explicitly identified"):
+            FXQuote(
+                "EUR", "GBP", .855, .856, self.t0,
+                source="unknown",
+            )
+
     def test_crossed_or_nonpositive_quote_is_rejected(self):
         with self.assertRaises(SyntheticFXError):
             self.q("EUR", "GBP", 0.86, 0.85)

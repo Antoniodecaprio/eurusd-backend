@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from v6.synthetic_fx import (
     FXQuote,
+    FXQuoteBook,
     SyntheticFXError,
     aggregate_synthetic_candles,
     reconstruct_cross,
@@ -141,6 +142,40 @@ class SyntheticFXTests(unittest.TestCase):
                 ("EUR", "GBP", "USD"), quotes, as_of=self.t0,
                 max_component_age=timedelta(seconds=2),
             )
+
+
+    def test_indexed_quote_book_matches_direct_reconstruction(self):
+        quotes = [
+            self.q("EUR", "GBP", .8549, .8551, seconds=-1),
+            self.q("EUR", "GBP", .8550, .8552, seconds=0),
+            self.q("GBP", "USD", 1.2700, 1.2702, seconds=0),
+        ]
+        book = FXQuoteBook(quotes)
+        direct = reconstruct_cross(
+            ("EUR", "GBP", "USD"), quotes,
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        indexed = reconstruct_cross(
+            ("EUR", "GBP", "USD"), book,
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        self.assertEqual(len(book), len(quotes))
+        self.assertEqual(indexed, direct)
+
+    def test_indexed_lookup_falls_back_to_latest_quote_already_received(self):
+        quotes = [
+            self.q("EUR", "GBP", .8549, .8551, seconds=-1, available_seconds=-1),
+            self.q("EUR", "GBP", .8550, .8552, seconds=0, available_seconds=1),
+            self.q("GBP", "USD", 1.2700, 1.2702, seconds=0, available_seconds=0),
+        ]
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"), FXQuoteBook(quotes),
+            as_of=self.t0 + timedelta(seconds=.5),
+            max_component_age=timedelta(seconds=2),
+            max_component_skew=timedelta(seconds=1),
+        )
+        self.assertEqual(result.component_timestamps[0], self.t0 - timedelta(seconds=1))
+        self.assertEqual(result.available_at, self.t0)
 
     def test_excessive_interleg_skew_is_rejected(self):
         quotes = [

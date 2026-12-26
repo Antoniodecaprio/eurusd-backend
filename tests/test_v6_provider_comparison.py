@@ -113,6 +113,51 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertIn("BiQuote", result["configured_providers"])
         self.assertEqual(result["retrieval_state"], "partial")
 
+
+    def test_daily_provider_comparison_includes_alpha_vantage_and_daily_intervals(self):
+        dates = pd.date_range("2026-12-14T00:00:00Z", periods=5, freq="1D")
+        twelve = self.frame(dates, [1.10, 1.101, 1.102, 1.103, 1.104])
+        alpha = self.frame(dates, [1.1001, 1.1011, 1.1021, 1.1031, 1.1041])
+        result = compare_provider_frames(
+            twelve, None, "D1",
+            now=pd.Timestamp("2026-12-20T12:00:00Z"),
+            additional_frames={"Alpha Vantage": alpha},
+        )
+        self.assertEqual(result["providers"]["Alpha Vantage"]["status"], "available")
+        pair = next(
+            item for item in result["comparison"]["pairwise_comparisons"]
+            if set(item["providers"]) == {"Twelve Data", "Alpha Vantage"}
+        )
+        self.assertEqual(pair["matched_candles"], 5)
+        self.assertAlmostEqual(pair["latest_close_difference_pips"], 1.0)
+        row = result["providers"]["Alpha Vantage"]["observations"][-1]
+        self.assertTrue(row["candle_close_utc"].endswith("00:00:00+00:00"))
+        self.assertEqual(row["timeframe"], "D1")
+
+    def test_daily_provider_retrieval_includes_alpha_and_does_not_call_dukascopy(self):
+        dates = pd.date_range("2026-12-14T00:00:00Z", periods=5, freq="1D")
+        twelve = self.frame(dates, [1.10] * 5)
+        alpha = self.frame(dates, [1.1001] * 5)
+        biquote = self.frame(dates, [1.1002] * 5)
+        yahoo = self.frame(dates, [1.1003] * 5)
+        with (
+            patch("v6.provider_comparison._fetch_twelve", return_value=twelve),
+            patch("v6.provider_comparison._fetch_yahoo", return_value=yahoo),
+            patch("v6.provider_comparison.alpha_vantage.is_configured", return_value=True),
+            patch("v6.provider_comparison.alpha_vantage.fetch_daily_candles", return_value=alpha),
+            patch("v6.provider_comparison.biquote_data.fetch_candles", return_value=biquote),
+            patch("v6.provider_comparison.dukascopy_data.fetch_candles") as dukascopy,
+        ):
+            result = fetch_provider_evidence(
+                "D1", now=pd.Timestamp("2026-12-20T12:00:00Z")
+            )
+        self.assertIn("Alpha Vantage", result["configured_providers"])
+        self.assertIn("BiQuote", result["configured_providers"])
+        self.assertNotIn("Dukascopy", result["configured_providers"])
+        self.assertEqual(result["providers"]["Alpha Vantage"]["status"], "available")
+        self.assertEqual(result["retrieval_state"], "complete")
+        dukascopy.assert_not_called()
+
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         left = self.frame(starts, [1.10, 1.10, 1.10, 1.10])

@@ -18,9 +18,9 @@ import requests
 
 BASE_URL = "https://biquote.io"
 _SYMBOL = "EURUSD"
-_INTERVALS = {"M15": "15m", "H1": "1h"}
-_LIMITS = {"M15": 192, "H1": 168}
-_CACHE_TTL = {"M15": 45.0, "H1": 120.0}
+_INTERVALS = {"M15": "15m", "H1": "1h", "D1": "1d"}
+_LIMITS = {"M15": 192, "H1": 168, "D1": 500}
+_CACHE_TTL = {"M15": 45.0, "H1": 120.0, "D1": 1800.0}
 _CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _CACHE_LOCK = Lock()
 
@@ -56,7 +56,11 @@ def _parse_bars(
 
     current = pd.Timestamp(now or datetime.now(timezone.utc))
     current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
-    interval = pd.Timedelta(minutes=15) if timeframe == "M15" else pd.Timedelta(hours=1)
+    interval = {
+        "M15": pd.Timedelta(minutes=15),
+        "H1": pd.Timedelta(hours=1),
+        "D1": pd.Timedelta(days=1),
+    }[timeframe]
     valid_rows: list[tuple[Any, float, float, float, float, int]] = []
     open_count = backfilled_count = premature_count = invalid_count = 0
     for bar in bars:
@@ -112,6 +116,9 @@ def _parse_bars(
         "cache_status": "miss",
         "cache_age_seconds": 0.0,
         "provider_timeframe": timeframe,
+        "provider_window_semantics": (
+            "rolling_recent_history_not_a_complete_archive"
+        ),
         "provider_returned_bar_count": len(bars),
         "closed_non_backfilled_bar_count": len(frame),
         "open_bar_excluded_count": open_count,

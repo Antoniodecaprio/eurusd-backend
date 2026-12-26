@@ -114,12 +114,20 @@ class FXQuoteBook:
                 # the last quote actually received is the current quote state.
                 verified = [item for item in eligible if item.available_at is not None]
                 candidates = verified if verified else eligible
+                # Source identity is part of the quote state. Do not select
+                # between different upstream sources merely because one
+                # arrived a little later inside the same source timestamp.
+                source_ids = {item.source for item in candidates}
+                if len(source_ids) > 1:
+                    raise SyntheticFXError(
+                        f"ambiguous same-time sources for {base}/{quote}"
+                    )
                 latest_knowledge = max(item.knowledge_time for item in candidates)
                 latest = [item for item in candidates if item.knowledge_time == latest_knowledge]
                 identities = {(item.source, item.bid, item.ask) for item in latest}
                 if len(identities) > 1:
                     raise SyntheticFXError(
-                        f"ambiguous same-time sources for {base}/{quote}"
+                        f"ambiguous same-time quote revisions for {base}/{quote}"
                     )
                 return latest[-1]
             position = first - 1

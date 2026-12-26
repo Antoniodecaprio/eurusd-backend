@@ -89,11 +89,19 @@ class SyntheticForecastTests(unittest.TestCase):
             minimum_training_size=100, minimum_oos_origins=10,
             maximum_oos_origins=25,
         )
+        latest_feature_available_at = direct.index[-1] + pd.Timedelta(minutes=15)
         self.assertLess(
             pd.Timestamp(result["validation_origins"][-1]),
-            direct.index[-1],
+            latest_feature_available_at,
         )
-        self.assertNotIn(direct.index[-1].isoformat(), result["validation_origins"])
+        self.assertNotIn(
+            latest_feature_available_at.isoformat(),
+            result["validation_origins"],
+        )
+        self.assertEqual(
+            pd.Timestamp(result["current_probability_origin"]),
+            latest_feature_available_at,
+        )
 
 
 if __name__ == "__main__":

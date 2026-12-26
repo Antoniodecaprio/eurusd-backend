@@ -304,7 +304,9 @@ class SyntheticCaptureTests(unittest.TestCase):
             }
         }
         state = service.status()
-        self.assertEqual(state["live_data_status"], "receiving_recent_market_quotes")
+        self.assertEqual(state["live_data_status"], "mixed_quote_freshness")
+        self.assertEqual(state["fresh_quote_symbols_count"], 1)
+        self.assertEqual(state["missing_quote_symbols_count"], 5)
         self.assertLess(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 5)
 
     def test_disabled_service_does_not_start_thread(self):

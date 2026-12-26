@@ -24,6 +24,7 @@ DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
         "maximum_boundary_gap_seconds": 120,
         "maximum_component_age_ms": 10_000,
         "maximum_component_skew_ms": 1_000,
+        "maximum_component_receipt_skew_ms": 1_000,
     },
     "H1": {
         "minimum_unique_event_seconds": 45,
@@ -90,6 +91,7 @@ def certify_candle(
     max_gap = metric_or_inf("max_inter_observation_gap_seconds")
     max_age = metric_or_inf("max_component_age_ms")
     max_skew = metric_or_inf("max_component_skew_ms")
+    max_receipt_skew = metric_or_inf("max_component_receipt_skew_ms")
     availability_verified = bool(candle.get("availability_timestamps_verified"))
     source_mix_changed = bool(candle.get("source_mix_changed"))
     source_signatures = list(candle.get("source_signatures") or [])
@@ -109,6 +111,8 @@ def certify_candle(
         reasons.append("component_quote_too_old")
     if max_skew > float(limits["maximum_component_skew_ms"]):
         reasons.append("component_timestamp_skew_exceeds_limit")
+    if max_receipt_skew > float(limits["maximum_component_receipt_skew_ms"]):
+        reasons.append("component_receipt_timestamp_skew_exceeds_limit")
     if source_mix_changed:
         reasons.append("component_source_signature_changed_within_candle")
     if not source_signatures:
@@ -140,6 +144,9 @@ def certify_candle(
             "max_inter_observation_gap_seconds": max_gap if isfinite(max_gap) else None,
             "max_component_age_ms": max_age if isfinite(max_age) else None,
             "max_component_skew_ms": max_skew if isfinite(max_skew) else None,
+            "max_component_receipt_skew_ms": (
+                max_receipt_skew if isfinite(max_receipt_skew) else None
+            ),
         },
         "source_independence_status": "not_verified_by_route_diversity",
         "volume_semantics": "quote_update_count_not_traded_volume",

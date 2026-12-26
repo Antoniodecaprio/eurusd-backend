@@ -5,6 +5,8 @@ import pandas as pd
 
 from v6.synthetic_forecast import (
     SyntheticForecastError,
+    _make_features,
+    _normalise_direct,
     fit_synthetic_challenger,
 )
 
@@ -61,6 +63,38 @@ class SyntheticForecastTests(unittest.TestCase):
         self.assertFalse(result["main_forecast_modified"])
         self.assertFalse(result["trading_enabled"])
         self.assertIsNotNone(result["current_synthetic_challenger_probability_up"])
+
+
+    def test_two_routes_remain_usable_when_third_route_has_a_missing_bar(self):
+        direct, routes = self.make_data()
+        target_index = 300
+        target_time = direct.index[target_index] + pd.Timedelta(minutes=15)
+        routes["CHF"] = [
+            row for row in routes["CHF"]
+            if row["time"] != direct.index[target_index].isoformat().replace("+00:00", "Z")
+        ]
+        normalized_direct = _normalise_direct(direct, "M15")
+        _, augmented, diagnostics = _make_features(
+            normalized_direct, routes, "M15"
+        )
+        self.assertEqual(diagnostics["routes_used"], ["CHF", "GBP", "JPY"])
+        self.assertEqual(augmented.loc[target_time, "synthetic_route_coverage"], 2.0)
+        self.assertFalse(augmented.loc[target_time].isna().any())
+
+    def test_synthetic_aggregates_require_two_routes_at_each_feature_time(self):
+        direct, routes = self.make_data()
+        target_index = 300
+        target_time = direct.index[target_index] + pd.Timedelta(minutes=15)
+        for route in ("JPY", "CHF"):
+            routes[route] = [
+                row for row in routes[route]
+                if row["time"] != direct.index[target_index].isoformat().replace("+00:00", "Z")
+            ]
+        normalized_direct = _normalise_direct(direct, "M15")
+        _, augmented, _ = _make_features(normalized_direct, routes, "M15")
+        self.assertEqual(augmented.loc[target_time, "synthetic_route_coverage"], 1.0)
+        self.assertTrue(pd.isna(augmented.loc[target_time, "synthetic_route_return_1_median"]))
+        self.assertTrue(pd.isna(augmented.loc[target_time, "synthetic_route_log_dispersion"]))
 
     def test_challenger_requires_two_certified_routes(self):
         direct, routes = self.make_data()

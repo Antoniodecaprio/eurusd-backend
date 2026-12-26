@@ -28,6 +28,9 @@ _CACHE: dict[tuple[str, int, str], tuple[float, pd.DataFrame]] = {}
 _INFLIGHT: dict[tuple[str, int, str], Event] = {}
 _LOCK = RLock()
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_COOLDOWN_REASON: dict[str, str] = {}
+_TRANSIENT_COOLDOWN_SECONDS = 30.0
+_AUTH_COOLDOWN_SECONDS = 300.0
 
 
 class OandaError(RuntimeError):
@@ -36,6 +39,18 @@ class OandaError(RuntimeError):
 
 class OandaRateLimitError(OandaError):
     """OANDA returned HTTP 429; retry only after its specified cooldown."""
+
+
+class OandaTransientError(OandaError):
+    """OANDA transport or server failure is temporarily cooling down."""
+
+
+class OandaConfigurationError(OandaError):
+    """OANDA rejected credentials or account access; recheck configuration."""
+
+
+class OandaCooldownError(OandaError):
+    """OANDA is in a cooldown; repeated requests are intentionally suppressed."""
 
 
 def is_configured() -> bool:
@@ -97,9 +112,9 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
             timeout=(4, 12),
         )
     except requests.Timeout as exc:
-        raise OandaError("OANDA candle request timed out") from exc
+        raise OandaTransientError("OANDA candle request timed out") from exc
     except requests.RequestException as exc:
-        raise OandaError(f"OANDA transport error: {type(exc).__name__}") from exc
+        raise OandaTransientError(f"OANDA transport error: {type(exc).__name__}") from exc
 
     if response.status_code == 429:
         retry = _retry_after(response)
@@ -108,26 +123,33 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
                 _COOLDOWN_UNTIL.get(environment, 0.0),
                 monotonic() + retry,
             )
+            _COOLDOWN_REASON[environment] = "rate_limit"
         raise OandaRateLimitError(
             f"OANDA HTTP 429; retry after {int(retry)}s"
         )
     if response.status_code in (401, 403):
-        raise OandaError(
+        with _LOCK:
+            _COOLDOWN_UNTIL[environment] = max(
+                _COOLDOWN_UNTIL.get(environment, 0.0),
+                monotonic() + _AUTH_COOLDOWN_SECONDS,
+            )
+            _COOLDOWN_REASON[environment] = "configuration"
+        raise OandaConfigurationError(
             f"OANDA authentication or account access rejected (HTTP {response.status_code})"
         )
     if response.status_code >= 500:
-        raise OandaError(f"OANDA upstream server error (HTTP {response.status_code})")
+        raise OandaTransientError(f"OANDA upstream server error (HTTP {response.status_code})")
     if response.status_code >= 400:
         raise OandaError(f"OANDA request rejected (HTTP {response.status_code})")
 
     try:
         payload = response.json()
     except ValueError as exc:
-        raise OandaError("OANDA returned invalid JSON") from exc
+        raise OandaTransientError("OANDA returned invalid JSON") from exc
 
     raw_candles = payload.get("candles")
     if not isinstance(raw_candles, list) or not raw_candles:
-        raise OandaError("OANDA returned no candle observations")
+        raise OandaTransientError("OANDA returned no candle observations")
 
     rows = []
     for candle in raw_candles:
@@ -148,7 +170,7 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
             continue
 
     if not rows:
-        raise OandaError("OANDA returned no completed midpoint candles")
+        raise OandaTransientError("OANDA returned no completed midpoint candles")
 
     frame = pd.DataFrame(rows).set_index("time").sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
@@ -166,6 +188,7 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
     })
     with _LOCK:
         _COOLDOWN_UNTIL.pop(environment, None)
+        _COOLDOWN_REASON.pop(environment, None)
     return frame
 
 
@@ -199,19 +222,21 @@ def fetch_candles(
 
             cooldown = _COOLDOWN_UNTIL.get(environment, 0.0)
             if now < cooldown:
+                reason = _COOLDOWN_REASON.get(environment, "transient_failure")
+                message = f"OANDA cooldown active ({int(cooldown - now)}s remaining)"
                 if cached and allow_stale:
                     frame = cached[1].copy(deep=True)
                     frame.attrs = dict(cached[1].attrs)
                     frame.attrs["cache_status"] = "stale_if_error"
                     frame.attrs["cache_age_seconds"] = round(age or 0.0, 2)
                     frame.attrs["stale_cache_fallback"] = True
-                    frame.attrs["last_fetch_error"] = (
-                        f"OANDA cooldown active ({int(cooldown - now)}s)"
-                    )
+                    frame.attrs["last_fetch_error"] = message
                     return frame
-                raise OandaRateLimitError(
-                    f"OANDA cooldown active ({int(cooldown - now)}s remaining)"
-                )
+                if reason == "rate_limit":
+                    raise OandaRateLimitError(message)
+                if reason == "configuration":
+                    raise OandaConfigurationError(message)
+                raise OandaCooldownError(message)
 
             event = _INFLIGHT.get(key)
             if event is None:
@@ -227,8 +252,24 @@ def fetch_candles(
                 with _LOCK:
                     _CACHE[key] = (monotonic(), frame.copy(deep=True))
                 return frame
-            except OandaRateLimitError as exc:
+            except (OandaRateLimitError, OandaTransientError, OandaConfigurationError) as exc:
+                reason = (
+                    "rate_limit" if isinstance(exc, OandaRateLimitError)
+                    else "configuration" if isinstance(exc, OandaConfigurationError)
+                    else "transient_failure"
+                )
+                duration = (
+                    _AUTH_COOLDOWN_SECONDS if reason == "configuration"
+                    else _TRANSIENT_COOLDOWN_SECONDS if reason == "transient_failure"
+                    else None
+                )
                 with _LOCK:
+                    if duration is not None:
+                        _COOLDOWN_UNTIL[environment] = max(
+                            _COOLDOWN_UNTIL.get(environment, 0.0),
+                            monotonic() + duration,
+                        )
+                    _COOLDOWN_REASON[environment] = reason
                     cached = _CACHE.get(key)
                     age = monotonic() - cached[0] if cached else 0.0
                 if allow_stale and cached:
@@ -254,3 +295,4 @@ def reset_cache_for_tests() -> None:
         _CACHE.clear()
         _INFLIGHT.clear()
         _COOLDOWN_UNTIL.clear()
+        _COOLDOWN_REASON.clear()

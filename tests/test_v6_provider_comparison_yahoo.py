@@ -60,7 +60,7 @@ def test_yahoo_chart_api_returns_timestamped_ohlc(mock_get):
 def test_yahoo_chart_api_fails_over_on_non_rate_limit_transport_failure(mock_get):
     first = Mock()
     first.status_code = 503
-    first.raise_for_status.side_effect = RuntimeError("primary host unavailable")
+    first.raise_for_status.side_effect = __import__("requests").HTTPError(\n        "503 Service Unavailable", response=Mock(status_code=503)\n    )
     second = Mock()
     second.status_code = 200
     second.json.return_value = _chart_payload()

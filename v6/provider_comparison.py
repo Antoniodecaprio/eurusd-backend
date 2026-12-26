@@ -18,6 +18,7 @@ import requests
 
 from .data_quality import normalise_candles
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
+from .oanda import fetch_candles as fetch_oanda_candles, is_configured as oanda_is_configured
 
 
 YAHOO_SYMBOL = "EURUSD=X"
@@ -112,7 +113,8 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
 def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                             yahoo_frame: pd.DataFrame | None,
                             timeframe: str, *,
-                            now: pd.Timestamp | None = None) -> dict[str, Any]:
+                            now: pd.Timestamp | None = None,
+                            additional_frames: dict[str, pd.DataFrame | None] | None = None) -> dict[str, Any]:
     """Preserve each feed and compare only exact matching completed candle opens."""
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
@@ -122,7 +124,9 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
 
     providers: dict[str, dict[str, Any]] = {}
     full_rows: dict[str, list[dict[str, Any]]] = {}
-    for name, frame in (("Twelve Data", twelve_frame), ("Yahoo Finance", yahoo_frame)):
+    source_frames = [("Twelve Data", twelve_frame), ("Yahoo Finance", yahoo_frame)]
+    source_frames.extend((str(name), frame) for name, frame in (additional_frames or {}).items())
+    for name, frame in source_frames:
         if frame is None or frame.empty:
             full_rows[name] = []
             providers[name] = {
@@ -182,28 +186,92 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "stale_cache_fallback": False,
             }
 
-    # Compare the complete cleaned series, not the mobile response excerpts.
-    left = {row["candle_open_utc"]: row for row in full_rows["Twelve Data"]}
-    right = {row["candle_open_utc"]: row for row in full_rows["Yahoo Finance"]}
-    common = sorted(set(left).intersection(right))
-    latest_diff = None
-    if common:
-        latest = common[-1]
-        latest_diff = abs(left[latest]["close"] - right[latest]["close"]) / TIMEFRAME_PIPS
-
+    # Compare all available sources pairwise on exact completed candle-open
+    # timestamps. The legacy 'comparison' selects the preferred usable pair and
+    # explicitly identifies it; no data is averaged into a synthetic quote.
+    source_names = [name for name, rows in full_rows.items() if rows]
+    pairwise: list[dict[str, Any]] = []
     tolerance = _deviation_tolerance(tf)
-    deviation_status = (
-        "not_comparable" if latest_diff is None else
-        "within_tolerance" if latest_diff <= tolerance else
-        "above_tolerance"
-    )
+    for left_index, left_name in enumerate(source_names):
+        left_rows = {row["candle_open_utc"]: row for row in full_rows[left_name]}
+        for right_name in source_names[left_index + 1:]:
+            right_rows = {row["candle_open_utc"]: row for row in full_rows[right_name]}
+            common = sorted(set(left_rows).intersection(right_rows))
+            latest_diff = None
+            if common:
+                latest = common[-1]
+                latest_diff = abs(
+                    left_rows[latest]["close"] - right_rows[latest]["close"]
+                ) / TIMEFRAME_PIPS
+            pairwise.append({
+                "providers": [left_name, right_name],
+                "status": "compared" if common else "no_matching_candles",
+                "matched_candles": len(common),
+                "latest_matched_candle_open_utc": common[-1] if common else None,
+                "latest_close_difference_pips": latest_diff,
+                "deviation_tolerance_pips": tolerance if latest_diff is not None else None,
+                "deviation_status": (
+                    "not_comparable" if latest_diff is None else
+                    "within_tolerance" if latest_diff <= tolerance else
+                    "above_tolerance"
+                ),
+            })
 
-    both_available = all(providers[name]["status"] == "available" for name in providers)
-    comparison_status = (
-        "compared" if common else
-        "no_matching_candles" if both_available else
-        "insufficient_provider_data"
-    )
+    preference = [
+        ("Twelve Data", "Yahoo Finance"),
+        ("Twelve Data", "OANDA"),
+        ("Yahoo Finance", "OANDA"),
+    ]
+    selected_pair = None
+    for preferred in preference:
+        selected_pair = next(
+            (pair for pair in pairwise if tuple(pair["providers"]) == preferred
+             or tuple(pair["providers"]) == preferred[::-1]),
+            None,
+        )
+        if selected_pair and selected_pair["matched_candles"] > 0:
+            break
+    if selected_pair is None and pairwise:
+        selected_pair = next(
+            (pair for pair in pairwise if pair["matched_candles"] > 0),
+            pairwise[0],
+        )
+
+    available_count = len(source_names)
+    if available_count < 2:
+        comparison_status = "insufficient_provider_data"
+    elif selected_pair and selected_pair["matched_candles"] > 0:
+        comparison_status = "compared"
+    else:
+        comparison_status = "no_matching_candles"
+
+    selected_pair = selected_pair or {
+        "providers": [],
+        "matched_candles": 0,
+        "latest_matched_candle_open_utc": None,
+        "latest_close_difference_pips": None,
+        "deviation_tolerance_pips": None,
+        "deviation_status": "not_comparable",
+    }
+    comparison = {
+        "status": comparison_status,
+        "reference_pair": selected_pair["providers"],
+        "matched_candles": selected_pair["matched_candles"],
+        "latest_matched_candle_open_utc": selected_pair["latest_matched_candle_open_utc"],
+        "latest_close_difference_pips": selected_pair["latest_close_difference_pips"],
+        "difference_unit": "pips (0.0001 EUR/USD price units)",
+        "deviation_tolerance_pips": selected_pair["deviation_tolerance_pips"],
+        "deviation_status": selected_pair["deviation_status"],
+        "deviation_tolerance_note": (
+            "Provisional environment-configurable research threshold; exceeding it flags "
+            "provider disagreement but does not reject either feed."
+        ),
+        "pairwise_comparisons": pairwise,
+        "consensus_close": None,
+        "consensus_note": "No consensus quote is produced; independent provider observations remain separate.",
+        "comparison_uses_full_series": True,
+        "provider_observation_response_limit": MAX_RETURNED_OBSERVATIONS,
+    }
     return {
         "symbol": "EUR/USD",
         "timeframe": tf,
@@ -212,25 +280,9 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         # Internal-only complete cleaned observations for the V6 data fabric.
         # The API removes this field before returning the response to clients.
         "_source_snapshots": full_rows,
-        "comparison": {
-            "status": comparison_status,
-            "matched_candles": len(common),
-            "latest_matched_candle_open_utc": common[-1] if common else None,
-            "latest_close_difference_pips": latest_diff,
-            "difference_unit": "pips (0.0001 EUR/USD price units)",
-            "deviation_tolerance_pips": tolerance if latest_diff is not None else None,
-            "deviation_status": deviation_status,
-            "deviation_tolerance_note": (
-                "Provisional environment-configurable research threshold; exceeding it flags "
-                "provider disagreement but does not reject either feed."
-            ),
-            "consensus_close": None,
-            "consensus_note": "No consensus quote is produced in Phase 1A; provider observations remain separate.",
-            "comparison_uses_full_series": True,
-            "provider_observation_response_limit": MAX_RETURNED_OBSERVATIONS,
-        },
+        "comparison": comparison,
         "limitations": [
-            "Twelve Data and Yahoo Finance are independent research feeds, not broker bid/ask quotes.",
+            "Twelve Data, Yahoo Finance and optional OANDA are distinct research/provider feeds; OANDA midpoint candles are not executable bid/ask quotes.",
             "Exact timestamp matching does not prove identical venue, liquidity or candle-session conventions.",
             "No provider is assumed to be correct when prices disagree.",
             "Only completed, valid OHLC candles are included.",
@@ -370,58 +422,72 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
         return frame
 
 
+def _fetch_oanda(tf: str) -> pd.DataFrame:
+    return fetch_oanda_candles(tf)
+
+
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch independent providers concurrently; preserve either successful feed."""
+    """Fetch Twelve Data and Yahoo; add authenticated OANDA when configured."""
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
+    oanda_configured = oanda_is_configured()
+    jobs = 3 if oanda_configured else 2
 
-    # The providers are independent. Concurrent execution bounds provider wait
-    # by the slower source (Twelve Data: connect 4s + read 12s; Yahoo: 12s),
-    # rather than their sequential sum. Both calls retain their own HTTP timeout.
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="provider-audit") as pool:
+    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="provider-audit") as pool:
         twelve_future = pool.submit(_fetch_twelve, tf)
         yahoo_future = pool.submit(_fetch_yahoo, tf, interval, period)
-        twelve_frame = None
-        yahoo_frame = None
-        twelve_error = None
-        yahoo_error = None
-        try:
-            twelve_frame = twelve_future.result()
-            if twelve_frame is not None and twelve_frame.empty:
-                twelve_frame = None
-                twelve_error = "Twelve Data returned no candles"
-        except Exception as exc:
-            twelve_error = f"Twelve Data request failed: {type(exc).__name__}"
-        try:
-            yahoo_frame = yahoo_future.result()
-            if yahoo_frame is not None and yahoo_frame.empty:
-                yahoo_frame = None
-                yahoo_error = "Yahoo Finance returned no candles"
-        except Exception as exc:
-            # Preserve the provider's actual terminal reason for diagnosis while
-            # bounding the text and never exposing request headers or credentials.
-            detail = " ".join(str(exc).split())[:220]
-            yahoo_error = f"Yahoo Finance request failed: {type(exc).__name__}: {detail}"
+        oanda_future = pool.submit(_fetch_oanda, tf) if oanda_configured else None
+        frames: dict[str, pd.DataFrame | None] = {
+            "Twelve Data": None, "Yahoo Finance": None
+        }
+        errors: dict[str, str | None] = {
+            "Twelve Data": None, "Yahoo Finance": None
+        }
+        if oanda_configured:
+            frames["OANDA"] = None
+            errors["OANDA"] = None
 
-    result = compare_provider_frames(twelve_frame, yahoo_frame, tf, now=now)
-    if twelve_error:
-        result["providers"]["Twelve Data"]["error"] = twelve_error
-        if "Timeout" in twelve_error:
-            result["providers"]["Twelve Data"]["status"] = "timeout"
-    if yahoo_error:
-        result["providers"]["Yahoo Finance"]["error"] = yahoo_error
-        if "Timeout" in yahoo_error:
-            result["providers"]["Yahoo Finance"]["status"] = "timeout"
-    if twelve_frame is None and yahoo_frame is None:
-        result["comparison"]["status"] = "unavailable"
+        futures = [
+            ("Twelve Data", twelve_future),
+            ("Yahoo Finance", yahoo_future),
+        ]
+        if oanda_future is not None:
+            futures.append(("OANDA", oanda_future))
+        for name, future in futures:
+            try:
+                frame = future.result()
+                if frame is None or frame.empty:
+                    errors[name] = f"{name} returned no candles"
+                else:
+                    frames[name] = frame
+            except Exception as exc:
+                detail = " ".join(str(exc).split())[:220]
+                errors[name] = f"{name} request failed: {type(exc).__name__}: {detail}"
+
+    result = compare_provider_frames(
+        frames["Twelve Data"], frames["Yahoo Finance"], tf, now=now,
+        additional_frames={"OANDA": frames["OANDA"]} if oanda_configured else None,
+    )
+    for name, error in errors.items():
+        if error:
+            result["providers"][name]["error"] = error
+            if "Timeout" in error:
+                result["providers"][name]["status"] = "timeout"
+
+    configured_names = list(frames)
+    available_names = [
+        name for name in configured_names
+        if result["providers"][name]["status"] == "available"
+    ]
+    result["configured_providers"] = configured_names
     result["retrieval_state"] = (
-        "complete" if all(result["providers"][name]["status"] == "available"
-                          for name in ("Twelve Data", "Yahoo Finance"))
-        else "partial" if any(result["providers"][name]["status"] == "available"
-                              for name in ("Twelve Data", "Yahoo Finance"))
+        "complete" if len(available_names) == len(configured_names)
+        else "partial" if available_names
         else "unavailable"
     )
+    if not available_names:
+        result["comparison"]["status"] = "unavailable"
     return result

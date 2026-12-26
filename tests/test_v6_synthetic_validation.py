@@ -5,6 +5,7 @@ from v6.synthetic_validation import (
     compare_candle_series,
     rolling_origin_splits,
     score_directional_probabilities,
+    score_prediction_intervals,
 )
 
 
@@ -68,6 +69,22 @@ class SyntheticValidationTests(unittest.TestCase):
         self.assertGreater(result["brier_skill_vs_climatology"], 0)
         self.assertEqual(sum(x["count"] for x in result["calibration_bins"]), 4)
         self.assertGreater(result["log_loss"], 0)
+
+
+    def test_prediction_interval_coverage_width_and_score(self):
+        result = score_prediction_intervals(
+            actual=[1.0, 2.0, 3.0],
+            lower=[0.5, 2.1, 2.5],
+            upper=[1.5, 2.5, 3.5],
+            nominal_coverage=0.8,
+        )
+        self.assertAlmostEqual(result["empirical_coverage"], 2 / 3)
+        self.assertAlmostEqual(result["mean_interval_width"], 0.8)
+        self.assertGreater(result["mean_interval_score"], result["mean_interval_width"])
+
+    def test_invalid_prediction_interval_rejected(self):
+        with self.assertRaises(SyntheticValidationError):
+            score_prediction_intervals([1.0], [2.0], [1.0])
 
     def test_bad_probabilities_and_labels_rejected(self):
         with self.assertRaises(SyntheticValidationError):

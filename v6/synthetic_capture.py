@@ -246,12 +246,19 @@ class SyntheticCaptureService:
                             "error": errors[symbol],
                         }
         all_quotes = [quote for rows in histories.values() for quote in rows]
+        archive_seed_quotes: list[FXQuote] = []
         for symbol, rows in histories.items():
             if not rows:
                 continue
             with self._lock:
                 previous = self._latest.get(symbol)
                 newest_history = rows[-1]
+                previous_archive_event = self._last_raw_archive_event[symbol]
+                archive_seed_quotes.extend(
+                    quote for quote in rows
+                    if previous_archive_event is None
+                    or quote.timestamp > previous_archive_event
+                )
                 # A REST reconnect seed must never overwrite a newer quote that
                 # this process already received live.
                 if previous is None or newest_history.timestamp > previous.timestamp:
@@ -274,12 +281,23 @@ class SyntheticCaptureService:
                 # The REST seed is already included in the combined history
                 # archive; prevent a later same-second live update being
                 # archived as a second raw sample for that source second.
-                previous_archive_event = self._last_raw_archive_event[symbol]
-                if previous_archive_event is None or newest_history.timestamp > previous_archive_event:
-                    self._last_raw_archive_event[symbol] = newest_history.timestamp
+        if archive_seed_quotes:
+            for start in range(0, len(archive_seed_quotes), 500):
+                batch = archive_seed_quotes[start:start + 500]
+                if self._archive_ticks("ALL", batch):
+                    latest_by_symbol: dict[str, datetime] = {}
+                    for quote in batch:
+                        symbol = quote.base + quote.quote
+                        latest_by_symbol[symbol] = max(
+                            latest_by_symbol.get(symbol, quote.timestamp),
+                            quote.timestamp,
+                        )
+                    with self._lock:
+                        for symbol, stamp in latest_by_symbol.items():
+                            previous = self._last_raw_archive_event[symbol]
+                            if previous is None or stamp > previous:
+                                self._last_raw_archive_event[symbol] = stamp
         if all_quotes:
-            for start in range(0, len(all_quotes), 500):
-                self._archive_ticks("ALL", all_quotes[start:start + 500])
             self._replay_history(all_quotes)
         self._update_state(
             history_seed_status="partial" if errors else "available",

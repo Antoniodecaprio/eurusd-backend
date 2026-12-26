@@ -5,6 +5,7 @@ models, tune thresholds on the test set, or select a preferred price source.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from math import ceil, isfinite, log, sqrt
 from statistics import median
 from typing import Iterable, Mapping, Sequence
@@ -37,9 +38,16 @@ def compare_candle_series(
     def index(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, float]]:
         result: dict[str, dict[str, float]] = {}
         for row in rows:
-            stamp = str(row.get("time", "")).strip()
-            if not stamp:
+            raw_stamp = str(row.get("time", "")).strip()
+            if not raw_stamp:
                 raise SyntheticValidationError("each candle requires a timestamp")
+            try:
+                parsed = datetime.fromisoformat(raw_stamp.replace("Z", "+00:00"))
+                if parsed.tzinfo is None or parsed.utcoffset() is None:
+                    raise ValueError("naive timestamp")
+                stamp = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            except ValueError as exc:
+                raise SyntheticValidationError(f"invalid timezone-aware candle timestamp: {raw_stamp}") from exc
             if stamp in result:
                 raise SyntheticValidationError(f"duplicate candle timestamp: {stamp}")
             values: dict[str, float] = {}

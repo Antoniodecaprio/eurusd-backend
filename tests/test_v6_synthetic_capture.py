@@ -33,6 +33,20 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(status["route_observations"]["CHF"], 0)
         self.assertGreater(status["open_bucket_count"], 0)
 
+
+    def test_future_dated_live_quote_is_rejected_before_latest_state(self):
+        service = SyntheticCaptureService(enabled=False)
+        future = datetime.now(timezone.utc) + timedelta(seconds=20)
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP",
+            "bid": .855,
+            "ask": .8552,
+            "timestamp": future.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        self.assertNotIn("EURGBP", service._latest)
+        self.assertEqual(service.status()["ticks_rejected"], 1)
+
     def test_out_of_order_live_tick_does_not_replace_newer_quote(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)

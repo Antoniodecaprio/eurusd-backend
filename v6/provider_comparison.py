@@ -16,16 +16,17 @@ from typing import Any
 import pandas as pd
 import requests
 
-from .data_quality import normalise_candles
+from .data_quality import normalise_candles, interval_delta
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
 from .oanda import fetch_candles as fetch_oanda_candles, is_configured as oanda_is_configured
-from . import dukascopy_data, biquote_data
+from . import dukascopy_data, biquote_data, alpha_vantage
 
 
 YAHOO_SYMBOL = "EURUSD=X"
 YAHOO_INTERVALS = {
     "M15": ("15m", "60d"),
     "H1": ("60m", "60d"),
+    "D1": ("1d", "5y"),
 }
 TIMEFRAME_PIPS = 0.0001
 # Keep API responses manageable on mobile while retaining full-series comparison.
@@ -33,7 +34,7 @@ MAX_RETURNED_OBSERVATIONS = 200
 PROVIDER_FETCH_TIMEOUT_SECONDS = 25.0
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
-PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0}
+PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0, "D1": 2.0}
 
 # Yahoo's chart endpoint is an unofficial/public web interface, not a feed with
 # a published availability SLA. Protect it from repeated app polling.
@@ -93,7 +94,7 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
     clean, quality = normalise_candles(
         frame, timeframe, provider, now=now, minimum_candles=1
     )
-    delta = pd.Timedelta(minutes=15) if timeframe == "M15" else pd.Timedelta(hours=1)
+    delta = interval_delta(timeframe)
     rows = []
     # Preserve the original provider fetch timestamp. A cache hit must not
     # make old candles appear newly retrieved.
@@ -337,17 +338,29 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 **series_metrics,
             })
 
-    preference = [
-        ("Twelve Data", "Dukascopy"),
-        ("Twelve Data", "BiQuote"),
-        ("Twelve Data", "OANDA"),
-        ("Twelve Data", "Yahoo Finance"),
-        ("BiQuote", "Dukascopy"),
-        ("BiQuote", "OANDA"),
-        ("BiQuote", "Yahoo Finance"),
-        ("Yahoo Finance", "Dukascopy"),
-        ("Yahoo Finance", "OANDA"),
-    ]
+    if tf == "D1":
+        preference = [
+            ("Twelve Data", "Alpha Vantage"),
+            ("Twelve Data", "BiQuote"),
+            ("Twelve Data", "Yahoo Finance"),
+            ("Twelve Data", "OANDA"),
+            ("Alpha Vantage", "BiQuote"),
+            ("Alpha Vantage", "Yahoo Finance"),
+            ("BiQuote", "Yahoo Finance"),
+            ("Yahoo Finance", "OANDA"),
+        ]
+    else:
+        preference = [
+            ("Twelve Data", "Dukascopy"),
+            ("Twelve Data", "BiQuote"),
+            ("Twelve Data", "OANDA"),
+            ("Twelve Data", "Yahoo Finance"),
+            ("BiQuote", "Dukascopy"),
+            ("BiQuote", "OANDA"),
+            ("BiQuote", "Yahoo Finance"),
+            ("Yahoo Finance", "Dukascopy"),
+            ("Yahoo Finance", "OANDA"),
+        ]
     selected_pair = None
     for preferred in preference:
         selected_pair = next(
@@ -416,7 +429,9 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         "_source_snapshots": full_rows,
         "comparison": comparison,
         "limitations": [
-            "Twelve Data, BiQuote, Yahoo Finance and Dukascopy are distinct provider feeds; Dukascopy is historical tick-derived midpoint data, while BiQuote is indicative midpoint data.",
+            "Provider families are not assumed to be statistically independent. BiQuote direct and synthetic routes share its upstream MT5/MATRIKS feeds; synthetic route diversity is not provider diversity.",
+            "Dukascopy provides historical bid/ask tick data aggregated here into same-timestamp midpoint candles; it is not a current streaming quote.",
+            "Alpha Vantage FX_DAILY is a daily reference only. Its FX_INTRADAY endpoint is premium and is not used for free M15/H1 comparisons.",
             "Exact timestamp matching does not prove identical venue, liquidity or candle-session conventions.",
             "No provider is assumed to be correct when prices disagree.",
             "Only completed, valid OHLC candles are included.",
@@ -596,32 +611,49 @@ def redact_biquote_raw_observations(result: dict[str, Any]) -> dict[str, Any]:
 
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch independent EUR/USD feeds concurrently with a bounded wait."""
+    """Fetch timeframe-appropriate EUR/USD feeds concurrently with a bounded wait.
+
+    M15/H1: Twelve Data, Yahoo, Dukascopy historical ticks and BiQuote direct
+    midpoint candles. D1 additionally uses Alpha Vantage FX_DAILY. Dukascopy is
+    never misrepresented as a daily or live source.
+    """
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
     oanda_configured = oanda_is_configured()
+    submitted = {
+        "Twelve Data": lambda pool: pool.submit(_fetch_twelve, tf),
+        "Yahoo Finance": lambda pool: pool.submit(
+            _fetch_yahoo, tf, interval, period
+        ),
+        "BiQuote": lambda pool: pool.submit(biquote_data.fetch_candles, tf),
+    }
+    if tf in {"M15", "H1"}:
+        submitted["Dukascopy"] = lambda pool: pool.submit(
+            dukascopy_data.fetch_candles, tf
+        )
+    if tf == "D1" and alpha_vantage.is_configured():
+        submitted["Alpha Vantage"] = lambda pool: pool.submit(
+            alpha_vantage.fetch_daily_candles
+        )
+    if oanda_configured:
+        submitted["OANDA"] = lambda pool: pool.submit(_fetch_oanda, tf)
+
     pool = ThreadPoolExecutor(
-        max_workers=5 if oanda_configured else 4,
+        max_workers=len(submitted),
         thread_name_prefix="provider-audit",
     )
-    submitted = {
-        "Twelve Data": pool.submit(_fetch_twelve, tf),
-        "Yahoo Finance": pool.submit(_fetch_yahoo, tf, interval, period),
-        "Dukascopy": pool.submit(dukascopy_data.fetch_candles, tf),
-        "BiQuote": pool.submit(biquote_data.fetch_candles, tf),
+    futures = {name: submit(pool) for name, submit in submitted.items()}
+    frames: dict[str, pd.DataFrame | None] = {
+        name: None for name in submitted
     }
-    if oanda_configured:
-        submitted["OANDA"] = pool.submit(_fetch_oanda, tf)
-
-    frames: dict[str, pd.DataFrame | None] = {name: None for name in submitted}
     errors: dict[str, str | None] = {name: None for name in submitted}
     done, pending = wait(
-        list(submitted.values()),
+        list(futures.values()),
         timeout=PROVIDER_FETCH_TIMEOUT_SECONDS,
     )
-    reverse_names = {future: name for name, future in submitted.items()}
+    reverse_names = {future: name for name, future in futures.items()}
     for future in done:
         name = reverse_names[future]
         try:
@@ -639,20 +671,20 @@ def fetch_provider_evidence(timeframe: str, *,
         errors[name] = (
             f"{name} request exceeded {PROVIDER_FETCH_TIMEOUT_SECONDS:.0f}s provider-evidence deadline"
         )
-    # Running Python threads cannot be force-killed; the adapters use bounded
-    # HTTP timeouts and caches. Do not make the request wait for a slow provider.
+    # Running Python threads cannot be force-killed. Each adapter therefore
+    # carries its own short HTTP timeout and bounded retry/deadline policy.
     pool.shutdown(wait=False, cancel_futures=True)
 
+    additional = {
+        name: frame for name, frame in frames.items()
+        if name not in {"Twelve Data", "Yahoo Finance"}
+    }
     result = compare_provider_frames(
         frames["Twelve Data"],
         frames["Yahoo Finance"],
         tf,
         now=now,
-        additional_frames={
-            "Dukascopy": frames["Dukascopy"],
-            "BiQuote": frames["BiQuote"],
-            **({"OANDA": frames["OANDA"]} if oanda_configured else {}),
-        },
+        additional_frames=additional,
     )
     for name, error in errors.items():
         if error:
@@ -672,6 +704,15 @@ def fetch_provider_evidence(timeframe: str, *,
         else "partial" if available_names
         else "unavailable"
     )
+    result["source_role_policy"] = {
+        "M15": ["Twelve Data", "BiQuote", "Dukascopy historical", "Yahoo Finance"],
+        "H1": ["Twelve Data", "BiQuote", "Dukascopy historical", "Yahoo Finance"],
+        "D1": ["Twelve Data", "Alpha Vantage FX_DAILY", "BiQuote", "Yahoo Finance"],
+    }
+    if tf == "D1" and not alpha_vantage.is_configured():
+        result["optional_source_status"] = {
+            "Alpha Vantage": "not_configured"
+        }
     if not available_names:
         result["comparison"]["status"] = "unavailable"
     return result

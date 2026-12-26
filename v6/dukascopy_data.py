@@ -54,6 +54,22 @@ def _side_frame(items: Any) -> pd.DataFrame:
     return frame
 
 
+def _duka_session(duka: Any) -> Any:
+    """Use the request headers documented by the Dukascopy feed maintainer."""
+    session = duka.create_session(retries=7)
+    original_send = session.send
+
+    def send_with_chart_headers(request: Any, **kwargs: Any) -> Any:
+        request.headers.update({
+            "Origin": "https://chart.dukascopy.com",
+            "Referer": "https://chart.dukascopy.com",
+        })
+        return original_send(request, **kwargs)
+
+    session.send = send_with_chart_headers
+    return session
+
+
 def _fetch_side(duka: Any, instrument: Any, interval: int, unit: Any,
                 side: Any, start: datetime, end: datetime) -> pd.DataFrame:
     items = duka.fetch_candles(
@@ -64,12 +80,13 @@ def _fetch_side(duka: Any, instrument: Any, interval: int, unit: Any,
         start=start,
         end=end,
         version=2,
+        create_session=lambda: _duka_session(duka),
     )
     return _side_frame(items)
 
 
 def fetch_candles(timeframe: str) -> pd.DataFrame:
-    """Fetch completed Dukascopy midpoint candles for M15, H1 or D1."""
+    """Fetch completed Dukascopy midpoint candles for M15 or H1."""
     tf = timeframe.upper()
     if tf not in _INTERVALS:
         raise ValueError(f"Unsupported Dukascopy timeframe: {timeframe}")

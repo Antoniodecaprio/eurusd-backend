@@ -100,12 +100,19 @@ class FXQuoteBook:
                 if item.knowledge_time <= as_of
             ]
             if eligible:
-                identities = {(item.source, item.bid, item.ask) for item in eligible}
+                # SignalR feeds may emit several legitimate quote changes within
+                # one source timestamp second. When receipt times are verified,
+                # the last quote actually received is the current quote state.
+                verified = [item for item in eligible if item.available_at is not None]
+                candidates = verified if verified else eligible
+                latest_knowledge = max(item.knowledge_time for item in candidates)
+                latest = [item for item in candidates if item.knowledge_time == latest_knowledge]
+                identities = {(item.source, item.bid, item.ask) for item in latest}
                 if len(identities) > 1:
                     raise SyntheticFXError(
                         f"ambiguous same-time sources for {base}/{quote}"
                     )
-                return eligible[0]
+                return latest[-1]
             position = first - 1
         return None
 
@@ -335,16 +342,32 @@ def aggregate_synthetic_candles(
     """
     if minimum_observations < 2:
         raise SyntheticFXError("minimum_observations must be at least two")
-    ordered = sorted(observations, key=lambda q: q.timestamp)
+    ordered = sorted(
+        observations,
+        key=lambda q: (q.available_at or q.timestamp, q.timestamp),
+    )
     buckets: dict[datetime, list[SyntheticQuote]] = {}
-    seen: set[datetime] = set()
+    seen: set[tuple[datetime, datetime | None]] = set()
+    event_seen: dict[datetime, list[SyntheticQuote]] = {}
     for q in ordered:
         _require_utc(q.timestamp)
+        _require_utc(q.available_at)
         if not (isfinite(q.bid) and isfinite(q.ask) and 0 < q.bid <= q.ask):
             raise SyntheticFXError("invalid synthetic quote supplied to candle aggregator")
-        if q.timestamp in seen:
-            raise SyntheticFXError("duplicate synthetic observation timestamp")
-        seen.add(q.timestamp)
+        identity = (q.timestamp, q.available_at if q.availability_timestamps_verified else None)
+        if identity in seen:
+            raise SyntheticFXError("duplicate synthetic observation identity")
+        same_event = event_seen.setdefault(q.timestamp, [])
+        if same_event and not (
+            q.availability_timestamps_verified
+            and all(item.availability_timestamps_verified for item in same_event)
+            and q.available_at not in {item.available_at for item in same_event}
+        ):
+            raise SyntheticFXError(
+                "multiple same-second observations require distinct verified receipt timestamps"
+            )
+        seen.add(identity)
+        same_event.append(q)
         buckets.setdefault(_bucket_start(q.timestamp, timeframe), []).append(q)
 
     candles: list[dict[str, object]] = []
@@ -389,6 +412,8 @@ def aggregate_synthetic_candles(
             "range_variance_garman_klass": gk,
             "range_variance_rogers_satchell": rs,
             "observation_count": len(rows),
+            "unique_event_seconds": len({q.timestamp for q in rows}),
+            "same_second_update_count": len(rows) - len({q.timestamp for q in rows}),
             "max_component_skew_ms": max(q.component_skew_ms for q in rows),
             "max_component_age_ms": max(q.max_component_age_ms for q in rows),
             "available_at": max(q.available_at for q in rows).isoformat().replace("+00:00", "Z"),

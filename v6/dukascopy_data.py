@@ -21,7 +21,6 @@ _LOOKBACK_DAYS = {"M15": 30, "H1": 90, "D1": 730}
 _INTERVALS = {
     "M15": (15, "MINUTE"),
     "H1": (1, "HOUR"),
-    "D1": (1, "DAY"),
 }
 
 
@@ -100,10 +99,10 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
         frame = pd.DataFrame(index=common)
         for column in ("Open", "High", "Low", "Close"):
             frame[column] = (bid[column] + ask[column]) / 2.0
-        frame["SpreadOpen"] = ask["Open"] - bid["Open"]
-        frame["SpreadHigh"] = ask["High"] - bid["High"]
-        frame["SpreadLow"] = ask["Low"] - bid["Low"]
-        frame["SpreadClose"] = ask["Close"] - bid["Close"]
+        frame["AskMinusBidOpen"] = ask["Open"] - bid["Open"]
+        frame["AskMinusBidHigh"] = ask["High"] - bid["High"]
+        frame["AskMinusBidLow"] = ask["Low"] - bid["Low"]
+        frame["AskMinusBidClose"] = ask["Close"] - bid["Close"]
         frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
         if frame.empty:
             raise DukascopyError("Dukascopy returned no matched valid bid/ask candles")

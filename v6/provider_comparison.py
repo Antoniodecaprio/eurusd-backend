@@ -1,7 +1,7 @@
-"""Independent Twelve Data and Yahoo Finance evidence for EUR/USD.
+"""Independent EUR/USD candle evidence from Twelve Data, Yahoo and optional OANDA.
 
-This module compares research-feed observations only. It does not select a
-preferred provider, create a trading signal, or average prices into a quote.
+This module compares provider observations only. It does not select a preferred
+price, create a trading signal, or average prices into a synthetic quote.
 """
 from __future__ import annotations
 
@@ -220,8 +220,8 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             })
 
     preference = [
-        ("Twelve Data", "Yahoo Finance"),
         ("Twelve Data", "OANDA"),
+        ("Twelve Data", "Yahoo Finance"),
         ("Yahoo Finance", "OANDA"),
     ]
     selected_pair = None

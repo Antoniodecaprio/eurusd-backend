@@ -50,6 +50,52 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(service._latest["EURGBP"].timestamp, newest)
         self.assertEqual(service.status()["out_of_order_ticks"], 1)
 
+
+    def test_historical_replay_uses_route_specific_event_times(self):
+        from v6.synthetic_capture import SyntheticCaptureService
+        from v6.synthetic_fx import FXQuote
+
+        base = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+        quotes = []
+        values = {
+            "GBP": (
+                ("EUR", "GBP", .855, .856),
+                ("GBP", "USD", 1.270, 1.271),
+                (0, 15, 30),
+            ),
+            "JPY": (
+                ("EUR", "JPY", 160.0, 160.1),
+                ("USD", "JPY", 147.0, 147.1),
+                (2, 17, 32),
+            ),
+            "CHF": (
+                ("EUR", "CHF", .95, .951),
+                ("USD", "CHF", .88, .881),
+                (4, 19, 34),
+            ),
+        }
+        for route, (leg_a, leg_b, offsets) in values.items():
+            for offset, multiplier in zip(offsets, (1.0, 1.0001, 1.0002)):
+                stamp = base + timedelta(seconds=offset)
+                quotes.append(FXQuote(
+                    leg_a[0], leg_a[1], leg_a[2] * multiplier,
+                    leg_a[3] * multiplier, stamp, "BiQuote:ScoreCM.com",
+                ))
+                quotes.append(FXQuote(
+                    leg_b[0], leg_b[1], leg_b[2] * multiplier,
+                    leg_b[3] * multiplier, stamp, "BiQuote:ScoreCM.com",
+                ))
+        service = SyntheticCaptureService(enabled=False)
+        archived = {}
+        service._archive_candles = lambda route, timeframe, rows: archived.setdefault(
+            (route, timeframe), []
+        ).extend(rows)
+        service._replay_history(quotes)
+        for route in ("GBP", "JPY", "CHF"):
+            self.assertEqual(service.status()["route_observations"][route], 3)
+            self.assertTrue(archived[(route, "M15")])
+            self.assertEqual(archived[(route, "M15")][0]["observation_count"], 3)
+
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)
         service.start()

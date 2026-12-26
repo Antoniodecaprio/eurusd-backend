@@ -17,7 +17,7 @@ class SyntheticForecastError(ValueError):
     """Synthetic forecast data are invalid or cannot be aligned causally."""
 
 
-def _normalise_direct(candles: pd.DataFrame) -> pd.DataFrame:
+def _normalise_direct(candles: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     if candles is None or candles.empty:
         raise SyntheticForecastError("direct_eurusd_candles_unavailable")
     frame = candles.copy()
@@ -48,11 +48,19 @@ def _normalise_direct(candles: pd.DataFrame) -> pd.DataFrame:
     frame = frame.loc[envelope]
     if frame.index.has_duplicates or not frame.index.is_monotonic_increasing:
         raise SyntheticForecastError("direct_candle_index_not_strictly_ordered")
+    interval = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1)}.get(
+        timeframe.strip().upper()
+    )
+    if interval is None:
+        raise SyntheticForecastError("unsupported_direct_candle_timeframe")
+    # OHLC is known only after the candle has closed; do not make the candle's
+    # closing features appear available at its opening timestamp.
+    frame.index = frame.index + interval
     return frame
 
 
 def _synthetic_route_frame(
-    route: str, rows: Sequence[Mapping[str, Any]]
+    route: str, rows: Sequence[Mapping[str, Any]], timeframe: str
 ) -> pd.DataFrame:
     eligible = [
         dict(row) for row in rows
@@ -78,12 +86,19 @@ def _synthetic_route_frame(
     frame = frame[np.isfinite(frame["close"]) & (frame["close"] > 0)]
     frame = frame.sort_values("time").drop_duplicates("time", keep="last")
     frame = frame.set_index("time")[["close", "spread_bps"]]
+    interval = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1)}.get(
+        timeframe.strip().upper()
+    )
+    if interval is None:
+        raise SyntheticForecastError("unsupported_synthetic_candle_timeframe")
+    frame.index = frame.index + interval
     return frame
 
 
 def _make_features(
     direct: pd.DataFrame,
     synthetic_by_route: Mapping[str, Sequence[Mapping[str, Any]]],
+    timeframe: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     close = direct["close"].astype(float)
     log_close = np.log(close)
@@ -105,7 +120,7 @@ def _make_features(
     route_counts: dict[str, int] = {}
     for route in ("GBP", "JPY", "CHF"):
         rows = synthetic_by_route.get(route) or []
-        route_frame = _synthetic_route_frame(route, rows)
+        route_frame = _synthetic_route_frame(route, rows, timeframe)
         route_counts[route] = len(route_frame)
         if route_frame.empty:
             continue
@@ -209,9 +224,9 @@ def fit_synthetic_challenger(
         return {"status": "unavailable", "reason": "unsupported_timeframe_or_horizon"}
     if minimum_training_size < 40 or minimum_oos_origins < 3:
         raise ValueError("validation size controls are too small")
-    direct = _normalise_direct(direct_candles)
+    direct = _normalise_direct(direct_candles, tf)
     baseline_features, augmented_features, data_diagnostics = _make_features(
-        direct, synthetic_by_route
+        direct, synthetic_by_route, tf
     )
     log_close = np.log(direct["close"])
     target_return = log_close.shift(-horizon) - log_close
@@ -328,7 +343,8 @@ def fit_synthetic_challenger(
         and current_origin == direct.index[-1]
         and int(matured.sum()) >= minimum_training_size
     ):
-        full_train = matured
+        current_position = int(direct.index.get_indexer([current_origin])[0])
+        full_train = matured & ((direct_positions + horizon) < current_position)
         current_probability = _fit_probability(
             x_aug_frame.to_numpy(dtype=float)[full_train],
             y_values[full_train].astype(int),

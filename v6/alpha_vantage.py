@@ -112,6 +112,8 @@ def fetch_daily_candles(*, force_refresh: bool = False) -> pd.DataFrame:
         "symbol": "EUR/USD",
         "provider_timeframe": "D1",
         "price_component": "provider_daily_ohlc",
+        "timestamp_convention": "provider_calendar_date_label_utc_midnight_not_verified_session_open",
+        "daily_session_alignment": "not_verified_against_Twelve_Data_or_MT5_D1_boundary",
         "source_fetched_at_utc": fetched_at,
         "retrieved_at_utc": fetched_at,
         "cache_status": "miss",

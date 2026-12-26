@@ -108,11 +108,24 @@ class IntelligenceStore:
         })
 
     def recent_source_series_by_id(
-        self, series_id: str, limit: int = 50
+        self,
+        series_id: str,
+        limit: int = 50,
+        *,
+        include_observations: bool = False,
     ) -> list[dict[str, Any]]:
-        """List immutable observation snapshots for one exact series identifier."""
+        """List immutable series snapshots, optionally including the JSON observations.
+
+        The optional full-row mode avoids one PostgREST round trip per snapshot.
+        Keep limits bounded because raw tick snapshots are larger than candle snapshots.
+        """
+        fields = (
+            "*"
+            if include_observations
+            else "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at"
+        )
         return self._request("GET", "v6_source_series_snapshots", params={
-            "select": "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at",
+            "select": fields,
             "series_id": f"eq.{series_id}",
             "order": "retrieved_at.desc",
             "limit": str(max(1, min(int(limit), 100))),

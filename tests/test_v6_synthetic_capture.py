@@ -11,7 +11,7 @@ class SyntheticCaptureTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         event = now.replace(microsecond=0)
         seed_time = event - timedelta(seconds=1)
-        receipt = now - timedelta(seconds=2)
+        receipt = now - timedelta(milliseconds=200)
         service._latest = {
             "EURGBP": FXQuote("EUR", "GBP", .8550, .8552, seed_time, "BiQuote:ScoreCM.com", receipt),
             "GBPUSD": FXQuote("GBP", "USD", 1.2700, 1.2702, seed_time, "BiQuote:ScoreCM.com", receipt),

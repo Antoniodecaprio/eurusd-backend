@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import os
+import threading
+import time
 from typing import Any
 
 import pandas as pd
@@ -28,6 +31,37 @@ MAX_RETURNED_OBSERVATIONS = 200
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
 PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0}
+
+# Yahoo's chart endpoint is an unofficial/public web interface, not a feed with
+# a published availability SLA. Protect it from repeated app polling.
+_YAHOO_CACHE_TTL_SECONDS = {"M15": 60, "H1": 300}
+_YAHOO_COOLDOWN_BASE_SECONDS = 60
+_YAHOO_COOLDOWN_MAX_SECONDS = 900
+_YAHOO_CACHE: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
+_YAHOO_CACHE_LOCK = threading.Lock()  # single-flight: only one Yahoo fetch at a time
+_YAHOO_COOLDOWN_UNTIL = 0.0
+_YAHOO_429_STREAK = 0
+
+
+class YahooRateLimitError(RuntimeError):
+    """Yahoo explicitly rate-limited this process; do not fail over immediately."""
+
+
+def _retry_after_seconds(response: Any) -> float | None:
+    raw = response.headers.get("Retry-After") if getattr(response, "headers", None) else None
+    if not raw:
+        return None
+    try:
+        return max(0.0, min(float(raw), _YAHOO_COOLDOWN_MAX_SECONDS))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, min((retry_at - datetime.now(timezone.utc)).total_seconds(),
+                                _YAHOO_COOLDOWN_MAX_SECONDS))
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def _deviation_tolerance(timeframe: str) -> float:
@@ -175,14 +209,9 @@ def _fetch_twelve(tf: str) -> pd.DataFrame:
     return fetch_twelve_data_candles(tf)
 
 
-def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
-    """Fetch Yahoo's public chart endpoint directly, avoiding yfinance crumb/session failures.
-
-    Yahoo's chart API returns epoch timestamps and quote arrays. Try both public
-    chart hosts, with a bounded request timeout; never silently substitute
-    Twelve Data candles into the Yahoo evidence slot.
-    """
-    last_error: Exception | None = None
+def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
+    """Fetch one Yahoo chart response; do not multiply requests after HTTP 429."""
+    global _YAHOO_COOLDOWN_UNTIL, _YAHOO_429_STREAK
     params = {"interval": interval, "range": period, "events": "history"}
     headers = {
         "User-Agent": (
@@ -191,10 +220,25 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
         ),
         "Accept": "application/json,text/plain,*/*",
     }
-    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+    last_error: Exception | None = None
+    for host_index, host in enumerate(("query1.finance.yahoo.com", "query2.finance.yahoo.com")):
         url = f"https://{host}/v8/finance/chart/{YAHOO_SYMBOL}"
         try:
             response = requests.get(url, params=params, headers=headers, timeout=(4, 8))
+            if response.status_code == 429:
+                retry_after = _retry_after_seconds(response)
+                _YAHOO_429_STREAK += 1
+                backoff = min(
+                    _YAHOO_COOLDOWN_BASE_SECONDS * (2 ** min(_YAHOO_429_STREAK - 1, 4)),
+                    _YAHOO_COOLDOWN_MAX_SECONDS,
+                )
+                cooldown = retry_after if retry_after is not None else backoff
+                _YAHOO_COOLDOWN_UNTIL = max(_YAHOO_COOLDOWN_UNTIL,
+                                            time.monotonic() + cooldown)
+                raise YahooRateLimitError(
+                    f"Yahoo HTTP 429; cooldown {int(cooldown)}s; "
+                    "no immediate alternate-host retry"
+                )
             response.raise_for_status()
             payload = response.json()
             chart = payload.get("chart") or {}
@@ -227,13 +271,41 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
                 raise ValueError("Yahoo chart response contained no complete OHLC candles")
             frame.attrs["source"] = "Yahoo Finance (chart API)"
             frame.attrs["symbol"] = YAHOO_SYMBOL
+            _YAHOO_429_STREAK = 0
+            _YAHOO_COOLDOWN_UNTIL = 0.0
             return frame
+        except YahooRateLimitError:
+            raise
         except Exception as exc:
             last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if host_index == 0 and status is not None and status < 500:
+                break
     raise RuntimeError(
-        f"Yahoo Finance chart API failed on both hosts: "
+        f"Yahoo Finance chart API failed: "
         f"{type(last_error).__name__}: {str(last_error)[:180]}"
     ) from last_error
+
+
+def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
+    """Cached, single-flight Yahoo fetch with a process-wide 429 circuit breaker."""
+    global _YAHOO_COOLDOWN_UNTIL
+    key = (tf.upper(), interval, period)
+    with _YAHOO_CACHE_LOCK:
+        now = time.monotonic()
+        cached = _YAHOO_CACHE.get(key)
+        ttl = _YAHOO_CACHE_TTL_SECONDS.get(tf.upper(), 60)
+        if cached and now - cached[0] < ttl:
+            return cached[1].copy()
+        if now < _YAHOO_COOLDOWN_UNTIL:
+            remaining = int(_YAHOO_COOLDOWN_UNTIL - now)
+            raise YahooRateLimitError(
+                f"Yahoo rate-limit cooldown active ({remaining}s remaining); "
+                "cached data unavailable or expired"
+            )
+        frame = _fetch_yahoo_uncached(tf, interval, period)
+        _YAHOO_CACHE[key] = (time.monotonic(), frame.copy())
+        return frame
 
 
 def fetch_provider_evidence(timeframe: str, *,

@@ -113,13 +113,22 @@ class StackedIntelligenceTests(unittest.TestCase):
 
     def test_provider_comparison_preserves_both_independent_source_snapshots(self):
         row = {"candle_open_utc": "2026-12-01T00:00:00+00:00",
-               "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805}
+               "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+               "retrieved_at_utc": "2026-12-01T00:15:02+00:00"}
         evidence = {
             "symbol": "EUR/USD", "timeframe": "H1",
             "retrieved_at_utc": "2026-12-01T01:00:00+00:00",
             "providers": {
-                "Twelve Data": {"quality": {"ready": True}},
-                "Yahoo Finance": {"quality": {"ready": True}},
+                "Twelve Data": {
+                    "quality": {"ready": True}, "source_fetched_at_utc": "2026-12-01T00:15:02+00:00",
+                    "freshness_status": "fresh", "cache_status": "hit",
+                    "cache_age_seconds": 30, "stale_cache_fallback": False,
+                },
+                "Yahoo Finance": {
+                    "quality": {"ready": True}, "source_fetched_at_utc": "2026-12-01T00:14:00+00:00",
+                    "freshness_status": "fresh", "cache_status": "hit",
+                    "cache_age_seconds": 45, "stale_cache_fallback": False,
+                },
             },
             "_source_snapshots": {"Twelve Data": [row], "Yahoo Finance": [row]},
         }
@@ -127,6 +136,10 @@ class StackedIntelligenceTests(unittest.TestCase):
         self.assertEqual(set(snapshots), {"Twelve Data", "Yahoo Finance"})
         self.assertNotEqual(snapshots["Twelve Data"].provider_family,
                             snapshots["Yahoo Finance"].provider_family)
+        self.assertEqual(snapshots["Twelve Data"].retrieved_at, "2026-12-01T00:15:02+00:00")
+        self.assertEqual(snapshots["Yahoo Finance"].retrieved_at, "2026-12-01T00:14:00+00:00")
+        self.assertEqual(snapshots["Twelve Data"].quality["cache_status"], "hit")
+        self.assertEqual(snapshots["Twelve Data"].quality["cache_age_seconds"], 30)
 
     def test_biquote_without_lineage_is_not_declared_independent(self):
         snap = build_data_snapshot(self.frame, {"source": "BiQuote"})

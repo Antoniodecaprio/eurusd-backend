@@ -31,6 +31,12 @@ from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
 from v6 import scheduler_state
 from v6.ops_api import router as ops_router
+from v6.synthetic_api import router as synthetic_fx_router
+from v6.synthetic_capture import (
+    get_capture_service as get_synthetic_capture_service,
+    start_capture_service,
+    stop_capture_service,
+)
 from v6.runtime_guard import (
     HEAVY, HeavyGateRejected, HeavyRouteGateMiddleware, PROCESS_STARTED_AT,
     DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, memory_limit, rss_mb,
@@ -449,6 +455,7 @@ app.include_router(aire_readonly_router)
 app.include_router(macro_live_router)
 app.include_router(arima_jobs_router)
 app.include_router(ops_router)
+app.include_router(synthetic_fx_router)
 
 # Registered before CORS so CORS remains the outer middleware and its headers
 # are preserved on 503 admission-control responses.
@@ -493,7 +500,13 @@ def start_background_currency_scheduler() -> None:
     _log_v6_memory_profile("module_import_done")
     _start_currency_forecast_scheduler()
     _start_aire_reflection_scheduler()
+    start_capture_service()
     _log_v6_memory_profile("startup_done")
+
+
+@app.on_event("shutdown")
+def stop_background_synthetic_capture() -> None:
+    stop_capture_service()
 
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
@@ -587,6 +600,7 @@ def status():
         "aire_scheduler_configuration_source": "V6 Render staging process; daily 02:30 UTC while awake with catch-up on the next instance wake",
         "aire_scheduler_details": _aire_scheduler_snapshot(),
         "currency_forecast_scheduler": scheduler_state.snapshot("currency_forecast"),
+        "synthetic_fx_capture": get_synthetic_capture_service().status(),
         "process": {
             "started_at_utc": PROCESS_STARTED_AT.isoformat(),
             "uptime_seconds": round(uptime_seconds(), 1),

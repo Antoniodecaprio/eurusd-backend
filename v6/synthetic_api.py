@@ -122,7 +122,7 @@ def synthetic_fx_compare(
     try:
         direct_frame, direct_metadata = fetch_timeframe(tf, minimum_candles=100)
         synthetic_rows = load_synthetic_candles(
-            selected_route, tf, limit=100, model_eligible_only=False
+            selected_route, tf, limit=limit, model_eligible_only=False
         )
     except Exception as exc:
         raise HTTPException(

@@ -29,6 +29,9 @@ class SyntheticCaptureTests(unittest.TestCase):
         })
         status = service.status()
         self.assertEqual(status["route_observations"]["GBP"], 1)
+        self.assertEqual(status["live_route_observations"]["GBP"], 1)
+        self.assertEqual(status["historical_route_observations"]["GBP"], 0)
+        self.assertEqual(status["ticks_received_by_symbol"]["EURGBP"], 1)
         self.assertEqual(status["route_observations"]["JPY"], 0)
         self.assertEqual(status["route_observations"]["CHF"], 0)
         self.assertGreater(status["open_bucket_count"], 0)
@@ -159,6 +162,8 @@ class SyntheticCaptureTests(unittest.TestCase):
         service._replay_history(quotes)
         for route in ("GBP", "JPY", "CHF"):
             self.assertEqual(service.status()["route_observations"][route], 3)
+            self.assertEqual(service.status()["historical_route_observations"][route], 3)
+            self.assertEqual(service.status()["live_route_observations"][route], 0)
             self.assertTrue(archived[(route, "M15")])
             self.assertEqual(archived[(route, "M15")][0]["observation_count"], 3)
 

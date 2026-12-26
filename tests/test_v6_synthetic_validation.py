@@ -34,6 +34,21 @@ class SyntheticValidationTests(unittest.TestCase):
         self.assertEqual(result["right_match_coverage"], 1.0)
         self.assertEqual(result["left_match_coverage"], 0.5)
 
+
+    def test_equivalent_timezone_offsets_align_to_same_utc_instant(self):
+        left = [{"time": "2026-12-01T10:00:00Z", "open": 1.1, "high": 1.102,
+                 "low": 1.099, "close": 1.101}]
+        right = [{"time": "2026-12-01T13:00:00+03:00", "open": 1.1, "high": 1.102,
+                  "low": 1.099, "close": 1.101}]
+        result = compare_candle_series(left, right)
+        self.assertEqual(result["matched_candles"], 1)
+
+    def test_naive_timestamp_rejected(self):
+        left = [{"time": "2026-12-01T10:00:00", "open": 1.1, "high": 1.102,
+                 "low": 1.099, "close": 1.101}]
+        with self.assertRaisesRegex(SyntheticValidationError, "timezone-aware"):
+            compare_candle_series(left, left)
+
     def test_duplicate_timestamps_rejected(self):
         rows = self.candles()
         with self.assertRaisesRegex(SyntheticValidationError, "duplicate"):

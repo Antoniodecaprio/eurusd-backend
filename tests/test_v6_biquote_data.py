@@ -78,6 +78,26 @@ class BiQuoteDataTests(unittest.TestCase):
         with self.assertRaises(BiQuoteDataError):
             _parse_bars(payload, "H1")
 
+
+    def test_parse_closed_daily_midpoint_bars(self):
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        payload = {
+            "symbol": "EURUSD", "interval": "1d",
+            "bars": [
+                {"openTime": "2026-12-24T00:00:00Z", "open": 1.17, "high": 1.18,
+                 "low": 1.16, "close": 1.175, "tickVolume": 1000,
+                 "isOpen": False, "backfilled": False},
+                {"openTime": "2026-12-25T00:00:00Z", "open": 1.175, "high": 1.18,
+                 "low": 1.17, "close": 1.176, "tickVolume": 800,
+                 "isOpen": False, "backfilled": False},
+            ],
+        }
+        frame = _parse_bars(payload, "D1", now=now)
+        self.assertEqual(len(frame), 2)
+        self.assertEqual(frame.attrs["provider_timeframe"], "D1")
+        self.assertEqual(frame.attrs["provider_returned_bar_count"], 2)
+        self.assertEqual(frame.attrs["activity_measure_semantics"], "quote_update_count")
+
     def test_fetch_candles_uses_documented_ohlc_endpoint_and_cache(self):
         reset_cache_for_tests()
         payload = {

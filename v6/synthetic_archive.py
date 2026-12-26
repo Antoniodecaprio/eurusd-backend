@@ -1,0 +1,219 @@
+"""Immutable append-only archive for raw BiQuote ticks and synthetic FX candles.
+
+Uses the existing v6_source_series_snapshots table through IntelligenceStore;
+no schema migration or additional database dependency is required.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from typing import Any, Iterable
+
+from .intelligence.store import IntelligenceStore
+from .synthetic_fx import FXQuote
+
+RAW_TICK_SERIES_PREFIX = "BIQUOTE_TICK:"
+SYNTHETIC_CANDLE_SERIES_PREFIX = "SYNTHETIC_EURUSD:"
+
+
+def _utc_iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("archive timestamps must be timezone-aware")
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _content_snapshot(
+    series_id: str,
+    provider: str,
+    observations: list[dict[str, Any]],
+    *,
+    retrieved_at: datetime | None = None,
+) -> dict[str, Any]:
+    if not observations:
+        raise ValueError("synthetic archive refuses empty observation batches")
+    captured = _utc_iso(retrieved_at or datetime.now(timezone.utc))
+    identity = {
+        "series_id": series_id,
+        "provider": provider,
+        "observations": observations,
+    }
+    digest = sha256(json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")).hexdigest()
+    times = [
+        str(row.get("observed_at") or row.get("time"))
+        for row in observations
+        if row.get("observed_at") or row.get("time")
+    ]
+    return {
+        "snapshot_id": digest,
+        "series_id": series_id,
+        "provider": provider,
+        "retrieved_at": captured,
+        "observation_count": len(observations),
+        "first_observation_at": min(times) if times else None,
+        "last_observation_at": max(times) if times else None,
+        "observations": observations,
+        "schema_version": "1.0",
+    }
+
+
+def quote_to_record(quote: FXQuote) -> dict[str, Any]:
+    return {
+        "observed_at": _utc_iso(quote.timestamp),
+        "available_at": _utc_iso(quote.available_at),
+        "base": quote.base,
+        "quote": quote.quote,
+        "bid": float(quote.bid),
+        "ask": float(quote.ask),
+        "mid": (float(quote.bid) + float(quote.ask)) / 2.0,
+        "source": quote.source,
+        "availability_timestamp_verified": quote.available_at is not None,
+        "price_semantics": "provider_bid_ask_quote",
+    }
+
+
+def persist_tick_quotes(
+    symbol: str,
+    quotes: Iterable[FXQuote],
+    *,
+    provider: str = "BiQuote",
+    store: IntelligenceStore | None = None,
+) -> dict[str, Any]:
+    pair = str(symbol).strip().upper()
+    records = [quote_to_record(item) for item in quotes]
+    snapshot = _content_snapshot(
+        f"{RAW_TICK_SERIES_PREFIX}{pair}", provider, records
+    )
+    target = store or IntelligenceStore(request_timeout=8.0)
+    saved = bool(target.save_source_series_snapshot(snapshot))
+    return {
+        "status": "persisted" if saved else "duplicate_or_unconfirmed",
+        "snapshot_id": snapshot["snapshot_id"],
+        "series_id": snapshot["series_id"],
+        "rows": len(records),
+        "provider": provider,
+    }
+
+
+def persist_synthetic_candles(
+    route_name: str,
+    timeframe: str,
+    candles: Iterable[dict[str, Any]],
+    *,
+    provider: str = "synthetic_fx_engine_v1",
+    store: IntelligenceStore | None = None,
+) -> dict[str, Any]:
+    route = str(route_name).strip().upper()
+    tf = str(timeframe).strip().upper()
+    if route not in {"GBP", "JPY", "CHF"} or tf not in {"M15", "H1", "H4"}:
+        raise ValueError("unsupported synthetic route or timeframe")
+    records = [dict(row) for row in candles]
+    for row in records:
+        if not row.get("time"):
+            raise ValueError("synthetic candle requires a bucket timestamp")
+        if row.get("model_eligible") is not True:
+            row["model_eligible"] = False
+        row.setdefault("complete", False)
+        row.setdefault("source_independence_status", "not_verified")
+    snapshot = _content_snapshot(
+        f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}", provider, records
+    )
+    target = store or IntelligenceStore(request_timeout=8.0)
+    saved = bool(target.save_source_series_snapshot(snapshot))
+    return {
+        "status": "persisted" if saved else "duplicate_or_unconfirmed",
+        "snapshot_id": snapshot["snapshot_id"],
+        "series_id": snapshot["series_id"],
+        "rows": len(records),
+        "model_eligible_rows": sum(row.get("model_eligible") is True for row in records),
+    }
+
+
+def _load_series_snapshots(
+    series_id: str,
+    *,
+    limit: int = 50,
+    store: IntelligenceStore | None = None,
+) -> list[dict[str, Any]]:
+    target = store or IntelligenceStore(request_timeout=8.0)
+    manifests = target.recent_source_series_by_id(series_id, limit=limit)
+    loaded = []
+    for manifest in manifests:
+        snapshot = target.get_source_series_snapshot(str(manifest["snapshot_id"]))
+        if snapshot and isinstance(snapshot.get("observations"), list):
+            loaded.append(snapshot)
+    return loaded
+
+
+def load_tick_quotes(
+    symbol: str,
+    *,
+    limit: int = 50,
+    store: IntelligenceStore | None = None,
+) -> list[FXQuote]:
+    pair = str(symbol).strip().upper()
+    snapshots = _load_series_snapshots(
+        f"{RAW_TICK_SERIES_PREFIX}{pair}", limit=limit, store=store
+    )
+    latest_by_identity: dict[tuple[str, str | None], FXQuote] = {}
+    for snapshot in reversed(snapshots):
+        for row in snapshot.get("observations") or []:
+            try:
+                timestamp = datetime.fromisoformat(
+                    str(row["observed_at"]).replace("Z", "+00:00")
+                )
+                available = (
+                    datetime.fromisoformat(str(row["available_at"]).replace("Z", "+00:00"))
+                    if row.get("available_at") else None
+                )
+                quote = FXQuote(
+                    pair[:3], pair[3:],
+                    float(row["bid"]), float(row["ask"]),
+                    timestamp.astimezone(timezone.utc),
+                    str(row.get("source") or snapshot.get("provider") or "archive:source_unreported"),
+                    available.astimezone(timezone.utc) if available else None,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            key = (_utc_iso(quote.timestamp) or "", _utc_iso(quote.available_at))
+            latest_by_identity[key] = quote
+    return sorted(
+        latest_by_identity.values(),
+        key=lambda quote: (quote.timestamp, quote.available_at or quote.timestamp),
+    )
+
+
+def load_synthetic_candles(
+    route_name: str,
+    timeframe: str,
+    *,
+    limit: int = 50,
+    model_eligible_only: bool = False,
+    store: IntelligenceStore | None = None,
+) -> list[dict[str, Any]]:
+    route = str(route_name).strip().upper()
+    tf = str(timeframe).strip().upper()
+    series_id = f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}"
+    snapshots = _load_series_snapshots(series_id, limit=limit, store=store)
+    by_time: dict[str, dict[str, Any]] = {}
+    for snapshot in reversed(snapshots):
+        for row in snapshot.get("observations") or []:
+            stamp = str(row.get("time") or "")
+            if not stamp:
+                continue
+            existing = by_time.get(stamp)
+            candidate = dict(row)
+            candidate["archive_snapshot_id"] = snapshot.get("snapshot_id")
+            candidate["archive_provider"] = snapshot.get("provider")
+            if existing is None:
+                by_time[stamp] = candidate
+            elif not existing.get("model_eligible") and candidate.get("model_eligible"):
+                by_time[stamp] = candidate
+    rows = [by_time[key] for key in sorted(by_time)]
+    if model_eligible_only:
+        rows = [row for row in rows if row.get("model_eligible") is True]
+    return rows

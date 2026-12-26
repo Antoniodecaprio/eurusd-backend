@@ -17,10 +17,11 @@ import pandas as pd
 from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
 from . import oanda
+from . import dukascopy_data
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; OANDA authenticated fallback; Yahoo Finance secondary fallback"
+SOURCE = "Twelve Data primary; Dukascopy historical fallback; Yahoo Finance secondary fallback"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -138,6 +139,23 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             provider_error = provider_error or f"OANDA request failed: {type(exc).__name__}"
         if frame is None:
             frame = twelve_fallback
+
+    # Dukascopy is an independent historical research feed. It is not
+    # represented as a streaming/live quote source. Prefer it to Yahoo when
+    # the primary feed is unavailable or only has stale-if-error data.
+    if frame is None or stale_twelve_data:
+        twelve_fallback = frame
+        try:
+            duka_frame = dukascopy_data.fetch_candles(
+                {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
+            )
+            frame = duka_frame
+        except Exception as exc:
+            provider_error = provider_error or (
+                f"Dukascopy request failed: {type(exc).__name__}"
+            )
+            if frame is None:
+                frame = twelve_fallback
 
     if frame is None:
         try:

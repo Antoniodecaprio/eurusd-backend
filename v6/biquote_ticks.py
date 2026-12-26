@@ -171,6 +171,7 @@ class BiQuoteSignalRConnection:
     websocket: Any
     symbols: tuple[str, ...]
     last_message_monotonic: float = field(default_factory=monotonic, init=False)
+    last_client_ping_monotonic: float = field(default_factory=monotonic, init=False)
 
     @classmethod
     def open(
@@ -225,6 +226,11 @@ class BiQuoteSignalRConnection:
             except Exception:
                 pass
             raise
+
+    def ping(self) -> None:
+        """Send a SignalR JSON-protocol client keep-alive (message type 6)."""
+        self.websocket.send(json.dumps({"type": 6}) + "\\x1e")
+        self.last_client_ping_monotonic = monotonic()
 
     def receive(self, timeout: float = 2.0) -> list[tuple[str, dict[str, Any]]]:
         """Read one message; normal socket idle timeouts return an empty list."""

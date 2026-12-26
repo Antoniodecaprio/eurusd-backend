@@ -1,0 +1,62 @@
+import unittest
+
+from v6.synthetic_quality import certify_candle
+
+
+class SyntheticQualityTests(unittest.TestCase):
+    def candle(self):
+        return {
+            "time": "2026-12-21T10:00:00Z",
+            "observation_count": 15,
+            "unique_event_seconds": 15,
+            "first_quote_event_at": "2026-12-21T10:00:30Z",
+            "last_quote_event_at": "2026-12-21T10:14:30Z",
+            "max_inter_observation_gap_seconds": 60,
+            "max_component_age_ms": 1500,
+            "max_component_skew_ms": 500,
+            "availability_timestamps_verified": True,
+            "source_mix_changed": False,
+            "source_signatures": ["BiQuote:ScoreCM.com+BiQuote:ScoreCM.com"],
+        }
+
+    def test_fully_covered_receipt_verified_candle_is_model_eligible(self):
+        result = certify_candle(self.candle(), "M15")
+        self.assertTrue(result["complete"])
+        self.assertTrue(result["model_eligible"])
+        self.assertEqual(result["quality_status"], "coverage_certified")
+        self.assertEqual(result["source_independence_status"], "not_verified_by_route_diversity")
+
+    def test_unverified_history_is_never_model_eligible(self):
+        candle = self.candle()
+        candle["availability_timestamps_verified"] = False
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn("component_receipt_timestamps_unverified", result["quality_reasons"])
+
+    def test_sparse_or_gappy_candle_is_rejected(self):
+        candle = self.candle()
+        candle["unique_event_seconds"] = 3
+        candle["max_inter_observation_gap_seconds"] = 240
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn("insufficient_unique_quote_event_seconds", result["quality_reasons"])
+        self.assertIn("inter_observation_gap_exceeds_limit", result["quality_reasons"])
+
+    def test_source_changes_and_weekend_buckets_are_rejected(self):
+        candle = self.candle()
+        candle["source_mix_changed"] = True
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn("component_source_signature_changed_within_candle", result["quality_reasons"])
+
+        weekend = self.candle()
+        weekend["time"] = "2026-12-26T10:00:00Z"
+        weekend["first_quote_event_at"] = "2026-12-26T10:00:30Z"
+        weekend["last_quote_event_at"] = "2026-12-26T10:14:30Z"
+        result = certify_candle(weekend, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn("candle_bucket_outside_known_fx_session", result["quality_reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()

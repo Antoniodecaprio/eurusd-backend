@@ -295,6 +295,11 @@ class SyntheticCaptureService:
         received_at = datetime.now(timezone.utc)
         try:
             quote = parse_tick(symbol, payload, available_at=received_at)
+            # BiQuote event timestamps are whole-second UTC timestamps. A
+            # materially future-dated quote indicates clock skew or corruption;
+            # reject it before it can poison the latest-symbol state.
+            if quote.timestamp > received_at + timedelta(seconds=3):
+                raise BiQuoteError("biquote_tick_timestamp_too_far_in_future")
         except Exception as exc:
             with self._lock:
                 self._state["ticks_rejected"] += 1
@@ -451,6 +456,8 @@ class SyntheticCaptureService:
                 backoff = 5.0
                 while not self._stop.is_set():
                     events = connection.receive(timeout=2.0)
+                    if monotonic() - connection.last_client_ping_monotonic >= 15.0:
+                        connection.ping()
                     if monotonic() - connection.last_message_monotonic > 60.0:
                         raise BiQuoteError("biquote_signalr_heartbeat_missing")
                     for symbol, payload in events:

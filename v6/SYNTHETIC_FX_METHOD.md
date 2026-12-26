@@ -39,6 +39,7 @@ The corrected rule is:
 - If multiple providers publish different quotes for the same pair at the same latest timestamp, the route is rejected as ambiguous rather than choosing by input order.
 - Missing, stale or asynchronous legs cause rejection. There is no silent forward-fill or interpolation.
 - Source identity and all component timestamps are retained.
+- Repeated polling snapshots of unchanged component quotes must not be emitted repeatedly as new synthetic path observations. The candle aggregator rejects duplicate synthetic event timestamps. A future feed adapter must emit quote-state changes once, retain provider sequence/revision identifiers where available, and quarantine late same-event-time revisions instead of silently rewriting a candle.
 
 A production adapter must distinguish provider event timestamps from local receipt timestamps and establish whether the provider timestamps represent quote time, candle time or retrieval time. The core cannot correct inaccurate timestamp semantics. The reusable FXQuoteBook groups by currency pair, sorts once, and uses binary search for latest eligible event observations; it should be built once and reused across historical as-of queries. This avoids rescanning entire quote histories for every candle.
 

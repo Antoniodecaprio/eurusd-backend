@@ -6,6 +6,7 @@ from v6.synthetic_validation import (
     rolling_origin_splits,
     score_directional_probabilities,
     score_prediction_intervals,
+    propagate_two_leg_log_return_variance,
 )
 
 
@@ -91,6 +92,23 @@ class SyntheticValidationTests(unittest.TestCase):
             score_directional_probabilities([1.2], [1])
         with self.assertRaises(SyntheticValidationError):
             score_directional_probabilities([0.5], [2])
+
+
+    def test_cross_return_variance_respects_product_and_ratio_covariance_sign(self):
+        product = propagate_two_leg_log_return_variance(
+            0.04, 0.09, 0.02, second_leg_sign=1
+        )
+        ratio = propagate_two_leg_log_return_variance(
+            0.04, 0.09, 0.02, second_leg_sign=-1
+        )
+        self.assertAlmostEqual(product, 0.17)
+        self.assertAlmostEqual(ratio, 0.09)
+
+    def test_cross_return_variance_rejects_impossible_covariance(self):
+        with self.assertRaisesRegex(SyntheticValidationError, "PSD bound"):
+            propagate_two_leg_log_return_variance(
+                0.01, 0.01, 0.02, second_leg_sign=1
+            )
 
     def test_rolling_origin_folds_are_causal(self):
         folds = rolling_origin_splits(

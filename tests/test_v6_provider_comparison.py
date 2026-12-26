@@ -131,8 +131,16 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(pair["matched_candles"], 5)
         self.assertAlmostEqual(pair["latest_close_difference_pips"], 1.0)
         row = result["providers"]["Alpha Vantage"]["observations"][-1]
-        self.assertTrue(row["candle_close_utc"].endswith("00:00:00+00:00"))
+        self.assertIsNone(row["candle_close_utc"])
+        self.assertEqual(
+            row["timestamp_semantics"],
+            "provider_calendar_date_label_not_verified_session_open",
+        )
         self.assertEqual(row["timeframe"], "D1")
+        self.assertEqual(
+            result["comparison"]["timestamp_match_basis"],
+            "exact_provider_calendar_date_labels; daily session boundaries are not verified",
+        )
 
     def test_daily_provider_retrieval_includes_alpha_and_does_not_call_dukascopy(self):
         dates = pd.date_range("2026-12-14T00:00:00Z", periods=5, freq="1D")

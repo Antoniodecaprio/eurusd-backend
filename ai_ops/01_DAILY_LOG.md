@@ -31,3 +31,14 @@
 - `simulate_adaptive_paths` allocates one 5000×48 shock/path array and reuses it in-place; it does not allocate a second full path matrix. This reinforces the earlier 5.49 MiB principal-array bound.
 - The live forecast-path request could not be issued from the available connected tools in this session; the web retrieval client rejected the staging API URL as inaccessible. No live stage profile, before/after loaded-module counts, or post-GC measurement was collected. No live-request outcome is claimed.
 - No code or runtime configuration changed in this session. T01 remains IN_PROGRESS; T02–T09 remain BLOCKED. Exact next step: issue one controlled H1/48/5000 GET from an HTTP-capable client or the app itself, then retrieve its existing `v6_forecast_path_profile` and `forecast_path_after_gc` logs. Do not repeat cold-import source inspection unless runtime module counts contradict the static call graph.
+
+
+## 2026-12-26 — T01 bounded partial closure and T02 lock reconciliation
+- T01 final state: BOUNDED_PARTIAL_FIX. No causal memory fix was applied and the 80% accounting gate was not met; therefore T01 is not VERIFIED_DONE.
+- Historical forecast-path event: 191.908s, RSS 414.2 → 497.5 MB (+83.3 MB), instance `srv-dcj9crrncjis73frkjg0-w4pqz`. The event remains unexplained. The older instance had workload history spanning multiple days; this is contextual evidence only and does not prove retained accumulation caused the peak.
+- Two later post-deploy H1/48/5000 forecast-path runs did not reproduce the event: 0.894s, RSS 179.1 → 196.9 MB (+17.8 MB), and 0.775s, RSS 170.7 → 188.3 MB (+17.7 MB). These are non-reproduction measurements on newer/fresh capacity, not a controlled before/after fix comparison.
+- The separate H1 adaptive-accuracy request completed HTTP 200 and returned 12/12 outer origins. This confirms the validation route completed under that observed load; it does not establish a memory fix or close the historical accounting gap.
+- No memory fix is claimed. T01b is created as P1, BLOCKED_BY_LOCK, to run 10–20 sequential H1/48/5000 requests on one fresh instance and record the full RSS series, growth rate and retention source.
+- T02 lock reconciliation: active task becomes T02 IN_PROGRESS. Existing backend/frontend changes associated with commit b3683eff are preserved as partial pre-work only. T02 is not complete; backend latency budget, test discovery/behavior, stale-label rendering and live screenshot remain to be verified/fixed.
+- Priority order: T02 → T01b → T03. T03 remains BLOCKED_BY_LOCK.
+- Safety invariants unchanged: `trading_enabled=false`; research-only; 12 validation origins, 400 minimum training candles and 64 MB memory reserve unchanged; no automatic promotion; no V4.4 changes.

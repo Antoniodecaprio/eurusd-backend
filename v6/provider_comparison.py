@@ -23,7 +23,7 @@ from .twelvedata import fetch_candles as fetch_twelve_data_candles
 YAHOO_SYMBOL = "EURUSD=X"
 YAHOO_INTERVALS = {
     "M15": ("15m", "60d"),
-    "H1": ("60m", "730d"),
+    "H1": ("60m", "60d"),
 }
 TIMEFRAME_PIPS = 0.0001
 # Keep API responses manageable on mobile while retaining full-series comparison.

@@ -101,6 +101,27 @@ class IntelligenceStore:
         # that idempotent duplicate as success only after confirming the row.
         return self.get_source_series_snapshot(str(snapshot["snapshot_id"])) is not None
 
+    def delete_source_series_snapshots_before(
+        self, series_ids: list[str], cutoff_utc: str
+    ) -> bool:
+        """Delete old raw-source snapshots for an explicit bounded series set."""
+        if not series_ids:
+            return True
+        safe_ids = [str(item).strip() for item in series_ids if str(item).strip()]
+        if not safe_ids:
+            return True
+        encoded = ",".join(safe_ids)
+        self._request(
+            "DELETE",
+            "v6_source_series_snapshots",
+            params={
+                "series_id": f"in.({encoded})",
+                "retrieved_at": f"lt.{cutoff_utc}",
+            },
+            prefer="return=minimal",
+        )
+        return True
+
     def recent_source_series(self, limit: int = 20) -> list[dict[str, Any]]:
         return self._request("GET", "v6_source_series_snapshots", params={
             "select": "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at",

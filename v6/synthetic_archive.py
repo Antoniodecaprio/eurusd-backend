@@ -140,13 +140,27 @@ def _load_series_snapshots(
     store: IntelligenceStore | None = None,
 ) -> list[dict[str, Any]]:
     target = store or IntelligenceStore(request_timeout=8.0)
-    manifests = target.recent_source_series_by_id(
-        series_id, limit=limit, include_observations=True
-    )
-    return [
-        snapshot for snapshot in manifests
-        if isinstance(snapshot.get("observations"), list)
-    ]
+    requested = max(1, min(int(limit), 5000))
+    page_size = 100
+    loaded: list[dict[str, Any]] = []
+    offset = 0
+    while len(loaded) < requested:
+        page = target.recent_source_series_by_id(
+            series_id,
+            limit=min(page_size, requested - len(loaded)),
+            include_observations=True,
+            offset=offset,
+        )
+        if not page:
+            break
+        loaded.extend(
+            snapshot for snapshot in page
+            if isinstance(snapshot.get("observations"), list)
+        )
+        offset += len(page)
+        if len(page) < page_size:
+            break
+    return loaded[:requested]
 
 
 def load_tick_quotes(

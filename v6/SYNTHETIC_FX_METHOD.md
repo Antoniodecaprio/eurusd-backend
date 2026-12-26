@@ -235,3 +235,6 @@ The research challenger separates historical out-of-sample scores from a current
 - the minimum number of chronological OOS origins has been evaluated.
 
 The M15/H1 age limits are provisional availability cutoffs, not market-session calendars. They only prevent a stale close from being called current. They do not make an old price accurate, nor do they authorise promotion into main V6 forecasts or trading.
+
+
+Receipt-time quality diagnostics distinguish missing receipt metadata from a measured receipt-time skew violation. Missing metadata is unverified, not evidence that the measured skew exceeded its threshold.

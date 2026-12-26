@@ -180,6 +180,15 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "api_credits_used": frame.attrs.get("api_credits_used"),
                 "api_credits_left": frame.attrs.get("api_credits_left"),
                 "stale_cache_fallback": bool(frame.attrs.get("stale_cache_fallback")),
+                "data_semantics": {
+                    "price_component": frame.attrs.get("price_component"),
+                    "activity_measure_column": frame.attrs.get("activity_measure_column"),
+                    "activity_measure_semantics": frame.attrs.get("activity_measure_semantics"),
+                    "activity_measure_definition": frame.attrs.get("activity_measure_definition"),
+                    "volume_semantics": frame.attrs.get("volume_semantics"),
+                    "traded_volume_available": frame.attrs.get("traded_volume_available"),
+                    "centralized_traded_volume_available": frame.attrs.get("centralized_traded_volume_available"),
+                },
                 "error": None if rows else "No completed valid candles",
             }
         except Exception as exc:

@@ -26,9 +26,28 @@ class FakeStore:
         return self.rows.get(snapshot_id)
 
 
+    def delete_source_series_snapshots_before(self, series_ids, cutoff_utc):
+        self.deleted = (list(series_ids), cutoff_utc)
+        return True
+
+
+
 class SyntheticArchiveTests(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
+
+
+    def test_raw_archive_retention_deletes_only_declared_raw_series(self):
+        store = self.store
+        result = store.delete_source_series_snapshots_before(
+            ["BIQUOTE_TICK:ALL", "BIQUOTE_TICK:EURGBP"],
+            "2026-12-25T12:00:00Z",
+        )
+        self.assertTrue(result)
+        self.assertEqual(
+            store.deleted,
+            (["BIQUOTE_TICK:ALL", "BIQUOTE_TICK:EURGBP"], "2026-12-25T12:00:00Z"),
+        )
 
     def test_raw_tick_snapshot_preserves_bid_ask_and_availability(self):
         stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)

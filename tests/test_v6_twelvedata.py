@@ -1,0 +1,118 @@
+"""Tests for Twelve Data candle cache, provenance and quota protection."""
+from unittest.mock import Mock, patch
+
+import pandas as pd
+import pytest
+import requests
+
+import v6.twelvedata as provider
+
+
+@pytest.fixture(autouse=True)
+def reset_adapter_state():
+    provider.reset_cache_for_tests()
+    yield
+    provider.reset_cache_for_tests()
+
+
+def _payload():
+    return {
+        "meta": {"symbol": "EUR/USD", "interval": "1h"},
+        "values": [
+            {"datetime": "2026-11-25 09:00:00", "open": "1.1001",
+             "high": "1.1004", "low": "1.0999", "close": "1.1002"},
+            {"datetime": "2026-11-25 08:00:00", "open": "1.0998",
+             "high": "1.1002", "low": "1.0997", "close": "1.1001"},
+        ],
+    }
+
+
+def _success_response():
+    response = Mock()
+    response.status_code = 200
+    response.json.return_value = _payload()
+    return response
+
+
+@patch("v6.twelvedata.requests.get")
+def test_success_is_cached_and_source_fetch_time_is_preserved(mock_get):
+    mock_get.return_value = _success_response()
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
+        first = provider.fetch_candles("H1")
+        second = provider.fetch_candles("H1")
+
+    assert mock_get.call_count == 1
+    assert first.index.is_monotonic_increasing
+    assert first.index.tz is not None
+    assert first.attrs["cache_status"] == "miss"
+    assert second.attrs["cache_status"] == "hit"
+    assert second.attrs["source_fetched_at_utc"] == first.attrs["source_fetched_at_utc"]
+    assert second.attrs["cache_age_seconds"] >= 0
+
+
+@patch("v6.twelvedata.requests.get")
+def test_http_429_respects_retry_after_and_suppresses_repeated_requests(mock_get):
+    response = Mock()
+    response.status_code = 429
+    response.headers = {"Retry-After": "120"}
+    mock_get.return_value = response
+
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="HTTP 429"):
+            provider.fetch_candles("H1")
+        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
+            provider.fetch_candles("H1")
+
+    assert mock_get.call_count == 1
+
+
+@patch("v6.twelvedata.requests.get")
+def test_expired_last_good_cache_is_returned_with_stale_provenance_after_429(mock_get):
+    response_429 = Mock()
+    response_429.status_code = 429
+    response_429.headers = {"Retry-After": "120"}
+    mock_get.side_effect = [_success_response(), response_429]
+
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.dict(
+        provider._CACHE_TTL_SECONDS, {"H1": 0.0}
+    ):
+        first = provider.fetch_candles("H1")
+        fallback = provider.fetch_candles("H1")
+
+    assert mock_get.call_count == 2
+    assert fallback.attrs["cache_status"] == "stale_if_error"
+    assert fallback.attrs["stale_cache_fallback"] is True
+    assert fallback.attrs["source_fetched_at_utc"] == first.attrs["source_fetched_at_utc"]
+    assert "429" in fallback.attrs["last_fetch_error"]
+
+
+@patch("v6.twelvedata.requests.get")
+def test_local_per_minute_budget_prevents_excess_provider_requests(mock_get):
+    mock_get.return_value = _success_response()
+    env = {
+        "TWELVE_DATA_KEY": "test-key",
+        "TWELVE_DATA_REQUESTS_PER_MINUTE": "1",
+        "TWELVE_DATA_DAILY_LIMIT": "800",
+    }
+    with patch.dict("os.environ", env):
+        provider.fetch_candles("M15")
+        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
+            provider.fetch_candles("H1")
+
+    assert mock_get.call_count == 1
+
+
+@patch("v6.twelvedata.requests.get")
+def test_timeout_can_use_last_good_cache_but_preserves_original_fetch_time(mock_get):
+    mock_get.side_effect = [_success_response(), requests.Timeout("upstream timeout")]
+
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.dict(
+        provider._CACHE_TTL_SECONDS, {"H1": 0.0}
+    ):
+        first = provider.fetch_candles("H1")
+        second = provider.fetch_candles("H1")
+
+    assert mock_get.call_count == 2
+    assert second.attrs["cache_status"] == "stale_if_error"
+    assert second.attrs["source_fetched_at_utc"] == first.attrs["source_fetched_at_utc"]
+    assert "TwelveDataTransportError" in second.attrs["last_fetch_error"]

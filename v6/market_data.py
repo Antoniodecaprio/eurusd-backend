@@ -1,7 +1,8 @@
-"""Best-effort Yahoo Finance EUR/USD candle adapter for v6.
+"""V6 EUR/USD candle retrieval with documented and labelled provider fallbacks.
 
-Yahoo Finance is a free research feed, not an executable broker quote source.
-Do not use it to calculate final MT5 entry prices, spread, pip value or fills.
+Twelve Data is the primary research feed; optional authenticated OANDA candles
+are used before Yahoo's best-effort public endpoint. None of these midpoint
+research feeds is an executable broker bid/ask quote or fill price.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ _rate_limited_until: dict[tuple[str, str], float] = {}
 _cache_lock = Lock()
 INTERVALS = {
     "M15": ("15m", "60d"),
-    "H1": ("60m", "730d"),
+    "H1": ("60m", "60d"),
     "D1": ("1d", "max"),
 }
 
@@ -61,7 +62,8 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     frame = None
     provider_error = None
     # Prefer Twelve Data when configured. If it is unavailable or rate-limited,
-    # use Yahoo as a clearly labelled research fallback.
+    # use OANDA's documented authenticated candle feed when configured, then
+    # Yahoo only as a best-effort, non-SLA research fallback.
     if os.getenv("TWELVE_DATA_KEY", "").strip():
         tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
         try:

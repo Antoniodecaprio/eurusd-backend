@@ -1,0 +1,70 @@
+import unittest
+from datetime import datetime, timezone
+
+from v6.biquote_ticks import (
+    BiQuoteError,
+    decode_signalr_frames,
+    parse_history,
+    parse_tick,
+)
+
+
+class BiQuoteTickTests(unittest.TestCase):
+    def test_parse_tick_preserves_bid_ask_source_and_receipt_time(self):
+        receipt = datetime(2026, 12, 26, 12, 0, 1, tzinfo=timezone.utc)
+        quote = parse_tick("EURGBP", {
+            "symbol": "EURGBP", "bid": 0.8550, "ask": 0.8552,
+            "timestamp": "2026-12-26T12:00:00Z", "source": "ScoreCM.com",
+            "last": 0, "volume": 0,
+        }, available_at=receipt)
+        self.assertEqual(quote.base, "EUR")
+        self.assertEqual(quote.quote, "GBP")
+        self.assertAlmostEqual(quote.mid, 0.8551)
+        self.assertEqual(quote.source, "BiQuote:ScoreCM.com")
+        self.assertEqual(quote.available_at, receipt)
+
+    def test_parse_tick_marks_missing_upstream_source_as_unverified_label(self):
+        quote = parse_tick("GBPUSD", {
+            "bid": 1.27, "ask": 1.2702,
+            "timestamp": "2026-12-26T12:00:00Z",
+        })
+        self.assertEqual(quote.source, "BiQuote:source_unreported")
+        self.assertIsNone(quote.available_at)
+
+    def test_rejects_invalid_bid_ask_and_naive_timestamp(self):
+        with self.assertRaises(BiQuoteError):
+            parse_tick("EURGBP", {
+                "bid": 0.856, "ask": 0.855,
+                "timestamp": "2026-12-26T12:00:00Z",
+            })
+        with self.assertRaises(BiQuoteError):
+            parse_tick("EURGBP", {
+                "bid": 0.855, "ask": 0.856,
+                "timestamp": "2026-12-26T12:00:00",
+            })
+
+    def test_history_collapses_same_second_and_marks_receipt_time_unverified(self):
+        quotes, metadata = parse_history("EURGBP", [
+            {"bid": .8550, "ask": .8552, "timestamp": "2026-12-26T12:00:00Z", "source": "A"},
+            {"bid": .8551, "ask": .8553, "timestamp": "2026-12-26T12:00:00Z", "source": "A"},
+            {"bid": .8552, "ask": .8554, "timestamp": "2026-12-01T11:59:59Z", "source": "A"},
+        ])
+        self.assertEqual(len(quotes), 2)
+        self.assertAlmostEqual(quotes[-1].bid, .8551)
+        self.assertIsNone(quotes[-1].available_at)
+        self.assertEqual(metadata["same_second_collisions_collapsed"], 1)
+        self.assertFalse(metadata["availability_timestamps_verified"])
+        self.assertEqual(metadata["history_scope"], "provider_recent_tick_window_max_1000_not_full_archive")
+
+    def test_signalr_frames_decode_and_ignore_other_messages(self):
+        frames = decode_signalr_frames(
+            '{"type":1,"target":"ReceiveTick","arguments":[{"symbol":"EURGBP"}]}\x1e'
+            '{"type":6}\x1e'
+        )
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0]["target"], "ReceiveTick")
+        self.assertEqual(frames[1]["type"], 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

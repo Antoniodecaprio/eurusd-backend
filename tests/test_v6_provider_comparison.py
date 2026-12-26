@@ -14,6 +14,10 @@ class ProviderComparisonTests(unittest.TestCase):
                         side_effect=RuntimeError("Dukascopy disabled in unit test"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        biquote_patcher = patch("v6.provider_comparison.biquote_data.fetch_candles",
+                                side_effect=RuntimeError("BiQuote disabled in unit test"))
+        biquote_patcher.start()
+        self.addCleanup(biquote_patcher.stop)
 
     def frame(self, starts, closes=None):
         closes = closes or [1.10] * len(starts)
@@ -70,6 +74,48 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "available")
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "unavailable")
         self.assertEqual(result["comparison"]["status"], "insufficient_provider_data")
+
+
+    def test_biquote_is_included_as_a_distinct_direct_provider_pair(self):
+        starts = pd.date_range("2026-12-21T08:00:00Z", periods=4, freq="15min")
+        twelve = self.frame(starts, [1.1000] * 4)
+        biquote = self.frame(starts, [1.10004] * 4)
+        result = compare_provider_frames(
+            twelve, None, "M15",
+            now=pd.Timestamp("2026-12-21T09:05:00Z"),
+            additional_frames={"BiQuote": biquote},
+        )
+        self.assertEqual(result["providers"]["BiQuote"]["status"], "available")
+        self.assertEqual(result["comparison"]["status"], "compared")
+        pair = next(
+            item for item in result["comparison"]["pairwise_comparisons"]
+            if set(item["providers"]) == {"Twelve Data", "BiQuote"}
+        )
+        self.assertEqual(pair["matched_candles"], 4)
+        self.assertAlmostEqual(pair["latest_close_difference_pips"], 0.4)
+
+    @patch("v6.provider_comparison.biquote_data.fetch_candles")
+    @patch("v6.provider_comparison.dukascopy_data.fetch_candles")
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_provider_retrieval_reports_biquote_and_dukascopy_independently(
+        self, twelve, yahoo, dukascopy, biquote
+    ):
+        starts = pd.date_range("2026-12-21T08:00:00Z", periods=4, freq="15min")
+        twelve.return_value = self.frame(starts, [1.1000] * 4)
+        biquote.return_value = self.frame(starts, [1.10004] * 4)
+        dukascopy.side_effect = RuntimeError("Dukascopy feed returned 403")
+        yahoo.side_effect = RuntimeError("Yahoo rate limited")
+        result = fetch_provider_evidence(
+            "M15", now=pd.Timestamp("2026-12-21T09:05:00Z")
+        )
+        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
+        self.assertEqual(result["providers"]["BiQuote"]["status"], "available")
+        self.assertEqual(result["providers"]["Dukascopy"]["status"], "unavailable")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+        self.assertEqual(result["comparison"]["status"], "compared")
+        self.assertIn("BiQuote", result["configured_providers"])
+        self.assertEqual(result["retrieval_state"], "partial")
 
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

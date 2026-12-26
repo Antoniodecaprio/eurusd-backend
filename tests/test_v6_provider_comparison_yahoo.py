@@ -1,9 +1,10 @@
-"""Regression tests for Yahoo Finance chart-API candle retrieval."""
+"""Regression tests for Yahoo Finance chart retrieval and rate-limit protection."""
 from unittest.mock import Mock, patch
 
 import pandas as pd
+import pytest
 
-from v6.provider_comparison import _fetch_yahoo
+import v6.provider_comparison as provider
 
 
 def _chart_payload():
@@ -24,14 +25,28 @@ def _chart_payload():
     }
 
 
+@pytest.fixture(autouse=True)
+def reset_yahoo_state():
+    with provider._YAHOO_CACHE_LOCK:
+        provider._YAHOO_CACHE.clear()
+        provider._YAHOO_COOLDOWN_UNTIL = 0.0
+        provider._YAHOO_429_STREAK = 0
+    yield
+    with provider._YAHOO_CACHE_LOCK:
+        provider._YAHOO_CACHE.clear()
+        provider._YAHOO_COOLDOWN_UNTIL = 0.0
+        provider._YAHOO_429_STREAK = 0
+
+
 @patch("v6.provider_comparison.requests.get")
 def test_yahoo_chart_api_returns_timestamped_ohlc(mock_get):
     response = Mock()
+    response.status_code = 200
     response.json.return_value = _chart_payload()
     response.raise_for_status.return_value = None
     mock_get.return_value = response
 
-    frame = _fetch_yahoo("H1", "60m", "730d")
+    frame = provider._fetch_yahoo("H1", "60m", "730d")
 
     assert len(frame) == 2
     assert list(frame.columns[:4]) == ["Open", "High", "Low", "Close"]
@@ -42,15 +57,17 @@ def test_yahoo_chart_api_returns_timestamped_ohlc(mock_get):
 
 
 @patch("v6.provider_comparison.requests.get")
-def test_yahoo_chart_api_fails_over_to_second_host(mock_get):
+def test_yahoo_chart_api_fails_over_on_non_rate_limit_transport_failure(mock_get):
     first = Mock()
+    first.status_code = 503
     first.raise_for_status.side_effect = RuntimeError("primary host unavailable")
     second = Mock()
+    second.status_code = 200
     second.json.return_value = _chart_payload()
     second.raise_for_status.return_value = None
     mock_get.side_effect = [first, second]
 
-    frame = _fetch_yahoo("M15", "15m", "60d")
+    frame = provider._fetch_yahoo("M15", "15m", "60d")
 
     assert len(frame) == 2
     assert mock_get.call_count == 2
@@ -58,16 +75,47 @@ def test_yahoo_chart_api_fails_over_to_second_host(mock_get):
 
 
 @patch("v6.provider_comparison.requests.get")
+def test_yahoo_429_does_not_trigger_second_host_or_immediate_retry(mock_get):
+    response = Mock()
+    response.status_code = 429
+    response.headers = {"Retry-After": "120"}
+    response.raise_for_status.side_effect = RuntimeError("429 Too Many Requests")
+    mock_get.return_value = response
+
+    with pytest.raises(provider.YahooRateLimitError, match="HTTP 429"):
+        provider._fetch_yahoo("H1", "60m", "730d")
+    with pytest.raises(provider.YahooRateLimitError, match="cooldown active"):
+        provider._fetch_yahoo("H1", "60m", "730d")
+
+    assert mock_get.call_count == 1
+    assert "query1.finance.yahoo.com" in mock_get.call_args.args[0]
+
+
+@patch("v6.provider_comparison.requests.get")
+def test_successful_yahoo_response_is_cached(mock_get):
+    response = Mock()
+    response.status_code = 200
+    response.json.return_value = _chart_payload()
+    response.raise_for_status.return_value = None
+    mock_get.return_value = response
+
+    first = provider._fetch_yahoo("H1", "60m", "730d")
+    second = provider._fetch_yahoo("H1", "60m", "730d")
+    second.iloc[0, 0] = -1  # caller mutation must not corrupt cached data
+    third = provider._fetch_yahoo("H1", "60m", "730d")
+
+    assert mock_get.call_count == 1
+    assert first.iloc[0, 0] == third.iloc[0, 0] == 1.17
+
+
+@patch("v6.provider_comparison.requests.get")
 def test_yahoo_chart_api_rejects_empty_result_from_both_hosts(mock_get):
     response = Mock()
+    response.status_code = 200
     response.raise_for_status.return_value = None
     response.json.return_value = {"chart": {"result": [], "error": None}}
     mock_get.return_value = response
 
-    try:
-        _fetch_yahoo("H1", "60m", "730d")
-    except RuntimeError as exc:
-        assert "both hosts" in str(exc)
-        assert "no result" in str(exc)
-    else:
-        raise AssertionError("empty Yahoo chart response must not be treated as candles")
+    with pytest.raises(RuntimeError, match="no result"):
+        provider._fetch_yahoo("H1", "60m", "730d")
+    assert mock_get.call_count == 2

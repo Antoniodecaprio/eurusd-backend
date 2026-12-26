@@ -35,6 +35,10 @@ TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400}
 MAX_QUOTES_PER_SYMBOL = 1500
 MAX_RAW_BUFFER_PER_SYMBOL = 250
 MAX_OPEN_BUCKETS_PER_ROUTE = 16
+RAW_ARCHIVE_SERIES = tuple(
+    [f"BIQUOTE_TICK:{symbol}" for symbol in DEFAULT_SYMBOLS]
+    + ["BIQUOTE_TICK:ALL"]
+)
 ROUTE_COMPONENTS = {
     "GBP": frozenset({"EURGBP", "GBPUSD"}),
     "JPY": frozenset({"EURJPY", "USDJPY"}),
@@ -59,7 +63,13 @@ class SyntheticCaptureService:
         self._connection: BiQuoteSignalRConnection | None = None
         self._latest: dict[str, FXQuote] = {}
         self._history: dict[str, list[FXQuote]] = {symbol: [] for symbol in DEFAULT_SYMBOLS}
+        # Raw audit archive is sampled to one latest quote per pair/event
+        # second. The live route/candle path below still uses every update.
         self._raw_buffer: dict[str, list[FXQuote]] = {symbol: [] for symbol in DEFAULT_SYMBOLS}
+        self._last_raw_archive_event: dict[str, datetime | None] = {
+            symbol: None for symbol in DEFAULT_SYMBOLS
+        }
+        self._last_raw_cleanup_monotonic = 0.0
         self._route_buckets: dict[tuple[str, str, datetime], list[Any]] = {}
         self._route_seen: dict[str, set[tuple[datetime, datetime]]] = {
             name: set() for name in ("GBP", "JPY", "CHF")
@@ -167,6 +177,37 @@ class SyntheticCaptureService:
                 "Synthetic candle archive failed route=%s timeframe=%s error=%s",
                 route, timeframe, type(exc).__name__,
             )
+
+    def _cleanup_raw_archive(self, *, force: bool = False) -> None:
+        """Bound raw tick retention; synthetic candle snapshots are retained."""
+        retention_hours = max(
+            1.0,
+            min(72.0, float(os.getenv("V6_SYNTHETIC_RAW_RETENTION_HOURS", "24"))),
+        )
+        now_mono = monotonic()
+        if not force and now_mono - self._last_raw_cleanup_monotonic < 6 * 3600:
+            return
+        try:
+            from .intelligence.store import IntelligenceStore
+
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=retention_hours)
+            store = IntelligenceStore(request_timeout=8.0)
+            store.delete_source_series_snapshots_before(
+                list(RAW_ARCHIVE_SERIES),
+                cutoff.isoformat().replace("+00:00", "Z"),
+            )
+            self._last_raw_cleanup_monotonic = now_mono
+            self._update_state(
+                raw_archive_retention_hours=retention_hours,
+                last_raw_archive_cleanup_at=datetime.now(timezone.utc).isoformat(),
+                raw_archive_cleanup_status="success",
+            )
+        except Exception as exc:
+            self._update_state(
+                raw_archive_retention_hours=retention_hours,
+                raw_archive_cleanup_status=f"failed:{type(exc).__name__}",
+            )
+            LOGGER.warning("Raw synthetic tick archive cleanup failed: %s", type(exc).__name__)
 
     def _seed_history(self) -> None:
         histories: dict[str, list[FXQuote]] = {}
@@ -315,9 +356,21 @@ class SyntheticCaptureService:
                 "bid": quote.bid,
                 "ask": quote.ask,
             }
-            self._raw_buffer[symbol].append(quote)
-            if len(self._raw_buffer[symbol]) > MAX_RAW_BUFFER_PER_SYMBOL:
-                self._raw_buffer[symbol] = self._raw_buffer[symbol][-MAX_RAW_BUFFER_PER_SYMBOL:]
+            raw_buffer = self._raw_buffer[symbol]
+            same_second_index = next(
+                (index for index in range(len(raw_buffer) - 1, -1, -1)
+                 if raw_buffer[index].timestamp == quote.timestamp),
+                None,
+            )
+            if same_second_index is not None:
+                if quote.knowledge_time > raw_buffer[same_second_index].knowledge_time:
+                    raw_buffer[same_second_index] = quote
+            else:
+                last_archived_event = self._last_raw_archive_event[symbol]
+                if last_archived_event is None or quote.timestamp > last_archived_event:
+                    raw_buffer.append(quote)
+            if len(raw_buffer) > MAX_RAW_BUFFER_PER_SYMBOL:
+                raw_buffer[:] = raw_buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
             existing = self._latest.get(symbol)
             if existing and (
                 quote.timestamp < existing.timestamp
@@ -422,7 +475,12 @@ class SyntheticCaptureService:
                 for symbol, buffer in self._raw_buffer.items()
                 if buffer and (force or len(buffer) >= 200)
             }
-            for symbol in due:
+            for symbol, ticks in due.items():
+                if ticks:
+                    last_event = max(item.timestamp for item in ticks)
+                    previous = self._last_raw_archive_event[symbol]
+                    if previous is None or last_event > previous:
+                        self._last_raw_archive_event[symbol] = last_event
                 self._raw_buffer[symbol].clear()
             elapsed = monotonic() - self._last_flush_monotonic
             if elapsed >= 300.0:
@@ -443,6 +501,7 @@ class SyntheticCaptureService:
             connection = None
             try:
                 self._update_state(status="seeding_recent_history", connected=False, last_error=None)
+                self._cleanup_raw_archive()
                 self._seed_history()
                 if self._stop.is_set():
                     break
@@ -465,6 +524,7 @@ class SyntheticCaptureService:
                     now = datetime.now(timezone.utc)
                     self._finalize_due_buckets(now)
                     self._flush_raw_buffers()
+                    self._cleanup_raw_archive()
             except Exception as exc:
                 self._update_state(
                     status="reconnecting",

@@ -3,6 +3,7 @@
 The V6 staging API exposes market-data readiness, timestamped research forecast
 paths and historical walk-forward diagnostics. It does not execute trades.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from typing import Any
 import logging
@@ -786,13 +787,15 @@ def arima_backtest(
 
 
 def _persist_provider_evidence(result: dict[str, Any]) -> float:
-    """Persist each provider independently and report confirmed save outcomes."""
+    """Persist provider snapshots concurrently with a strict per-request budget."""
     started = time.perf_counter()
     try:
         from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
         from v6.intelligence.store import IntelligenceStore
         snapshots = build_provider_data_snapshots(result)
-        memory = IntelligenceStore()
+        # Three PostgREST writes may be needed per provider snapshot. A 3s
+        # timeout per write bounds each provider's persistence to about 9s.
+        memory = IntelligenceStore(request_timeout=3)
     except Exception as exc:
         logger.exception("Provider evidence memory persistence unavailable")
         result["intelligence_memory_status"] = "unavailable"
@@ -803,16 +806,27 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
         result["intelligence_memory_status"] = "no_provider_observations"
         result["intelligence_memory_detail"] = {"providers": {}, "expected_providers": 2}
         return (time.perf_counter() - started) * 1000.0
-    detail = {}
-    for name, snapshot in snapshots.items():
+
+    def persist_one(name: str, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         try:
             saved = memory.save_snapshot(snapshot_payload(snapshot))
             state = "persisted" if saved else "already_present_or_not_confirmed"
+            return name, {"snapshot_id": snapshot.snapshot_id, "status": state}
         except Exception as exc:
-            detail[name] = {"snapshot_id": snapshot.snapshot_id, "status": "failed", "error": type(exc).__name__}
-            continue
-        result["_intelligence_snapshot_ids"].append(snapshot.snapshot_id)
-        detail[name] = {"snapshot_id": snapshot.snapshot_id, "status": state}
+            return name, {"snapshot_id": snapshot.snapshot_id,
+                          "status": "failed", "error": type(exc).__name__}
+
+    detail: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=min(2, len(snapshots)),
+                            thread_name_prefix="provider-persist") as pool:
+        futures = [pool.submit(persist_one, name, snapshot)
+                   for name, snapshot in snapshots.items()]
+        for future in as_completed(futures):
+            name, outcome = future.result()
+            detail[name] = outcome
+            if outcome["status"] in {"persisted", "already_present_or_not_confirmed"}:
+                result["_intelligence_snapshot_ids"].append(outcome["snapshot_id"])
+
     failed = sum(item["status"] == "failed" for item in detail.values())
     saved = sum(item["status"] == "persisted" for item in detail.values())
     overall = (
@@ -825,6 +839,8 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
     result["intelligence_memory_detail"] = {
         "providers": detail, "observed_provider_count": len(detail),
         "expected_providers": 2, "partial_observations": len(detail) < 2,
+        "request_timeout_seconds": 3,
+        "persistence_mode": "parallel_provider_snapshots",
     }
     return (time.perf_counter() - started) * 1000.0
 

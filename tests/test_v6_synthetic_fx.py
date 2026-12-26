@@ -306,6 +306,9 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertIn("range_variance_garman_klass", candle)
         self.assertIn("range_variance_rogers_satchell", candle)
         self.assertFalse(candle["complete"])
+        self.assertFalse(candle["model_eligible"])
+        self.assertEqual(candle["quality_status"], "coverage_not_certified")
+        self.assertEqual(candle["price_semantics"], "synthetic_quote_mid")
 
     def test_single_observation_does_not_create_candle(self):
         quote = reconstruct_cross(

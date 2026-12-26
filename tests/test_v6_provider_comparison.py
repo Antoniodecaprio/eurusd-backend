@@ -71,8 +71,6 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "unavailable")
         self.assertEqual(result["comparison"]["status"], "insufficient_provider_data")
 
-    @patch("v6.provider_comparison._fetch_yahoo")
-    @patch("v6.provider_comparison._fetch_twelve")
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         left = self.frame(starts, [1.10, 1.10, 1.10, 1.10])
@@ -93,6 +91,8 @@ class ProviderComparisonTests(unittest.TestCase):
             starts[2].isoformat(),
         )
 
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
     def test_yahoo_failure_does_not_hide_twelve_data(self, twelve, yahoo):
         twelve.return_value = self.frame(
             pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

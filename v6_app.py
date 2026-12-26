@@ -697,6 +697,7 @@ def market_quality():
             "market_data_cache_status": metadata.get("market_data_cache_status"),
             "market_data_cache_age_seconds": metadata.get("market_data_cache_age_seconds"),
             "stale_cache_fallback": metadata.get("stale_cache_fallback"),
+            "source_cache_fallback": quality.get("source_cache_fallback"),
             "missing_interval_count": quality.get("missing_interval_count"),
             "missing_interval_interpretation": quality.get("missing_interval_interpretation"),
             "duplicate_count": quality.get("duplicate_count"),

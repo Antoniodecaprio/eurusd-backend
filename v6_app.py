@@ -533,24 +533,50 @@ def status():
         "mode": "research_only",
         "supported_timeframes": ["M15", "H1", "H4", "D1"],
         "market_data_provider": (
-            "Twelve Data primary; OANDA authenticated secondary; Yahoo Finance tertiary"
-            if os.getenv("TWELVE_DATA_KEY", "").strip()
-            and os.getenv("OANDA_API_TOKEN", "").strip()
-            and os.getenv("OANDA_ACCOUNT_ID", "").strip()
-            else "Twelve Data primary; Yahoo Finance fallback"
-            if os.getenv("TWELVE_DATA_KEY", "").strip()
-            else "OANDA authenticated primary; Yahoo Finance fallback"
-            if os.getenv("OANDA_API_TOKEN", "").strip() and os.getenv("OANDA_ACCOUNT_ID", "").strip()
-            else "Yahoo Finance best-effort only; configure Twelve Data or OANDA for documented candle data"
+            "Twelve Data first when configured; OANDA authenticated fallback when configured; "
+            "Dukascopy historical M15/H1 fallback; Yahoo Finance best-effort fallback; "
+            "persisted provider snapshot last resort"
         ),
+        "market_data_fallback_order": [
+            "Twelve Data (when configured)",
+            "OANDA authenticated candles (when configured; otherwise skipped)",
+            "Dukascopy historical BID/ASK-derived midpoint candles for M15/H1; H4 is derived from H1",
+            "Yahoo Finance best-effort fallback (D1 does not use Dukascopy)",
+            "Persisted provider snapshot, explicitly marked stale",
+        ],
         "market_data_sources": {
-            "twelve_data": {"configured": bool(os.getenv("TWELVE_DATA_KEY", "").strip()), "role": "primary"},
+            "twelve_data": {
+                "configured": bool(os.getenv("TWELVE_DATA_KEY", "").strip()),
+                "role": "primary when configured",
+                "supported_timeframes": ["M15", "H1", "D1"],
+            },
             "oanda": {
                 "configured": bool(os.getenv("OANDA_API_TOKEN", "").strip() and os.getenv("OANDA_ACCOUNT_ID", "").strip()),
                 "environment": os.getenv("OANDA_API_ENV", "practice").strip().lower(),
-                "role": "authenticated independent broker feed and fallback",
+                "role": "authenticated independent fallback after Twelve Data; primary if Twelve Data is not configured",
+                "supported_timeframes": ["M15", "H1", "D1"],
             },
-            "yahoo_finance": {"configured": True, "role": "secondary research fallback", "availability": "best_effort"},
+            "dukascopy": {
+                "adapter_enabled": True,
+                "role": "historical fallback after Twelve Data/OANDA; first available source when neither is configured",
+                "supported_timeframes": ["M15", "H1"],
+                "historical_only": True,
+                "realtime_stream": False,
+                "bid_ask_available": True,
+                "price_component": "midpoint_from_bid_ask",
+                "spread_measure": "ask_minus_bid",
+                "derived_timeframes": {"H4": "aggregated from completed H1 candles"},
+            },
+            "yahoo_finance": {
+                "configured": True,
+                "role": "best-effort research fallback after Dukascopy for M15/H1; fallback for D1",
+                "supported_timeframes": ["M15", "H1", "D1"],
+                "availability": "best_effort",
+            },
+            "persisted_provider_snapshot": {
+                "role": "last-resort outage fallback",
+                "freshness": "stale_persisted; must not be represented as live",
+            },
         },
         "forecast_models_enabled": True,
         "forecast_arena_enabled": True,

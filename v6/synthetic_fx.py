@@ -155,6 +155,7 @@ class SyntheticQuote:
     component_sources: tuple[str, ...]
     route: tuple[str, ...]
     component_skew_ms: float
+    component_receipt_skew_ms: float | None
     max_component_age_ms: float
     available_at: datetime
     availability_timestamps_verified: bool
@@ -205,6 +206,7 @@ def reconstruct_cross(
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
+    max_component_receipt_skew: timedelta = timedelta(seconds=1),
 ) -> SyntheticQuote:
     """Reconstruct one cross using only component quotes available by as_of.
 
@@ -214,7 +216,11 @@ def reconstruct_cross(
     another leg had a newer timestamp.
     """
     _require_utc(as_of)
-    if max_component_age < timedelta(0) or max_component_skew < timedelta(0):
+    if (
+        max_component_age < timedelta(0)
+        or max_component_skew < timedelta(0)
+        or max_component_receipt_skew < timedelta(0)
+    ):
         raise SyntheticFXError("age and skew limits must be non-negative")
     nodes = tuple(str(n).upper().strip() for n in route)
     if len(nodes) < 2 or any(not n for n in nodes) or len(set(nodes)) != len(nodes):
@@ -239,6 +245,15 @@ def reconstruct_cross(
     if skew > max_component_skew:
         raise SyntheticFXError("component quote timestamps exceed synchronization skew")
     max_age = max((as_of - stamp).total_seconds() * 1000.0 for stamp in stamps)
+    receipt_times = [q.available_at for q in selected if q.available_at is not None]
+    receipt_skew_ms: float | None = None
+    if len(receipt_times) == len(selected):
+        receipt_skew = max(receipt_times) - min(receipt_times)
+        receipt_skew_ms = receipt_skew.total_seconds() * 1000.0
+        if receipt_skew > max_component_receipt_skew:
+            raise SyntheticFXError(
+                "component quote receipt timestamps exceed synchronization skew"
+            )
     if not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
         raise SyntheticFXError("reconstructed cross is not a valid bid/ask quote")
     return SyntheticQuote(
@@ -246,6 +261,7 @@ def reconstruct_cross(
         timestamp=event_time, component_timestamps=stamps,
         component_sources=tuple(q.source for q in selected),
         route=nodes, component_skew_ms=skew.total_seconds() * 1000.0,
+        component_receipt_skew_ms=receipt_skew_ms,
         max_component_age_ms=max_age,
         available_at=max(q.knowledge_time for q in selected),
         availability_timestamps_verified=all(q.available_at is not None for q in selected),
@@ -265,6 +281,7 @@ def reconstruct_standard_routes(
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
+    max_component_receipt_skew: timedelta = timedelta(seconds=1),
 ) -> dict[str, SyntheticQuote]:
     """Attempt standard routes independently; unavailable routes are omitted."""
     book = quotes if isinstance(quotes, FXQuoteBook) else FXQuoteBook(quotes)
@@ -275,6 +292,7 @@ def reconstruct_standard_routes(
                 route, book, as_of=as_of,
                 max_component_age=max_component_age,
                 max_component_skew=max_component_skew,
+                max_component_receipt_skew=max_component_receipt_skew,
             )
         except SyntheticFXError:
             continue
@@ -452,6 +470,9 @@ def aggregate_synthetic_candles(
             "max_inter_observation_gap_seconds": max_inter_gap,
             "max_component_skew_ms": max(q.component_skew_ms for q in rows),
             "max_component_age_ms": max(q.max_component_age_ms for q in rows),
+            "max_component_receipt_skew_ms": max(
+                (q.component_receipt_skew_ms or 0.0) for q in rows
+            ) if all(q.component_receipt_skew_ms is not None for q in rows) else None,
             "available_at": max(q.available_at for q in rows).isoformat().replace("+00:00", "Z"),
             "availability_timestamps_verified": all(
                 q.availability_timestamps_verified for q in rows
@@ -477,6 +498,7 @@ def reconstruct_standard_routes_with_diagnostics(
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
+    max_component_receipt_skew: timedelta = timedelta(seconds=1),
 ) -> dict[str, object]:
     """Return valid routes and explicit failure reasons instead of hiding gaps."""
     book = quotes if isinstance(quotes, FXQuoteBook) else FXQuoteBook(quotes)
@@ -488,6 +510,7 @@ def reconstruct_standard_routes_with_diagnostics(
                 route, book, as_of=as_of,
                 max_component_age=max_component_age,
                 max_component_skew=max_component_skew,
+                max_component_receipt_skew=max_component_receipt_skew,
             )
         except SyntheticFXError as exc:
             failures[name] = str(exc)

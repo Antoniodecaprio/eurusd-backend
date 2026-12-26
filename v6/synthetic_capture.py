@@ -35,6 +35,11 @@ TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400}
 MAX_QUOTES_PER_SYMBOL = 1500
 MAX_RAW_BUFFER_PER_SYMBOL = 250
 MAX_OPEN_BUCKETS_PER_ROUTE = 16
+ROUTE_COMPONENTS = {
+    "GBP": frozenset({"EURGBP", "GBPUSD"}),
+    "JPY": frozenset({"EURJPY", "USDJPY"}),
+    "CHF": frozenset({"EURCHF", "USDCHF"}),
+}
 
 
 def _bucket_start(timestamp: datetime, seconds: int) -> datetime:
@@ -308,6 +313,16 @@ class SyntheticCaptureService:
             max_component_skew=timedelta(seconds=1),
         )
         for route_name, synthetic in routes.items():
+            # A tick may update only the routes that actually contain that
+            # currency pair. Do not create artificial observations for
+            # untouched routes using unchanged cached quotes.
+            if symbol not in ROUTE_COMPONENTS[route_name]:
+                continue
+            # Historical REST seed has no local receipt timestamps. It may
+            # initialise state, but it cannot enter a live-certified path until
+            # both component legs have been observed by this process.
+            if not synthetic.availability_timestamps_verified:
+                continue
             identity = (synthetic.timestamp, synthetic.available_at)
             with self._lock:
                 if identity in self._route_seen[route_name]:

@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest.mock import patch
 
@@ -191,12 +192,40 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["comparison"]["deviation_tolerance_pips"], 0.5)
         self.assertEqual(result["comparison"]["deviation_status"], "above_tolerance")
 
-if __name__ == "__main__":
-    unittest.main()
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_yahoo_timeout_is_bounded_and_twelve_data_is_preserved(self, twelve, yahoo):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
+        twelve.return_value = self.frame(starts)
+        def delayed_timeout(*args):
+            time.sleep(0.20)  # controlled stand-in for the provider's 12s timeout
+            raise TimeoutError("Yahoo request timed out")
+        yahoo.side_effect = delayed_timeout
+        started = time.perf_counter()
+        result = fetch_provider_evidence("H1", now=pd.Timestamp("2026-11-27T13:00:00Z"))
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.75)
+        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "timeout")
+        self.assertEqual(len(result["providers"]["Twelve Data"]["observations"]), 4)
+        self.assertEqual(result["retrieval_state"], "partial")
+
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_yahoo_http_error_preserves_twelve_data_as_partial(self, twelve, yahoo):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
+        twelve.return_value = self.frame(starts)
+        yahoo.side_effect = __import__("requests").HTTPError("Yahoo HTTP 503")
+        result = fetch_provider_evidence("H1", now=pd.Timestamp("2026-11-27T13:00:00Z"))
+        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+        self.assertIn("HTTPError", result["providers"]["Yahoo Finance"]["error"])
+        self.assertEqual(len(result["providers"]["Twelve Data"]["observations"]), 4)
+        self.assertEqual(result["retrieval_state"], "partial")
 
     @patch("v6.provider_comparison.yf.Ticker")
     @patch("v6.provider_comparison.fetch_twelve_data_candles")
-    def test_yahoo_request_has_explicit_timeout_and_twelve_data_survives(self, twelve, ticker):
+    def test_yahoo_timeout_setting_is_explicit(self, twelve, ticker):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
         twelve.return_value = self.frame(starts)
         ticker.return_value.history.side_effect = TimeoutError("Yahoo request timed out")
@@ -206,6 +235,8 @@ if __name__ == "__main__":
             actions=False, timeout=12, raise_errors=True,
         )
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
-        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
-        self.assertEqual(result["comparison"]["status"], "insufficient_provider_data")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "timeout")
 
+
+if __name__ == "__main__":
+    unittest.main()

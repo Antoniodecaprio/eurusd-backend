@@ -113,8 +113,11 @@ def certify_candle(
         reasons.append("component_quote_too_old")
     if max_skew > float(limits["maximum_component_skew_ms"]):
         reasons.append("component_timestamp_skew_exceeds_limit")
-    if max_receipt_skew > float(limits["maximum_component_receipt_skew_ms"]):
-        reasons.append("component_receipt_timestamp_skew_exceeds_limit")
+    if availability_verified:
+        if not isfinite(max_receipt_skew):
+            reasons.append("component_receipt_timestamp_skew_missing")
+        elif max_receipt_skew > float(limits["maximum_component_receipt_skew_ms"]):
+            reasons.append("component_receipt_timestamp_skew_exceeds_limit")
     if source_mix_changed:
         reasons.append("component_source_signature_changed_within_candle")
     if not source_signatures:

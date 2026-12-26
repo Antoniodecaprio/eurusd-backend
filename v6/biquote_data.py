@@ -37,7 +37,12 @@ def _truthy(value: Any) -> bool:
     return str(value).strip().lower() in {"true", "1", "yes"}
 
 
-def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
+def _parse_bars(
+    payload: Any,
+    timeframe: str,
+    *,
+    now: datetime | None = None,
+) -> pd.DataFrame:
     if not isinstance(payload, dict):
         raise BiQuoteDataError("BiQuote OHLC response is not an object")
     if str(payload.get("symbol", "")).upper() != _SYMBOL:
@@ -49,8 +54,11 @@ def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
     if not isinstance(bars, list):
         raise BiQuoteDataError("BiQuote OHLC bars are missing")
 
+    current = pd.Timestamp(now or datetime.now(timezone.utc))
+    current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
+    interval = pd.Timedelta(minutes=15) if timeframe == "M15" else pd.Timedelta(hours=1)
     valid_rows: list[tuple[Any, float, float, float, float, int]] = []
-    open_count = backfilled_count = invalid_count = 0
+    open_count = backfilled_count = premature_count = invalid_count = 0
     for bar in bars:
         if not isinstance(bar, dict):
             invalid_count += 1
@@ -63,6 +71,9 @@ def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
             continue
         try:
             timestamp = pd.to_datetime(bar.get("openTime"), utc=True, errors="raise")
+            if timestamp + interval > current:
+                premature_count += 1
+                continue
             open_, high, low, close = (
                 float(bar[name]) for name in ("open", "high", "low", "close")
             )
@@ -105,6 +116,7 @@ def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
         "closed_non_backfilled_bar_count": len(frame),
         "open_bar_excluded_count": open_count,
         "backfilled_bar_excluded_count": backfilled_count,
+        "premature_bar_excluded_count": premature_count,
         "invalid_bar_count": invalid_count,
         "price_basis_note": "Midpoint OHLC from live tick aggregation; backfilled bars excluded.",
         "activity_measure_column": "QuoteUpdates",
@@ -143,7 +155,7 @@ def fetch_candles(
             timeout=timeout,
         )
         response.raise_for_status()
-        frame = _parse_bars(response.json(), tf)
+        frame = _parse_bars(response.json(), tf, now=datetime.now(timezone.utc))
     except BiQuoteDataError:
         raise
     except Exception as exc:

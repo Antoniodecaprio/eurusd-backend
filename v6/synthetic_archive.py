@@ -209,10 +209,9 @@ def load_synthetic_candles(
             candidate = dict(row)
             candidate["archive_snapshot_id"] = snapshot.get("snapshot_id")
             candidate["archive_provider"] = snapshot.get("provider")
-            if existing is None:
-                by_time[stamp] = candidate
-            elif not existing.get("model_eligible") and candidate.get("model_eligible"):
-                by_time[stamp] = candidate
+            # Snapshots are traversed oldest-to-newest; later immutable
+            # revisions replace earlier partial versions of the same bucket.
+            by_time[stamp] = candidate
     rows = [by_time[key] for key in sorted(by_time)]
     if model_eligible_only:
         rows = [row for row in rows if row.get("model_eligible") is True]

@@ -215,7 +215,9 @@ def fit_synthetic_challenger(
     )
     log_close = np.log(direct["close"])
     target_return = log_close.shift(-horizon) - log_close
-    target_direction = (target_return > 0.0).astype(float)
+    # Preserve immature future outcomes as NaN; comparison with NaN alone
+    # would otherwise become False and silently label the tail as "down".
+    target_direction = (target_return > 0.0).where(target_return.notna()).astype(float)
 
     baseline_valid = baseline_features.replace([np.inf, -np.inf], np.nan).dropna()
     augmented_valid = augmented_features.replace([np.inf, -np.inf], np.nan).dropna()

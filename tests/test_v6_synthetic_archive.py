@@ -1,11 +1,12 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from v6.synthetic_archive import (
     load_synthetic_candles,
     persist_synthetic_candles,
     persist_tick_quotes,
     load_tick_quotes,
+    load_tick_archive_watermarks,
 )
 from v6.synthetic_fx import FXQuote
 
@@ -70,6 +71,19 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(len(load_tick_quotes("EURGBP", store=self.store)), 1)
         self.assertEqual(len(load_tick_quotes("GBPUSD", store=self.store)), 1)
         self.assertEqual(load_tick_quotes("EURJPY", store=self.store), [])
+
+
+    def test_combined_archive_watermarks_track_latest_event_per_pair(self):
+        stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        quotes = [
+            FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com", stamp),
+            FXQuote("GBP", "USD", 1.27, 1.2702, stamp + timedelta(seconds=2),
+                    "BiQuote:ScoreCM.com", stamp + timedelta(seconds=2)),
+        ]
+        persist_tick_quotes("ALL", quotes, store=self.store)
+        watermarks = load_tick_archive_watermarks(store=self.store)
+        self.assertEqual(watermarks["EURGBP"], stamp)
+        self.assertEqual(watermarks["GBPUSD"], stamp + timedelta(seconds=2))
 
     def test_candle_archive_is_content_addressed_and_keeps_ineligible_rows(self):
         candle = {"time": "2026-12-26T12:00:00Z", "open": 1.08, "high": 1.081,

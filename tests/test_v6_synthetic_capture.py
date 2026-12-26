@@ -270,6 +270,28 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(state["live_data_status"], "connected_no_recent_quote_events")
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
 
+
+    def test_recent_receipt_of_stale_provider_tick_is_not_marked_fresh(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc)
+        old_event = now - timedelta(hours=48)
+        recent_receipt = now - timedelta(seconds=1)
+        service._state["connected"] = True
+        service._state["last_tick_by_symbol"] = {
+            "EURGBP": {
+                "available_at": recent_receipt.isoformat(),
+                "event_timestamp": old_event.isoformat(),
+                "source": "BiQuote:ScoreCM.com",
+            }
+        }
+        state = service.status()
+        self.assertEqual(
+            state["live_data_status"],
+            "connected_with_stale_quote_events",
+        )
+        self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
+        self.assertLess(state["last_tick_receipt_age_seconds_by_symbol"]["EURGBP"], 5)
+
     def test_recent_quote_event_is_reported_separately_from_socket_status(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)
@@ -282,7 +304,7 @@ class SyntheticCaptureTests(unittest.TestCase):
             }
         }
         state = service.status()
-        self.assertEqual(state["live_data_status"], "receiving_recent_quotes")
+        self.assertEqual(state["live_data_status"], "receiving_recent_market_quotes")
         self.assertLess(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 5)
 
     def test_disabled_service_does_not_start_thread(self):

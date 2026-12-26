@@ -1,0 +1,446 @@
+"""Bounded background capture of synthetic EUR/USD quote paths.
+
+One SignalR connection subscribes to the six legs needed for the GBP, JPY and
+CHF paths. Raw ticks and completed quote-derived candles are persisted through
+the existing immutable V6 source-series archive. This service is research-only.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+from threading import Event, RLock, Thread
+from time import monotonic
+from typing import Any
+
+from .biquote_ticks import (
+    DEFAULT_SYMBOLS,
+    BiQuoteError,
+    BiQuoteSignalRConnection,
+    fetch_history,
+    parse_tick,
+)
+from .synthetic_fx import (
+    FXQuote,
+    FXQuoteBook,
+    SyntheticFXError,
+    aggregate_synthetic_candles,
+    reconstruct_standard_routes,
+)
+from .synthetic_quality import certify_candles
+
+LOGGER = logging.getLogger("eurusd_v6.synthetic_capture")
+TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400}
+MAX_QUOTES_PER_SYMBOL = 1500
+MAX_RAW_BUFFER_PER_SYMBOL = 250
+MAX_OPEN_BUCKETS_PER_ROUTE = 16
+
+
+def _bucket_start(timestamp: datetime, seconds: int) -> datetime:
+    epoch = int(timestamp.timestamp())
+    return datetime.fromtimestamp(epoch - epoch % seconds, tz=timezone.utc)
+
+
+class SyntheticCaptureService:
+    def __init__(self, *, enabled: bool | None = None) -> None:
+        self.enabled = (
+            os.getenv("V6_SYNTHETIC_STREAM_ENABLED", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        ) if enabled is None else bool(enabled)
+        self._lock = RLock()
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._connection: BiQuoteSignalRConnection | None = None
+        self._latest: dict[str, FXQuote] = {}
+        self._history: dict[str, list[FXQuote]] = {symbol: [] for symbol in DEFAULT_SYMBOLS}
+        self._raw_buffer: dict[str, list[FXQuote]] = {symbol: [] for symbol in DEFAULT_SYMBOLS}
+        self._route_buckets: dict[tuple[str, str, datetime], list[Any]] = {}
+        self._route_seen: dict[str, set[tuple[datetime, datetime]]] = {
+            name: set() for name in ("GBP", "JPY", "CHF")
+        }
+        self._finalized: set[tuple[str, str, datetime]] = set()
+        self._last_flush_monotonic = monotonic()
+        self._state: dict[str, Any] = {
+            "status": "disabled" if not self.enabled else "initializing",
+            "enabled": self.enabled,
+            "provider": "BiQuote public SignalR and recent-history REST",
+            "symbols": list(DEFAULT_SYMBOLS),
+            "connected": False,
+            "last_connected_at": None,
+            "last_tick_received_at": None,
+            "last_tick_by_symbol": {},
+            "ticks_received": 0,
+            "ticks_rejected": 0,
+            "out_of_order_ticks": 0,
+            "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
+            "raw_tick_snapshots_persisted": 0,
+            "synthetic_candle_snapshots_persisted": 0,
+            "last_error": None,
+            "history_seed": {},
+            "last_route_diagnostics": {},
+            "last_candle_quality": {},
+            "trading_enabled": False,
+            "forecast_model_integration": "disabled_until_validation",
+        }
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = Thread(
+                target=self._run,
+                name="v6-synthetic-fx-capture",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        with self._lock:
+            connection = self._connection
+        if connection:
+            connection.close()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=max(0.1, timeout))
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            result = dict(self._state)
+            result["last_tick_by_symbol"] = dict(self._state["last_tick_by_symbol"])
+            result["route_observations"] = dict(self._state["route_observations"])
+            result["history_seed"] = dict(self._state["history_seed"])
+            result["last_route_diagnostics"] = dict(self._state["last_route_diagnostics"])
+            result["last_candle_quality"] = dict(self._state["last_candle_quality"])
+            result["thread_alive"] = bool(self._thread and self._thread.is_alive())
+            result["open_bucket_count"] = len(self._route_buckets)
+            result["pending_raw_tick_count"] = sum(len(items) for items in self._raw_buffer.values())
+            result["open_bucket_keys"] = [
+                {"route": route, "timeframe": tf, "start": start.isoformat()}
+                for route, tf, start in self._route_buckets
+            ]
+            return result
+
+    def _update_state(self, **updates: Any) -> None:
+        with self._lock:
+            self._state.update(updates)
+
+    def _archive_ticks(self, symbol: str, ticks: list[FXQuote]) -> None:
+        if not ticks:
+            return
+        try:
+            from .synthetic_archive import persist_tick_quotes
+            result = persist_tick_quotes(symbol, ticks, provider="BiQuote")
+            with self._lock:
+                if result.get("status") == "persisted":
+                    self._state["raw_tick_snapshots_persisted"] += 1
+        except Exception as exc:
+            self._update_state(last_archive_error=f"raw_ticks:{type(exc).__name__}")
+            LOGGER.warning("Synthetic raw tick archive failed for %s: %s", symbol, type(exc).__name__)
+
+    def _archive_candles(self, route: str, timeframe: str, candles: list[dict[str, Any]]) -> None:
+        if not candles:
+            return
+        try:
+            from .synthetic_archive import persist_synthetic_candles
+            result = persist_synthetic_candles(route, timeframe, candles)
+            with self._lock:
+                if result.get("status") == "persisted":
+                    self._state["synthetic_candle_snapshots_persisted"] += 1
+                self._state["last_candle_quality"][f"{route}:{timeframe}"] = {
+                    "rows": len(candles),
+                    "model_eligible_rows": result.get("model_eligible_rows", 0),
+                    "last_time": candles[-1].get("time"),
+                }
+        except Exception as exc:
+            self._update_state(last_archive_error=f"synthetic_candles:{type(exc).__name__}")
+            LOGGER.warning(
+                "Synthetic candle archive failed route=%s timeframe=%s error=%s",
+                route, timeframe, type(exc).__name__,
+            )
+
+    def _seed_history(self) -> None:
+        histories: dict[str, list[FXQuote]] = {}
+        errors: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="biquote-history") as pool:
+            futures = {
+                pool.submit(fetch_history, symbol, count=1000): symbol
+                for symbol in DEFAULT_SYMBOLS
+            }
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    quotes, meta = future.result()
+                    histories[symbol] = quotes
+                    self._archive_ticks(symbol, quotes)
+                    with self._lock:
+                        self._state["history_seed"][symbol] = {
+                            "status": "available",
+                            "observations": len(quotes),
+                            "first_timestamp": meta.get("first_timestamp"),
+                            "last_timestamp": meta.get("last_timestamp"),
+                            "same_second_collisions_collapsed": meta.get("same_second_collisions_collapsed"),
+                            "availability_timestamps_verified": False,
+                            "scope": meta.get("history_scope"),
+                            "source_signatures": meta.get("source_signatures"),
+                        }
+                except Exception as exc:
+                    errors[symbol] = f"{type(exc).__name__}:{str(exc)[:120]}"
+                    with self._lock:
+                        self._state["history_seed"][symbol] = {
+                            "status": "unavailable",
+                            "error": errors[symbol],
+                        }
+        all_quotes = [quote for rows in histories.values() for quote in rows]
+        for symbol, rows in histories.items():
+            if not rows:
+                continue
+            with self._lock:
+                self._history[symbol] = rows[-MAX_QUOTES_PER_SYMBOL:]
+                self._latest[symbol] = rows[-1]
+        if all_quotes:
+            self._replay_history(all_quotes)
+        self._update_state(
+            history_seed_status="partial" if errors else "available",
+            history_seed_errors=errors,
+            history_seed_observations=len(all_quotes),
+        )
+
+    def _replay_history(self, quotes: list[FXQuote]) -> None:
+        """Replay one quote state per whole source second; receipt timing is unverified."""
+        book = FXQuoteBook(quotes)
+        event_times = sorted({quote.timestamp for quote in quotes})
+        route_paths: dict[str, list[Any]] = {"GBP": [], "JPY": [], "CHF": []}
+        for event_time in event_times:
+            routes = reconstruct_standard_routes(
+                book,
+                as_of=event_time,
+                max_component_age=timedelta(seconds=20),
+                max_component_skew=timedelta(seconds=1),
+            )
+            for route, observation in routes.items():
+                if not observation.availability_timestamps_verified:
+                    route_paths[route].append(observation)
+        for route, observations in route_paths.items():
+            if not observations:
+                continue
+            for timeframe in TIMEFRAMES:
+                try:
+                    candles = aggregate_synthetic_candles(
+                        observations, timeframe=timeframe, minimum_observations=2
+                    )
+                    # REST history never carries local receipt times; quality
+                    # certification intentionally leaves these candles ineligible.
+                    certified = certify_candles(candles, timeframe)
+                    self._archive_candles(route, timeframe, certified)
+                except SyntheticFXError as exc:
+                    LOGGER.debug("Historical synthetic replay skipped: %s", str(exc))
+        with self._lock:
+            for route, observations in route_paths.items():
+                self._state["route_observations"][route] += len(observations)
+
+    def _accept_live_tick(self, symbol: str, payload: dict[str, Any]) -> None:
+        received_at = datetime.now(timezone.utc)
+        try:
+            quote = parse_tick(symbol, payload, available_at=received_at)
+        except Exception as exc:
+            with self._lock:
+                self._state["ticks_rejected"] += 1
+                self._state["last_error"] = f"tick_parse:{type(exc).__name__}"
+            return
+        with self._lock:
+            self._state["ticks_received"] += 1
+            self._state["last_tick_received_at"] = received_at.isoformat()
+            self._state["last_tick_by_symbol"][symbol] = {
+                "event_timestamp": quote.timestamp.isoformat(),
+                "available_at": received_at.isoformat(),
+                "source": quote.source,
+                "bid": quote.bid,
+                "ask": quote.ask,
+            }
+            self._raw_buffer[symbol].append(quote)
+            if len(self._raw_buffer[symbol]) > MAX_RAW_BUFFER_PER_SYMBOL:
+                self._raw_buffer[symbol] = self._raw_buffer[symbol][-MAX_RAW_BUFFER_PER_SYMBOL:]
+            existing = self._latest.get(symbol)
+            if existing and (
+                quote.timestamp < existing.timestamp
+                or (
+                    quote.timestamp == existing.timestamp
+                    and quote.knowledge_time <= existing.knowledge_time
+                )
+            ):
+                self._state["out_of_order_ticks"] += 1
+                return
+            self._latest[symbol] = quote
+            self._history[symbol].append(quote)
+            if len(self._history[symbol]) > MAX_QUOTES_PER_SYMBOL:
+                self._history[symbol] = self._history[symbol][-MAX_QUOTES_PER_SYMBOL:]
+            latest = dict(self._latest)
+
+        book = FXQuoteBook(latest.values())
+        routes = reconstruct_standard_routes(
+            book,
+            as_of=received_at,
+            max_component_age=timedelta(seconds=10),
+            max_component_skew=timedelta(seconds=1),
+        )
+        for route_name, synthetic in routes.items():
+            identity = (synthetic.timestamp, synthetic.available_at)
+            with self._lock:
+                if identity in self._route_seen[route_name]:
+                    continue
+                if self._route_seen[route_name]:
+                    newest = max(self._route_seen[route_name], key=lambda item: item[1])
+                    if synthetic.available_at <= newest[1]:
+                        continue
+                self._route_seen[route_name].add(identity)
+                if len(self._route_seen[route_name]) > 4000:
+                    self._route_seen[route_name] = set(sorted(
+                        self._route_seen[route_name], key=lambda item: item[1]
+                    )[-2000:])
+                self._state["route_observations"][route_name] += 1
+                bucket_keys = []
+                for timeframe, seconds in TIMEFRAMES.items():
+                    start = _bucket_start(synthetic.timestamp, seconds)
+                    key = (route_name, timeframe, start)
+                    if key in self._finalized:
+                        continue
+                    self._route_buckets.setdefault(key, []).append(synthetic)
+                    bucket_keys.append(key)
+                self._state["last_route_diagnostics"][route_name] = {
+                    "event_timestamp": synthetic.timestamp.isoformat(),
+                    "available_at": synthetic.available_at.isoformat(),
+                    "bid": synthetic.bid,
+                    "ask": synthetic.ask,
+                    "mid": synthetic.mid,
+                    "spread": synthetic.spread,
+                    "component_skew_ms": synthetic.component_skew_ms,
+                    "max_component_age_ms": synthetic.max_component_age_ms,
+                    "availability_timestamps_verified": synthetic.availability_timestamps_verified,
+                    "source_signature": list(synthetic.component_sources),
+                }
+
+    def _finalize_due_buckets(self, now: datetime) -> None:
+        grace = max(5.0, min(180.0, float(os.getenv("V6_SYNTHETIC_BUCKET_GRACE_SECONDS", "60"))))
+        due = []
+        with self._lock:
+            for key, observations in list(self._route_buckets.items()):
+                route, timeframe, start = key
+                end = start + timedelta(seconds=TIMEFRAMES[timeframe])
+                if now >= end + timedelta(seconds=grace):
+                    due.append((key, observations))
+                    self._route_buckets.pop(key, None)
+                    self._finalized.add(key)
+            if len(self._finalized) > 2000:
+                self._finalized = set(sorted(
+                    self._finalized, key=lambda key: key[2]
+                )[-1000:])
+        for (route, timeframe, _start), observations in due:
+            try:
+                raw = aggregate_synthetic_candles(
+                    observations, timeframe=timeframe, minimum_observations=2
+                )
+                certified = certify_candles(raw, timeframe)
+                self._archive_candles(route, timeframe, certified)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Synthetic candle finalization failed route=%s timeframe=%s error=%s",
+                    route, timeframe, type(exc).__name__,
+                )
+
+    def _flush_raw_buffers(self, force: bool = False) -> None:
+        with self._lock:
+            due = {
+                symbol: list(buffer)
+                for symbol, buffer in self._raw_buffer.items()
+                if buffer and (force or len(buffer) >= 200)
+            }
+            for symbol in due:
+                self._raw_buffer[symbol].clear()
+            elapsed = monotonic() - self._last_flush_monotonic
+            if elapsed >= 30.0:
+                for symbol, buffer in self._raw_buffer.items():
+                    if buffer and symbol not in due:
+                        due[symbol] = list(buffer)
+                        buffer.clear()
+                self._last_flush_monotonic = monotonic()
+        for symbol, ticks in due.items():
+            self._archive_ticks(symbol, ticks)
+
+    def _run(self) -> None:
+        if not self.enabled:
+            return
+        backoff = 5.0
+        while not self._stop.is_set():
+            connection = None
+            try:
+                self._update_state(status="seeding_recent_history", connected=False, last_error=None)
+                self._seed_history()
+                if self._stop.is_set():
+                    break
+                connection = BiQuoteSignalRConnection.open(DEFAULT_SYMBOLS, timeout=15.0)
+                with self._lock:
+                    self._connection = connection
+                    self._state["status"] = "streaming"
+                    self._state["connected"] = True
+                    self._state["last_connected_at"] = datetime.now(timezone.utc).isoformat()
+                    self._state["last_error"] = None
+                backoff = 5.0
+                while not self._stop.is_set():
+                    events = connection.receive(timeout=2.0)
+                    for symbol, payload in events:
+                        self._accept_live_tick(symbol, payload)
+                    now = datetime.now(timezone.utc)
+                    self._finalize_due_buckets(now)
+                    self._flush_raw_buffers()
+            except Exception as exc:
+                self._update_state(
+                    status="reconnecting",
+                    connected=False,
+                    last_error=f"{type(exc).__name__}:{str(exc)[:160]}",
+                    last_disconnect_at=datetime.now(timezone.utc).isoformat(),
+                    retry_in_seconds=backoff,
+                )
+                LOGGER.warning("BiQuote synthetic stream disconnected: %s", type(exc).__name__)
+            finally:
+                if connection:
+                    connection.close()
+                with self._lock:
+                    if self._connection is connection:
+                        self._connection = None
+                    self._state["connected"] = False
+            self._flush_raw_buffers(force=True)
+            if not self._stop.is_set():
+                self._stop.wait(backoff)
+                backoff = min(120.0, backoff * 2.0)
+        self._update_state(status="stopped", connected=False)
+
+    def snapshot(self) -> dict[str, Any]:
+        return self.status()
+
+
+_CAPTURE: SyntheticCaptureService | None = None
+_CAPTURE_LOCK = RLock()
+
+
+def get_capture_service() -> SyntheticCaptureService:
+    global _CAPTURE
+    with _CAPTURE_LOCK:
+        if _CAPTURE is None:
+            _CAPTURE = SyntheticCaptureService()
+        return _CAPTURE
+
+
+def start_capture_service() -> None:
+    get_capture_service().start()
+
+
+def stop_capture_service() -> None:
+    with _CAPTURE_LOCK:
+        service = _CAPTURE
+    if service:
+        service.stop()

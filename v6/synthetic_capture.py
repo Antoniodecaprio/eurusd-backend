@@ -140,7 +140,29 @@ class SyntheticCaptureService:
     def status(self) -> dict[str, Any]:
         with self._lock:
             result = dict(self._state)
+            now = datetime.now(timezone.utc)
             result["last_tick_by_symbol"] = dict(self._state["last_tick_by_symbol"])
+            result["last_tick_age_seconds_by_symbol"] = {
+                symbol: (
+                    max(0.0, (now - datetime.fromisoformat(
+                        value["available_at"].replace("Z", "+00:00")
+                    ).astimezone(timezone.utc)).total_seconds())
+                    if value.get("available_at") else None
+                )
+                for symbol, value in self._state["last_tick_by_symbol"].items()
+            }
+            ages = [
+                age for age in result["last_tick_age_seconds_by_symbol"].values()
+                if age is not None
+            ]
+            if not self._state["connected"]:
+                result["live_data_status"] = "disconnected"
+            elif not ages:
+                result["live_data_status"] = "connected_no_quotes_seen"
+            elif max(ages) > 120.0:
+                result["live_data_status"] = "connected_no_recent_quote_events"
+            else:
+                result["live_data_status"] = "receiving_recent_quotes"
             result["route_observations"] = dict(self._state["route_observations"])
             result["historical_route_observations"] = dict(
                 self._state["historical_route_observations"]
@@ -720,13 +742,16 @@ class SyntheticCaptureService:
                         state = self.status()
                         LOGGER.info(
                             "Synthetic FX capture heartbeat connected=%s ticks=%d rejected=%d "
-                            "ticks_by_symbol=%s live_routes=%s historical_routes=%s "
+                            "ticks_by_symbol=%s tick_age_seconds=%s live_data_status=%s "
+                            "live_routes=%s historical_routes=%s "
                             "route_rejections=%s raw_snapshots=%d candle_snapshots=%d "
                             "archive_dropped=%d open_buckets=%d",
                             state["connected"],
                             state["ticks_received"],
                             state["ticks_rejected"],
                             state["ticks_received_by_symbol"],
+                            state["last_tick_age_seconds_by_symbol"],
+                            state["live_data_status"],
                             state["live_route_observations"],
                             state["historical_route_observations"],
                             state["route_rejection_counts"],

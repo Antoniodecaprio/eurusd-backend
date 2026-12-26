@@ -61,7 +61,7 @@ def test_http_429_respects_retry_after_and_suppresses_repeated_requests(mock_get
         with pytest.raises(provider.TwelveDataRateLimitError, match="HTTP 429"):
             provider.fetch_candles("H1")
         assert provider._COOLDOWN_UNTIL - provider.monotonic() > 110
-        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="minute budget reached"):
             provider.fetch_candles("H1")
 
     assert mock_get.call_count == 1

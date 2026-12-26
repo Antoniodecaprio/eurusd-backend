@@ -345,11 +345,12 @@ def fit_synthetic_challenger(
     ):
         current_position = int(direct.index.get_indexer([current_origin])[0])
         full_train = matured & ((direct_positions + horizon) < current_position)
-        current_probability = _fit_probability(
-            x_aug_frame.to_numpy(dtype=float)[full_train],
-            y_values[full_train].astype(int),
-            x_aug_frame.iloc[-1].to_numpy(dtype=float).reshape(1, -1),
-        )
+        if int(full_train.sum()) >= minimum_training_size:
+            current_probability = _fit_probability(
+                x_aug_frame.to_numpy(dtype=float)[full_train],
+                y_values[full_train].astype(int),
+                x_aug_frame.iloc[-1].to_numpy(dtype=float).reshape(1, -1),
+            )
 
     brier_improvement = (
         base_scores["brier_score"] - augmented_scores["brier_score"]

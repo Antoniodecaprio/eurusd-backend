@@ -24,8 +24,8 @@ class SyntheticQualityTests(unittest.TestCase):
 
     def test_fully_covered_receipt_verified_candle_is_model_eligible(self):
         result = certify_candle(self.candle(), "M15")
-        self.assertTrue(result["complete"])
-        self.assertTrue(result["model_eligible"])
+        self.assertTrue(result["complete"], result["quality_reasons"])
+        self.assertTrue(result["model_eligible"], result["quality_reasons"])
         self.assertEqual(result["quality_status"], "coverage_certified")
         self.assertEqual(result["source_independence_status"], "not_verified_by_route_diversity")
 

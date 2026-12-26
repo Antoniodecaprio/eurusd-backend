@@ -191,13 +191,27 @@ def reconstruct_standard_routes(
     return result
 
 
-def route_agreement(routes: dict[str, SyntheticQuote], pip_size: float = 0.0001) -> dict[str, object]:
-    """Robust route agreement diagnostics; deliberately does not invent a consensus."""
+def route_agreement(
+    routes: dict[str, SyntheticQuote],
+    pip_size: float = 0.0001,
+    max_route_skew: timedelta = timedelta(milliseconds=500),
+) -> dict[str, object]:
+    """Compare only same-pair route quotes whose effective times are synchronized."""
     if not isfinite(pip_size) or pip_size <= 0:
         raise SyntheticFXError("pip_size must be finite and positive")
+    if max_route_skew < timedelta(0):
+        raise SyntheticFXError("max_route_skew must be non-negative")
     if not routes:
         return {"route_count": 0, "status": "unavailable"}
-    mids = [q.mid for q in routes.values()]
+    values = list(routes.values())
+    pairs = {(q.base, q.quote) for q in values}
+    if len(pairs) != 1:
+        raise SyntheticFXError("route comparison requires the same reconstructed currency pair")
+    route_times = [q.timestamp for q in values]
+    route_skew = max(route_times) - min(route_times)
+    if route_skew > max_route_skew:
+        raise SyntheticFXError("route timestamps exceed cross-route synchronization skew")
+    mids = [q.mid for q in values]
     log_mids = [q.log_mid for q in routes.values()]
     centre = median(log_mids)
     deviations_pips = [abs(x - centre) * median(mids) / pip_size for x in log_mids]
@@ -206,6 +220,7 @@ def route_agreement(routes: dict[str, SyntheticQuote], pip_size: float = 0.0001)
     overlap_bid, overlap_ask = max(bids), min(asks)
     return {
         "route_count": len(routes),
+        "route_timestamp_skew_ms": route_skew.total_seconds() * 1000.0,
         "route_mid_median": median(mids),
         "route_mid_range_pips": (max(mids) - min(mids)) / pip_size,
         "route_log_mid_mad_pips": median(deviations_pips),

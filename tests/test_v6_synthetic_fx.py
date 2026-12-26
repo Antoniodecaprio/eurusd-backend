@@ -370,6 +370,36 @@ class SyntheticFXTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticFXError, "cross-route synchronization"):
             route_agreement({"GBP": q1, "JPY": q2})
 
+
+    def test_route_agreement_applies_component_receipt_skew_limit(self):
+        gbp = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [
+                self.q("EUR", "GBP", .855, .856, available_seconds=0),
+                self.q("GBP", "USD", 1.27, 1.28, available_seconds=1.5),
+            ],
+            as_of=self.t0 + timedelta(seconds=2),
+            max_component_age=timedelta(seconds=3),
+            max_component_skew=timedelta(0),
+            max_component_receipt_skew=timedelta(seconds=2),
+        )
+        jpy = reconstruct_cross(
+            ("EUR", "JPY", "USD"),
+            [
+                self.q("EUR", "JPY", 160, 160.1, available_seconds=0),
+                self.q("USD", "JPY", 147, 147.1, available_seconds=0),
+            ],
+            as_of=self.t0 + timedelta(seconds=2),
+            max_component_age=timedelta(seconds=3),
+            max_component_skew=timedelta(0),
+        )
+        with self.assertRaisesRegex(SyntheticFXError, "component receipt-time skew"):
+            route_agreement(
+                {"GBP": gbp, "JPY": jpy},
+                max_route_skew=timedelta(seconds=3),
+                max_component_receipt_skew=timedelta(seconds=1),
+            )
+
     def test_candle_aggregation_uses_observed_path_and_adds_volatility_metrics(self):
         leg_a = [
             self.q("EUR", "GBP", .8550, .8551, seconds=0),

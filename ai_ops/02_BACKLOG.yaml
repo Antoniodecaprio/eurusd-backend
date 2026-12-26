@@ -1,0 +1,103 @@
+version: 3
+budget_per_day: 100
+policy:
+  wip_limit: 1
+  require_root_cause_before_fix: true
+  require_evidence_for_each_dod_check: true
+  require_adjacent_regression_checks: true
+  require_lock_advance_after_verification: true
+  carry_active_task_forward_when_credits_exhausted: true
+  regression_reopens_same_task: true
+  max_screenshots_per_day: 1
+  require_ui_change_for_screenshot: true
+  max_files_read_before_work: 4
+  commit_journal_every_session: true
+  preserve_research_only_mode: true
+
+tasks:
+  - id: T01
+    title: Fix Render 512 MiB memory pressure causing Validation 503
+    area: backend/runtime-and-validation
+    priority: P0
+    status: ACTIVE
+    error: "memory_reservation_exceeds_available_budget: rss=497.5MB estimate=52.6MB available_budget=0.0MB safety_margin=64.0MB limit=512.0MB"
+    description: >
+      Establish the root cause of persistent high baseline RSS and the validation
+      peak. Profile imports, module-level caches, provider candle retention,
+      pandas copies, model allocations and simulation arrays. Then implement the
+      smallest causal fix. Preserve validation semantics, chronological origins,
+      adaptive-vs-random-walk comparison and all reported sample counts; never
+      silently truncate. Keep the single heavy-work slot.
+    done_when:
+      - Root cause is documented with measured evidence.
+      - Idle RSS target is below 350 MiB, or an evidence-backed safe alternative is approved and preflight admission passes with the 64 MiB safety margin.
+      - H1 validation completes within memory budget or returns a truthful bounded preflight response without process instability.
+      - Requested origins and simulations are preserved; no silent reduction or leakage.
+      - Forecast, AIRE health/runtime, provider/macro read endpoints and repeated-run memory regression checks pass.
+      - Journal, diagnostics and this task lock include test evidence and commit SHA.
+    screenshot_needed: false
+
+  - id: T02
+    title: Fix Provider Audit infinite CONNECTING state
+    area: backend/provider-audit
+    priority: P0
+    status: BLOCKED
+    description: Add strict timeout, bounded retry, persisted partial state and explicit terminal success/error state.
+    done_when: Endpoint returns completed or bounded timeout payload; UI exits CONNECTING.
+    screenshot_needed: true
+
+  - id: T03
+    title: Fix ARIMA convergence failure and degraded health
+    area: backend/model
+    priority: P0
+    status: BLOCKED
+    error: "arima_fit_failed:ValueError:arima_no_converged_candidate"
+    description: Safe order search with stationarity/differencing guard and deterministic fallback; failure must not poison the model pool.
+    done_when: ARIMA converges or returns explicit bounded fallback; AIRE health accurately reflects state.
+    screenshot_needed: false
+
+  - id: T04
+    title: Repair FRED 14-series HTTPError and macro ingestion
+    area: backend/macro
+    priority: P1
+    status: BLOCKED
+    description: Diagnose request/auth/URL failures; persist immutable point-in-time snapshots and resolve factor-series mapping only when supported.
+    done_when: Series are available and archived, or credential/provider failures are explicit; no fabricated factor weights.
+    screenshot_needed: false
+
+  - id: T05
+    title: Fix calendar timestamp mismatches and coverage verification
+    area: backend/calendar
+    priority: P1
+    status: BLOCKED
+    description: Reconcile event datetime_utc with encoded identifiers, quarantine unresolved events and verify coverage windows against authoritative schedules.
+    done_when: Mismatches resolved or quarantined; coverage accurately marked verified/unverified.
+    screenshot_needed: false
+
+  - id: T06
+    title: Resolve mean-reversion stationarity admissibility
+    area: backend/model
+    priority: P1
+    status: BLOCKED
+    error: "fitted_phi_outside_stationary_mean_reversion_range:mean_reversion_not_established_phi_not_separated_from_one"
+    description: Audit OU/AR(1) phi estimation and multi-window stationarity tests; retain rejection when evidence does not establish mean reversion.
+    done_when: Admissible only with valid phi evidence, otherwise stable explicit rejection without runtime warnings.
+    screenshot_needed: false
+
+  - id: T07
+    title: Remove Forecast reduced output mode bottleneck
+    area: backend/forecast
+    priority: P1
+    status: BLOCKED
+    description: Identify why full distribution/factor diagnostics are omitted and reduce runtime without changing forecast semantics.
+    done_when: Full output is returned when diagnostics complete; otherwise explicit partial state and reason.
+    screenshot_needed: false
+
+  - id: T08
+    title: Integrate behavioral, multispectral and book-digest diagnostics
+    area: knowledge/model
+    priority: P2
+    status: BLOCKED
+    description: Add provisional diagnostic hypotheses only, with independent walk-forward evaluation hooks and no production weight until evidence passes.
+    done_when: Modules are exposed as provisional diagnostics and evaluated out of sample.
+    screenshot_needed: false

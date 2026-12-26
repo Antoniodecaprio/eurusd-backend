@@ -144,7 +144,7 @@ def _aggregate_midpoint_ticks(
 
 
 def fetch_candles(timeframe: str) -> pd.DataFrame:
-    """Fetch recent completed M15/H1 midpoint candles from historical Dukascopy ticks."""
+    """Fetch recent completed midpoint candles from bounded UTC-day tick chunks."""
     tf = str(timeframe).strip().upper()
     if tf not in _RULES:
         raise ValueError(f"Unsupported Dukascopy timeframe: {timeframe}")
@@ -163,36 +163,63 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
         import dukascopy_python as duka
         from dukascopy_python.instruments import I_EUR_USD
 
-        end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end = min(end, now)
-        start = end - timedelta(days=_LOOKBACK_DAYS[tf])
-        ticks: list[Any] = []
+        end = now
+        start = (now - timedelta(days=_LOOKBACK_DAYS[tf])).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        daily_frames: list[pd.DataFrame] = []
         errors: list[str] = []
+        empty_chunk_dates: list[str] = []
         versions: set[int] = set()
+        tick_count = 0
+        chunks_requested = 0
         current = start
         while current < end:
-            chunk_end = min(current + timedelta(days=1), end)
+            # UTC-midnight boundaries ensure timeframe buckets never straddle
+            # adjacent chunks; each day's ticks can be released after OHLC aggregation.
+            next_midnight = current.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ) + timedelta(days=1)
+            chunk_end = min(next_midnight, end)
+            chunks_requested += 1
             try:
-                chunk, version = _fetch_tick_chunk(
+                ticks, version = _fetch_tick_chunk(
                     duka, I_EUR_USD, current, chunk_end
                 )
                 versions.add(version)
-                ticks.extend(chunk)
+                tick_count += len(ticks)
+                if ticks:
+                    daily = _aggregate_midpoint_ticks(
+                        ticks, tf, now=chunk_end
+                    )
+                    if not daily.empty:
+                        daily_frames.append(daily)
+                    else:
+                        empty_chunk_dates.append(current.date().isoformat())
+                else:
+                    empty_chunk_dates.append(current.date().isoformat())
+                # Drop references to each raw tick batch before requesting the next day.
+                del ticks
             except Exception as exc:
                 errors.append(
                     f"{current.date()}:{type(exc).__name__}:{' '.join(str(exc).split())[:120]}"
                 )
-                # A repeated 403 is an access-level failure, not a bad
-                # individual date. Stop instead of sending one more request
-                # for every remaining day in the lookback.
                 if _is_http_403(exc):
                     break
             current = chunk_end
 
-        frame = _aggregate_midpoint_ticks(ticks, tf, now=now)
+        if daily_frames:
+            frame = pd.concat(daily_frames).sort_index()
+            frame = frame.loc[~frame.index.duplicated(keep="last")]
+        else:
+            frame = pd.DataFrame(columns=[
+                "Open", "High", "Low", "Close", "MedianSpread", "QuoteUpdates"
+            ])
         if frame.empty:
             detail = "; ".join(errors[:3]) or "no valid timestamped bid/ask ticks"
-            raise DukascopyError(f"Dukascopy {tf} returned no completed midpoint candles: {detail}")
+            raise DukascopyError(
+                f"Dukascopy {tf} returned no completed midpoint candles: {detail}"
+            )
 
         frame.attrs.update({
             "source": "Dukascopy historical bid/ask ticks",
@@ -209,8 +236,10 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
             "cache_age_seconds": 0.0,
             "provider_timeframe": tf,
             "lookback_days": _LOOKBACK_DAYS[tf],
-            "tick_count": len(ticks),
+            "tick_count": tick_count,
             "matched_completed_midpoint_candles": int(len(frame)),
+            "daily_chunks_requested": chunks_requested,
+            "empty_chunk_dates": empty_chunk_dates,
             "data_feed_versions_used": sorted(versions),
             "partial_day_chunk_failures": errors,
             "history_completeness": "partial" if errors else "complete_for_requested_lookback",
@@ -230,7 +259,6 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
     with _CACHE_LOCK:
         _CACHE[tf] = (monotonic(), frame.copy(deep=True))
     return frame
-
 
 def reset_cache_for_tests() -> None:
     with _CACHE_LOCK:

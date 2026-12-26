@@ -99,11 +99,12 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertFalse(downloaded.attrs["stale_cache_fallback"])
         oanda_fetch.assert_called_once_with("H1")
 
+    @patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("Dukascopy unavailable"))
     @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.market_data.oanda.is_configured", return_value=False)
     @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))
-    def test_main_market_path_reuses_the_shared_yahoo_adapter(
-        self, twelve, oanda_configured, yahoo
+    def test_main_market_path_reuses_the_shared_yahoo_adapter_after_dukascopy_fails(
+        self, twelve, oanda_configured, yahoo, dukascopy
     ):
         frame = self.make_provider_frame(periods=160, freq="1h")
         frame.attrs["source"] = "Yahoo Finance (chart API)"
@@ -113,6 +114,7 @@ class MarketDataAdapterTests(unittest.TestCase):
             yahoo.return_value = frame
             downloaded = market_data._download("60m", "60d")
         self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
+        dukascopy.assert_called_once_with("H1")
         yahoo.assert_called_once_with("H1", "60m", "60d")
 
 
@@ -157,11 +159,12 @@ class MarketDataAdapterTests(unittest.TestCase):
 
 
     @patch("v6.market_data._load_persisted_candles")
+    @patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("Dukascopy HTTP 403"))
     @patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("Yahoo HTTP 429"))
     @patch("v6.market_data.oanda.is_configured", return_value=False)
     @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("Twelve Data HTTP 429"))
     def test_persisted_candles_are_used_when_all_live_providers_fail(
-        self, twelve, oanda_configured, yahoo, persisted
+        self, twelve, oanda_configured, yahoo, dukascopy, persisted
     ):
         frame = self.make_provider_frame(periods=160, freq="1h")
         frame.attrs.update({
@@ -181,6 +184,7 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertTrue(result.attrs["stale_cache_fallback"])
         self.assertEqual(result.attrs["persistent_snapshot_id"], "snapshot-abc")
         self.assertIn("Twelve Data HTTP 429", result.attrs["last_fetch_error"])
+        dukascopy.assert_called_once_with("H1")
         persisted.assert_called_once_with("H1")
 
 

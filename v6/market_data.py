@@ -22,7 +22,7 @@ from . import alpha_vantage
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; Dukascopy historical fallback; Yahoo Finance secondary fallback"
+SOURCE = "Twelve Data primary for intraday; Dukascopy historical M15/H1 fallback; Alpha Vantage FX_DAILY optional D1 fallback; Yahoo Finance secondary fallback"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}

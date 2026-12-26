@@ -88,7 +88,7 @@ def _start_cooldown(
     reason: str = "rate_limit",
     detail: str | None = None,
 ) -> float:
-    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL, _COOLDOWN_DETAIL, _429_STREAK
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL, _429_STREAK
     with _CONDITION:
         if reason == "rate_limit":
             _429_STREAK += 1
@@ -109,7 +109,7 @@ def _start_cooldown(
 
 def _reserve_request_slot() -> None:
     """Enforce the documented Basic-plan budget locally before sending HTTP."""
-    global _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT, _COOLDOWN_UNTIL, _COOLDOWN_REASON
+    global _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT, _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL
     now_mono = monotonic()
     today = datetime.now(timezone.utc).date()
     with _CONDITION:
@@ -322,7 +322,7 @@ def fetch_candles(
     may be returned with cache_status='stale_if_error'; downstream validation
     still decides whether its candle timestamps are sufficiently fresh.
     """
-    global _COOLDOWN_UNTIL, _COOLDOWN_REASON
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _COOLDOWN_DETAIL
     tf = timeframe.upper()
     if tf not in INTERVALS:
         raise ValueError(f"Twelve Data does not directly provide {tf}")

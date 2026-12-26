@@ -25,6 +25,7 @@ INTERVALS = {"M15": "15min", "H1": "1h", "D1": "1day"}
 _CACHE_TTL_SECONDS = {"M15": 180.0, "H1": 360.0, "D1": 3600.0}
 _COOLDOWN_BASE_SECONDS = 60
 _COOLDOWN_MAX_SECONDS = 900
+_TRANSIENT_COOLDOWN_SECONDS = 20
 
 
 class TwelveDataError(RuntimeError):
@@ -39,10 +40,15 @@ class TwelveDataTransportError(TwelveDataError):
     """A retryable transport or upstream server failure."""
 
 
+class TwelveDataCooldownError(TwelveDataError):
+    """A transient upstream failure is in cooldown; do not issue another request."""
+
+
 _CACHE: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
 _INFLIGHT: dict[tuple[str, int], Event] = {}
 _CONDITION = Condition()
 _COOLDOWN_UNTIL = 0.0
+_COOLDOWN_REASON: str | None = None
 _429_STREAK = 0
 _REQUEST_TIMES: deque[float] = deque()
 _DAILY_REQUEST_DATE = datetime.now(timezone.utc).date()
@@ -74,20 +80,21 @@ def _retry_after_seconds(response: Any) -> float | None:
             return None
 
 
-def _start_cooldown(seconds: float | None = None) -> float:
-    global _COOLDOWN_UNTIL, _429_STREAK
+def _start_cooldown(seconds: float | None = None, *, reason: str = "rate_limit") -> float:
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK
     with _CONDITION:
-        _429_STREAK += 1
-        backoff = min(
-            _COOLDOWN_BASE_SECONDS * (2 ** min(_429_STREAK - 1, 4)),
-            _COOLDOWN_MAX_SECONDS,
-        )
-        # A provider-supplied Retry-After takes precedence over our shorter
-        # exponential backoff. Never retry earlier than the upstream request.
-        duration = (
-            max(0.0, seconds) if seconds is not None else backoff
-        )
+        if reason == "rate_limit":
+            _429_STREAK += 1
+            backoff = min(
+                _COOLDOWN_BASE_SECONDS * (2 ** min(_429_STREAK - 1, 4)),
+                _COOLDOWN_MAX_SECONDS,
+            )
+        else:
+            backoff = _TRANSIENT_COOLDOWN_SECONDS
+        # A provider-supplied Retry-After takes precedence over local backoff.
+        duration = max(0.0, seconds) if seconds is not None else backoff
         _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + duration)
+        _COOLDOWN_REASON = reason
         return duration
 
 
@@ -156,7 +163,7 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
 
     if response.status_code == 429:
         retry_after = _retry_after_seconds(response)
-        cooldown = _start_cooldown(retry_after)
+        cooldown = _start_cooldown(retry_after, reason="rate_limit")
         raise TwelveDataRateLimitError(
             f"Twelve Data HTTP 429; cooldown {int(cooldown)}s"
         )
@@ -180,7 +187,7 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
             "rate limit", "too many requests", "run out of api credits",
             "api credits per minute", "daily limit",
         )):
-            cooldown = _start_cooldown()
+            cooldown = _start_cooldown(reason="rate_limit")
             raise TwelveDataRateLimitError(
                 f"Twelve Data quota response {code}: {message[:140]}; "
                 f"cooldown {int(cooldown)}s"
@@ -218,6 +225,7 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
     with _CONDITION:
         _429_STREAK = 0
         _COOLDOWN_UNTIL = 0.0
+        _COOLDOWN_REASON = None
     return frame
 
 
@@ -279,9 +287,10 @@ def fetch_candles(
                         cache_age_seconds=cached_age or 0.0,
                         last_error=f"provider cooldown active ({int(remaining)}s)",
                     )
-                raise TwelveDataRateLimitError(
-                    f"Twelve Data cooldown active ({int(remaining)}s remaining)"
-                )
+                message = f"Twelve Data cooldown active ({int(remaining)}s remaining)"
+                if _COOLDOWN_REASON == "rate_limit":
+                    raise TwelveDataRateLimitError(message)
+                raise TwelveDataCooldownError(message)
             event = _INFLIGHT.get(key)
             if event is None:
                 event = Event()
@@ -299,6 +308,13 @@ def fetch_candles(
                     frame, cache_status="miss", cache_age_seconds=0.0
                 )
             except Exception as exc:
+                if isinstance(exc, TwelveDataTransportError):
+                    with _CONDITION:
+                        _COOLDOWN_UNTIL = max(
+                            _COOLDOWN_UNTIL,
+                            monotonic() + _TRANSIENT_COOLDOWN_SECONDS,
+                        )
+                        _COOLDOWN_REASON = "transient_failure"
                 can_use_stale = allow_stale and isinstance(
                     exc, (TwelveDataRateLimitError, TwelveDataTransportError)
                 )
@@ -323,11 +339,12 @@ def fetch_candles(
 
 def reset_cache_for_tests() -> None:
     """Reset process-local adapter state for deterministic tests only."""
-    global _COOLDOWN_UNTIL, _429_STREAK, _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK, _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT
     with _CONDITION:
         _CACHE.clear()
         _INFLIGHT.clear()
         _COOLDOWN_UNTIL = 0.0
+        _COOLDOWN_REASON = None
         _429_STREAK = 0
         _REQUEST_TIMES.clear()
         _DAILY_REQUEST_DATE = datetime.now(timezone.utc).date()

@@ -53,14 +53,16 @@ def _retry_after_seconds(response: Any) -> float | None:
     if not raw:
         return None
     try:
-        return max(0.0, min(float(raw), _YAHOO_COOLDOWN_MAX_SECONDS))
+        return max(0.0, min(float(raw), 30.0 * 24.0 * 3600.0))
     except (TypeError, ValueError):
         try:
             retry_at = parsedate_to_datetime(raw)
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(0.0, min((retry_at - datetime.now(timezone.utc)).total_seconds(),
-                                _YAHOO_COOLDOWN_MAX_SECONDS))
+            return max(0.0, min(
+                (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                30.0 * 24.0 * 3600.0,
+            ))
         except (TypeError, ValueError, OverflowError):
             return None
 

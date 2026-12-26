@@ -43,10 +43,18 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     with _cache_lock:
         cached = _cache.get(key)
         if cached and now_mono - cached[0] <= _CACHE_TTL_SECONDS.get(interval, 60):
-            return cached[1].copy()
+            frame = cached[1].copy(deep=True)
+            frame.attrs = dict(cached[1].attrs)
+            frame.attrs["market_data_cache_status"] = "hit"
+            frame.attrs["market_data_cache_age_seconds"] = round(now_mono - cached[0], 2)
+            return frame
         if now_mono < _rate_limited_until.get(key, 0.0):
             if cached:
-                return cached[1].copy()
+                frame = cached[1].copy(deep=True)
+                frame.attrs = dict(cached[1].attrs)
+                frame.attrs["market_data_cache_status"] = "stale_if_error"
+                frame.attrs["market_data_cache_age_seconds"] = round(now_mono - cached[0], 2)
+                return frame
             raise MarketDataError(f"{SOURCE} rate-limit cooldown active for {interval}")
 
     frame = None
@@ -86,8 +94,10 @@ def _download(interval: str, period: str) -> pd.DataFrame:
 
     if frame is None or frame.empty:
         raise MarketDataError(provider_error or f"{SOURCE} returned no {interval} candles")
+    frame.attrs["market_data_cache_status"] = "miss"
+    frame.attrs["market_data_cache_age_seconds"] = 0.0
     with _cache_lock:
-        _cache[key] = (monotonic(), frame.copy())
+        _cache[key] = (monotonic(), frame.copy(deep=True))
         _rate_limited_until.pop(key, None)
     return frame
 
@@ -164,6 +174,15 @@ def fetch_timeframe(
         "timeframe": tf,
         "source": quality.get("source", "unknown"),
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source_fetched_at_utc": candles.attrs.get("source_fetched_at_utc"),
+        "provider_cache_status": candles.attrs.get("cache_status", "unknown"),
+        "provider_cache_age_seconds": candles.attrs.get("cache_age_seconds"),
+        "market_data_cache_status": candles.attrs.get("market_data_cache_status", "unknown"),
+        "market_data_cache_age_seconds": candles.attrs.get("market_data_cache_age_seconds"),
+        "stale_cache_fallback": bool(
+            candles.attrs.get("stale_cache_fallback")
+            or candles.attrs.get("market_data_cache_status") == "stale_if_error"
+        ),
         "quality": quality,
         "limitations": [
             "Free third-party research feed; availability and history limits may change.",
@@ -244,6 +263,15 @@ def fetch_market_snapshot(
                     "timeframe": tf,
                     "source": source_used,
                     "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "source_fetched_at_utc": raw_frames[tf].attrs.get("source_fetched_at_utc"),
+                    "provider_cache_status": raw_frames[tf].attrs.get("cache_status", "unknown"),
+                    "provider_cache_age_seconds": raw_frames[tf].attrs.get("cache_age_seconds"),
+                    "market_data_cache_status": raw_frames[tf].attrs.get("market_data_cache_status", "unknown"),
+                    "market_data_cache_age_seconds": raw_frames[tf].attrs.get("market_data_cache_age_seconds"),
+                    "stale_cache_fallback": bool(
+                        raw_frames[tf].attrs.get("stale_cache_fallback")
+                        or raw_frames[tf].attrs.get("market_data_cache_status") == "stale_if_error"
+                    ),
                     "quality": quality,
                     "limitations": [
                         "Free third-party research feed; availability and history limits may change.",
@@ -255,7 +283,11 @@ def fetch_market_snapshot(
                 raise ValueError(f"Unsupported timeframe: {tf}")
 
             item = {
-                "status": "ready" if metadata["quality"]["ready"] else "not_ready",
+                "status": (
+                    "ready" if metadata["quality"]["ready"]
+                    else "market_closed" if metadata["quality"].get("market_session_status") != "open"
+                    else "not_ready"
+                ),
                 "metadata": metadata,
             }
             if include_candles:

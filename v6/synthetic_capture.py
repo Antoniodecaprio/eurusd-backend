@@ -187,6 +187,9 @@ class SyntheticCaptureService:
         now_mono = monotonic()
         if not force and now_mono - self._last_raw_cleanup_monotonic < 6 * 3600:
             return
+        # Record the attempt before the network call so a storage outage does
+        # not cause a cleanup query on every two-second stream loop.
+        self._last_raw_cleanup_monotonic = now_mono
         try:
             from .intelligence.store import IntelligenceStore
 
@@ -268,6 +271,12 @@ class SyntheticCaptureService:
                     unique.values(),
                     key=lambda item: (item.timestamp, item.available_at or item.timestamp),
                 )[-MAX_QUOTES_PER_SYMBOL:]
+                # The REST seed is already included in the combined history
+                # archive; prevent a later same-second live update being
+                # archived as a second raw sample for that source second.
+                previous_archive_event = self._last_raw_archive_event[symbol]
+                if previous_archive_event is None or newest_history.timestamp > previous_archive_event:
+                    self._last_raw_archive_event[symbol] = newest_history.timestamp
         if all_quotes:
             for start in range(0, len(all_quotes), 500):
                 self._archive_ticks("ALL", all_quotes[start:start + 500])
@@ -475,6 +484,12 @@ class SyntheticCaptureService:
                 for symbol, buffer in self._raw_buffer.items()
                 if buffer and (force or len(buffer) >= 200)
             }
+            elapsed = monotonic() - self._last_flush_monotonic
+            if elapsed >= 300.0:
+                for symbol, buffer in self._raw_buffer.items():
+                    if buffer and symbol not in due:
+                        due[symbol] = list(buffer)
+                self._last_flush_monotonic = monotonic()
             for symbol, ticks in due.items():
                 if ticks:
                     last_event = max(item.timestamp for item in ticks)
@@ -482,13 +497,6 @@ class SyntheticCaptureService:
                     if previous is None or last_event > previous:
                         self._last_raw_archive_event[symbol] = last_event
                 self._raw_buffer[symbol].clear()
-            elapsed = monotonic() - self._last_flush_monotonic
-            if elapsed >= 300.0:
-                for symbol, buffer in self._raw_buffer.items():
-                    if buffer and symbol not in due:
-                        due[symbol] = list(buffer)
-                        buffer.clear()
-                self._last_flush_monotonic = monotonic()
         combined = [quote for ticks in due.values() for quote in ticks]
         for start in range(0, len(combined), 500):
             self._archive_ticks("ALL", combined[start:start + 500])

@@ -533,11 +533,15 @@ def status():
         "mode": "research_only",
         "supported_timeframes": ["M15", "H1", "H4", "D1"],
         "market_data_provider": (
-            "Twelve Data primary; OANDA authenticated fallback; Yahoo Finance secondary"
+            "Twelve Data primary; OANDA authenticated secondary; Yahoo Finance tertiary"
             if os.getenv("TWELVE_DATA_KEY", "").strip()
-            else "OANDA authenticated primary fallback; Yahoo Finance secondary"
+            and os.getenv("OANDA_API_TOKEN", "").strip()
+            and os.getenv("OANDA_ACCOUNT_ID", "").strip()
+            else "Twelve Data primary; Yahoo Finance fallback"
+            if os.getenv("TWELVE_DATA_KEY", "").strip()
+            else "OANDA authenticated primary; Yahoo Finance fallback"
             if os.getenv("OANDA_API_TOKEN", "").strip() and os.getenv("OANDA_ACCOUNT_ID", "").strip()
-            else "Yahoo Finance research fallback; configure Twelve Data or OANDA for documented candle data"
+            else "Yahoo Finance best-effort only; configure Twelve Data or OANDA for documented candle data"
         ),
         "market_data_sources": {
             "twelve_data": {"configured": bool(os.getenv("TWELVE_DATA_KEY", "").strip()), "role": "primary"},

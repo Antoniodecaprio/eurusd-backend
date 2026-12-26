@@ -150,7 +150,13 @@ def fetch_timeframe(
             "age_seconds": age,
             "stale": h4_stale,
             "ready": ready,
-            "reasons": [] if ready else ["h4_or_base_h1_quality_check_failed"],
+            "market_session_status": base_quality.market_session_status,
+            "session_closed_candle_count": base_quality.session_closed_candle_count,
+            "reasons": (
+                [] if ready else
+                ["fx_market_closed"] if base_quality.market_session_status != "open"
+                else ["h4_or_base_h1_quality_check_failed"]
+            ),
             "base_quality": base_quality.as_dict(),
         }
     else:

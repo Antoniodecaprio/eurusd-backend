@@ -120,6 +120,24 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(state["open_bucket_count"], 0)
         self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
 
+
+    def test_direct_eurusd_live_tick_is_stored_without_creating_synthetic_route(self):
+        service = SyntheticCaptureService(enabled=False)
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        service._accept_live_tick("EURUSD", {
+            "symbol": "EURUSD",
+            "bid": 1.0800,
+            "ask": 1.0802,
+            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(state["ticks_received_by_symbol"]["EURUSD"], 1)
+        self.assertIn("EURUSD", state["last_tick_by_symbol"])
+        self.assertEqual(state["route_observations"], {"GBP": 0, "JPY": 0, "CHF": 0})
+        self.assertEqual(state["open_bucket_count"], 0)
+        self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
+
     def test_out_of_order_live_tick_does_not_replace_newer_quote(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)

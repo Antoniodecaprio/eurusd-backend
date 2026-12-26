@@ -107,6 +107,17 @@ class IntelligenceStore:
             "order": "retrieved_at.desc", "limit": str(max(1, min(int(limit), 100))),
         })
 
+    def recent_source_series_by_id(
+        self, series_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List immutable observation snapshots for one exact series identifier."""
+        return self._request("GET", "v6_source_series_snapshots", params={
+            "select": "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at",
+            "series_id": f"eq.{series_id}",
+            "order": "retrieved_at.desc",
+            "limit": str(max(1, min(int(limit), 100))),
+        })
+
     def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
         rows = self._request("GET", "v6_data_snapshots", params={
             "select": "*", "snapshot_id": f"eq.{snapshot_id}", "limit": "1",

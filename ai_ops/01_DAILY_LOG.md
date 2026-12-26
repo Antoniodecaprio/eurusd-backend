@@ -22,3 +22,12 @@
 - No optimization applied. No simulation count, horizon, validation settings, safety margin, trading flag, or model settings changed. T01 remains IN_PROGRESS; T02–T08 remain BLOCKED.
 - Stage RSS evidence is not yet available; historical small deltas cannot be decomposed retroactively. The 80% accounting gate is therefore not met. Exact next action is one controlled H1/48/5000 request after instrumentation is live, followed by analysis of stage timing/RSS and post-GC retention.
 - Credits: exact platform credit consumption is not exposed by the available connectors; no numeric spend claimed.
+
+
+## 2026-12-26 — T01 cold-import hypothesis check
+- GitHub Actions run `51924016531`: completed successfully; Python checks and pytest regression suite passed.
+- Render deploy `dep-dcnnutgikf0c73fnuj40` is `live` and includes the profiler commits. Render environment key listing confirms `V6_MEM_PROFILE` is set (values are not exposed).
+- Source inspection of `fit_adaptive`, `fit_ou_candidate` dependencies, `simulate_adaptive_paths`, `build_technical_context`, and `build_factor_scenarios` found no lazy imports or runtime references to statsmodels, sklearn, numba, arch, or scipy in this forecast-path call chain. The route's dependencies import NumPy/pandas at module load.
+- `simulate_adaptive_paths` allocates one 5000×48 shock/path array and reuses it in-place; it does not allocate a second full path matrix. This reinforces the earlier 5.49 MiB principal-array bound.
+- The live forecast-path request could not be issued from the available connected tools in this session; the web retrieval client rejected the staging API URL as inaccessible. No live stage profile, before/after loaded-module counts, or post-GC measurement was collected. No live-request outcome is claimed.
+- No code or runtime configuration changed in this session. T01 remains IN_PROGRESS; T02–T09 remain BLOCKED. Exact next step: issue one controlled H1/48/5000 GET from an HTTP-capable client or the app itself, then retrieve its existing `v6_forecast_path_profile` and `forecast_path_after_gc` logs. Do not repeat cold-import source inspection unless runtime module counts contradict the static call graph.

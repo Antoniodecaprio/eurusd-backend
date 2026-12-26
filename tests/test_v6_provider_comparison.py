@@ -39,6 +39,9 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["comparison"]["matched_candles"], 4)
         self.assertAlmostEqual(result["comparison"]["latest_close_difference_pips"], 0.6)
         self.assertEqual(result["comparison"]["status"], "compared")
+        self.assertIsNotNone(result["comparison"]["close_difference_metrics"])
+        self.assertIsNotNone(result["comparison"]["ohlc_difference_metrics"])
+        self.assertIn("largest_ohlc_divergences", result["comparison"])
         pair = result["comparison"]["pairwise_comparisons"][0]
         self.assertEqual(pair["matched_candles"], 4)
         self.assertAlmostEqual(
@@ -193,6 +196,9 @@ class ProviderComparisonTests(unittest.TestCase):
         )
         self.assertEqual(result["comparison"]["deviation_status"], "not_comparable")
         self.assertIsNone(result["comparison"]["deviation_tolerance_pips"])
+        self.assertIsNone(result["comparison"]["close_difference_metrics"])
+        self.assertIsNone(result["comparison"]["ohlc_difference_metrics"])
+        self.assertEqual(result["comparison"]["largest_ohlc_divergences"], {})
 
 
 

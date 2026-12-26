@@ -216,7 +216,10 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertIn("bid_ask_intervals_overlap", result)
         self.assertIn("source_independence_status", result)
         self.assertNotIn("executable_intersection_exists", result)
-        self.assertIn(result["status"], {"routes_agree_with_overlap", "route_intervals_disjoint"})
+        self.assertIn(result["status"], {
+            "routes_with_overlapping_quote_intervals",
+            "routes_with_disjoint_quote_intervals",
+        })
         self.assertNotIn("consensus_price", result)
 
 

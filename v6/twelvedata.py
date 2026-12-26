@@ -129,7 +129,7 @@ def _reserve_request_slot() -> None:
 
 
 def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
-    global _COOLDOWN_UNTIL, _429_STREAK
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK
     api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
     if not api_key:
         raise TwelveDataError("TWELVE_DATA_KEY is not configured")
@@ -264,6 +264,7 @@ def fetch_candles(
     may be returned with cache_status='stale_if_error'; downstream validation
     still decides whether its candle timestamps are sufficiently fresh.
     """
+    global _COOLDOWN_UNTIL, _COOLDOWN_REASON
     tf = timeframe.upper()
     if tf not in INTERVALS:
         raise ValueError(f"Twelve Data does not directly provide {tf}")

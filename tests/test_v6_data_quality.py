@@ -111,6 +111,66 @@ class CandleQualityTests(unittest.TestCase):
         self.assertTrue(quality.stale)
         self.assertFalse(quality.ready)
 
+    def test_saturday_provider_candles_are_removed_and_market_is_closed(self):
+        starts = pd.date_range("2026-11-28T08:00:00Z", periods=8, freq="15min")
+        frame = self.make_frame(starts)
+        cleaned, quality = normalise_candles(
+            frame, "M15", "unit-test",
+            now=pd.Timestamp("2026-11-28T11:00:00Z"),
+            minimum_candles=1,
+        )
+        self.assertTrue(cleaned.empty)
+        self.assertEqual(quality.session_closed_candle_count, 8)
+        self.assertEqual(quality.market_session_status, "closed_weekend")
+        self.assertFalse(quality.ready)
+        self.assertIn("candles_outside_fx_session_removed", quality.reasons)
+
+    def test_sunday_before_new_york_open_is_removed_but_opening_bar_is_kept(self):
+        starts = pd.DatetimeIndex([
+            "2026-11-29T21:30:00Z",  # 16:30 New York: market closed
+            "2026-11-29T21:45:00Z",  # 16:45 New York: market closed
+            "2026-11-29T22:00:00Z",  # 17:00 New York: market opens
+            "2026-11-29T22:15:00Z",
+        ])
+        frame = self.make_frame(starts)
+        cleaned, quality = normalise_candles(
+            frame, "M15", "unit-test",
+            now=pd.Timestamp("2026-11-29T22:35:00Z"),
+            minimum_candles=1,
+        )
+        self.assertEqual(list(cleaned.index), list(starts[2:]))
+        self.assertEqual(quality.session_closed_candle_count, 2)
+        self.assertEqual(quality.market_session_status, "open")
+
+    def test_christmas_and_good_friday_intraday_bars_are_removed(self):
+        for day in ("2026-12-25", "2026-04-03"):
+            starts = pd.date_range(f"{day}T12:00:00Z", periods=3, freq="15min")
+            frame = self.make_frame(starts)
+            cleaned, quality = normalise_candles(
+                frame, "M15", "unit-test",
+                now=pd.Timestamp(starts[-1] + pd.Timedelta(minutes=15)),
+                minimum_candles=1,
+            )
+            self.assertTrue(cleaned.empty, day)
+            self.assertEqual(quality.session_closed_candle_count, 3, day)
+
+    def test_stale_after_intervals_override_is_applied(self):
+        starts = pd.date_range("2026-11-27T10:00:00Z", periods=4, freq="15min")
+        frame = self.make_frame(starts)
+        _, default_quality = normalise_candles(
+            frame, "M15", "unit-test",
+            now=pd.Timestamp("2026-11-27T12:00:00Z"),
+            minimum_candles=1,
+        )
+        _, extended_quality = normalise_candles(
+            frame, "M15", "unit-test",
+            now=pd.Timestamp("2026-11-27T12:00:00Z"),
+            stale_after_intervals=12,
+            minimum_candles=1,
+        )
+        self.assertTrue(default_quality.stale)
+        self.assertFalse(extended_quality.stale)
+
 
 if __name__ == "__main__":
     unittest.main()

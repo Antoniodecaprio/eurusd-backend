@@ -145,24 +145,38 @@ class SyntheticCaptureService:
             result["last_tick_age_seconds_by_symbol"] = {
                 symbol: (
                     max(0.0, (now - datetime.fromisoformat(
+                        value["event_timestamp"].replace("Z", "+00:00")
+                    ).astimezone(timezone.utc)).total_seconds())
+                    if value.get("event_timestamp") else None
+                )
+                for symbol, value in self._state["last_tick_by_symbol"].items()
+            }
+            result["last_tick_receipt_age_seconds_by_symbol"] = {
+                symbol: (
+                    max(0.0, (now - datetime.fromisoformat(
                         value["available_at"].replace("Z", "+00:00")
                     ).astimezone(timezone.utc)).total_seconds())
                     if value.get("available_at") else None
                 )
                 for symbol, value in self._state["last_tick_by_symbol"].items()
             }
-            ages = [
+            event_ages = [
                 age for age in result["last_tick_age_seconds_by_symbol"].values()
                 if age is not None
             ]
+            fresh_count = sum(age <= 120.0 for age in event_ages)
+            result["fresh_quote_symbols_count"] = fresh_count
+            result["stale_quote_symbols_count"] = len(event_ages) - fresh_count
             if not self._state["connected"]:
                 result["live_data_status"] = "disconnected"
-            elif not ages:
+            elif not event_ages:
                 result["live_data_status"] = "connected_no_quotes_seen"
-            elif max(ages) > 120.0:
-                result["live_data_status"] = "connected_no_recent_quote_events"
+            elif fresh_count == 0:
+                result["live_data_status"] = "connected_with_stale_quote_events"
+            elif fresh_count < len(event_ages):
+                result["live_data_status"] = "mixed_quote_freshness"
             else:
-                result["live_data_status"] = "receiving_recent_quotes"
+                result["live_data_status"] = "receiving_recent_market_quotes"
             result["route_observations"] = dict(self._state["route_observations"])
             result["historical_route_observations"] = dict(
                 self._state["historical_route_observations"]
@@ -742,7 +756,8 @@ class SyntheticCaptureService:
                         state = self.status()
                         LOGGER.info(
                             "Synthetic FX capture heartbeat connected=%s ticks=%d rejected=%d "
-                            "ticks_by_symbol=%s tick_age_seconds=%s live_data_status=%s "
+                            "ticks_by_symbol=%s event_age_seconds=%s receipt_age_seconds=%s "
+                            "live_data_status=%s fresh_symbols=%d stale_symbols=%d "
                             "live_routes=%s historical_routes=%s "
                             "route_rejections=%s raw_snapshots=%d candle_snapshots=%d "
                             "archive_dropped=%d open_buckets=%d",
@@ -751,7 +766,10 @@ class SyntheticCaptureService:
                             state["ticks_rejected"],
                             state["ticks_received_by_symbol"],
                             state["last_tick_age_seconds_by_symbol"],
+                            state["last_tick_receipt_age_seconds_by_symbol"],
                             state["live_data_status"],
+                            state["fresh_quote_symbols_count"],
+                            state["stale_quote_symbols_count"],
                             state["live_route_observations"],
                             state["historical_route_observations"],
                             state["route_rejection_counts"],

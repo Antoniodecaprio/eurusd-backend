@@ -37,6 +37,10 @@ class TwelveDataRateLimitError(TwelveDataError):
     """The account or local request budget is temporarily rate-limited."""
 
 
+class TwelveDataConfigurationError(TwelveDataError):
+    """The provider rejected credentials or plan permissions; suppress retries."""
+
+
 class TwelveDataTransportError(TwelveDataError):
     """A retryable transport or upstream server failure."""
 
@@ -223,10 +227,13 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
         )
     if response.status_code >= 400:
         detail = _response_message(response)
-        raise TwelveDataError(
-            f"Twelve Data HTTP {response.status_code}"
-            + (f": {detail}" if detail else "")
-        )
+        cooldown = 300.0 if response.status_code in (401, 403) else 60.0
+        error_text = f"Twelve Data HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        with _CONDITION:
+            _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + cooldown)
+            _COOLDOWN_REASON = "configuration"
+            _COOLDOWN_DETAIL = error_text[:220]
+        raise TwelveDataConfigurationError(error_text)
 
     try:
         payload: dict[str, Any] = response.json()
@@ -355,6 +362,8 @@ def fetch_candles(
                 )
                 if _COOLDOWN_REASON in {"rate_limit", "local_budget", "local_daily_limit"}:
                     raise TwelveDataRateLimitError(message)
+                if _COOLDOWN_REASON == "configuration":
+                    raise TwelveDataConfigurationError(message)
                 raise TwelveDataCooldownError(message)
             event = _INFLIGHT.get(key)
             if event is None:
@@ -382,7 +391,11 @@ def fetch_candles(
                         _COOLDOWN_REASON = "transient_failure"
                     _COOLDOWN_DETAIL = f"{type(exc).__name__}: {exc}"[:220]
                 can_use_stale = allow_stale and isinstance(
-                    exc, (TwelveDataRateLimitError, TwelveDataTransportError)
+                    exc, (
+                        TwelveDataRateLimitError,
+                        TwelveDataTransportError,
+                        TwelveDataConfigurationError,
+                    )
                 )
                 with _CONDITION:
                     cached = _CACHE.get(key)

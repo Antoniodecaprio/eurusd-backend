@@ -42,7 +42,7 @@ def _is_http_403(exc: Exception) -> bool:
 
 def _duka_session(duka: Any) -> Any:
     """Apply the chart Origin/Referer headers on every prepared HTTP request."""
-    session = duka.create_session(retries=3)
+    session = duka.create_session(retries=1)
     original_send = session.send
 
     def send_with_chart_headers(request: Any, **kwargs: Any) -> Any:
@@ -50,7 +50,7 @@ def _duka_session(duka: Any) -> Any:
             "Origin": "https://chart.dukascopy.com",
             "Referer": "https://chart.dukascopy.com",
         })
-        kwargs.setdefault("timeout", (3.0, 8.0))
+        kwargs.setdefault("timeout", (2.0, 5.0))
         return original_send(request, **kwargs)
 
     session.send = send_with_chart_headers
@@ -173,8 +173,15 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
         versions: set[int] = set()
         tick_count = 0
         chunks_requested = 0
+        # Bound one provider-evidence call independently of the outer request
+        # deadline; a timed-out worker must not continue fetching the full
+        # lookback for tens of seconds in the background.
+        fetch_deadline = monotonic() + 20.0
         current = start
         while current < end:
+            if monotonic() >= fetch_deadline:
+                errors.append("provider_fetch_deadline_reached")
+                break
             # UTC-midnight boundaries ensure timeframe buckets never straddle
             # adjacent chunks; each day's ticks can be released after OHLC aggregation.
             next_midnight = current.replace(

@@ -204,6 +204,29 @@ class SyntheticFXTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticFXError, "duplicate"):
             aggregate_synthetic_candles([quote, quote], timeframe="M15")
 
+
+    def test_candle_aggregation_rejects_mixed_routes(self):
+        gbp = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [self.q("EUR", "GBP", .855, .856), self.q("GBP", "USD", 1.27, 1.28)],
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        jpy = reconstruct_cross(
+            ("EUR", "JPY", "USD"),
+            [self.q("EUR", "JPY", 160, 160.1), self.q("USD", "JPY", 147, 147.1)],
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        # Shift the second route by one second to avoid the duplicate-time guard;
+        # the route-integrity guard should reject the mixed OHLC series.
+        jpy = reconstruct_cross(
+            ("EUR", "JPY", "USD"),
+            [self.q("EUR", "JPY", 160, 160.1, seconds=1),
+             self.q("USD", "JPY", 147, 147.1, seconds=1)],
+            as_of=self.t0 + timedelta(seconds=1), max_component_skew=timedelta(0),
+        )
+        with self.assertRaisesRegex(SyntheticFXError, "exactly one route"):
+            aggregate_synthetic_candles([gbp, jpy], timeframe="M15", minimum_observations=2)
+
     def test_unsupported_timeframe_is_rejected(self):
         quote = reconstruct_cross(
             ("EUR", "GBP", "USD"),

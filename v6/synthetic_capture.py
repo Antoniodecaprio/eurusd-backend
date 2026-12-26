@@ -294,21 +294,27 @@ class SyntheticCaptureService:
                 # archive; prevent a later same-second live update being
                 # archived as a second raw sample for that source second.
         if archive_seed_quotes:
+            archive_seed_quotes.sort(
+                key=lambda quote: (quote.base + quote.quote, quote.timestamp)
+            )
+            all_seed_batches_saved = True
             for start in range(0, len(archive_seed_quotes), 500):
                 batch = archive_seed_quotes[start:start + 500]
-                if self._archive_ticks("ALL", batch):
-                    latest_by_symbol: dict[str, datetime] = {}
-                    for quote in batch:
-                        symbol = quote.base + quote.quote
-                        latest_by_symbol[symbol] = max(
-                            latest_by_symbol.get(symbol, quote.timestamp),
-                            quote.timestamp,
-                        )
-                    with self._lock:
-                        for symbol, stamp in latest_by_symbol.items():
-                            previous = self._last_raw_archive_event[symbol]
-                            if previous is None or stamp > previous:
-                                self._last_raw_archive_event[symbol] = stamp
+                if not self._archive_ticks("ALL", batch):
+                    all_seed_batches_saved = False
+            if all_seed_batches_saved:
+                latest_by_symbol: dict[str, datetime] = {}
+                for quote in archive_seed_quotes:
+                    symbol = quote.base + quote.quote
+                    latest_by_symbol[symbol] = max(
+                        latest_by_symbol.get(symbol, quote.timestamp),
+                        quote.timestamp,
+                    )
+                with self._lock:
+                    for symbol, stamp in latest_by_symbol.items():
+                        previous = self._last_raw_archive_event[symbol]
+                        if previous is None or stamp > previous:
+                            self._last_raw_archive_event[symbol] = stamp
         if all_quotes:
             self._replay_history(all_quotes)
         self._update_state(

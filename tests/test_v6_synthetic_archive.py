@@ -69,6 +69,23 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(len(limited), 40)
         self.assertEqual(limited[0]["time"], loaded[-40]["time"])
 
+
+    def test_archive_pagination_loads_more_than_one_hundred_candle_snapshots(self):
+        for index in range(125):
+            minute = index % 60
+            hour = index // 60
+            candle = {
+                "time": f"2026-12-21T{hour:02d}:{minute:02d}:00Z",
+                "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+                "model_eligible": False, "complete": False,
+            }
+            persist_synthetic_candles("CHF", "M15", [candle], store=self.store)
+        loaded = load_synthetic_candles("CHF", "M15", limit=125, store=self.store)
+        self.assertEqual(len(loaded), 125)
+        limited = load_synthetic_candles("CHF", "M15", limit=40, store=self.store)
+        self.assertEqual(len(limited), 40)
+        self.assertEqual(limited[0]["time"], loaded[-40]["time"])
+
     def test_latest_revision_replaces_partial_same_bucket(self):
         partial = {"time": "2026-12-21T10:00:00Z", "close": 1.08,
                    "model_eligible": False, "complete": False}

@@ -645,7 +645,8 @@ def market_snapshot():
         for timeframe, item in result.get("timeframes", {}).items()
     }
     result["overall_status"] = (
-        "ready" if states and all(v == "ready" for v in states.values())
+        "market_closed" if states and all(v == "market_closed" for v in states.values())
+        else "ready" if states and all(v == "ready" for v in states.values())
         else "partial_or_unavailable"
     )
     result["trading_enabled"] = False
@@ -710,7 +711,8 @@ def market_quality():
         "symbol": result.get("symbol"),
         "source": result.get("source"),
         "overall_status": (
-            "ready" if statuses and all(s == "ready" for s in statuses)
+            "market_closed" if statuses and all(s == "market_closed" for s in statuses)
+            else "ready" if statuses and all(s == "ready" for s in statuses)
             else "partial_or_unavailable"
         ),
         "trading_enabled": False,
@@ -748,7 +750,8 @@ def market_snapshot_lite(
 
     statuses = [item.get("status", "unknown") for item in result.get("timeframes", {}).values()]
     result["overall_status"] = (
-        "ready" if statuses and all(status == "ready" for status in statuses)
+        "market_closed" if statuses and all(status == "market_closed" for status in statuses)
+        else "ready" if statuses and all(status == "ready" for status in statuses)
         else "partial_or_unavailable"
     )
     result["trading_enabled"] = False

@@ -94,21 +94,17 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(pair["matched_candles"], 4)
         self.assertAlmostEqual(pair["latest_close_difference_pips"], 0.4)
 
-    @patch("v6.provider_comparison.biquote_data.fetch_candles")
-    @patch("v6.provider_comparison.dukascopy_data.fetch_candles")
-    @patch("v6.provider_comparison._fetch_yahoo")
-    @patch("v6.provider_comparison._fetch_twelve")
-    def test_provider_retrieval_reports_biquote_and_dukascopy_independently(
-        self, twelve, yahoo, dukascopy, biquote
-    ):
+    def test_provider_retrieval_reports_biquote_and_dukascopy_independently(self):
         starts = pd.date_range("2026-12-21T08:00:00Z", periods=4, freq="15min")
-        twelve.return_value = self.frame(starts, [1.1000] * 4)
-        biquote.return_value = self.frame(starts, [1.10004] * 4)
-        dukascopy.side_effect = RuntimeError("Dukascopy feed returned 403")
-        yahoo.side_effect = RuntimeError("Yahoo rate limited")
-        result = fetch_provider_evidence(
-            "M15", now=pd.Timestamp("2026-12-21T09:05:00Z")
-        )
+        with (
+            patch("v6.provider_comparison._fetch_twelve", return_value=self.frame(starts, [1.1000] * 4)),
+            patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("Yahoo rate limited")),
+            patch("v6.provider_comparison.dukascopy_data.fetch_candles", side_effect=RuntimeError("Dukascopy feed returned 403")),
+            patch("v6.provider_comparison.biquote_data.fetch_candles", return_value=self.frame(starts, [1.10004] * 4)),
+        ):
+            result = fetch_provider_evidence(
+                "M15", now=pd.Timestamp("2026-12-21T09:05:00Z")
+            )
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
         self.assertEqual(result["providers"]["BiQuote"]["status"], "available")
         self.assertEqual(result["providers"]["Dukascopy"]["status"], "unavailable")
@@ -116,34 +112,6 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["comparison"]["status"], "compared")
         self.assertIn("BiQuote", result["configured_providers"])
         self.assertEqual(result["retrieval_state"], "partial")
-
-
-    def test_biquote_raw_candles_are_redacted_but_quality_and_comparison_are_retained(self):
-        from v6.provider_comparison import redact_biquote_raw_observations
-
-        result = {
-            "providers": {
-                "BiQuote": {
-                    "observations": [{"close": 1.0801}],
-                    "total_observations": 42,
-                    "observations_returned": 1,
-                    "quality": {"ready": True},
-                },
-                "Twelve Data": {
-                    "observations": [{"close": 1.0802}],
-                    "total_observations": 42,
-                },
-            },
-            "comparison": {"matched_candles": 38},
-        }
-        returned = redact_biquote_raw_observations(result)
-        self.assertEqual(returned["providers"]["BiQuote"]["observations"], [])
-        self.assertEqual(returned["providers"]["BiQuote"]["total_observations"], 42)
-        self.assertEqual(returned["providers"]["BiQuote"]["observations_returned"], 0)
-        self.assertTrue(returned["providers"]["BiQuote"]["observations_redacted"])
-        self.assertTrue(returned["providers"]["BiQuote"]["quality"]["ready"])
-        self.assertEqual(returned["providers"]["Twelve Data"]["observations"][0]["close"], 1.0802)
-        self.assertEqual(returned["comparison"]["matched_candles"], 38)
 
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

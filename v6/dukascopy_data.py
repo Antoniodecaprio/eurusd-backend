@@ -1,13 +1,14 @@
-"""Dukascopy historical EUR/USD candle adapter.
+"""Dukascopy historical EUR/USD midpoint candles aggregated from bid/ask ticks.
 
-This adapter uses the public Dukascopy historical feed through dukascopy-python.
-It is a historical research source, not a guaranteed streaming/live quote API.
-Bid and ask candles are fetched separately and combined into midpoint OHLC;
-their difference is retained as a spread estimate for research only.
+The source provides historical bid/ask ticks. We form each midpoint observation
+at the same tick timestamp, then aggregate the midpoint path into M15/H1 OHLC.
+This avoids the invalid shortcut of averaging BID and ASK candle highs/lows,
+whose extrema need not have occurred at the same instant.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -16,12 +17,10 @@ import pandas as pd
 
 _CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _CACHE_LOCK = Lock()
-_CACHE_TTL = {"M15": 60.0, "H1": 180.0, "D1": 900.0}
-_LOOKBACK_DAYS = {"M15": 30, "H1": 90, "D1": 730}
-_INTERVALS = {
-    "M15": (15, "MINUTE"),
-    "H1": (1, "HOUR"),
-}
+_CACHE_TTL = {"M15": 60.0, "H1": 180.0}
+_LOOKBACK_DAYS = {"M15": 7, "H1": 14}
+_RULES = {"M15": "15min", "H1": "1h"}
+_INTERVALS = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1)}
 
 
 class DukascopyError(RuntimeError):
@@ -34,29 +33,16 @@ def _field(item: Any, name: str) -> Any:
     return getattr(item, name, None)
 
 
-def _side_frame(items: Any) -> pd.DataFrame:
-    rows = []
-    for item in items:
-        timestamp = _field(item, "timestamp")
-        if timestamp is None:
-            continue
-        rows.append({
-            "time": pd.to_datetime(timestamp, utc=True),
-            "Open": float(_field(item, "open")),
-            "High": float(_field(item, "high")),
-            "Low": float(_field(item, "low")),
-            "Close": float(_field(item, "close")),
-        })
-    if not rows:
-        raise DukascopyError("Dukascopy returned no completed candles")
-    frame = pd.DataFrame(rows).set_index("time").sort_index()
-    frame = frame[~frame.index.duplicated(keep="last")]
-    return frame
+def _is_http_403(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    message = str(exc).lower()
+    return status == 403 or "403 client error" in message or "http 403" in message
 
 
 def _duka_session(duka: Any) -> Any:
-    """Use the request headers documented by the Dukascopy feed maintainer."""
-    session = duka.create_session(retries=7)
+    """Apply the chart Origin/Referer headers on every prepared HTTP request."""
+    session = duka.create_session(retries=3)
     original_send = session.send
 
     def send_with_chart_headers(request: Any, **kwargs: Any) -> Any:
@@ -70,65 +56,142 @@ def _duka_session(duka: Any) -> Any:
     return session
 
 
-def _fetch_side(duka: Any, instrument: Any, interval: int, unit: Any,
-                side: Any, start: datetime, end: datetime) -> pd.DataFrame:
-    items = duka.fetch_candles(
-        instrument=instrument,
-        interval=interval,
-        time_unit=unit,
-        offer_side=side,
-        start=start,
-        end=end,
-        version=2,
-        create_session=lambda: _duka_session(duka),
+def _fetch_tick_chunk(
+    duka: Any,
+    instrument: Any,
+    start: datetime,
+    end: datetime,
+) -> tuple[list[Any], int]:
+    """Fetch one bounded day of ticks; try the second documented feed version on 403."""
+    last_error: Exception | None = None
+    for version in (2, 1):
+        try:
+            ticks = duka.fetch_ticks(
+                instrument=instrument,
+                start=start,
+                end=end,
+                version=version,
+                create_session=lambda: _duka_session(duka),
+            )
+            return list(ticks), version
+        except Exception as exc:
+            last_error = exc
+            if not _is_http_403(exc):
+                break
+    if last_error is not None:
+        raise last_error
+    raise DukascopyError("Dukascopy returned no tick result")
+
+
+def _ticks_to_frame(ticks: list[Any]) -> pd.DataFrame:
+    rows = []
+    for item in ticks:
+        timestamp = _field(item, "timestamp")
+        if timestamp is None:
+            continue
+        try:
+            bid = float(_field(item, "bid"))
+            ask = float(_field(item, "ask"))
+            if not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
+                continue
+            stamp = pd.to_datetime(timestamp, utc=True, errors="raise")
+            rows.append({
+                "time": stamp,
+                "mid": (bid + ask) / 2.0,
+                "spread": ask - bid,
+            })
+        except (TypeError, ValueError, OverflowError):
+            continue
+    if not rows:
+        return pd.DataFrame(columns=["mid", "spread"], index=pd.DatetimeIndex([], tz="UTC"))
+    frame = pd.DataFrame(rows).set_index("time").sort_index(kind="stable")
+    return frame
+
+
+def _aggregate_midpoint_ticks(
+    ticks: list[Any],
+    timeframe: str,
+    *,
+    now: datetime,
+) -> pd.DataFrame:
+    """Aggregate actual same-timestamp midpoint ticks into closed OHLC buckets."""
+    frame = _ticks_to_frame(ticks)
+    if frame.empty:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "MedianSpread", "QuoteUpdates"])
+    rule = _RULES[timeframe]
+    grouped = frame["mid"].resample(rule, label="left", closed="left").ohlc()
+    spread = frame["spread"].resample(rule, label="left", closed="left").median()
+    count = frame["mid"].resample(rule, label="left", closed="left").count()
+    grouped["MedianSpread"] = spread
+    grouped["QuoteUpdates"] = count.astype("int64")
+    complete_before = pd.Timestamp(now).tz_convert("UTC") if pd.Timestamp(now).tzinfo else pd.Timestamp(now, tz="UTC")
+    grouped = grouped.loc[grouped.index + _INTERVALS[timeframe] <= complete_before]
+    grouped = grouped.dropna(subset=["open", "high", "low", "close"])
+    grouped = grouped.rename(columns={
+        "open": "Open", "high": "High", "low": "Low", "close": "Close"
+    })
+    if grouped.empty:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "MedianSpread", "QuoteUpdates"])
+    envelope = (
+        (grouped["High"] >= grouped[["Open", "Close", "Low"]].max(axis=1))
+        & (grouped["Low"] <= grouped[["Open", "Close", "High"]].min(axis=1))
     )
-    return _side_frame(items)
+    return grouped.loc[envelope].copy()
 
 
 def fetch_candles(timeframe: str) -> pd.DataFrame:
-    """Fetch completed Dukascopy midpoint candles for M15 or H1."""
-    tf = timeframe.upper()
-    if tf not in _INTERVALS:
+    """Fetch recent completed M15/H1 midpoint candles from historical Dukascopy ticks."""
+    tf = str(timeframe).strip().upper()
+    if tf not in _RULES:
         raise ValueError(f"Unsupported Dukascopy timeframe: {timeframe}")
     now = datetime.now(timezone.utc)
+    now_mono = monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(tf)
-        if cached and monotonic() - cached[0] < _CACHE_TTL[tf]:
+        if cached and now_mono - cached[0] < _CACHE_TTL[tf]:
             result = cached[1].copy(deep=True)
             result.attrs = dict(cached[1].attrs)
             result.attrs["cache_status"] = "hit"
-            result.attrs["cache_age_seconds"] = round(monotonic() - cached[0], 2)
+            result.attrs["cache_age_seconds"] = round(now_mono - cached[0], 2)
             return result
 
     try:
         import dukascopy_python as duka
         from dukascopy_python.instruments import I_EUR_USD
 
-        interval, unit_name = _INTERVALS[tf]
-        unit = getattr(duka.TimeUnit, unit_name)
-        start = now - timedelta(days=_LOOKBACK_DAYS[tf])
-        bid = _fetch_side(duka, I_EUR_USD, interval, unit, duka.OfferSide.BID, start, now)
-        ask = _fetch_side(duka, I_EUR_USD, interval, unit, duka.OfferSide.ASK, start, now)
-        common = bid.index.intersection(ask.index).sort_values()
-        if common.empty:
-            raise DukascopyError("Dukascopy bid and ask feeds have no matching candle timestamps")
-        bid, ask = bid.loc[common], ask.loc[common]
-        frame = pd.DataFrame(index=common)
-        for column in ("Open", "High", "Low", "Close"):
-            frame[column] = (bid[column] + ask[column]) / 2.0
-        frame["AskMinusBidOpen"] = ask["Open"] - bid["Open"]
-        frame["AskMinusBidHigh"] = ask["High"] - bid["High"]
-        frame["AskMinusBidLow"] = ask["Low"] - bid["Low"]
-        frame["AskMinusBidClose"] = ask["Close"] - bid["Close"]
-        frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        end = min(end, now)
+        start = end - timedelta(days=_LOOKBACK_DAYS[tf])
+        ticks: list[Any] = []
+        errors: list[str] = []
+        versions: set[int] = set()
+        current = start
+        while current < end:
+            chunk_end = min(current + timedelta(days=1), end)
+            try:
+                chunk, version = _fetch_tick_chunk(
+                    duka, I_EUR_USD, current, chunk_end
+                )
+                versions.add(version)
+                ticks.extend(chunk)
+            except Exception as exc:
+                errors.append(
+                    f"{current.date()}:{type(exc).__name__}:{' '.join(str(exc).split())[:120]}"
+                )
+            current = chunk_end
+
+        frame = _aggregate_midpoint_ticks(ticks, tf, now=now)
         if frame.empty:
-            raise DukascopyError("Dukascopy returned no matched valid bid/ask candles")
+            detail = "; ".join(errors[:3]) or "no valid timestamped bid/ask ticks"
+            raise DukascopyError(f"Dukascopy {tf} returned no completed midpoint candles: {detail}")
+
         frame.attrs.update({
-            "source": "Dukascopy historical feed",
+            "source": "Dukascopy historical bid/ask ticks",
+            "provider_family": "dukascopy",
             "symbol": "EUR/USD",
-            "price_component": "midpoint_from_bid_ask",
+            "price_component": "midpoint_from_same_timestamp_bid_ask_ticks",
             "bid_ask_available": True,
-            "spread_measure": "ask_minus_bid",
+            "spread_measure": "median ask_minus_bid from tick observations per candle",
             "historical_only": True,
             "realtime_stream": False,
             "source_fetched_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -136,13 +199,23 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
             "cache_status": "miss",
             "cache_age_seconds": 0.0,
             "provider_timeframe": tf,
-            "matched_bid_ask_candles": int(len(frame)),
+            "lookback_days": _LOOKBACK_DAYS[tf],
+            "tick_count": len(ticks),
+            "matched_completed_midpoint_candles": int(len(frame)),
+            "data_feed_versions_used": sorted(versions),
+            "partial_day_chunk_failures": errors,
+            "history_completeness": "partial" if errors else "complete_for_requested_lookback",
+            "activity_measure_column": "QuoteUpdates",
+            "activity_measure_semantics": "historical_quote_update_count",
+            "activity_measure_definition": "Number of Dukascopy bid/ask tick observations in each candle; not traded volume.",
+            "traded_volume_available": False,
+            "centralized_traded_volume_available": False,
         })
     except DukascopyError:
         raise
     except Exception as exc:
         raise DukascopyError(
-            f"Dukascopy {tf} retrieval failed: {type(exc).__name__}: {str(exc)[:180]}"
+            f"Dukascopy {tf} tick retrieval failed: {type(exc).__name__}: {' '.join(str(exc).split())[:180]}"
         ) from exc
 
     with _CACHE_LOCK:

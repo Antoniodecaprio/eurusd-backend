@@ -19,7 +19,7 @@ import requests
 from .data_quality import normalise_candles
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
 from .oanda import fetch_candles as fetch_oanda_candles, is_configured as oanda_is_configured
-from . import dukascopy_data
+from . import dukascopy_data, biquote_data
 
 
 YAHOO_SYMBOL = "EURUSD=X"
@@ -324,8 +324,12 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
 
     preference = [
         ("Twelve Data", "Dukascopy"),
+        ("Twelve Data", "BiQuote"),
         ("Twelve Data", "OANDA"),
         ("Twelve Data", "Yahoo Finance"),
+        ("BiQuote", "Dukascopy"),
+        ("BiQuote", "OANDA"),
+        ("BiQuote", "Yahoo Finance"),
         ("Yahoo Finance", "Dukascopy"),
         ("Yahoo Finance", "OANDA"),
     ]
@@ -397,7 +401,7 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         "_source_snapshots": full_rows,
         "comparison": comparison,
         "limitations": [
-            "Twelve Data, Yahoo Finance, Dukascopy and optional OANDA are distinct research/provider feeds; Dukascopy is historical and its midpoint candles are not broker-executable quotes.",
+            "Twelve Data, BiQuote, Yahoo Finance and Dukascopy are distinct provider feeds; Dukascopy is historical tick-derived midpoint data, while BiQuote is indicative midpoint data.",
             "Exact timestamp matching does not prove identical venue, liquidity or candle-session conventions.",
             "No provider is assumed to be correct when prices disagree.",
             "Only completed, valid OHLC candles are included.",
@@ -560,24 +564,31 @@ def _fetch_oanda(tf: str) -> pd.DataFrame:
 
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch Twelve Data, Yahoo and Dukascopy; add OANDA only if configured."""
+    """Fetch direct EUR/USD feeds independently; report every source failure."""
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
     oanda_configured = oanda_is_configured()
-    jobs = 4 if oanda_configured else 3
+    jobs = 5 if oanda_configured else 4
 
     with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="provider-audit") as pool:
         twelve_future = pool.submit(_fetch_twelve, tf)
         yahoo_future = pool.submit(_fetch_yahoo, tf, interval, period)
         dukascopy_future = pool.submit(dukascopy_data.fetch_candles, tf)
+        biquote_future = pool.submit(biquote_data.fetch_candles, tf)
         oanda_future = pool.submit(_fetch_oanda, tf) if oanda_configured else None
         frames: dict[str, pd.DataFrame | None] = {
-            "Twelve Data": None, "Yahoo Finance": None, "Dukascopy": None
+            "Twelve Data": None,
+            "Yahoo Finance": None,
+            "Dukascopy": None,
+            "BiQuote": None,
         }
         errors: dict[str, str | None] = {
-            "Twelve Data": None, "Yahoo Finance": None, "Dukascopy": None
+            "Twelve Data": None,
+            "Yahoo Finance": None,
+            "Dukascopy": None,
+            "BiQuote": None,
         }
         if oanda_configured:
             frames["OANDA"] = None
@@ -587,6 +598,7 @@ def fetch_provider_evidence(timeframe: str, *,
             ("Twelve Data", twelve_future),
             ("Yahoo Finance", yahoo_future),
             ("Dukascopy", dukascopy_future),
+            ("BiQuote", biquote_future),
         ]
         if oanda_future is not None:
             futures.append(("OANDA", oanda_future))
@@ -605,6 +617,7 @@ def fetch_provider_evidence(timeframe: str, *,
         frames["Twelve Data"], frames["Yahoo Finance"], tf, now=now,
         additional_frames={
             "Dukascopy": frames["Dukascopy"],
+            "BiQuote": frames["BiQuote"],
             **({"OANDA": frames["OANDA"]} if oanda_configured else {}),
         },
     )

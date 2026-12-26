@@ -267,7 +267,10 @@ def fetch_provider_evidence(timeframe: str, *,
                 yahoo_frame = None
                 yahoo_error = "Yahoo Finance returned no candles"
         except Exception as exc:
-            yahoo_error = f"Yahoo Finance request failed: {type(exc).__name__}"
+            # Preserve the provider's actual terminal reason for diagnosis while
+            # bounding the text and never exposing request headers or credentials.
+            detail = " ".join(str(exc).split())[:220]
+            yahoo_error = f"Yahoo Finance request failed: {type(exc).__name__}: {detail}"
 
     result = compare_provider_frames(twelve_frame, yahoo_frame, tf, now=now)
     if twelve_error:

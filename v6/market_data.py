@@ -17,11 +17,11 @@ import pandas as pd
 from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
 from . import oanda
-from . import dukascopy_data, biquote_data
+from . import dukascopy_data
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; Dukascopy historical and BiQuote direct-candle fallbacks; Yahoo Finance secondary fallback"
+SOURCE = "Twelve Data primary; Dukascopy historical fallback; Yahoo Finance secondary fallback"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -156,17 +156,6 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             )
             if frame is None:
                 frame = twelve_fallback
-
-    # BiQuote supplies direct EUR/USD midpoint candles without a key.
-    # Closed bars are used; open and provider-backfilled bars are excluded by
-    # its adapter to avoid mixing candle price bases.
-    if frame is None and interval in {"15m", "60m"}:
-        try:
-            frame = biquote_data.fetch_candles({"15m": "M15", "60m": "H1"}[interval])
-        except Exception as exc:
-            provider_error = provider_error or (
-                f"BiQuote request failed: {type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
-            )
 
     if frame is None:
         try:

@@ -936,13 +936,13 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
 
 @app.get("/v6/provider-evidence")
 def provider_evidence(
-    timeframe: str = Query("M15", description="M15 or H1"),
+    timeframe: str = Query("M15", description="M15, H1 or D1"),
 ):
     """Compare independent EUR/USD research-feed observations; no trading signal."""
     request_started = time.perf_counter()
     requested = timeframe.strip().upper()
-    if requested not in {"M15", "H1"}:
-        raise HTTPException(status_code=400, detail="Use M15 or H1")
+    if requested not in {"M15", "H1", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1 or D1")
     try:
         fetch_started = time.perf_counter()
         result = fetch_provider_evidence(requested)
@@ -961,6 +961,7 @@ def provider_evidence(
             "retrieval_state=%s comparison_status=%s matched_candles=%s twelve_status=%s twelve_count=%s "
             "twelve_error=%s biquote_status=%s biquote_count=%s biquote_error=%s "
             "dukascopy_status=%s dukascopy_count=%s dukascopy_error=%s "
+            "alpha_status=%s alpha_count=%s alpha_error=%s "
             "yahoo_status=%s yahoo_count=%s yahoo_error=%s memory_status=%s",
             requested, total_ms, fetch_ms, persistence_ms, result.get("retrieval_state"),
             result.get("comparison", {}).get("status"),
@@ -974,6 +975,9 @@ def provider_evidence(
             result.get("providers", {}).get("Dukascopy", {}).get("status"),
             result.get("providers", {}).get("Dukascopy", {}).get("total_observations"),
             result.get("providers", {}).get("Dukascopy", {}).get("error"),
+            result.get("providers", {}).get("Alpha Vantage", {}).get("status"),
+            result.get("providers", {}).get("Alpha Vantage", {}).get("total_observations"),
+            result.get("providers", {}).get("Alpha Vantage", {}).get("error"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("status"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("observations_returned"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("error"),

@@ -1,0 +1,205 @@
+"""Read-only API for synthetic FX capture, archive review and forecast challenges."""
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Query
+import pandas as pd
+
+from .runtime_guard import HEAVY, HeavyGateRejected
+from .market_cache import fetch_timeframe
+from .synthetic_archive import load_synthetic_candles
+from .synthetic_forecast import fit_synthetic_challenger
+from .synthetic_validation import compare_candle_series
+
+router = APIRouter()
+
+
+def _direct_candle_records(frame: pd.DataFrame) -> list[dict]:
+    if frame is None or frame.empty:
+        return []
+    data = frame.copy()
+    data.columns = [
+        str(column[-1] if isinstance(column, tuple) else column).strip().lower()
+        for column in data.columns
+    ]
+    records = []
+    for stamp, row in data.iterrows():
+        ts = pd.Timestamp(stamp)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        else:
+            ts = ts.tz_convert("UTC")
+        try:
+            records.append({
+                "time": ts.isoformat().replace("+00:00", "Z"),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return records
+
+
+def _validated_timeframe(value: str) -> str:
+    timeframe = value.strip().upper()
+    if timeframe not in {"M15", "H1"}:
+        raise HTTPException(status_code=400, detail="Synthetic research supports M15 and H1.")
+    return timeframe
+
+
+def _validated_route(value: str) -> str:
+    route = value.strip().upper()
+    if route not in {"GBP", "JPY", "CHF"}:
+        raise HTTPException(status_code=400, detail="Route must be GBP, JPY or CHF.")
+    return route
+
+
+@router.get("/v6/synthetic-fx/status")
+def synthetic_fx_status():
+    from .synthetic_capture import get_capture_service
+    return {
+        "status": "available",
+        "capture": get_capture_service().status(),
+        "architecture": {
+            "routes": {
+                "GBP": "EUR/GBP × GBP/USD",
+                "JPY": "EUR/JPY ÷ USD/JPY",
+                "CHF": "EUR/CHF ÷ USD/CHF",
+            },
+            "timeframes": ["M15", "H1", "H4"],
+            "source": "BiQuote public SignalR bid/ask stream plus recent tick-history seed",
+            "source_independence": "not verified by route diversity",
+            "forecast_integration": "isolated research challenger only",
+            "trading_enabled": False,
+        },
+    }
+
+
+@router.get("/v6/synthetic-fx/candles")
+def synthetic_fx_candles(
+    route: str = Query("GBP"),
+    timeframe: str = Query("M15"),
+    limit: int = Query(500, ge=1, le=2000),
+    model_eligible_only: bool = Query(False),
+):
+    selected_route = _validated_route(route)
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1 or H4.")
+    try:
+        rows = load_synthetic_candles(
+            selected_route, tf, limit=100,
+            model_eligible_only=model_eligible_only,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"synthetic_archive_unavailable:{type(exc).__name__}",
+        ) from exc
+    return {
+        "status": "available" if rows else "warming",
+        "route": selected_route,
+        "timeframe": tf,
+        "observations_returned": min(len(rows), limit),
+        "total_loaded_from_recent_snapshots": len(rows),
+        "model_eligible_only": model_eligible_only,
+        "candles": rows[-limit:],
+        "price_semantics": "synthetic_quote_mid_ohlc_not_transaction_volume",
+        "source_independence_status": "not_verified_by_route_diversity",
+        "trading_enabled": False,
+    }
+
+
+@router.get("/v6/synthetic-fx/compare")
+def synthetic_fx_compare(
+    route: str = Query("GBP"),
+    timeframe: str = Query("M15"),
+    limit: int = Query(1000, ge=1, le=2000),
+):
+    selected_route = _validated_route(route)
+    tf = _validated_timeframe(timeframe)
+    try:
+        direct_frame, direct_metadata = fetch_timeframe(tf, minimum_candles=100)
+        synthetic_rows = load_synthetic_candles(
+            selected_route, tf, limit=100, model_eligible_only=False
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"synthetic_comparison_data_unavailable:{type(exc).__name__}",
+        ) from exc
+    direct_rows = _direct_candle_records(direct_frame)[-limit:]
+    synthetic_rows = synthetic_rows[-limit:]
+    comparison = compare_candle_series(synthetic_rows, direct_rows)
+    eligible = sum(row.get("model_eligible") is True for row in synthetic_rows)
+    return {
+        "status": comparison["status"] if synthetic_rows and direct_rows else "warming",
+        "route": selected_route,
+        "timeframe": tf,
+        "synthetic_provider": "BiQuote component-pair cross reconstruction",
+        "direct_provider": direct_metadata.get("source") or direct_metadata.get("provider") or "direct_market_data_adapter",
+        "synthetic_observations": len(synthetic_rows),
+        "direct_observations": len(direct_rows),
+        "synthetic_model_eligible_observations": eligible,
+        "comparison": comparison,
+        "interpretation": (
+            "Exact timestamp comparison only. Disagreement measures feed/path differences; "
+            "it does not by itself identify which series is the true market price."
+        ),
+        "source_independence_status": "not_verified_by_route_diversity",
+        "trading_enabled": False,
+    }
+
+
+@router.get("/v6/synthetic-fx/challenger")
+def synthetic_fx_challenger(
+    timeframe: str = Query("M15"),
+    horizon_bars: int = Query(4, ge=1, le=240),
+    direct_limit: int = Query(2000, ge=300, le=5000),
+):
+    tf = _validated_timeframe(timeframe)
+    try:
+        direct_frame, direct_metadata = fetch_timeframe(
+            tf, minimum_candles=min(300, direct_limit)
+        )
+        route_rows = {
+            route: load_synthetic_candles(
+                route, tf, limit=100, model_eligible_only=True
+            )
+            for route in ("GBP", "JPY", "CHF")
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"synthetic_challenger_data_unavailable:{type(exc).__name__}",
+        ) from exc
+    try:
+        with HEAVY.reserve("synthetic-fx-probability-challenger", 55.0):
+            result = fit_synthetic_challenger(
+                direct_frame,
+                route_rows,
+                horizon_bars=horizon_bars,
+                timeframe=tf,
+            )
+    except HeavyGateRejected as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="synthetic_challenger_deferred_by_memory_gate",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"synthetic_challenger_failed:{type(exc).__name__}",
+        ) from exc
+    result["direct_target_provider"] = (
+        direct_metadata.get("source") or direct_metadata.get("provider") or "direct_market_data_adapter"
+    )
+    result["route_model_eligible_counts"] = {
+        route: sum(row.get("model_eligible") is True for row in rows)
+        for route, rows in route_rows.items()
+    }
+    result["main_forecast_modified"] = False
+    result["promotion_authorized"] = False
+    result["trading_enabled"] = False
+    return result

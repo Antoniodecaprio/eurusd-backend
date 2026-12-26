@@ -103,7 +103,10 @@ def certify_candle(
         reasons.append("component_source_signature_changed_within_candle")
     if not source_signatures:
         reasons.append("component_source_lineage_missing")
-    if not _candle_in_fx_session(start, tf):
+    # The shared V6 session helper accepts pandas.Timestamp. Normalize here
+    # instead of changing its public/internal caller contract.
+    import pandas as pd
+    if not _candle_in_fx_session(pd.Timestamp(start), tf):
         reasons.append("candle_bucket_outside_known_fx_session")
 
     # A candle can be internally complete while its upstream market-data

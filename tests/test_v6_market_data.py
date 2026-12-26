@@ -106,5 +106,34 @@ class MarketDataAdapterTests(unittest.TestCase):
 
 
 
+    @patch("v6.market_data._load_persisted_candles")
+    @patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("Yahoo HTTP 429"))
+    @patch("v6.market_data.oanda.is_configured", return_value=False)
+    @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("Twelve Data HTTP 429"))
+    def test_persisted_candles_are_used_when_all_live_providers_fail(
+        self, twelve, oanda_configured, yahoo, persisted
+    ):
+        frame = self.make_provider_frame(periods=160, freq="1h")
+        frame.attrs.update({
+            "source": "Twelve Data",
+            "symbol": "EUR/USD",
+            "source_fetched_at_utc": "2026-11-25T20:00:00+00:00",
+            "cache_status": "stale_persisted",
+            "stale_cache_fallback": True,
+            "persistent_snapshot_id": "snapshot-abc",
+        })
+        persisted.return_value = frame
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.object(
+            market_data, "_cache", {}
+        ):
+            result = market_data._download("60m", "60d")
+        self.assertEqual(result.attrs["cache_status"], "stale_persisted")
+        self.assertTrue(result.attrs["stale_cache_fallback"])
+        self.assertEqual(result.attrs["persistent_snapshot_id"], "snapshot-abc")
+        self.assertIn("Twelve Data HTTP 429", result.attrs["last_fetch_error"])
+        persisted.assert_called_once_with("H1")
+
+
+
 if __name__ == "__main__":
     unittest.main()

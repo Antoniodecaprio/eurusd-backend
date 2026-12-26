@@ -69,8 +69,9 @@ def test_http_429_respects_retry_after_and_suppresses_repeated_requests(mock_get
         assert "api_credits_used=8" in str(error.value)
         assert "api_credits_left=0" in str(error.value)
         assert provider._COOLDOWN_UNTIL - provider.monotonic() > 110
-        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active") as cooldown_error:
             provider.fetch_candles("H1")
+        assert "API credits per minute reached" in str(cooldown_error.value)
 
     assert mock_get.call_count == 1
 

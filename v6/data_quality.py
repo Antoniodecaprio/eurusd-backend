@@ -105,9 +105,20 @@ def _is_full_fx_holiday(day: date) -> bool:
     }
 
 
+def _is_early_holiday_close(day: date, local_time: time) -> bool:
+    """Treat the New York 17:00 close before Christmas/New Year as closed."""
+    next_day = day + timedelta(days=1)
+    early_close_dates = {
+        date(day.year, 12, 25),
+        date(day.year + 1, 1, 1),
+    }
+    return next_day in early_close_dates and local_time >= _FX_WEEK_OPEN_LOCAL
+
+
 def _fx_session_status(now: pd.Timestamp) -> str:
     local = now.to_pydatetime().astimezone(_NEW_YORK)
-    if _is_full_fx_holiday(local.date()):
+    local_time = local.time().replace(tzinfo=None)
+    if _is_full_fx_holiday(local.date()) or _is_early_holiday_close(local.date(), local_time):
         return "closed_holiday"
     weekday = local.weekday()  # Monday=0, Sunday=6
     if weekday == 5 or (weekday == 6 and local.time().replace(tzinfo=None) < _FX_WEEK_OPEN_LOCAL):
@@ -124,10 +135,10 @@ def _candle_in_fx_session(timestamp: pd.Timestamp, timeframe: str) -> bool:
         return utc_ts.weekday() < 5 and not _is_full_fx_holiday(utc_ts.date())
 
     local = utc_ts.astimezone(_NEW_YORK)
-    if _is_full_fx_holiday(local.date()):
+    local_time = local.time().replace(tzinfo=None)
+    if _is_full_fx_holiday(local.date()) or _is_early_holiday_close(local.date(), local_time):
         return False
     weekday = local.weekday()
-    local_time = local.time().replace(tzinfo=None)
     if weekday == 5:
         return False
     if weekday == 6 and local_time < _FX_WEEK_OPEN_LOCAL:

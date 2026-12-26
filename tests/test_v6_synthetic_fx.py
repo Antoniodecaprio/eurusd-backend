@@ -150,6 +150,22 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertIn(result["status"], {"routes_agree_with_overlap", "route_intervals_disjoint"})
         self.assertNotIn("consensus_price", result)
 
+
+    def test_route_agreement_rejects_asynchronous_paths(self):
+        q1 = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [self.q("EUR", "GBP", .855, .856), self.q("GBP", "USD", 1.27, 1.28)],
+            as_of=self.t0, max_component_skew=timedelta(0),
+        )
+        q2 = reconstruct_cross(
+            ("EUR", "JPY", "USD"),
+            [self.q("EUR", "JPY", 160, 160.1, seconds=2),
+             self.q("USD", "JPY", 147, 147.1, seconds=2)],
+            as_of=self.t0 + timedelta(seconds=2), max_component_skew=timedelta(0),
+        )
+        with self.assertRaisesRegex(SyntheticFXError, "cross-route synchronization"):
+            route_agreement({"GBP": q1, "JPY": q2})
+
     def test_candle_aggregation_uses_observed_path_and_adds_volatility_metrics(self):
         leg_a = [
             self.q("EUR", "GBP", .8550, .8551, seconds=0),

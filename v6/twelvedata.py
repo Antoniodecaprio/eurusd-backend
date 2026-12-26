@@ -143,7 +143,7 @@ def _response_message(response: Any) -> str:
     if not message:
         message = str(getattr(response, "text", "") or "")
     message = " ".join(message.split())[:220]
-    message = re.sub(r"(?i)(apikey|api_key|token)=([^&\\s]+)", r"\\1=[redacted]", message)
+    message = re.sub(r"(?i)(apikey|api_key|token)=([^& ]+)", r"\1=[redacted]", message)
     return message
 
 

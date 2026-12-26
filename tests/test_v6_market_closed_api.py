@@ -1,4 +1,5 @@
 """Tests for explicit FX market-closed API status."""
+import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -6,7 +7,7 @@ from fastapi.testclient import TestClient
 from v6_app import app
 
 
-class MarketClosedApiTests:
+class MarketClosedApiTests(unittest.TestCase):
     def test_market_endpoints_report_market_closed_not_provider_unavailable(self):
         client = TestClient(app)
         item = {

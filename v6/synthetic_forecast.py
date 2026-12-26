@@ -114,8 +114,10 @@ def _make_features(
         (direct["high"] - direct["low"]) / direct["close"]
     )
 
-    augmented_parts: dict[str, pd.Series] = {}
     route_prices: dict[str, pd.Series] = {}
+    route_returns: dict[str, pd.Series] = {}
+    route_momentum_4: dict[str, pd.Series] = {}
+    route_momentum_12: dict[str, pd.Series] = {}
     route_spreads: dict[str, pd.Series] = {}
     route_counts: dict[str, int] = {}
     for route in ("GBP", "JPY", "CHF"):
@@ -127,21 +129,61 @@ def _make_features(
         route_close = route_frame["close"].reindex(direct.index)
         route_log = np.log(route_close.where(route_close > 0))
         route_prices[route] = route_log
+        route_returns[route] = route_log.diff(1)
+        route_momentum_4[route] = route_log.diff(4)
+        route_momentum_12[route] = route_log.diff(12)
         route_spreads[route] = route_frame["spread_bps"].reindex(direct.index)
-        augmented_parts[f"synthetic_{route.lower()}_return_1"] = route_log.diff(1)
-        augmented_parts[f"synthetic_{route.lower()}_momentum_4"] = route_log.diff(4)
-        augmented_parts[f"synthetic_{route.lower()}_momentum_12"] = route_log.diff(12)
-        augmented_parts[f"synthetic_{route.lower()}_spread_bps"] = route_spreads[route]
 
     if len(route_prices) < 2:
         raise SyntheticForecastError("at_least_two_certified_synthetic_routes_required")
-    log_route_frame = pd.DataFrame(route_prices, index=direct.index)
-    route_median = log_route_frame.median(axis=1, skipna=True)
-    route_count_at_time = log_route_frame.notna().sum(axis=1)
-    route_dispersion = log_route_frame.sub(route_median, axis=0).abs().median(axis=1)
-    route_dispersion = route_dispersion.where(route_count_at_time >= 2)
-    augmented_parts["synthetic_route_log_dispersion"] = route_dispersion
-    augmented_parts["synthetic_route_coverage"] = route_count_at_time.astype(float)
+
+    def cross_route_median(
+        values: Mapping[str, pd.Series],
+        *,
+        minimum_routes: int = 2,
+    ) -> tuple[pd.Series, pd.Series]:
+        frame = pd.DataFrame(values, index=direct.index)
+        coverage = frame.notna().sum(axis=1)
+        robust_centre = frame.median(axis=1, skipna=True).where(coverage >= minimum_routes)
+        return robust_centre, coverage.astype(float)
+
+    route_log_frame = pd.DataFrame(route_prices, index=direct.index)
+    route_level_median, route_level_coverage = cross_route_median(route_prices)
+    route_return_median, route_return_coverage = cross_route_median(route_returns)
+    route_momentum_4_median, route_momentum_4_coverage = cross_route_median(route_momentum_4)
+    route_momentum_12_median, route_momentum_12_coverage = cross_route_median(route_momentum_12)
+    route_spread_median, route_spread_coverage = cross_route_median(route_spreads)
+
+    # Cross-path disagreement is a robust log-price MAD. It is only computed
+    # when at least two independently reconstructed paths are present at that
+    # exact completed-bar timestamp. No forward-fill or interpolation occurs.
+    route_log_dispersion = (
+        route_log_frame.sub(route_level_median, axis=0)
+        .abs()
+        .median(axis=1, skipna=True)
+        .where(route_level_coverage >= 2)
+    )
+    return_frame = pd.DataFrame(route_returns, index=direct.index)
+    route_return_dispersion = (
+        return_frame.sub(route_return_median, axis=0)
+        .abs()
+        .median(axis=1, skipna=True)
+        .where(route_return_coverage >= 2)
+    )
+
+    augmented_parts: dict[str, pd.Series] = {
+        "synthetic_route_return_1_median": route_return_median,
+        "synthetic_route_return_1_dispersion": route_return_dispersion,
+        "synthetic_route_momentum_4_median": route_momentum_4_median,
+        "synthetic_route_momentum_12_median": route_momentum_12_median,
+        "synthetic_route_spread_bps_median": route_spread_median,
+        "synthetic_route_log_dispersion": route_log_dispersion,
+        "synthetic_route_coverage": route_level_coverage,
+        "synthetic_route_return_coverage": route_return_coverage,
+        "synthetic_route_momentum_4_coverage": route_momentum_4_coverage,
+        "synthetic_route_momentum_12_coverage": route_momentum_12_coverage,
+        "synthetic_route_spread_coverage": route_spread_coverage,
+    }
     augmented = pd.concat(
         [baseline, pd.DataFrame(augmented_parts, index=direct.index)],
         axis=1,
@@ -150,7 +192,8 @@ def _make_features(
         "certified_route_counts": route_counts,
         "routes_used": sorted(route_prices),
         "source_independence_status": "not_verified_by_provider_labels",
-        "alignment_policy": "exact_bucket_timestamp_intersection_no_forward_fill",
+        "alignment_policy": "exact_bucket_close_timestamp_no_forward_fill",
+        "feature_aggregation": "rowwise_median_and_mad_minimum_two_routes",
     }
     return baseline, augmented, diagnostics
 

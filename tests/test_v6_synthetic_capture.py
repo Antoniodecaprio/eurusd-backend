@@ -136,11 +136,17 @@ class SyntheticCaptureTests(unittest.TestCase):
         stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
         quote = FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com", stamp)
         service._raw_buffer["EURGBP"].append(quote)
-        service._archive_ticks = lambda *_args: False
+        attempts = {"count": 0}
+        service._archive_ticks = lambda *_args: attempts.update(count=attempts["count"] + 1) or False
         service._flush_raw_buffers(force=True)
         self.assertEqual(len(service._raw_buffer["EURGBP"]), 1)
         self.assertIsNone(service._last_raw_archive_event["EURGBP"])
+        self.assertEqual(attempts["count"], 1)
 
+        service._flush_raw_buffers(force=False)
+        self.assertEqual(attempts["count"], 1)
+
+        service._raw_flush_retry_at["EURGBP"] = 0.0
         service._archive_ticks = lambda *_args: True
         service._flush_raw_buffers(force=True)
         self.assertEqual(service._raw_buffer["EURGBP"], [])

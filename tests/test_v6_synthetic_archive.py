@@ -33,12 +33,23 @@ class SyntheticArchiveTests(unittest.TestCase):
         stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
         quote = FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com", stamp)
         result = persist_tick_quotes("EURGBP", [quote], store=self.store)
-        self.assertEqual(result["status"], "persisted")
+        self.assertEqual(result["status"], "saved_or_existing")
         snapshot = next(iter(self.store.rows.values()))
         row = snapshot["observations"][0]
         self.assertEqual(row["bid"], .855)
         self.assertEqual(row["ask"], .8552)
         self.assertTrue(row["availability_timestamp_verified"])
+
+
+    def test_combined_tick_batch_is_partitioned_by_pair_on_load(self):
+        stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        eur_gbp = FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com", stamp)
+        gbp_usd = FXQuote("GBP", "USD", 1.27, 1.2702, stamp, "BiQuote:ScoreCM.com", stamp)
+        result = persist_tick_quotes("ALL", [eur_gbp, gbp_usd], store=self.store)
+        self.assertEqual(result["status"], "saved_or_existing")
+        self.assertEqual(len(load_tick_quotes("EURGBP", store=self.store)), 1)
+        self.assertEqual(len(load_tick_quotes("GBPUSD", store=self.store)), 1)
+        self.assertEqual(load_tick_quotes("EURJPY", store=self.store), [])
 
     def test_candle_archive_is_content_addressed_and_keeps_ineligible_rows(self):
         candle = {"time": "2026-12-26T12:00:00Z", "open": 1.08, "high": 1.081,

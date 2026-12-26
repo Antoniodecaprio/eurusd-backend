@@ -7,6 +7,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Any
 import logging
 import os
+import sys
+import json
 import threading
 import time
 
@@ -33,6 +35,116 @@ from v6.runtime_guard import (
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
+
+_MEM_PROFILE_ENABLED = os.getenv("V6_MEM_PROFILE", "").strip() == "1"
+_MEM_PROFILED_STAGES: set[str] = set()
+_MEM_PROFILE_LOCK = threading.Lock()
+
+
+def _profile_object_bytes(value: Any, seen: set[int], budget: list[int], depth: int = 0) -> int:
+    """Bounded recursive size estimate for known retained cache objects; never logs values."""
+    if budget[0] <= 0 or depth > 8:
+        return 0
+    identity = id(value)
+    if identity in seen:
+        return 0
+    seen.add(identity)
+    budget[0] -= 1
+
+    pandas_module = sys.modules.get("pandas")
+    numpy_module = sys.modules.get("numpy")
+    try:
+        if pandas_module is not None and isinstance(value, pandas_module.DataFrame):
+            return int(value.memory_usage(index=True, deep=True).sum())
+        if pandas_module is not None and isinstance(value, pandas_module.Series):
+            return int(value.memory_usage(index=True, deep=True))
+        if numpy_module is not None and isinstance(value, numpy_module.ndarray):
+            return int(value.nbytes)
+    except Exception:
+        return 0
+
+    try:
+        size = sys.getsizeof(value, 0)
+    except Exception:
+        size = 0
+    if isinstance(value, dict):
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 5000 or budget[0] <= 0:
+                break
+            size += _profile_object_bytes(key, seen, budget, depth + 1)
+            size += _profile_object_bytes(item, seen, budget, depth + 1)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for index, item in enumerate(value):
+            if index >= 5000 or budget[0] <= 0:
+                break
+            size += _profile_object_bytes(item, seen, budget, depth + 1)
+    return int(size)
+
+
+def _profile_retained_caches() -> dict[str, Any]:
+    """Report counts and approximate bytes for known in-process result/data caches."""
+    targets = {
+        "market_cache": ("v6.market_cache", ("_CACHE",)),
+        "market_data_cache": ("v6.market_data", ("_cache",)),
+        "macro_cache": ("v6.macro_live", ("_CACHE",)),
+        "fred_cache": ("v6.research_models", ("_FRED_CACHE",)),
+        "arima_jobs": ("v6.arima_jobs", ("_JOBS",)),
+        "msm_research_jobs": ("v6.job_runner", ("RESEARCH_JOBS", "_jobs")),
+    }
+    output: dict[str, Any] = {}
+    for label, (module_name, attributes) in targets.items():
+        module = sys.modules.get(module_name)
+        value = module
+        for attribute in attributes:
+            value = getattr(value, attribute, None) if value is not None else None
+        if value is None:
+            continue
+        try:
+            entries = len(value)
+        except Exception:
+            entries = None
+        size = _profile_object_bytes(value, set(), [20000])
+        output[label] = {"entries": entries, "estimated_bytes": size}
+    return output
+
+
+def _log_v6_memory_profile(stage: str) -> None:
+    if not _MEM_PROFILE_ENABLED:
+        return
+    packages = ("numpy", "pandas", "scipy", "statsmodels", "sklearn", "numba", "arch", "yfinance")
+    loaded = {
+        package: sum(
+            1 for name in sys.modules
+            if name == package or name.startswith(package + ".")
+        )
+        for package in packages
+    }
+    try:
+        heavy = HEAVY.snapshot()
+        recent_runs = heavy.get("recent_runs", [])[-3:]
+    except Exception:
+        recent_runs = []
+    record = {
+        "stage": stage,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "rss_mb": rss_mb(),
+        "memory_limit_mb": round(memory_limit()[0], 1),
+        "loaded_heavy_modules": loaded,
+        "retained_caches": _profile_retained_caches(),
+        "recent_heavy_runs": recent_runs,
+        "trading_enabled": False,
+    }
+    logger.info("v6_mem_profile %s", json.dumps(record, sort_keys=True))
+
+
+def _log_v6_memory_profile_once(stage: str) -> None:
+    if not _MEM_PROFILE_ENABLED:
+        return
+    with _MEM_PROFILE_LOCK:
+        if stage in _MEM_PROFILED_STAGES:
+            return
+        _MEM_PROFILED_STAGES.add(stage)
+    _log_v6_memory_profile(stage)
 
 _currency_scheduler_started = False
 _currency_scheduler_lock = threading.Lock()
@@ -338,12 +450,27 @@ app.include_router(ops_router)
 # are preserved on 503 admission-control responses.
 app.add_middleware(HeavyRouteGateMiddleware)
 
+if _MEM_PROFILE_ENABLED:
+    @app.middleware("http")
+    async def _v6_memory_profile_middleware(request, call_next):
+        response = await call_next(request)
+        stage_by_path = {
+            "/v6/forecast-path": "after_first_forecast",
+            "/v6/adaptive-accuracy": "after_one_validation",
+        }
+        stage = stage_by_path.get(request.url.path)
+        if stage:
+            _log_v6_memory_profile_once(stage)
+        return response
+
 
 @app.on_event("startup")
 def start_background_currency_scheduler() -> None:
     logger.info(boot_log_line())
+    _log_v6_memory_profile("module_import_done")
     _start_currency_forecast_scheduler()
     _start_aire_reflection_scheduler()
+    _log_v6_memory_profile("startup_done")
 
 
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]

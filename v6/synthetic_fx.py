@@ -25,6 +25,7 @@ class FXQuote:
     ask: float
     timestamp: datetime
     source: str = "unknown"
+    available_at: datetime | None = None
 
     def __post_init__(self) -> None:
         base, quote = self.base.upper().strip(), self.quote.upper().strip()
@@ -35,9 +36,16 @@ class FXQuote:
         if not str(self.source).strip():
             raise SyntheticFXError("quote source must be identified")
         _require_utc(self.timestamp)
+        if self.available_at is not None:
+            _require_utc(self.available_at)
         object.__setattr__(self, "base", base)
         object.__setattr__(self, "quote", quote)
         object.__setattr__(self, "source", str(self.source).strip())
+
+    @property
+    def knowledge_time(self) -> datetime:
+        """Local receipt/availability time; event time is a fallback proxy only."""
+        return self.available_at if self.available_at is not None else self.timestamp
 
 
 @dataclass(frozen=True)
@@ -52,6 +60,8 @@ class SyntheticQuote:
     route: tuple[str, ...]
     component_skew_ms: float
     max_component_age_ms: float
+    available_at: datetime
+    availability_timestamps_verified: bool
 
     @property
     def mid(self) -> float:
@@ -98,6 +108,7 @@ def _latest_not_after(
         if ((q.base == source and q.quote == target)
             or (q.base == target and q.quote == source))
         and q.timestamp <= as_of
+        and q.knowledge_time <= as_of
     ]
     if not candidates:
         return None
@@ -159,6 +170,8 @@ def reconstruct_cross(
         component_sources=tuple(q.source for q in selected),
         route=nodes, component_skew_ms=skew.total_seconds() * 1000.0,
         max_component_age_ms=max_age,
+        available_at=max(q.knowledge_time for q in selected),
+        availability_timestamps_verified=all(q.available_at is not None for q in selected),
     )
 
 
@@ -215,6 +228,10 @@ def route_agreement(
     route_skew = max(route_times) - min(route_times)
     if route_skew > max_route_skew:
         raise SyntheticFXError("route timestamps exceed cross-route synchronization skew")
+    availability_times = [q.available_at for q in values]
+    availability_skew = max(availability_times) - min(availability_times)
+    if availability_skew > max_route_skew:
+        raise SyntheticFXError("route availability times exceed cross-route synchronization skew")
     mids = [q.mid for q in values]
     log_mids = [q.log_mid for q in values]
     centre = median(log_mids)
@@ -229,6 +246,10 @@ def route_agreement(
     return {
         "route_count": len(values),
         "route_timestamp_skew_ms": route_skew.total_seconds() * 1000.0,
+        "route_availability_skew_ms": availability_skew.total_seconds() * 1000.0,
+        "availability_timestamps_verified": all(
+            q.availability_timestamps_verified for q in values
+        ),
         "route_mid_median": median(mids),
         "route_mid_range_pips": (max(mids) - min(mids)) / pip_size,
         "route_log_mid_mad_pips": median(deviations_pips),
@@ -327,6 +348,10 @@ def aggregate_synthetic_candles(
             "observation_count": len(rows),
             "max_component_skew_ms": max(q.component_skew_ms for q in rows),
             "max_component_age_ms": max(q.max_component_age_ms for q in rows),
+            "available_at": max(q.available_at for q in rows).isoformat().replace("+00:00", "Z"),
+            "availability_timestamps_verified": all(
+                q.availability_timestamps_verified for q in rows
+            ),
             "route": list(rows[0].route),
             "source_signatures": source_signatures,
             "source_mix_changed": len(source_signatures) > 1,

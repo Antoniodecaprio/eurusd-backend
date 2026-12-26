@@ -465,6 +465,7 @@ class SyntheticCaptureService:
             as_of=received_at,
             max_component_age=timedelta(seconds=10),
             max_component_skew=timedelta(seconds=1),
+            max_component_receipt_skew=timedelta(seconds=1),
         )
         for route_name, synthetic in routes.items():
             # A tick may update only the routes that actually contain that
@@ -507,6 +508,7 @@ class SyntheticCaptureService:
                     "mid": synthetic.mid,
                     "spread": synthetic.spread,
                     "component_skew_ms": synthetic.component_skew_ms,
+                    "component_receipt_skew_ms": synthetic.component_receipt_skew_ms,
                     "max_component_age_ms": synthetic.max_component_age_ms,
                     "availability_timestamps_verified": synthetic.availability_timestamps_verified,
                     "source_signature": list(synthetic.component_sources),

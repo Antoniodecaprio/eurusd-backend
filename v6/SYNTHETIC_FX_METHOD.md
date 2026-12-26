@@ -96,8 +96,10 @@ Evaluation must use:
 - rolling-origin chronological evaluation, with no future observations in training (Hyndman & Athanasopoulos, *Forecasting: Principles and Practice*, §5.1, pp. 58–59 in the uploaded edition);
 - separate evaluation by horizon, timeframe, session and volatility regime;
 - point metrics (MAE, RMSE and signed bias) for price/return forecasts;
-- probability metrics (Brier score and log loss), calibration curves and interval coverage for directional and distribution forecasts;
+- probability metrics (Brier score and log loss), reliability bins and calibration curves for directional forecasts;
+- prediction-interval empirical coverage, mean width and interval score, plus posterior-predictive checks before trusting simulated price distributions (Gelman et al., *Bayesian Data Analysis*, Chapter 6);
 - purging and embargo where target/label intervals overlap (López de Prado, *Advances in Financial Machine Learning*, Chapter 7);
+- regime-transition probabilities only where state definitions and transition estimates are fitted on past data and validated out of sample (Ross, *Introduction to Probability Models*, Chapter 4);
 - a baseline comparison against the current V6 model and simple random-walk/naive benchmarks.
 
 A candle source should only influence forecast probabilities after it demonstrates incremental out-of-sample value and stable calibration. A better-looking chart or lower in-sample error is not evidence.
@@ -111,6 +113,8 @@ The mathematical module uses only Python's standard library. No new runtime pack
 - Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading”, printed pp. 207–209; §5.2 “Bid-Ask Spread”.
 - Rob J. Hyndman and George Athanasopoulos, *Forecasting: Principles and Practice*, uploaded edition, §5.1 “Cross-validation”, pp. 58–59; Chapter 2, §2.6 “Evaluating forecast accuracy”.
 - Marcos López de Prado, *Advances in Financial Machine Learning*, Chapter 7, “Cross-Validation in Finance”, including purging and embargoing.
+- Andrew Gelman et al., *Bayesian Data Analysis*, 3rd ed., Chapter 6, “Model Checking”, especially posterior predictive checking; Chapter 7, information criteria and cross-validation.
+- Sheldon M. Ross, *Introduction to Probability Models*, 12th ed., Chapter 4, “Markov Chains”, for conditional transition probabilities and state dependence.
 - Fenn, Howison, and others, “The Mirage of Triangular Arbitrage”, for executable bid/ask constraints and the importance of distinguishing indicative from executable prices.
 - Hyndman, “Measuring Forecast Accuracy”, for the distinction between genuine out-of-sample forecast errors and in-sample residuals.
 

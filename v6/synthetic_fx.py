@@ -196,7 +196,11 @@ def route_agreement(
     pip_size: float = 0.0001,
     max_route_skew: timedelta = timedelta(milliseconds=500),
 ) -> dict[str, object]:
-    """Compare only same-pair route quotes whose effective times are synchronized."""
+    """Compare synchronized same-pair routes without implying executable arbitrage.
+
+    Interval overlap is descriptive only. Synthetic legs from indicative or
+    non-firm provider data do not establish that a trade can be executed.
+    """
     if not isfinite(pip_size) or pip_size <= 0:
         raise SyntheticFXError("pip_size must be finite and positive")
     if max_route_skew < timedelta(0):
@@ -212,28 +216,36 @@ def route_agreement(
     if route_skew > max_route_skew:
         raise SyntheticFXError("route timestamps exceed cross-route synchronization skew")
     mids = [q.mid for q in values]
-    log_mids = [q.log_mid for q in routes.values()]
+    log_mids = [q.log_mid for q in values]
     centre = median(log_mids)
-    deviations_pips = [abs(x - centre) * median(mids) / pip_size for x in log_mids]
-    bids = [q.bid for q in routes.values()]
-    asks = [q.ask for q in routes.values()]
+    deviations_pips = [
+        abs(value - centre) * median(mids) / pip_size for value in log_mids
+    ]
+    bids = [q.bid for q in values]
+    asks = [q.ask for q in values]
     overlap_bid, overlap_ask = max(bids), min(asks)
+    overlap = overlap_bid <= overlap_ask
+    signatures = sorted({"+".join(q.component_sources) for q in values})
     return {
-        "route_count": len(routes),
+        "route_count": len(values),
         "route_timestamp_skew_ms": route_skew.total_seconds() * 1000.0,
         "route_mid_median": median(mids),
         "route_mid_range_pips": (max(mids) - min(mids)) / pip_size,
         "route_log_mid_mad_pips": median(deviations_pips),
         "max_route_deviation_from_log_median_pips": max(deviations_pips),
-        "executable_intersection_exists": overlap_bid <= overlap_ask,
-        "executable_intersection_bid": overlap_bid if overlap_bid <= overlap_ask else None,
-        "executable_intersection_ask": overlap_ask if overlap_bid <= overlap_ask else None,
-        "route_spread_median_pips": median([q.spread for q in routes.values()]) / pip_size,
-        "source_signatures": sorted({"+".join(q.component_sources) for q in routes.values()}),
-        "status": "single_route_no_cross_check" if len(routes) == 1 else (
-            "routes_agree_with_overlap" if overlap_bid <= overlap_ask else "route_intervals_disjoint"
+        "bid_ask_intervals_overlap": overlap,
+        "overlap_bid": overlap_bid if overlap else None,
+        "overlap_ask": overlap_ask if overlap else None,
+        "route_spread_median_pips": median([q.spread for q in values]) / pip_size,
+        "source_signatures": signatures,
+        "distinct_source_signature_count": len(signatures),
+        "source_independence_status": "not_verified_from_quote_labels",
+        "status": "single_route_no_cross_check" if len(values) == 1 else (
+            "routes_with_overlapping_quote_intervals" if overlap else
+            "routes_with_disjoint_quote_intervals"
         ),
     }
+
 
 
 def _bucket_start(timestamp: datetime, timeframe: str) -> datetime:

@@ -94,12 +94,12 @@ For two component log returns, cross-return variance must retain covariance:
 - Product route: Var(r1 + r2) = Var(r1) + Var(r2) + 2 Cov(r1,r2).
 - Ratio route: Var(r1 - r2) = Var(r1) + Var(r2) - 2 Cov(r1,r2).
 
-The implementation includes a covariance-aware two-leg propagation helper and rejects covariance values outside the positive-semidefinite bound |Cov| <= sqrt(Var(r1) Var(r2)). Assuming zero covariance without testing it can materially misstate synthetic volatility.
+The implementation includes a covariance-aware two-leg propagation helper and rejects covariance values outside the positive-semidefinite bound |Cov| <= sqrt(Var(r1) Var(r2)). This helper propagates supplied estimates; it does not estimate the component covariance. The component return series and variance windows must first be aligned to identical event-time intervals and sampling rules. Assuming zero covariance without testing it can materially misstate synthetic volatility.
 
 For candle open O, high H, low L and close C, the module also reports:
-- Parkinson variance: ln(H/L)^2 / (4 ln 2)
-- Garman-Klass variance: 0.5 ln(H/L)^2 - (2 ln 2 - 1) ln(C/O)^2
-- Rogers-Satchell variance: ln(H/C) ln(H/O) + ln(L/C) ln(L/O)
+- Parkinson variance: ln(H/L)^2 / (4 ln 2), based on a continuous zero-drift diffusion range model.
+- Garman-Klass variance: 0.5 ln(H/L)^2 - (2 ln 2 - 1) ln(C/O)^2, also relying on continuous diffusion and zero-drift assumptions.
+- Rogers-Satchell variance: ln(H/C) ln(H/O) + ln(L/C) ln(L/O), designed to accommodate drift under a continuous diffusion model.
 
 These are within-candle range estimators, not annualized volatility forecasts. Their assumptions and sampling sensitivity differ. They must not be averaged blindly or treated as interchangeable with quote-path realized variance. Sparse observations and market microstructure noise can distort high-frequency realized measures; sampling frequency must be validated empirically. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.2, describes bid-ask bounce and sampling-frequency effects. Chaboud et al. (Federal Reserve IFDP 905 / BIS Working Paper 249) found that standard realized-volatility estimates for their EUR/USD data tolerated roughly 15–20 second sampling, while a realized-kernel estimator supported finer sampling. Those findings are specific to their data and estimator; they are not a universal sampling rule for our component feeds. We should estimate volatility signature plots for each actual source/path before fixing a sampling frequency.
 

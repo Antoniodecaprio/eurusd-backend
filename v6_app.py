@@ -690,6 +690,8 @@ def market_quality():
             "source_fetched_at_utc": metadata.get("source_fetched_at_utc"),
             "provider_cache_status": metadata.get("provider_cache_status"),
             "provider_cache_age_seconds": metadata.get("provider_cache_age_seconds"),
+            "provider_api_credits_used": metadata.get("provider_api_credits_used"),
+            "provider_api_credits_left": metadata.get("provider_api_credits_left"),
             "market_data_cache_status": metadata.get("market_data_cache_status"),
             "market_data_cache_age_seconds": metadata.get("market_data_cache_age_seconds"),
             "stale_cache_fallback": metadata.get("stale_cache_fallback"),

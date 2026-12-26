@@ -81,6 +81,7 @@ class SyntheticCaptureService:
         self._finalized: set[tuple[str, str, datetime]] = set()
         self._archive_retry_at: dict[tuple[str, str, datetime], float] = {}
         self._last_flush_monotonic = monotonic()
+        self._last_metrics_log_monotonic = 0.0
         self._state: dict[str, Any] = {
             "status": "disabled" if not self.enabled else "initializing",
             "enabled": self.enabled,
@@ -359,6 +360,15 @@ class SyntheticCaptureService:
             history_seed_status="partial" if errors else "available",
             history_seed_errors=errors,
             history_seed_observations=len(all_quotes),
+        )
+        LOGGER.info(
+            "Synthetic FX history seed status=%s observations=%d symbols=%s",
+            "partial" if errors else "available",
+            len(all_quotes),
+            {
+                symbol: int(self._state["history_seed"].get(symbol, {}).get("observations", 0))
+                for symbol in DEFAULT_SYMBOLS
+            },
         )
 
     def _replay_history(self, quotes: list[FXQuote]) -> None:
@@ -674,6 +684,10 @@ class SyntheticCaptureService:
                     self._state["connected"] = True
                     self._state["last_connected_at"] = datetime.now(timezone.utc).isoformat()
                     self._state["last_error"] = None
+                LOGGER.info(
+                    "BiQuote synthetic FX stream connected symbols=%s",
+                    ",".join(DEFAULT_SYMBOLS),
+                )
                 backoff = 5.0
                 while not self._stop.is_set():
                     events = connection.receive(timeout=2.0)
@@ -687,6 +701,20 @@ class SyntheticCaptureService:
                     self._finalize_due_buckets(now)
                     self._flush_raw_buffers()
                     self._cleanup_raw_archive()
+                    if monotonic() - self._last_metrics_log_monotonic >= 60.0:
+                        state = self.status()
+                        LOGGER.info(
+                            "Synthetic FX capture heartbeat connected=%s ticks=%d rejected=%d "
+                            "routes=%s route_rejections=%s raw_archive_dropped=%d open_buckets=%d",
+                            state["connected"],
+                            state["ticks_received"],
+                            state["ticks_rejected"],
+                            state["route_observations"],
+                            state["route_rejection_counts"],
+                            state["raw_archive_buffer_dropped_quotes"],
+                            state["open_bucket_count"],
+                        )
+                        self._last_metrics_log_monotonic = monotonic()
             except Exception as exc:
                 self._update_state(
                     status="reconnecting",

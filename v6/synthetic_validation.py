@@ -1,0 +1,174 @@
+"""Dependency-light validation utilities for synthetic candles and V6 probabilities.
+
+These functions score already-created forecasts and candles. They do not fit
+models, tune thresholds on the test set, or select a preferred price source.
+"""
+from __future__ import annotations
+
+from math import ceil, isfinite, log, sqrt
+from typing import Iterable, Mapping, Sequence
+
+
+class SyntheticValidationError(ValueError):
+    """Invalid validation observations or forecast probabilities."""
+
+
+def _nearest_rank(values: Sequence[float], probability: float) -> float:
+    if not values:
+        raise SyntheticValidationError("cannot calculate a quantile from no values")
+    ordered = sorted(values)
+    return ordered[max(0, min(len(ordered) - 1, ceil(probability * len(ordered)) - 1))]
+
+
+def compare_candle_series(
+    left: Iterable[Mapping[str, object]],
+    right: Iterable[Mapping[str, object]],
+    *,
+    pip_size: float = 0.0001,
+    tolerance_pips: float | None = None,
+) -> dict[str, object]:
+    """Compare two candle series on exact timestamps; never interpolate or merge."""
+    if not isfinite(pip_size) or pip_size <= 0:
+        raise SyntheticValidationError("pip_size must be finite and positive")
+    if tolerance_pips is not None and (not isfinite(tolerance_pips) or tolerance_pips < 0):
+        raise SyntheticValidationError("tolerance_pips must be finite and non-negative")
+
+    def index(rows: Iterable[Mapping[str, object]]) -> dict[str, dict[str, float]]:
+        result: dict[str, dict[str, float]] = {}
+        for row in rows:
+            stamp = str(row.get("time", "")).strip()
+            if not stamp:
+                raise SyntheticValidationError("each candle requires a timestamp")
+            if stamp in result:
+                raise SyntheticValidationError(f"duplicate candle timestamp: {stamp}")
+            values: dict[str, float] = {}
+            for field in ("open", "high", "low", "close"):
+                try:
+                    value = float(row[field])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise SyntheticValidationError(f"invalid {field} at {stamp}") from exc
+                if not isfinite(value) or value <= 0:
+                    raise SyntheticValidationError(f"non-finite or non-positive {field} at {stamp}")
+                values[field] = value
+            if values["high"] < max(values["open"], values["close"], values["low"]):
+                raise SyntheticValidationError(f"invalid OHLC high at {stamp}")
+            if values["low"] > min(values["open"], values["close"], values["high"]):
+                raise SyntheticValidationError(f"invalid OHLC low at {stamp}")
+            result[stamp] = values
+        return result
+
+    a, b = index(left), index(right)
+    common = sorted(set(a).intersection(b))
+    fields: dict[str, dict[str, float]] = {}
+    for field in ("open", "high", "low", "close"):
+        errors = [(a[t][field] - b[t][field]) / pip_size for t in common]
+        absolute = [abs(x) for x in errors]
+        if not errors:
+            fields[field] = {"bias_pips": 0.0, "mae_pips": 0.0, "rmse_pips": 0.0,
+                             "median_absolute_error_pips": 0.0, "p90_absolute_error_pips": 0.0}
+            continue
+        fields[field] = {
+            "bias_pips": sum(errors) / len(errors),
+            "mae_pips": sum(absolute) / len(absolute),
+            "rmse_pips": sqrt(sum(x * x for x in errors) / len(errors)),
+            "median_absolute_error_pips": _nearest_rank(absolute, 0.5),
+            "p90_absolute_error_pips": _nearest_rank(absolute, 0.9),
+            "max_absolute_error_pips": max(absolute),
+            "above_tolerance_count": (
+                sum(x > tolerance_pips for x in absolute) if tolerance_pips is not None else 0
+            ),
+        }
+    return {
+        "matched_candles": len(common),
+        "left_candles": len(a),
+        "right_candles": len(b),
+        "left_match_coverage": len(common) / len(a) if a else 0.0,
+        "right_match_coverage": len(common) / len(b) if b else 0.0,
+        "difference_convention": "left minus right",
+        "tolerance_pips": tolerance_pips,
+        "ohlc": fields,
+    }
+
+
+def score_directional_probabilities(
+    probabilities: Sequence[float],
+    outcomes: Sequence[int],
+    *,
+    bins: int = 10,
+    epsilon: float = 1e-12,
+) -> dict[str, object]:
+    """Return Brier score, log loss, climatology skill and reliability bins.
+
+    Each outcome is 1 for up and 0 for not-up. Bins are equal-width and include
+    p=1 in the final bin. This is a diagnostic summary, not a significance test.
+    """
+    if len(probabilities) != len(outcomes) or not probabilities:
+        raise SyntheticValidationError("probabilities and outcomes must have equal non-zero length")
+    if bins < 1 or not (0 < epsilon < 0.5):
+        raise SyntheticValidationError("invalid bin count or log-loss epsilon")
+    ps: list[float] = []
+    ys: list[int] = []
+    for p, y in zip(probabilities, outcomes):
+        p = float(p)
+        if not isfinite(p) or not 0 <= p <= 1:
+            raise SyntheticValidationError("probabilities must be finite and in [0, 1]")
+        if y not in (0, 1):
+            raise SyntheticValidationError("outcomes must be binary 0/1")
+        ps.append(p)
+        ys.append(int(y))
+    n = len(ps)
+    prevalence = sum(ys) / n
+    brier = sum((p - y) ** 2 for p, y in zip(ps, ys)) / n
+    clipped = [min(1.0 - epsilon, max(epsilon, p)) for p in ps]
+    logloss = -sum(
+        y * log(p) + (1 - y) * log(1 - p)
+        for p, y in zip(clipped, ys)
+    ) / n
+    baseline_brier = sum((prevalence - y) ** 2 for y in ys) / n
+    skill = 1.0 - brier / baseline_brier if baseline_brier > 0 else None
+    calibration = []
+    for i in range(bins):
+        lower, upper = i / bins, (i + 1) / bins
+        members = [
+            (p, y) for p, y in zip(ps, ys)
+            if (lower <= p < upper) or (i == bins - 1 and lower <= p <= upper)
+        ]
+        calibration.append({
+            "bin_lower": lower, "bin_upper": upper, "count": len(members),
+            "mean_predicted_probability": sum(p for p, _ in members) / len(members) if members else None,
+            "observed_frequency": sum(y for _, y in members) / len(members) if members else None,
+        })
+    return {
+        "observations": n,
+        "up_prevalence": prevalence,
+        "brier_score": brier,
+        "log_loss": logloss,
+        "brier_skill_vs_climatology": skill,
+        "calibration_bins": calibration,
+    }
+
+
+def rolling_origin_splits(
+    n_observations: int,
+    *,
+    minimum_training_size: int,
+    horizon: int,
+    step: int | None = None,
+) -> list[dict[str, int]]:
+    """Create expanding-window folds with strict train-before-test ordering."""
+    if n_observations < 1 or minimum_training_size < 1 or horizon < 1:
+        raise SyntheticValidationError("sample size, training size and horizon must be positive")
+    stride = horizon if step is None else step
+    if stride < 1:
+        raise SyntheticValidationError("step must be positive")
+    folds = []
+    origin = minimum_training_size
+    while origin + horizon <= n_observations:
+        folds.append({
+            "train_start": 0,
+            "train_end_exclusive": origin,
+            "test_start": origin,
+            "test_end_exclusive": origin + horizon,
+        })
+        origin += stride
+    return folds

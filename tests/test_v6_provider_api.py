@@ -28,6 +28,19 @@ class ProviderEvidenceApiTests(unittest.TestCase):
         self.assertEqual(response.json()["comparison"]["deviation_status"], "above_tolerance")
         fetch.assert_called_once_with("M15")
 
+    @patch("v6_app.fetch_provider_evidence")
+    def test_endpoint_accepts_daily_provider_comparison(self, fetch):
+        fetch.return_value = {
+            "symbol": "EUR/USD",
+            "timeframe": "D1",
+            "providers": {"Alpha Vantage": {"status": "available"}},
+            "comparison": {"status": "compared"},
+        }
+        response = self.client.get("/v6/provider-evidence?timeframe=d1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["timeframe"], "D1")
+        fetch.assert_called_once_with("D1")
+
     def test_endpoint_rejects_unsupported_timeframe(self):
         response = self.client.get("/v6/provider-evidence?timeframe=M5")
         self.assertEqual(response.status_code, 400)

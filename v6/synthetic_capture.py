@@ -69,6 +69,9 @@ class SyntheticCaptureService:
         self._last_raw_archive_event: dict[str, datetime | None] = {
             symbol: None for symbol in DEFAULT_SYMBOLS
         }
+        self._raw_flush_retry_at: dict[str, float] = {
+            symbol: 0.0 for symbol in DEFAULT_SYMBOLS
+        }
         self._last_raw_cleanup_monotonic = 0.0
         self._route_buckets: dict[tuple[str, str, datetime], list[Any]] = {}
         self._route_seen: dict[str, set[tuple[datetime, datetime]]] = {
@@ -553,18 +556,18 @@ class SyntheticCaptureService:
                         timezone.utc
                     ).isoformat()
     def _flush_raw_buffers(self, force: bool = False) -> None:
+        now_mono = monotonic()
         with self._lock:
+            elapsed = now_mono - self._last_flush_monotonic
             due = {
                 symbol: list(buffer)
                 for symbol, buffer in self._raw_buffer.items()
-                if buffer and (force or len(buffer) >= 200)
+                if buffer
+                and (force or len(buffer) >= 200 or elapsed >= 300.0)
+                and now_mono >= self._raw_flush_retry_at[symbol]
             }
-            elapsed = monotonic() - self._last_flush_monotonic
             if elapsed >= 300.0:
-                for symbol, buffer in self._raw_buffer.items():
-                    if buffer and symbol not in due:
-                        due[symbol] = list(buffer)
-                self._last_flush_monotonic = monotonic()
+                self._last_flush_monotonic = now_mono
             for symbol in due:
                 self._raw_buffer[symbol].clear()
 
@@ -575,7 +578,11 @@ class SyntheticCaptureService:
             if not self._archive_ticks("ALL", batch):
                 failed.extend(batch)
 
+        failed_symbols = {quote.base + quote.quote for quote in failed}
         with self._lock:
+            for symbol, ticks in due.items():
+                if symbol not in failed_symbols:
+                    self._raw_flush_retry_at[symbol] = 0.0
             for quote in combined:
                 if quote in failed:
                     continue
@@ -599,6 +606,7 @@ class SyntheticCaptureService:
                     buffer[same_index] = quote
                 if len(buffer) > MAX_RAW_BUFFER_PER_SYMBOL:
                     self._raw_buffer[symbol] = buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
+                self._raw_flush_retry_at[symbol] = monotonic() + 60.0
 
     def _run(self) -> None:
         if not self.enabled:

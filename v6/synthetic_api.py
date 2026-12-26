@@ -37,6 +37,10 @@ def _safe_capture_status(state: dict) -> dict:
         }
         for symbol, value in (state.get("last_tick_by_symbol") or {}).items()
     }
+    result["last_tick_age_seconds_by_symbol"] = dict(
+        state.get("last_tick_age_seconds_by_symbol") or {}
+    )
+    result["live_data_status"] = state.get("live_data_status", "unknown")
     result["last_route_diagnostics"] = {
         route: {
             key: value.get(key)

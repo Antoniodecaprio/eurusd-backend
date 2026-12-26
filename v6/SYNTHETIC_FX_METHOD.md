@@ -32,7 +32,8 @@ The first implementation contained a material timestamp defect: it selected the 
 The corrected rule is:
 - Every selected component timestamp must be <= the as-of time.
 - Every component must be no older than the configured maximum age relative to as-of.
-- The difference between newest and oldest component timestamps must be within the synchronization skew.
+- The difference between newest and oldest component event timestamps must be within the event-time synchronization skew.
+- When local receipt timestamps exist for every leg, their maximum-minus-minimum difference must also be within a separate receipt-time skew limit. This catches same-second provider timestamps whose updates reached the process at materially different times.
 - The synthetic market-event timestamp is the **newest** component event timestamp.
 - Each input can also carry an available-at/receipt timestamp. A quote is not eligible before its receipt time, even if its event timestamp is earlier. The synthetic available-at timestamp is the latest component receipt time.
 - If receipt timestamps are absent, event time is used as a proxy and the output explicitly marks availability timing as unverified. Such data cannot support a fully latency-aware historical backtest.
@@ -74,7 +75,7 @@ Each candle retains:
 - spread OHLC and relative spread;
 - log return;
 - observation count;
-- maximum component age and inter-leg skew;
+- maximum component age, event-time skew and verified receipt-time skew;
 - the latest receipt/availability time and whether all component receipt timestamps were verified;
 - route and source signatures;
 - explicit incomplete/session-coverage status.

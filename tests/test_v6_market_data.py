@@ -71,6 +71,34 @@ class MarketDataAdapterTests(unittest.TestCase):
         yahoo.assert_not_called()
 
 
+    @patch("v6.market_data.oanda.fetch_candles")
+    @patch("v6.market_data.oanda.is_configured", return_value=True)
+    @patch("v6.market_data.fetch_twelve_data_candles")
+    def test_fresh_oanda_replaces_stale_twelve_data_fallback(
+        self, twelve, oanda_configured, oanda_fetch
+    ):
+        twelve_frame = self.make_provider_frame(periods=160, freq="1h")
+        twelve_frame.attrs.update({
+            "source": "Twelve Data",
+            "cache_status": "stale_if_error",
+            "stale_cache_fallback": True,
+        })
+        oanda_frame = self.make_provider_frame(periods=160, freq="1h")
+        oanda_frame.attrs.update({
+            "source": "OANDA v20 (practice)",
+            "cache_status": "miss",
+            "stale_cache_fallback": False,
+        })
+        twelve.return_value = twelve_frame
+        oanda_fetch.return_value = oanda_frame
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.object(
+            market_data, "_cache", {}
+        ):
+            downloaded = market_data._download("60m", "60d")
+        self.assertEqual(downloaded.attrs["source"], "OANDA v20 (practice)")
+        self.assertFalse(downloaded.attrs["stale_cache_fallback"])
+        oanda_fetch.assert_called_once_with("H1")
+
     @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.market_data.oanda.is_configured", return_value=False)
     @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))

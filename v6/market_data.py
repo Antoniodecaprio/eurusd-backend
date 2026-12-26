@@ -36,6 +36,60 @@ class MarketDataError(RuntimeError):
     """Raised when the upstream provider cannot supply usable candle data."""
 
 
+def _load_persisted_candles(timeframe: str) -> pd.DataFrame | None:
+    """Return last-known provider candles from Supabase, explicitly as stale fallback."""
+    try:
+        from .intelligence.store import IntelligenceStore
+
+        store = IntelligenceStore(request_timeout=2.0)
+        snapshot = store.latest_market_snapshot(
+            symbol="EUR/USD",
+            timeframe=timeframe,
+        )
+        if not snapshot:
+            return None
+        rows = snapshot.get("observations") or []
+        frame = pd.DataFrame(rows)
+        required = {"time", "open", "high", "low", "close"}
+        if frame.empty or not required.issubset(frame.columns):
+            return None
+        frame["time"] = pd.to_datetime(frame["time"], utc=True, errors="coerce")
+        for column in ("open", "high", "low", "close"):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        frame = frame.dropna(subset=["time", "open", "high", "low", "close"])
+        frame = frame.set_index("time").sort_index()
+        frame = frame[~frame.index.duplicated(keep="last")]
+        if frame.empty:
+            return None
+        frame = frame.rename(columns={
+            "open": "Open", "high": "High", "low": "Low", "close": "Close"
+        })
+        fetched_at = str(snapshot.get("retrieved_at") or "")
+        try:
+            age = max(
+                0.0,
+                (datetime.now(timezone.utc) - pd.Timestamp(fetched_at).to_pydatetime()).total_seconds(),
+            ) if fetched_at else None
+        except (TypeError, ValueError):
+            age = None
+        frame.attrs.update({
+            "source": snapshot.get("provider") or "persisted_provider_snapshot",
+            "symbol": "EUR/USD",
+            "source_fetched_at_utc": fetched_at or None,
+            "retrieved_at_utc": fetched_at or None,
+            "cache_status": "stale_persisted",
+            "cache_age_seconds": age,
+            "stale_cache_fallback": True,
+            "persistent_snapshot_id": snapshot.get("snapshot_id"),
+            "persistent_snapshot_provider_family": snapshot.get("provider_family"),
+            "persistent_snapshot_observation_count": len(frame),
+        })
+        return frame
+    except Exception:
+        # Persistence is an outage fallback, never a dependency of live feed use.
+        return None
+
+
 def _download(interval: str, period: str) -> pd.DataFrame:
     """Download with a small in-process cache and rate-limit cooldown."""
     key = (interval, period)
@@ -93,6 +147,13 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             provider_error = provider_error or (
                 f"Yahoo request failed: {type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
             )
+
+    if frame is None or frame.empty:
+        tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
+        if tf:
+            frame = _load_persisted_candles(tf)
+            if frame is not None:
+                frame.attrs["last_fetch_error"] = provider_error or "all live providers unavailable"
 
     if frame is None or frame.empty:
         raise MarketDataError(provider_error or f"{SOURCE} returned no {interval} candles")

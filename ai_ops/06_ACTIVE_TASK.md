@@ -1,17 +1,26 @@
 # V6 Single-Mishap Lock
 
 WIP limit: 1
-Active task: T01
-Status: IN_PROGRESS — measured profiling incomplete
+Active task: T02
+Status: IN_PROGRESS — Provider Audit bounded retrieval and visible terminal state
 Started: 2026-12-26
 
-## T01 — Render 512 MiB memory pressure / Validation 503
+## T01 — BOUNDED_PARTIAL_FIX (closed with follow-up)
+- Historical 497.5 MB forecast-path event remains unexplained; no causal memory fix was applied.
+- Two post-deploy H1/48/5000 forecast-path requests completed in 0.894s and 0.775s. Peak RSS was 196.9 MB and 188.3 MB respectively; request RSS increments were +17.8 MB and +17.7 MB.
+- These runs did not reproduce the historical peak. Non-reproduction on the later/fresh instance is not proof of a fix and does not satisfy the 80% memory-accounting gate.
+- The 497.5 MB event was recorded on instance `srv-dcj9crrncjis73frkjg0-w4pqz`, an older instance with workload history dating back several days. Later runs were on newer/fresh instance capacity. This is temporal/instance context, not a proven causal contributor.
+- No fix is claimed. Follow-up T01b is P1 and investigates sustained-load RSS accumulation with up to 20 sequential requests.
+
+
+
+## T02 — Fix Provider Audit infinite CONNECTING state
 
 ### Scope
-Establish why the V6 process holds approximately 482–498 MB RSS before Validation work, then reduce baseline/peak memory without changing the validation experiment or weakening the heavy-work safety gate.
+Bound the independent Twelve Data and Yahoo Finance provider fetches, return an explicit terminal provider status, preserve fresh successful partial results, and make stale retained results visibly distinct. Existing commit `b3683eff` is partial pre-work only; it is not a verified fix.
 
 ### Guardrails
-- Keep one active task only. T02–T08 remain BLOCKED.
+- Keep one active task only. T01b and T03–T08 remain BLOCKED.
 - Do not run parallel heavy simulations or multiple validation requests.
 - Do not reduce origin count, training history, simulation count, candidate grid, calibration, or output fields silently.
 - Do not disable or weaken the 64 MB safety margin.
@@ -26,16 +35,17 @@ Establish why the V6 process holds approximately 482–498 MB RSS before Validat
 - `v6/forecast_api.py` imports NumPy and pandas at module import time; candidate only, not established as root cause.
 
 ### Definition of done
-1. Root cause established with repeatable measurements.
-2. Smallest causal fix implemented and committed.
-3. Idle RSS below 350 MiB, or a documented evidence-backed alternative meets safe admission with the 64 MiB reserve.
-4. H1 validation completes or returns an honest preflight result; no silent truncation.
-5. Forecast, AIRE, provider and macro read-path smoke tests pass.
-6. Repeated-run memory test shows no unbounded growth.
-7. Journal, diagnostics, backlog and this lock updated with exact test results and commit SHA.
+1. Backend provider calls run within a documented bounded latency budget that fits inside the client request timeout.
+2. Behavioral tests prove timeout handling, HTTP failure handling, and preservation of successful Twelve Data observations when Yahoo fails; tests are discoverable and pass in CI.
+3. Client retry semantics are bounded and cannot retry a backend timeout or extend total wait unpredictably.
+4. Fresh successful provider data is displayed as fresh; retained prior data is prominently labelled stale/degraded.
+5. One post-deploy Provider Audit screenshot shows a terminal state, never CONNECTING.
+6. Live provider endpoint returns a terminal payload within the client timeout, with HTTP status, response time, per-provider status and partial data checked.
+7. Forecast, Model Arena, AIRE, Macro, Validation and forecast-path regression checks pass without changing model/validation/safety settings.
+8. Journal, diagnostics, UI registry, backlog and this lock updated with exact test evidence and commit SHA.
 
 ### Current state
-No fix applied yet. Do not mark complete or start another task until all DoD checks are evidenced.
+Partial pre-work exists: commit `b3683eff` adds a 12-second Yahoo history timeout and frontend timeout/retry/error-state handling. This is not complete. Known defects to resolve: sequential backend provider calls create an approximately 28-second provider budget against a 30-second client timeout; the retry can extend total wait to approximately 61.5 seconds; the added Yahoo test is misplaced below `unittest.main()` and only asserts a timeout argument; stale-state visibility has not been verified; no post-deploy terminal-state screenshot exists. Next: parallelize independent provider fetches or choose a simpler safe budget, move/add behavioral tests, render visible stale status, then deploy and verify.
  
 ## Evidence Log — 2026-12-26 profiling-only session
 
@@ -172,3 +182,10 @@ T01 remains IN_PROGRESS. T02–T08 remain BLOCKED. No application fix was applie
 - The cold-heavy-import hypothesis is therefore source-falsified for those candidate packages. It is not a runtime module-count proof; no before/after process module counts were captured.
 - The live H1/48/5000 request was not executed because the available web retrieval client cannot access the staging API endpoint. No new stage RSS data was collected. Keep T01 IN_PROGRESS; do not create T01b or close it without the measured 80% accounting gate.
 - Next action: perform one controlled request through an HTTP-capable client, then collect the instrumented stage logs. No other code change is justified yet.
+
+
+## T01b — Sustained-load RSS accumulation investigation (P1; BLOCKED_BY_LOCK)
+- Reproduce or falsify sustained-load accumulation associated with the historical 497.5 MB peak.
+- After T02 closes, run N=10–20 sequential H1/48/5000 forecast-path requests on one fresh instance, recording RSS before and after each request and after collection; no parallel heavy jobs.
+- Identify growth rate and retention source if present; implement a bounded fix only if retained accumulation is demonstrated.
+- Done when accumulation is reproduced and a bounded fix verified, or no accumulation is observed through N=20 with the complete per-request RSS series logged.

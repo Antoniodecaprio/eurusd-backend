@@ -102,3 +102,52 @@ Exact platform credit consumption is not exposed by the available GitHub/Render 
 
 ### Session status
 T01 remains IN_PROGRESS. T02–T08 remain BLOCKED. No fix has been applied. No model accuracy settings, sample counts, simulations, 64 MB safety margin, `trading_enabled`, promotion gates, or V4.4 files were changed.
+
+ 
+## Evidence Log — 2026-12-26 follow-up: currency refresh retention lead
+
+### Render check (one check used; deployment and profiler confirmed)
+- Render deployment for instrumentation commit `7411c8c07617db44b0cae2214fa2e174eee21e21` completed LIVE. The subsequent journal-only deployment for `1dd658a` also completed LIVE; the instrumentation remains in the deployed code.
+- Render log records from instance `srv-dcj9crrncjis73frkjg0-fr4qw`:
+  - `module_import_done`: RSS 169.3867 MB.
+  - `startup_done`: RSS 169.4219 MB.
+  - Loaded module counts: NumPy 147, pandas 295, SciPy 323, yfinance 31; statsmodels 0, sklearn 0, numba 0, arch 0.
+  - All instrumented caches/jobs empty at startup (estimated object overhead 64 bytes each).
+- A second instance logged module import 170.4648 MB and startup 170.5000 MB with the same loaded-module counts. These confirm `V6_MEM_PROFILE=1` is active at runtime. No after-forecast or after-validation profile record was present in the first Render log check. No further deployment polling was performed.
+
+### Primary lead tested locally — actual cache semantics
+Source review of `v6/forecast_api.py` confirms the currency refresh route:
+- Accepts only `M15`, `H1`, `H4`, `D1`.
+- Calls `fetch_timeframe(tf, minimum_candles=900, fresh=True)` on every refresh.
+- The underlying `v6.market_data` adapter is fixed to `SYMBOL = "EURUSD=X"`; `market_cache.fetch_timeframe` has no symbol argument.
+- `fresh=True` removes the exact timeframe/minimum-candles key before the producer runs. This route therefore does not generate varying `minimum_candles` values or multiple currency-pair cache keys.
+
+A local deterministic synthetic harness executed the fetched `v6/market_cache.py` cache implementation with a stub provider returning 4,999-row, five-numeric-column DataFrames:
+| Scenario | Calls | Unique keys | Retained DataFrame bytes | RSS delta |
+|---|---:|---:|---:|---:|
+| Endpoint-shaped currency refresh: four allowed timeframes, fixed min=900, fresh=True | 20 | 4 | 0.915 MiB | +0.004 MiB |
+| Deliberate cache-key stress: four timeframes × five min values (400/500/1000/2000/4999) | 20 | 20 | 4.577 MiB | +0.805 MiB |
+
+These are local synthetic measurements, not Render measurements. They show that the proposed multi-pair/unbounded-minimum-key explanation does not fit the actual currency-refresh route. Do not patch `market_cache` based on the +85–91 MB workload signal.
+
+### ResearchJobRegistry relevance
+- `RESEARCH_JOBS` is called by `/v6/research/msm-rolling-backtest`, not by `/v6/research/currency-forecast/refresh`.
+- The currency-refresh-shaped harness leaves `RESEARCH_JOBS._jobs` at 0 entries and 0 retained result bytes. Its retained-result risk is separate from the repeatable currency-refresh RSS increase.
+
+### Revised leading hypothesis — not yet proven
+`v6.currency_intelligence.fetch_currency_inputs` fetches nine cross pairs (EURGBP/EURJPY/EURCHF/EURAUD and USDJPY/USDCHF/USDCAD/GBPUSD/AUDUSD) with up to five concurrent workers, merges archived histories, and constructs pandas/NumPy feature matrices. `fit_currency_derived_forecast` then performs feature/model fitting. This is a much closer match to the currency-refresh execution path than `market_cache`, but no per-stage resident-byte or RSS measurements yet prove it is the source of +85–91 MB.
+
+### Updated accounting
+- Render startup RSS: 169.39–170.50 MB.
+- Observed older-instance startup-to-peak increase: +333.3 MB.
+- Local endpoint-shaped `market_cache` retained DataFrames: 0.915 MiB; this cannot explain the Render +85–91 MB increment.
+- Local cache stress retained DataFrames: 4.577 MiB; still far below the observed increment and not representative of the actual refresh route.
+- `RESEARCH_JOBS._jobs` retained bytes during currency refresh: 0 MiB because the route does not call the registry.
+- Currency-intelligence feature/model temporary allocations: not measured.
+- Accounted unique share of the +333.3 MB growth: still below 80%; root cause remains unproven.
+
+### Exact next measurement
+Instrument or run a local deterministic harness around `fetch_currency_inputs` and `fit_currency_derived_forecast` separately, recording RSS and retained object bytes after: pair fetch, archive load/merge, reference-context fetch, feature construction, rolling features, and model fit. Capture DataFrame rows × columns × dtypes × `memory_usage(deep=True)`, NumPy array `nbytes`, and RSS after garbage collection. Use the same nine-pair / 1,000-bar workload as the real endpoint. Do not alter cache policy, model inputs, concurrency, training history, or forecast behavior until these measurements account for the repeated +85–91 MB.
+
+### Status
+T01 remains IN_PROGRESS. T02–T08 remain BLOCKED. No application fix was applied. No live forecast, validation, or heavy simulation was triggered in this follow-up.

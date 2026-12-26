@@ -104,7 +104,7 @@ def score_directional_probabilities(
     epsilon: float = 1e-12,
     baseline_probability: float | None = None,
 ) -> dict[str, object]:
-    """Return Brier score, log loss, climatology skill and reliability bins.
+    """Return Brier score, log loss, fixed-baseline skill and reliability bins.
 
     Each outcome is 1 for up and 0 for not-up. Bins are equal-width and include
     p=1 in the final bin. This is a diagnostic summary, not a significance test.
@@ -175,7 +175,6 @@ def score_directional_probabilities(
         "brier_score": brier,
         "log_loss": logloss,
         "brier_skill_vs_baseline": skill,
-        "brier_skill_vs_climatology": skill,
         "expected_calibration_error": ece,
         "max_calibration_error": max_calibration_error,
         "calibration_bins": calibration,
@@ -195,8 +194,9 @@ def rolling_origin_splits(
 
     horizon is the test-block length. label_horizon is the number of future bars
     needed to resolve each training target. For an H-bar return target, a
-    training row at t is usable at origin T only when t+H <= T. Training labels must mature strictly before the test origin, matching the
-    V6 currency-forecast training cutoff, so H rows are purged.
+    training row at t is usable at origin T only when t+H < T. Training labels
+    must mature strictly before the test origin, matching the V6 currency-
+    forecast training cutoff, so H rows are purged.
     """
     if n_observations < 1 or minimum_training_size < 1 or horizon < 1:
         raise SyntheticValidationError("sample size, training size and horizon must be positive")

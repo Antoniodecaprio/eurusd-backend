@@ -142,6 +142,27 @@ class CandleQualityTests(unittest.TestCase):
         self.assertEqual(quality.session_closed_candle_count, 2)
         self.assertEqual(quality.market_session_status, "open")
 
+    def test_christmas_eve_and_new_year_eve_early_closes_are_respected(self):
+        cases = [
+            ("2026-12-24T21:45:00Z", "2026-12-24T23:00:00Z"),
+            ("2026-12-31T21:45:00Z", "2026-12-31T23:00:00Z"),
+        ]
+        for candle_open, now in cases:
+            starts = pd.DatetimeIndex([
+                candle_open,
+                (pd.Timestamp(candle_open) + pd.Timedelta(minutes=15)).isoformat(),
+            ])
+            frame = self.make_frame(starts)
+            cleaned, quality = normalise_candles(
+                frame, "M15", "unit-test",
+                now=pd.Timestamp(now),
+                minimum_candles=1,
+            )
+            # The candle before 17:00 New York may complete; the 17:00 bar is excluded.
+            self.assertEqual(len(cleaned), 1)
+            self.assertEqual(quality.market_session_status, "closed_holiday")
+            self.assertEqual(quality.session_closed_candle_count, 1)
+
     def test_christmas_and_good_friday_intraday_bars_are_removed(self):
         for day in ("2026-12-25", "2026-04-03"):
             starts = pd.date_range(f"{day}T12:00:00Z", periods=3, freq="15min")

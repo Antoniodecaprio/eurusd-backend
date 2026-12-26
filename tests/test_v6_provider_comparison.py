@@ -193,3 +193,19 @@ class ProviderComparisonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    @patch("v6.provider_comparison.yf.Ticker")
+    @patch("v6.provider_comparison.fetch_twelve_data_candles")
+    def test_yahoo_request_has_explicit_timeout_and_twelve_data_survives(self, twelve, ticker):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
+        twelve.return_value = self.frame(starts)
+        ticker.return_value.history.side_effect = TimeoutError("Yahoo request timed out")
+        result = fetch_provider_evidence("H1", now=pd.Timestamp("2026-11-27T13:00:00Z"))
+        ticker.return_value.history.assert_called_once_with(
+            period="730d", interval="60m", auto_adjust=False,
+            actions=False, timeout=12, raise_errors=True,
+        )
+        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+        self.assertEqual(result["comparison"]["status"], "insufficient_provider_data")
+

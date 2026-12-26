@@ -1,0 +1,254 @@
+"""BiQuote FX bid/ask tick adapter.
+
+REST history is a rolling recent window without receipt timestamps. SignalR
+updates are timestamped locally on receipt. Neither is treated as a consolidated
+exchange tape or evidence of upstream source independence.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import logging
+from typing import Any, Callable, Iterable
+from urllib.parse import urlencode
+
+import requests
+
+from .synthetic_fx import FXQuote, SyntheticFXError
+
+BASE_URL = "https://biquote.io"
+TICK_HUB = "https://biquote.io/hubs/tick"
+DEFAULT_HISTORY_COUNT = 1000
+MAX_HISTORY_COUNT = 1000
+DEFAULT_SYMBOLS = ("EURGBP", "GBPUSD", "EURJPY", "USDJPY", "EURCHF", "USDCHF")
+LOGGER = logging.getLogger("eurusd_v6.biquote_ticks")
+
+
+class BiQuoteError(RuntimeError):
+    """BiQuote did not return a usable FX tick or stream event."""
+
+
+def _parse_utc(value: Any) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise BiQuoteError("biquote_tick_timestamp_missing")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise BiQuoteError("biquote_tick_timestamp_invalid") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise BiQuoteError("biquote_tick_timestamp_must_be_timezone_aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_tick(symbol: str, payload: dict[str, Any], *, available_at: datetime | None = None) -> FXQuote:
+    """Parse one tick using bid/ask, never last, volume or reported midpoint."""
+    if not isinstance(payload, dict):
+        raise BiQuoteError("biquote_tick_payload_invalid")
+    pair = str(symbol or payload.get("symbol") or "").strip().upper()
+    if len(pair) != 6 or not pair.isalpha():
+        raise BiQuoteError("biquote_tick_symbol_invalid")
+    try:
+        bid, ask = float(payload["bid"]), float(payload["ask"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BiQuoteError("biquote_tick_bid_ask_missing") from exc
+    timestamp = _parse_utc(payload.get("timestamp"))
+    source_raw = payload.get("source")
+    source = (
+        f"BiQuote:{' '.join(str(source_raw).split())[:100]}"
+        if source_raw and str(source_raw).strip()
+        else "BiQuote:source_unreported"
+    )
+    try:
+        return FXQuote(
+            base=pair[:3], quote=pair[3:], bid=bid, ask=ask,
+            timestamp=timestamp, source=source, available_at=available_at,
+        )
+    except SyntheticFXError as exc:
+        raise BiQuoteError(f"biquote_tick_invalid:{str(exc)}") from exc
+
+
+def _history_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict):
+        rows = payload.get("ticks") or payload.get("items") or payload.get("data") or payload.get("history")
+    else:
+        rows = None
+    if not isinstance(rows, list):
+        raise BiQuoteError("biquote_history_response_not_a_tick_list")
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def parse_history(symbol: str, payload: Any) -> tuple[list[FXQuote], dict[str, Any]]:
+    """Parse oldest-first rolling history; collapse same-second rows to last source order."""
+    rows = _history_rows(payload)
+    parsed: list[tuple[int, FXQuote]] = []
+    rejected = 0
+    for index, row in enumerate(rows):
+        try:
+            parsed.append((index, parse_tick(symbol, row)))
+        except BiQuoteError:
+            rejected += 1
+    latest_by_second: dict[datetime, tuple[int, FXQuote]] = {}
+    collisions = 0
+    for index, quote in parsed:
+        if quote.timestamp in latest_by_second:
+            collisions += 1
+        latest_by_second[quote.timestamp] = (index, quote)
+    ordered = [
+        item[1] for item in sorted(
+            latest_by_second.values(), key=lambda item: (item[1].timestamp, item[0])
+        )
+    ]
+    if not ordered:
+        raise BiQuoteError(f"biquote_history_no_valid_ticks:{symbol}")
+    return ordered, {
+        "provider": "BiQuote",
+        "provider_family": "biquote",
+        "symbol": symbol.upper(),
+        "requested_rows": len(rows),
+        "valid_rows_before_same_second_collapse": len(parsed),
+        "observations": len(ordered),
+        "same_second_collisions_collapsed": collisions,
+        "rejected_rows": rejected,
+        "first_timestamp": ordered[0].timestamp.isoformat(),
+        "last_timestamp": ordered[-1].timestamp.isoformat(),
+        "source_signatures": sorted({item.source for item in ordered}),
+        "availability_timestamps_verified": False,
+        "history_scope": "provider_recent_tick_window_max_1000_not_full_archive",
+        "source_independence_status": "upstream_lineage_not_verified",
+    }
+
+
+def fetch_history(
+    symbol: str,
+    *,
+    count: int = DEFAULT_HISTORY_COUNT,
+    timeout: tuple[float, float] = (3.0, 12.0),
+    session: requests.Session | None = None,
+) -> tuple[list[FXQuote], dict[str, Any]]:
+    pair = str(symbol).strip().upper()
+    if pair not in DEFAULT_SYMBOLS:
+        raise ValueError(f"unsupported synthetic component pair: {pair}")
+    limit = max(1, min(int(count), MAX_HISTORY_COUNT))
+    client = session or requests
+    response = client.get(
+        f"{BASE_URL}/api/{pair}/history",
+        params={"count": limit},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    quotes, metadata = parse_history(pair, response.json())
+    metadata["http_status"] = int(response.status_code)
+    metadata["retrieved_at_utc"] = datetime.now(timezone.utc).isoformat()
+    return quotes, metadata
+
+
+def decode_signalr_frames(raw: str | bytes) -> list[dict[str, Any]]:
+    """Decode SignalR JSON protocol records separated by U+001E."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    frames = []
+    for item in str(raw).split("\x1e"):
+        item = item.strip()
+        if item:
+            try:
+                value = json.loads(item)
+            except json.JSONDecodeError as exc:
+                raise BiQuoteError("biquote_signalr_invalid_json_frame") from exc
+            if isinstance(value, dict):
+                frames.append(value)
+    return frames
+
+
+@dataclass
+class BiQuoteSignalRConnection:
+    websocket: Any
+    symbols: tuple[str, ...]
+
+    @classmethod
+    def open(
+        cls,
+        symbols: Iterable[str] = DEFAULT_SYMBOLS,
+        *,
+        timeout: float = 10.0,
+        session: requests.Session | None = None,
+        websocket_factory: Callable[..., Any] | None = None,
+    ) -> "BiQuoteSignalRConnection":
+        pairs = tuple(dict.fromkeys(str(item).strip().upper() for item in symbols))
+        if not pairs or any(pair not in DEFAULT_SYMBOLS for pair in pairs):
+            raise ValueError("SignalR subscription contains unsupported component pairs")
+        client = session or requests
+        response = client.post(
+            f"{TICK_HUB}/negotiate",
+            params={"negotiateVersion": "1"},
+            timeout=(3.0, timeout),
+        )
+        response.raise_for_status()
+        details = response.json()
+        token = details.get("connectionToken") or details.get("connectionId")
+        if not token:
+            raise BiQuoteError("biquote_signalr_negotiate_missing_connection_token")
+        if websocket_factory is None:
+            try:
+                import websocket
+            except ImportError as exc:
+                raise BiQuoteError("websocket_client_dependency_missing") from exc
+            websocket_factory = websocket.create_connection
+        ws_url = "wss://biquote.io/hubs/tick?" + urlencode({"id": token})
+        ws = websocket_factory(
+            ws_url, timeout=timeout,
+            header=["Origin: https://biquote.io"],
+            enable_multithread=True,
+        )
+        try:
+            ws.send(json.dumps({"protocol": "json", "version": 1}) + "\x1e")
+            hello = decode_signalr_frames(ws.recv())
+            if not hello or hello[0].get("error"):
+                raise BiQuoteError("biquote_signalr_handshake_rejected")
+            ws.send(json.dumps({
+                "type": 1,
+                "target": "Subscribe",
+                "arguments": [list(pairs)],
+                "invocationId": "synthetic-fx-v1",
+            }) + "\x1e")
+            return cls(websocket=ws, symbols=pairs)
+        except Exception:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            raise
+
+    def receive(self, timeout: float = 2.0) -> list[tuple[str, dict[str, Any]]]:
+        """Read one message; normal socket idle timeouts return an empty list."""
+        try:
+            self.websocket.settimeout(timeout)
+            raw = self.websocket.recv()
+        except Exception as exc:
+            try:
+                import websocket
+                is_timeout = isinstance(exc, websocket.WebSocketTimeoutException)
+            except ImportError:
+                is_timeout = False
+            if is_timeout or isinstance(exc, TimeoutError):
+                return []
+            raise
+        result = []
+        for frame in decode_signalr_frames(raw):
+            if frame.get("type") != 1 or frame.get("target") != "ReceiveTick":
+                continue
+            args = frame.get("arguments")
+            if isinstance(args, list) and args and isinstance(args[0], dict):
+                payload = args[0]
+                symbol = str(payload.get("symbol") or "").strip().upper()
+                if symbol in self.symbols:
+                    result.append((symbol, payload))
+        return result
+
+    def close(self) -> None:
+        try:
+            self.websocket.close()
+        except Exception:
+            pass

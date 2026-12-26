@@ -28,13 +28,14 @@ class MarketDataAdapterTests(unittest.TestCase):
     @patch("v6.market_data._download")
     def test_m15_adapter_returns_completed_candles_and_source_metadata(self, download):
         download.return_value = self.make_provider_frame()
+        download.return_value.attrs["source"] = "test-provider"
         now = pd.Timestamp("2026-11-26T16:05:00Z")
         candles, metadata = fetch_timeframe(
             "M15", now=now, minimum_candles=100
         )
         self.assertGreaterEqual(len(candles), 100)
         self.assertLessEqual(candles.index[-1] + pd.Timedelta(minutes=15), now)
-        self.assertEqual(metadata["source"], "Yahoo Finance (yfinance)")
+        self.assertEqual(metadata["source"], "test-provider")
         self.assertEqual(metadata["symbol"], "EURUSD=X")
         self.assertTrue(metadata["quality"]["ready"])
 
@@ -48,7 +49,7 @@ class MarketDataAdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fetch_timeframe("M5")
 
-    @patch("v6.market_data.yf.Ticker")
+    @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.market_data.oanda.fetch_candles")
     @patch("v6.market_data.oanda.is_configured", return_value=True)
     @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))
@@ -65,6 +66,23 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertEqual(downloaded.attrs["source"], "OANDA v20 (practice)")
         oanda_fetch.assert_called_once_with("H1")
         yahoo.assert_not_called()
+
+
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.market_data.oanda.is_configured", return_value=False)
+    @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))
+    def test_main_market_path_reuses_the_shared_yahoo_adapter(
+        self, twelve, oanda_configured, yahoo
+    ):
+        frame = self.make_provider_frame(periods=160, freq="1h")
+        frame.attrs["source"] = "Yahoo Finance (chart API)"
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.object(
+            market_data, "_cache", {}
+        ):
+            yahoo.return_value = frame
+            downloaded = market_data._download("60m", "60d")
+        self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
+        yahoo.assert_called_once_with("H1", "60m", "60d")
 
 
 if __name__ == "__main__":

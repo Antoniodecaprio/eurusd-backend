@@ -49,6 +49,20 @@ class BiQuoteDataTests(unittest.TestCase):
         self.assertEqual(frame.attrs["backfilled_bar_excluded_count"], 1)
         self.assertFalse(frame.attrs["traded_volume_available"])
 
+
+    def test_parse_excludes_a_bar_whose_elapsed_interval_is_not_complete(self):
+        now = datetime(2026, 12, 26, 10, 10, tzinfo=timezone.utc)
+        payload = {
+            "symbol": "EURUSD", "interval": "15m",
+            "bars": [{
+                "openTime": "2026-12-26T10:00:00Z", "open": 1.1,
+                "high": 1.101, "low": 1.099, "close": 1.1005,
+                "tickVolume": 100, "isOpen": False, "backfilled": False,
+            }],
+        }
+        with self.assertRaises(BiQuoteDataError):
+            _parse_bars(payload, "M15", now=now)
+
     def test_parse_rejects_only_open_or_backfilled_bars(self):
         payload = {
             "symbol": "EURUSD",

@@ -177,6 +177,8 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 ),
                 "cache_status": source_cache_status,
                 "cache_age_seconds": frame.attrs.get("cache_age_seconds"),
+                "api_credits_used": frame.attrs.get("api_credits_used"),
+                "api_credits_left": frame.attrs.get("api_credits_left"),
                 "stale_cache_fallback": bool(frame.attrs.get("stale_cache_fallback")),
                 "error": None if rows else "No completed valid candles",
             }

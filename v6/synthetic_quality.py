@@ -77,9 +77,13 @@ def certify_candle(
     last_gap = (
         max(0.0, (end - last_at).total_seconds()) if last_at else float("inf")
     )
-    max_gap = float(candle.get("max_inter_observation_gap_seconds") or float("inf"))
-    max_age = float(candle.get("max_component_age_ms") or float("inf"))
-    max_skew = float(candle.get("max_component_skew_ms") or float("inf"))
+    def metric_or_inf(name: str) -> float:
+        value = candle.get(name)
+        return float("inf") if value is None else float(value)
+
+    max_gap = metric_or_inf("max_inter_observation_gap_seconds")
+    max_age = metric_or_inf("max_component_age_ms")
+    max_skew = metric_or_inf("max_component_skew_ms")
     availability_verified = bool(candle.get("availability_timestamps_verified"))
     source_mix_changed = bool(candle.get("source_mix_changed"))
     source_signatures = list(candle.get("source_signatures") or [])

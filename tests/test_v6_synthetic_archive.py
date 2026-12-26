@@ -17,7 +17,7 @@ class FakeStore:
         self.rows[snapshot["snapshot_id"]] = dict(snapshot)
         return True
 
-    def recent_source_series_by_id(self, series_id, limit=50):
+    def recent_source_series_by_id(self, series_id, limit=50, include_observations=False):
         rows = [row for row in self.rows.values() if row["series_id"] == series_id]
         return sorted(rows, key=lambda row: row["retrieved_at"], reverse=True)[:limit]
 

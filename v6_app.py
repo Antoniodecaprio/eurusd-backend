@@ -810,9 +810,14 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
         result["intelligence_memory_error"] = type(exc).__name__
         return (time.perf_counter() - started) * 1000.0
     result["_intelligence_snapshot_ids"] = []
+    expected_provider_count = len(
+        result.get("configured_providers") or (result.get("providers") or {})
+    )
     if not snapshots:
         result["intelligence_memory_status"] = "no_provider_observations"
-        result["intelligence_memory_detail"] = {"providers": {}, "expected_providers": 2}
+        result["intelligence_memory_detail"] = {
+            "providers": {}, "expected_providers": expected_provider_count
+        }
         return (time.perf_counter() - started) * 1000.0
 
     def persist_one(name: str, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -846,7 +851,8 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
     result["intelligence_memory_status"] = overall
     result["intelligence_memory_detail"] = {
         "providers": detail, "observed_provider_count": len(detail),
-        "expected_providers": 2, "partial_observations": len(detail) < 2,
+        "expected_providers": expected_provider_count,
+        "partial_observations": len(detail) < expected_provider_count,
         "request_timeout_seconds": 3,
         "persistence_mode": "parallel_provider_snapshots",
     }

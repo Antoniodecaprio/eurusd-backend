@@ -45,6 +45,7 @@ def _safe_capture_status(state: dict) -> dict:
     )
     result["fresh_quote_symbols_count"] = state.get("fresh_quote_symbols_count", 0)
     result["stale_quote_symbols_count"] = state.get("stale_quote_symbols_count", 0)
+    result["missing_quote_symbols_count"] = state.get("missing_quote_symbols_count", 0)
     result["live_data_status"] = state.get("live_data_status", "unknown")
     result["last_route_diagnostics"] = {
         route: {

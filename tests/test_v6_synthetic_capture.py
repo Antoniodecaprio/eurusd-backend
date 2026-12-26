@@ -267,7 +267,7 @@ class SyntheticCaptureTests(unittest.TestCase):
             }
         }
         state = service.status()
-        self.assertEqual(state["live_data_status"], "connected_no_recent_quote_events")
+        self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
 
 

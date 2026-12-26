@@ -118,6 +118,12 @@ class SyntheticCaptureTests(unittest.TestCase):
         })
         self.assertEqual(service._latest["EURGBP"].timestamp, newest)
         self.assertEqual(service.status()["out_of_order_ticks"], 1)
+        self.assertEqual(
+            datetime.fromisoformat(
+                service.status()["last_tick_by_symbol"]["EURGBP"]["event_timestamp"]
+            ),
+            newest,
+        )
 
 
     def test_historical_replay_uses_route_specific_event_times(self):

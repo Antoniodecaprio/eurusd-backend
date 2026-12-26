@@ -31,7 +31,10 @@ from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
 from v6 import scheduler_state
 from v6.ops_api import router as ops_router
-from v6.synthetic_api import router as synthetic_fx_router
+from v6.synthetic_api import (
+    router as synthetic_fx_router,
+    _safe_capture_status as _safe_synthetic_capture_status,
+)
 from v6.synthetic_capture import (
     get_capture_service as get_synthetic_capture_service,
     start_capture_service,
@@ -600,7 +603,9 @@ def status():
         "aire_scheduler_configuration_source": "V6 Render staging process; daily 02:30 UTC while awake with catch-up on the next instance wake",
         "aire_scheduler_details": _aire_scheduler_snapshot(),
         "currency_forecast_scheduler": scheduler_state.snapshot("currency_forecast"),
-        "synthetic_fx_capture": get_synthetic_capture_service().status(),
+        "synthetic_fx_capture": _safe_synthetic_capture_status(
+            get_synthetic_capture_service().status()
+        ),
         "process": {
             "started_at_utc": PROCESS_STARTED_AT.isoformat(),
             "uptime_seconds": round(uptime_seconds(), 1),

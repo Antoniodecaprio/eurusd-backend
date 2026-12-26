@@ -6,11 +6,12 @@ exchange tape or evidence of upstream source independence.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
 from typing import Any, Callable, Iterable
+from time import monotonic
 from urllib.parse import urlencode
 
 import requests
@@ -48,6 +49,9 @@ def parse_tick(symbol: str, payload: dict[str, Any], *, available_at: datetime |
     pair = str(symbol or payload.get("symbol") or "").strip().upper()
     if len(pair) != 6 or not pair.isalpha():
         raise BiQuoteError("biquote_tick_symbol_invalid")
+    payload_pair = str(payload.get("symbol") or "").strip().upper()
+    if payload_pair and payload_pair != pair:
+        raise BiQuoteError("biquote_tick_symbol_mismatch")
     try:
         bid, ask = float(payload["bid"]), float(payload["ask"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -166,6 +170,7 @@ def decode_signalr_frames(raw: str | bytes) -> list[dict[str, Any]]:
 class BiQuoteSignalRConnection:
     websocket: Any
     symbols: tuple[str, ...]
+    last_message_monotonic: float = field(default_factory=monotonic, init=False)
 
     @classmethod
     def open(
@@ -226,6 +231,7 @@ class BiQuoteSignalRConnection:
         try:
             self.websocket.settimeout(timeout)
             raw = self.websocket.recv()
+            self.last_message_monotonic = monotonic()
         except Exception as exc:
             try:
                 import websocket

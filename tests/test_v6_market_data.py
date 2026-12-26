@@ -3,7 +3,9 @@ from unittest.mock import patch
 
 import pandas as pd
 
+import v6.market_data as market_data
 from v6.market_data import MarketDataError, fetch_timeframe
+from v6.twelvedata import TwelveDataError
 
 
 class MarketDataAdapterTests(unittest.TestCase):
@@ -45,6 +47,24 @@ class MarketDataAdapterTests(unittest.TestCase):
     def test_unsupported_timeframe_is_rejected(self):
         with self.assertRaises(ValueError):
             fetch_timeframe("M5")
+
+    @patch("v6.market_data.yf.Ticker")
+    @patch("v6.market_data.oanda.fetch_candles")
+    @patch("v6.market_data.oanda.is_configured", return_value=True)
+    @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))
+    def test_oanda_is_used_before_yahoo_when_twelve_data_fails(
+        self, twelve, oanda_configured, oanda_fetch, yahoo
+    ):
+        frame = self.make_provider_frame(periods=160, freq="1h")
+        frame.attrs["source"] = "OANDA v20 (practice)"
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.object(
+            market_data, "_cache", {}
+        ):
+            oanda_fetch.return_value = frame
+            downloaded = market_data._download("60m", "60d")
+        self.assertEqual(downloaded.attrs["source"], "OANDA v20 (practice)")
+        oanda_fetch.assert_called_once_with("H1")
+        yahoo.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -95,6 +95,12 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
         frame, timeframe, provider, now=now, minimum_candles=1
     )
     delta = interval_delta(timeframe)
+    timestamp_convention = frame.attrs.get("timestamp_convention")
+    date_label_only = bool(
+        timeframe == "D1"
+        and timestamp_convention
+        == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+    )
     rows = []
     # Preserve the original provider fetch timestamp. A cache hit must not
     # make old candles appear newly retrieved.
@@ -109,7 +115,13 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
             "symbol": "EUR/USD",
             "timeframe": timeframe,
             "candle_open_utc": timestamp.isoformat(),
-            "candle_close_utc": (timestamp + delta).isoformat(),
+            "candle_close_utc": (
+                None if date_label_only else (timestamp + delta).isoformat()
+            ),
+            "timestamp_semantics": (
+                "provider_calendar_date_label_not_verified_session_open"
+                if date_label_only else "provider_candle_open_utc"
+            ),
             "open": float(candle["open"]),
             "high": float(candle["high"]),
             "low": float(candle["low"]),
@@ -264,6 +276,10 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                     "price_basis_note": frame.attrs.get("price_basis_note"),
                     "spread_measure": frame.attrs.get("spread_measure"),
                     "provider_timeframe": frame.attrs.get("provider_timeframe"),
+                    "timestamp_convention": frame.attrs.get("timestamp_convention"),
+                    "daily_session_alignment": frame.attrs.get("daily_session_alignment"),
+                    "provider_window_semantics": frame.attrs.get("provider_window_semantics"),
+                    "rolling_window": frame.attrs.get("rolling_window"),
                     "provider_returned_bar_count": frame.attrs.get("provider_returned_bar_count"),
                     "closed_non_backfilled_bar_count": frame.attrs.get("closed_non_backfilled_bar_count"),
                     "open_bar_excluded_count": frame.attrs.get("open_bar_excluded_count"),
@@ -417,6 +433,10 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         "consensus_close": None,
         "consensus_note": "No consensus quote is produced; independent provider observations remain separate.",
         "comparison_uses_full_series": True,
+        "timestamp_match_basis": (
+            "exact_provider_calendar_date_labels; daily session boundaries are not verified"
+            if tf == "D1" else "exact_UTC_candle_open_timestamps"
+        ),
         "provider_observation_response_limit": MAX_RETURNED_OBSERVATIONS,
     }
     return {
@@ -432,7 +452,8 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             "Provider families are not assumed to be statistically independent. BiQuote direct and synthetic routes share its upstream MT5/MATRIKS feeds; synthetic route diversity is not provider diversity.",
             "Dukascopy provides historical bid/ask tick data aggregated here into same-timestamp midpoint candles; it is not a current streaming quote.",
             "Alpha Vantage FX_DAILY is a daily reference only. Its FX_INTRADAY endpoint is premium and is not used for free M15/H1 comparisons.",
-            "Exact timestamp matching does not prove identical venue, liquidity or candle-session conventions.",
+            "Exact matching for D1 uses provider date labels; it does not prove identical daily session boundaries.",
+            "For M15/H1, exact candle-open timestamp matching does not prove identical venue or liquidity.",
             "No provider is assumed to be correct when prices disagree.",
             "Only completed, valid OHLC candles are included.",
         ],

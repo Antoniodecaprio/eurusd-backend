@@ -5,6 +5,7 @@ preferred provider, create a trading signal, or average prices into a quote.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 from typing import Any
@@ -170,41 +171,67 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
     }
 
 
+def _fetch_twelve(tf: str) -> pd.DataFrame:
+    return fetch_twelve_data_candles(tf)
+
+
+def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
+    # yfinance passes this bounded timeout to its underlying request layer.
+    return yf.Ticker(YAHOO_SYMBOL).history(
+        period=period, interval=interval, auto_adjust=False,
+        actions=False, timeout=12, raise_errors=True,
+    )
+
+
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch both providers independently; either result survives the other's failure."""
+    """Fetch independent providers concurrently; preserve either successful feed."""
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
-    twelve_frame = None
-    yahoo_frame = None
-    twelve_error = None
-    yahoo_error = None
 
-    try:
-        twelve_frame = fetch_twelve_data_candles(tf)
-    except Exception as exc:
-        twelve_error = f"Twelve Data request failed: {type(exc).__name__}"
-
-    try:
-        # Bound the Yahoo request so a stalled provider cannot hold the
-        # synchronous Provider Audit route open indefinitely.
-        yahoo_frame = yf.Ticker(YAHOO_SYMBOL).history(
-            period=period, interval=interval, auto_adjust=False,
-            actions=False, timeout=12, raise_errors=True,
-        )
-        if yahoo_frame is not None and yahoo_frame.empty:
-            yahoo_frame = None
-            yahoo_error = "Yahoo Finance returned no candles"
-    except Exception as exc:
-        yahoo_error = f"Yahoo Finance request failed: {type(exc).__name__}"
+    # The providers are independent. Concurrent execution bounds provider wait
+    # by the slower source (Twelve Data: connect 4s + read 12s; Yahoo: 12s),
+    # rather than their sequential sum. Both calls retain their own HTTP timeout.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="provider-audit") as pool:
+        twelve_future = pool.submit(_fetch_twelve, tf)
+        yahoo_future = pool.submit(_fetch_yahoo, tf, interval, period)
+        twelve_frame = None
+        yahoo_frame = None
+        twelve_error = None
+        yahoo_error = None
+        try:
+            twelve_frame = twelve_future.result()
+            if twelve_frame is not None and twelve_frame.empty:
+                twelve_frame = None
+                twelve_error = "Twelve Data returned no candles"
+        except Exception as exc:
+            twelve_error = f"Twelve Data request failed: {type(exc).__name__}"
+        try:
+            yahoo_frame = yahoo_future.result()
+            if yahoo_frame is not None and yahoo_frame.empty:
+                yahoo_frame = None
+                yahoo_error = "Yahoo Finance returned no candles"
+        except Exception as exc:
+            yahoo_error = f"Yahoo Finance request failed: {type(exc).__name__}"
 
     result = compare_provider_frames(twelve_frame, yahoo_frame, tf, now=now)
     if twelve_error:
         result["providers"]["Twelve Data"]["error"] = twelve_error
+        if "Timeout" in twelve_error:
+            result["providers"]["Twelve Data"]["status"] = "timeout"
     if yahoo_error:
         result["providers"]["Yahoo Finance"]["error"] = yahoo_error
+        if "Timeout" in yahoo_error:
+            result["providers"]["Yahoo Finance"]["status"] = "timeout"
     if twelve_frame is None and yahoo_frame is None:
         result["comparison"]["status"] = "unavailable"
+    result["retrieval_state"] = (
+        "complete" if all(result["providers"][name]["status"] == "available"
+                          for name in ("Twelve Data", "Yahoo Finance"))
+        else "partial" if any(result["providers"][name]["status"] == "available"
+                              for name in ("Twelve Data", "Yahoo Finance"))
+        else "unavailable"
+    )
     return result

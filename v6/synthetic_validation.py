@@ -6,6 +6,7 @@ models, tune thresholds on the test set, or select a preferred price source.
 from __future__ import annotations
 
 from math import ceil, isfinite, log, sqrt
+from statistics import median
 from typing import Iterable, Mapping, Sequence
 
 
@@ -71,7 +72,7 @@ def compare_candle_series(
             "bias_pips": sum(errors) / len(errors),
             "mae_pips": sum(absolute) / len(absolute),
             "rmse_pips": sqrt(sum(x * x for x in errors) / len(errors)),
-            "median_absolute_error_pips": _nearest_rank(absolute, 0.5),
+            "median_absolute_error_pips": median(absolute),
             "p90_absolute_error_pips": _nearest_rank(absolute, 0.9),
             "max_absolute_error_pips": max(absolute),
             "above_tolerance_count": (

@@ -154,12 +154,12 @@ class ProviderComparisonTests(unittest.TestCase):
 
 
     def test_response_caps_each_provider_at_200_but_compares_full_series(self):
-        starts = pd.date_range("2026-11-20T00:00:00Z", periods=250, freq="15min")
+        starts = pd.date_range("2026-11-23T00:00:00Z", periods=250, freq="15min")
         left = self.frame(starts, [1.10] * 250)
         right = self.frame(starts, [1.10006] * 250)
         result = compare_provider_frames(
             left, right, "M15",
-            now=pd.Timestamp("2026-11-23T00:00:00Z"),
+            now=pd.Timestamp("2026-11-25T20:00:00Z"),
         )
         for provider in ("Twelve Data", "Yahoo Finance"):
             payload = result["providers"][provider]

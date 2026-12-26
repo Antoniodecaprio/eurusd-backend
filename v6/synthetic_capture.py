@@ -792,7 +792,8 @@ class SyntheticCaptureService:
                         state = self.status()
                         LOGGER.info(
                             "Synthetic FX capture heartbeat connected=%s ticks=%d rejected=%d "
-                            "ticks_by_symbol=%s event_age_seconds=%s receipt_age_seconds=%s "
+                            "out_of_order=%d ticks_by_symbol=%s quote_origins=%s "
+                            "event_age_seconds=%s receipt_age_seconds=%s "
                             "live_data_status=%s fresh_symbols=%d stale_symbols=%d "
                             "missing_symbols=%d "
                             "live_routes=%s historical_routes=%s "
@@ -801,7 +802,12 @@ class SyntheticCaptureService:
                             state["connected"],
                             state["ticks_received"],
                             state["ticks_rejected"],
+                            state["out_of_order_ticks"],
                             state["ticks_received_by_symbol"],
+                            {
+                                symbol: quote.get("observation_origin")
+                                for symbol, quote in state["last_tick_by_symbol"].items()
+                            },
                             state["last_tick_age_seconds_by_symbol"],
                             state["last_tick_receipt_age_seconds_by_symbol"],
                             state["live_data_status"],

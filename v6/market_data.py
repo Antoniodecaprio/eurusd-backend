@@ -91,7 +91,7 @@ def _load_persisted_candles(timeframe: str) -> pd.DataFrame | None:
 
 
 def _download(interval: str, period: str) -> pd.DataFrame:
-    """Download with a small in-process cache and rate-limit cooldown."""
+    """Download through shared provider caches with labelled independent fallbacks."""
     key = (interval, period)
     now_mono = monotonic()
     with _cache_lock:
@@ -120,14 +120,24 @@ def _download(interval: str, period: str) -> pd.DataFrame:
 
     # OANDA is an optional broker-authenticated independent source. It is
     # preferred over Yahoo because its completed-candle endpoint is documented.
-    if frame is None and oanda.is_configured():
+    # If Twelve Data returned only a stale-if-error cache, try OANDA for a
+    # genuinely newer frame before accepting the cached primary data.
+    stale_twelve_data = bool(frame is not None and frame.attrs.get("stale_cache_fallback"))
+    if (frame is None or stale_twelve_data) and oanda.is_configured():
+        twelve_fallback = frame
         try:
-            frame = oanda.fetch_candles(
+            oanda_frame = oanda.fetch_candles(
                 {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
             )
-            frame.attrs["source"] = frame.attrs.get("source", "OANDA v20")
+            if not oanda_frame.attrs.get("stale_cache_fallback"):
+                frame = oanda_frame
+                frame.attrs["source"] = frame.attrs.get("source", "OANDA v20")
+            elif frame is None:
+                frame = oanda_frame
         except Exception as exc:
             provider_error = provider_error or f"OANDA request failed: {type(exc).__name__}"
+        if frame is None:
+            frame = twelve_fallback
 
     if frame is None:
         try:

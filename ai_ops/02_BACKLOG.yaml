@@ -58,9 +58,17 @@ tasks:
     area: backend/provider-audit
     priority: P0
     status: IN_PROGRESS
-    note: Existing commit b3683eff is partial pre-work, not promoted or verified.
-    description: Add strict timeout, bounded retry, persisted partial state and explicit terminal success/error state.
-    done_when: Endpoint returns completed or bounded timeout payload; UI exits CONNECTING.
+    note: Existing b3683eff is partial pre-work. Corrective commits 13b20539, fb4d70e, 3fe23db and dedbce69 implement parallel provider fetch, discoverable behavioral tests, bounded parallel persistence and explicit partial state. CI run 878 passed for dedbce69. User-supplied terminal screenshot verifies LIVE PARTIAL with Twelve Data 200 observations available and Yahoo 0 unavailable; no CONNECTING. Additional structured endpoint timing/provider-error logging added in 15d50b70; its CI/deploy are pending.
+    description: Bound independent Twelve Data/Yahoo fetch and persistence, preserve successful partial data, distinguish fresh partial from stale retained evidence, and expose terminal state and measured provider outcomes.
+    done_when:
+      - Provider fetches and persistence complete within the 30s client cap; live response time measured.
+      - Behavioral timeout and HTTP failure tests are discoverable and pass in CI.
+      - Client retry only follows immediate transport failure; abort/backend timeout is terminal.
+      - Fresh partial data and stale retained data have distinct visible labels; stale state rendering is verified.
+      - One post-deploy screenshot shows terminal state, never CONNECTING.
+      - Live response records HTTP status, total/fetch/persistence time, per-provider status/error/count and preserved observations.
+      - Forecast, Model Arena, AIRE, Macro, Validation and forecast-path regression checks pass.
+      - Journal, diagnostics, UI registry and lock agree.
     screenshot_needed: true
 
   - id: T03

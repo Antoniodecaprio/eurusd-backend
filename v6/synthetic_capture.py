@@ -98,6 +98,9 @@ class SyntheticCaptureService:
             "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
             "synthetic_candle_snapshots_saved_or_confirmed": 0,
+            "raw_archive_buffer_overflow_events": 0,
+            "raw_archive_buffer_dropped_quotes": 0,
+            "live_history_evicted_quotes": 0,
             "last_error": None,
             "history_seed": {},
             "last_route_diagnostics": {},
@@ -453,6 +456,9 @@ class SyntheticCaptureService:
                 if last_archived_event is None or quote.timestamp > last_archived_event:
                     raw_buffer.append(quote)
             if len(raw_buffer) > MAX_RAW_BUFFER_PER_SYMBOL:
+                dropped = len(raw_buffer) - MAX_RAW_BUFFER_PER_SYMBOL
+                self._state["raw_archive_buffer_overflow_events"] += 1
+                self._state["raw_archive_buffer_dropped_quotes"] += dropped
                 raw_buffer[:] = raw_buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
             existing = self._latest.get(symbol)
             if existing and (
@@ -467,6 +473,8 @@ class SyntheticCaptureService:
             self._latest[symbol] = quote
             self._history[symbol].append(quote)
             if len(self._history[symbol]) > MAX_QUOTES_PER_SYMBOL:
+                dropped = len(self._history[symbol]) - MAX_QUOTES_PER_SYMBOL
+                self._state["live_history_evicted_quotes"] += dropped
                 self._history[symbol] = self._history[symbol][-MAX_QUOTES_PER_SYMBOL:]
             latest = dict(self._latest)
 
@@ -641,6 +649,9 @@ class SyntheticCaptureService:
                 elif quote.knowledge_time > buffer[same_index].knowledge_time:
                     buffer[same_index] = quote
                 if len(buffer) > MAX_RAW_BUFFER_PER_SYMBOL:
+                    dropped = len(buffer) - MAX_RAW_BUFFER_PER_SYMBOL
+                    self._state["raw_archive_buffer_overflow_events"] += 1
+                    self._state["raw_archive_buffer_dropped_quotes"] += dropped
                     self._raw_buffer[symbol] = buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
                 self._raw_flush_retry_at[symbol] = monotonic() + 60.0
 

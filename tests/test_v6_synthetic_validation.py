@@ -67,7 +67,7 @@ class SyntheticValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticValidationError, "purge_gap"):
             rolling_origin_splits(
                 30, minimum_training_size=10, horizon=5,
-                label_horizon=8, purge_gap=2,
+                label_horizon=8, purge_gap=7,
             )
 
     def test_rolling_origin_supports_one_step_labels_without_gap(self):
@@ -153,12 +153,12 @@ class SyntheticValidationTests(unittest.TestCase):
         folds = rolling_origin_splits(
             20, minimum_training_size=8, horizon=3, step=2
         )
-        self.assertEqual(folds[0]["train_end_exclusive"], 6)
+        self.assertEqual(folds[0]["train_end_exclusive"], 5)
         self.assertEqual(folds[0]["test_start"], 8)
-        self.assertEqual(folds[0]["purge_gap"], 2)
+        self.assertEqual(folds[0]["purge_gap"], 3)
         self.assertEqual(folds[0]["label_horizon"], 3)
         self.assertTrue(all(
-            x["train_end_exclusive"] + x["label_horizon"] - 1 <= x["test_start"]
+            x["train_end_exclusive"] + x["label_horizon"] - 1 < x["test_start"]
             for x in folds
         ))
         self.assertEqual(folds[-1]["test_end_exclusive"], 19)

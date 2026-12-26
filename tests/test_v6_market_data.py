@@ -29,6 +29,7 @@ class MarketDataAdapterTests(unittest.TestCase):
     def test_m15_adapter_returns_completed_candles_and_source_metadata(self, download):
         download.return_value = self.make_provider_frame()
         download.return_value.attrs["source"] = "test-provider"
+        download.return_value.attrs["symbol"] = "EUR/USD"
         now = pd.Timestamp("2026-11-26T16:05:00Z")
         candles, metadata = fetch_timeframe(
             "M15", now=now, minimum_candles=100
@@ -37,6 +38,8 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertLessEqual(candles.index[-1] + pd.Timedelta(minutes=15), now)
         self.assertEqual(metadata["source"], "test-provider")
         self.assertEqual(metadata["symbol"], "EURUSD=X")
+        self.assertEqual(metadata["normalized_symbol"], "EUR/USD")
+        self.assertEqual(metadata["provider_symbol"], "EUR/USD")
         self.assertTrue(metadata["quality"]["ready"])
 
     @patch("v6.market_data._download")
@@ -83,6 +86,24 @@ class MarketDataAdapterTests(unittest.TestCase):
             downloaded = market_data._download("60m", "60d")
         self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
         yahoo.assert_called_once_with("H1", "60m", "60d")
+
+
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.market_data.oanda.is_configured", return_value=False)
+    @patch("v6.market_data.fetch_twelve_data_candles", side_effect=TwelveDataError("provider unavailable"))
+    def test_daily_market_path_uses_the_shared_yahoo_adapter(
+        self, twelve, oanda_configured, yahoo
+    ):
+        frame = self.make_provider_frame(periods=160, freq="1D")
+        frame.attrs["source"] = "Yahoo Finance (chart API)"
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}), patch.object(
+            market_data, "_cache", {}
+        ):
+            yahoo.return_value = frame
+            downloaded = market_data._download("1d", "max")
+        self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
+        yahoo.assert_called_once_with("D1", "1d", "5y")
+
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
         "maximum_component_age_ms": 10_000,
         "maximum_component_skew_ms": 1_000,
         "maximum_component_receipt_skew_ms": 1_000,
+        "maximum_observed_spread_pips": 5.0,
     },
     "H1": {
         "minimum_unique_event_seconds": 45,
@@ -94,6 +95,12 @@ def certify_candle(
     max_age = metric_or_inf("max_component_age_ms")
     max_skew = metric_or_inf("max_component_skew_ms")
     max_receipt_skew = metric_or_inf("max_component_receipt_skew_ms")
+    spread_high = metric_or_inf("spread_high")
+    spread_close = metric_or_inf("spread_close")
+    pip_size = float(candle.get("pip_size") or 0.0001)
+    if not isfinite(pip_size) or pip_size <= 0:
+        pip_size = float("inf")
+    max_observed_spread_pips = max(spread_high, spread_close) / pip_size
     availability_verified = bool(candle.get("availability_timestamps_verified"))
     source_mix_changed = bool(candle.get("source_mix_changed"))
     source_signatures = list(candle.get("source_signatures") or [])
@@ -118,6 +125,10 @@ def certify_candle(
             reasons.append("component_receipt_timestamp_skew_missing")
         elif max_receipt_skew > float(limits["maximum_component_receipt_skew_ms"]):
             reasons.append("component_receipt_timestamp_skew_exceeds_limit")
+    if not isfinite(max_observed_spread_pips):
+        reasons.append("synthetic_bid_ask_spread_missing_or_invalid")
+    elif max_observed_spread_pips > float(limits["maximum_observed_spread_pips"]):
+        reasons.append("synthetic_bid_ask_spread_exceeds_policy");
     if source_mix_changed:
         reasons.append("component_source_signature_changed_within_candle")
     if not source_signatures:
@@ -151,6 +162,9 @@ def certify_candle(
             "max_component_skew_ms": max_skew if isfinite(max_skew) else None,
             "max_component_receipt_skew_ms": (
                 max_receipt_skew if isfinite(max_receipt_skew) else None
+            ),
+            "maximum_observed_spread_pips": (
+                max_observed_spread_pips if isfinite(max_observed_spread_pips) else None
             ),
         },
         "source_independence_status": "not_verified_by_route_diversity",

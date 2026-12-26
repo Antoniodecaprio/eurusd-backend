@@ -272,7 +272,34 @@ def persist_new_synthetic_close_rows(
         if frame_to_save.empty:
             result[route_name] = {"status": "up_to_date"}
             continue
-        observations = frame_to_save.reset_index(drop=True).to_dict(orient="records")
+        observations: list[dict[str, Any]] = []
+        for bar_open, row in frame_to_save.iterrows():
+            log_return_value = row.get("log_return")
+            observations.append({
+                "bar_open_time": pd.Timestamp(bar_open).isoformat().replace("+00:00", "Z"),
+                "estimated_bar_end_time": pd.Timestamp(
+                    row["estimated_bar_end_time"]
+                ).isoformat().replace("+00:00", "Z"),
+                "close_proxy": float(row["close_proxy"]),
+                "log_close": float(row["log_close"]),
+                "log_return": (
+                    float(log_return_value)
+                    if log_return_value is not None and np.isfinite(log_return_value)
+                    else None
+                ),
+                "component_pair_1": str(row["component_pair_1"]),
+                "component_pair_2": str(row["component_pair_2"]),
+                "component_source_family_1": str(row["component_source_family_1"]),
+                "component_source_family_2": str(row["component_source_family_2"]),
+                "source_signature": str(row["source_signature"]),
+                "source_independence_status": str(row["source_independence_status"]),
+                "component_timestamp_semantics": str(row["component_timestamp_semantics"]),
+                "receipt_timestamp_verified": False,
+                "price_semantics": "synthetic_cross_of_completed_component_bar_closes",
+                "has_bid_ask": False,
+                "has_intrabar_ohlc": False,
+                "model_eligible": False,
+            })
         result[route_name] = persist_synthetic_close_series(
             route_name, timeframe, observations, store=store
         )

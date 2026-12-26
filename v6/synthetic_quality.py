@@ -32,6 +32,7 @@ DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
         "maximum_boundary_gap_seconds": 180,
         "maximum_component_age_ms": 10_000,
         "maximum_component_skew_ms": 1_000,
+        "maximum_component_receipt_skew_ms": 1_000,
     },
     "H4": {
         "minimum_unique_event_seconds": 120,
@@ -39,6 +40,7 @@ DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
         "maximum_boundary_gap_seconds": 300,
         "maximum_component_age_ms": 10_000,
         "maximum_component_skew_ms": 1_000,
+        "maximum_component_receipt_skew_ms": 1_000,
     },
 }
 

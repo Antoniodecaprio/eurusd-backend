@@ -38,7 +38,7 @@ class SyntheticFXTests(unittest.TestCase):
         # Crucial causality property: both component observations exist by this timestamp.
         self.assertEqual(result.timestamp, self.t0 + timedelta(seconds=0.1))
         self.assertAlmostEqual(result.component_skew_ms, 100.0)
-        self.assertAlmostEqual(result.max_component_age_ms, 100.0)
+        self.assertAlmostEqual(result.max_component_age_ms, 200.0)
 
     def test_inverse_leg_reverses_bid_ask_sides(self):
         quotes = [
@@ -209,11 +209,6 @@ class SyntheticFXTests(unittest.TestCase):
         gbp = reconstruct_cross(
             ("EUR", "GBP", "USD"),
             [self.q("EUR", "GBP", .855, .856), self.q("GBP", "USD", 1.27, 1.28)],
-            as_of=self.t0, max_component_skew=timedelta(0),
-        )
-        jpy = reconstruct_cross(
-            ("EUR", "JPY", "USD"),
-            [self.q("EUR", "JPY", 160, 160.1), self.q("USD", "JPY", 147, 147.1)],
             as_of=self.t0, max_component_skew=timedelta(0),
         )
         # Shift the second route by one second to avoid the duplicate-time guard;

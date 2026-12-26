@@ -133,6 +133,50 @@ class SyntheticFXTests(unittest.TestCase):
             route_agreement({"GBP": first, "JPY": second})
 
 
+
+    def test_component_receipt_skew_rejects_same_event_second_arriving_far_apart(self):
+        quotes = [
+            self.q("EUR", "GBP", .855, .856, seconds=0, available_seconds=0.0),
+            self.q("GBP", "USD", 1.27, 1.28, seconds=0, available_seconds=2.0),
+        ]
+        with self.assertRaisesRegex(SyntheticFXError, "receipt timestamps"):
+            reconstruct_cross(
+                ("EUR", "GBP", "USD"), quotes,
+                as_of=self.t0 + timedelta(seconds=2.1),
+                max_component_age=timedelta(seconds=3),
+                max_component_skew=timedelta(0),
+                max_component_receipt_skew=timedelta(seconds=1),
+            )
+
+    def test_component_receipt_skew_is_recorded_when_within_limit(self):
+        quotes = [
+            self.q("EUR", "GBP", .855, .856, seconds=0, available_seconds=0.1),
+            self.q("GBP", "USD", 1.27, 1.28, seconds=0, available_seconds=.6),
+        ]
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"), quotes,
+            as_of=self.t0 + timedelta(seconds=1),
+            max_component_age=timedelta(seconds=2),
+            max_component_skew=timedelta(0),
+            max_component_receipt_skew=timedelta(seconds=1),
+        )
+        self.assertAlmostEqual(result.component_receipt_skew_ms, 500.0)
+        self.assertTrue(result.availability_timestamps_verified)
+
+    def test_component_receipt_skew_is_unverified_when_any_receipt_is_missing(self):
+        quotes = [
+            self.q("EUR", "GBP", .855, .856, available_seconds=.1),
+            self.q("GBP", "USD", 1.27, 1.28),
+        ]
+        result = reconstruct_cross(
+            ("EUR", "GBP", "USD"), quotes,
+            as_of=self.t0 + timedelta(seconds=1),
+            max_component_age=timedelta(seconds=2),
+            max_component_skew=timedelta(0),
+        )
+        self.assertIsNone(result.component_receipt_skew_ms)
+        self.assertFalse(result.availability_timestamps_verified)
+
     def test_same_second_verified_tick_updates_select_latest_receipt(self):
         quotes = [
             self.q("EUR", "GBP", .8550, .8552, seconds=0, source="ScoreCM.com", available_seconds=.05),

@@ -95,7 +95,7 @@ class SyntheticValidationTests(unittest.TestCase):
             baseline_probability=0.5,
         )
         self.assertAlmostEqual(result["brier_score"], 0.045)
-        self.assertGreater(result["brier_skill_vs_climatology"], 0)
+        self.assertGreater(result["brier_skill_vs_baseline"], 0)
         self.assertEqual(sum(x["count"] for x in result["calibration_bins"]), 4)
         self.assertGreater(result["log_loss"], 0)
         self.assertAlmostEqual(result["brier_skill_vs_climatology"], 0.82)

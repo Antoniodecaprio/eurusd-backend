@@ -304,17 +304,14 @@ class SyntheticCaptureTests(unittest.TestCase):
     def test_connected_socket_without_recent_quotes_is_not_reported_as_fresh(self):
         service = SyntheticCaptureService(enabled=False)
         service._state["connected"] = True
-        service._state["last_tick_by_symbol"] = {}
+        service._latest.clear()
         self.assertEqual(service.status()["live_data_status"], "connected_no_quotes_seen")
 
         old = datetime.now(timezone.utc) - timedelta(seconds=180)
-        service._state["last_tick_by_symbol"] = {
-            "EURGBP": {
-                "available_at": old.isoformat(),
-                "event_timestamp": old.isoformat(),
-                "source": "BiQuote:ScoreCM.com",
-            }
-        }
+        service._latest["EURGBP"] = FXQuote(
+            "EUR", "GBP", .855, .8552, old,
+            "BiQuote:ScoreCM.com", old,
+        )
         state = service.status()
         self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
@@ -326,13 +323,10 @@ class SyntheticCaptureTests(unittest.TestCase):
         old_event = now - timedelta(hours=48)
         recent_receipt = now - timedelta(seconds=1)
         service._state["connected"] = True
-        service._state["last_tick_by_symbol"] = {
-            "EURGBP": {
-                "available_at": recent_receipt.isoformat(),
-                "event_timestamp": old_event.isoformat(),
-                "source": "BiQuote:ScoreCM.com",
-            }
-        }
+        service._latest["EURGBP"] = FXQuote(
+            "EUR", "GBP", .855, .8552, old_event,
+            "BiQuote:ScoreCM.com", recent_receipt,
+        )
         state = service.status()
         self.assertEqual(
             state["live_data_status"],

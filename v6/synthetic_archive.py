@@ -174,7 +174,7 @@ def _load_series_snapshots(
 
 def load_tick_archive_watermarks(
     *,
-    limit: int = 20,
+    limit: int = 100,
     store: IntelligenceStore | None = None,
 ) -> dict[str, datetime]:
     """Return latest per-pair event timestamps from recent combined raw batches."""

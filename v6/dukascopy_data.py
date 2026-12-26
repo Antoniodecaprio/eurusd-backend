@@ -101,8 +101,8 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
         for column in ("Open", "High", "Low", "Close"):
             frame[column] = (bid[column] + ask[column]) / 2.0
         frame["SpreadOpen"] = ask["Open"] - bid["Open"]
-        frame["SpreadHigh"] = ask["High"] - bid["Low"]
-        frame["SpreadLow"] = ask["Low"] - bid["High"]
+        frame["SpreadHigh"] = ask["High"] - bid["High"]
+        frame["SpreadLow"] = ask["Low"] - bid["Low"]
         frame["SpreadClose"] = ask["Close"] - bid["Close"]
         frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
         if frame.empty:

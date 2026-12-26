@@ -222,3 +222,34 @@ def score_prediction_intervals(
         "mean_interval_score": sum(scores) / len(scores),
         "coverage_error": sum(covered) / len(covered) - nominal_coverage,
     }
+
+
+
+def propagate_two_leg_log_return_variance(
+    first_variance: float,
+    second_variance: float,
+    covariance: float,
+    *,
+    second_leg_sign: int,
+) -> float:
+    """Propagate component log-return variance through a product or ratio.
+
+    If r_cross = r_1 + s*r_2, then Var(r_cross) =
+    Var(r_1) + Var(r_2) + 2*s*Cov(r_1,r_2), where s=+1 for a product
+    cross (EURGBP * GBPUSD) and s=-1 for a ratio cross (EURJPY / USDJPY).
+    """
+    values = (float(first_variance), float(second_variance), float(covariance))
+    if not all(isfinite(x) for x in values):
+        raise SyntheticValidationError("variance and covariance inputs must be finite")
+    v1, v2, cov = values
+    if v1 < 0 or v2 < 0:
+        raise SyntheticValidationError("component variances must be non-negative")
+    if second_leg_sign not in (-1, 1):
+        raise SyntheticValidationError("second_leg_sign must be +1 or -1")
+    covariance_bound = sqrt(v1 * v2)
+    if abs(cov) > covariance_bound + 1e-12:
+        raise SyntheticValidationError("covariance violates the two-variable PSD bound")
+    result = v1 + v2 + 2.0 * second_leg_sign * cov
+    if result < -1e-12:
+        raise SyntheticValidationError("propagated variance is materially negative")
+    return max(0.0, result)

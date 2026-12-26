@@ -17,8 +17,8 @@ import pandas as pd
 
 _CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _CACHE_LOCK = Lock()
-_CACHE_TTL = {"M15": 60.0, "H1": 180.0}
-_LOOKBACK_DAYS = {"M15": 7, "H1": 14}
+_CACHE_TTL = {"M15": 300.0, "H1": 900.0}
+_LOOKBACK_DAYS = {"M15": 7, "H1": 7}
 _RULES = {"M15": "15min", "H1": "1h"}
 _INTERVALS = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1)}
 
@@ -50,6 +50,7 @@ def _duka_session(duka: Any) -> Any:
             "Origin": "https://chart.dukascopy.com",
             "Referer": "https://chart.dukascopy.com",
         })
+        kwargs.setdefault("timeout", (3.0, 8.0))
         return original_send(request, **kwargs)
 
     session.send = send_with_chart_headers
@@ -105,6 +106,9 @@ def _ticks_to_frame(ticks: list[Any]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=["mid", "spread"], index=pd.DatetimeIndex([], tz="UTC"))
     frame = pd.DataFrame(rows).set_index("time").sort_index(kind="stable")
+    frame = frame.loc[~frame.reset_index().duplicated(
+        subset=["time", "mid", "spread"], keep="last"
+    ).to_numpy()]
     return frame
 
 

@@ -117,6 +117,16 @@ class FXQuoteBook:
         return None
 
 
+    @property
+    def mid(self) -> float:
+        return (self.bid + self.ask) / 2.0
+
+    @property
+    def spread(self) -> float:
+        return self.ask - self.bid
+
+
+
 @dataclass(frozen=True)
 class SyntheticQuote:
     base: str

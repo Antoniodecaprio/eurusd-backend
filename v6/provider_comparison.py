@@ -5,7 +5,7 @@ price, create a trading signal, or average prices into a synthetic quote.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import os
@@ -30,6 +30,7 @@ YAHOO_INTERVALS = {
 TIMEFRAME_PIPS = 0.0001
 # Keep API responses manageable on mobile while retaining full-series comparison.
 MAX_RETURNED_OBSERVATIONS = 200
+PROVIDER_FETCH_TIMEOUT_SECONDS = 25.0
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
 PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0}
@@ -564,57 +565,58 @@ def _fetch_oanda(tf: str) -> pd.DataFrame:
 
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch direct EUR/USD feeds independently; report every source failure."""
+    """Fetch independent EUR/USD feeds concurrently with a bounded wait."""
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
     oanda_configured = oanda_is_configured()
-    jobs = 5 if oanda_configured else 4
+    pool = ThreadPoolExecutor(
+        max_workers=5 if oanda_configured else 4,
+        thread_name_prefix="provider-audit",
+    )
+    submitted = {
+        "Twelve Data": pool.submit(_fetch_twelve, tf),
+        "Yahoo Finance": pool.submit(_fetch_yahoo, tf, interval, period),
+        "Dukascopy": pool.submit(dukascopy_data.fetch_candles, tf),
+        "BiQuote": pool.submit(biquote_data.fetch_candles, tf),
+    }
+    if oanda_configured:
+        submitted["OANDA"] = pool.submit(_fetch_oanda, tf)
 
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="provider-audit") as pool:
-        twelve_future = pool.submit(_fetch_twelve, tf)
-        yahoo_future = pool.submit(_fetch_yahoo, tf, interval, period)
-        dukascopy_future = pool.submit(dukascopy_data.fetch_candles, tf)
-        biquote_future = pool.submit(biquote_data.fetch_candles, tf)
-        oanda_future = pool.submit(_fetch_oanda, tf) if oanda_configured else None
-        frames: dict[str, pd.DataFrame | None] = {
-            "Twelve Data": None,
-            "Yahoo Finance": None,
-            "Dukascopy": None,
-            "BiQuote": None,
-        }
-        errors: dict[str, str | None] = {
-            "Twelve Data": None,
-            "Yahoo Finance": None,
-            "Dukascopy": None,
-            "BiQuote": None,
-        }
-        if oanda_configured:
-            frames["OANDA"] = None
-            errors["OANDA"] = None
-
-        futures = [
-            ("Twelve Data", twelve_future),
-            ("Yahoo Finance", yahoo_future),
-            ("Dukascopy", dukascopy_future),
-            ("BiQuote", biquote_future),
-        ]
-        if oanda_future is not None:
-            futures.append(("OANDA", oanda_future))
-        for name, future in futures:
-            try:
-                frame = future.result()
-                if frame is None or frame.empty:
-                    errors[name] = f"{name} returned no candles"
-                else:
-                    frames[name] = frame
-            except Exception as exc:
-                detail = " ".join(str(exc).split())[:220]
-                errors[name] = f"{name} request failed: {type(exc).__name__}: {detail}"
+    frames: dict[str, pd.DataFrame | None] = {name: None for name in submitted}
+    errors: dict[str, str | None] = {name: None for name in submitted}
+    done, pending = wait(
+        list(submitted.values()),
+        timeout=PROVIDER_FETCH_TIMEOUT_SECONDS,
+    )
+    reverse_names = {future: name for name, future in submitted.items()}
+    for future in done:
+        name = reverse_names[future]
+        try:
+            frame = future.result()
+            if frame is None or frame.empty:
+                errors[name] = f"{name} returned no candles"
+            else:
+                frames[name] = frame
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[:220]
+            errors[name] = f"{name} request failed: {type(exc).__name__}: {detail}"
+    for future in pending:
+        name = reverse_names[future]
+        future.cancel()
+        errors[name] = (
+            f"{name} request exceeded {PROVIDER_FETCH_TIMEOUT_SECONDS:.0f}s provider-evidence deadline"
+        )
+    # Running Python threads cannot be force-killed; the adapters use bounded
+    # HTTP timeouts and caches. Do not make the request wait for a slow provider.
+    pool.shutdown(wait=False, cancel_futures=True)
 
     result = compare_provider_frames(
-        frames["Twelve Data"], frames["Yahoo Finance"], tf, now=now,
+        frames["Twelve Data"],
+        frames["Yahoo Finance"],
+        tf,
+        now=now,
         additional_frames={
             "Dukascopy": frames["Dukascopy"],
             "BiQuote": frames["BiQuote"],
@@ -624,7 +626,7 @@ def fetch_provider_evidence(timeframe: str, *,
     for name, error in errors.items():
         if error:
             result["providers"][name]["error"] = error
-            if "Timeout" in error:
+            if "exceeded" in error or "Timeout" in error:
                 result["providers"][name]["status"] = "timeout"
 
     configured_names = list(frames)
@@ -633,6 +635,7 @@ def fetch_provider_evidence(timeframe: str, *,
         if result["providers"][name]["status"] == "available"
     ]
     result["configured_providers"] = configured_names
+    result["provider_fetch_timeout_seconds"] = PROVIDER_FETCH_TIMEOUT_SECONDS
     result["retrieval_state"] = (
         "complete" if len(available_names) == len(configured_names)
         else "partial" if available_names

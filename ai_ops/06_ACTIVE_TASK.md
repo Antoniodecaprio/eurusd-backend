@@ -164,3 +164,11 @@ T01 remains IN_PROGRESS. T02–T08 remain BLOCKED. No application fix was applie
 - Existing broad response timings remain; new per-stage logs include adaptive fit, close-path simulation, distribution summary, factor scenarios, OHLC/trade-plan stage and response payload construction.
 - No 497.5 MB event stage RSS records or same-run stage timings exist retrospectively. Smaller historical route deltas cannot be compared stage-by-stage because the new instrumentation was not present for those runs.
 - Decision: 80% accounting gate NOT MET. Do not apply a memory optimization or close T01. Next step: allow the two instrumentation commits to deploy, run one controlled 5,000 × 48 H1 request when the heavy slot is idle, then use its stage records to identify the dominant allocation and compare any available instrumented repeat.
+
+
+## 2026-12-26 — T01 cold-import hypothesis check
+- CI run `51924016531` passed; Render deploy `dep-dcnnutgikf0c73fnuj40` is live. Service environment key list includes `V6_MEM_PROFILE`.
+- Static source trace finds no lazy import of sklearn, statsmodels, numba, arch, or scipy reachable through `fit_adaptive` / `simulate_adaptive_paths` / factor and technical-context stages. No JIT decorator or Numba call is present in the traced simulation code.
+- The cold-heavy-import hypothesis is therefore source-falsified for those candidate packages. It is not a runtime module-count proof; no before/after process module counts were captured.
+- The live H1/48/5000 request was not executed because the available web retrieval client cannot access the staging API endpoint. No new stage RSS data was collected. Keep T01 IN_PROGRESS; do not create T01b or close it without the measured 80% accounting gate.
+- Next action: perform one controlled request through an HTTP-capable client, then collect the instrumented stage logs. No other code change is justified yet.

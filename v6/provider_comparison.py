@@ -577,6 +577,23 @@ def _fetch_oanda(tf: str) -> pd.DataFrame:
     return fetch_oanda_candles(tf)
 
 
+def redact_biquote_raw_observations(result: dict[str, Any]) -> dict[str, Any]:
+    """Retain BiQuote quality metadata while preventing public raw OHLC redistribution.
+
+    Call only after the complete source snapshots have been persisted internally.
+    """
+    provider = (result.get("providers") or {}).get("BiQuote")
+    if isinstance(provider, dict):
+        provider["observations"] = []
+        provider["observations_redacted"] = True
+        provider["redaction_reason"] = (
+            "Raw BiQuote bars are retained internally; only provider quality "
+            "and pairwise comparison metrics are exposed."
+        )
+        provider["observations_returned"] = 0
+    return result
+
+
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
     """Fetch independent EUR/USD feeds concurrently with a bounded wait."""

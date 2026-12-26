@@ -2,7 +2,7 @@
 
 WIP limit: 1
 Active task: T01
-Status: ACTIVE — root-cause investigation in progress
+Status: IN_PROGRESS — measured profiling incomplete
 Started: 2026-12-26
 
 ## T01 — Render 512 MiB memory pressure / Validation 503
@@ -36,3 +36,69 @@ Establish why the V6 process holds approximately 482–498 MB RSS before Validat
 
 ### Current state
 No fix applied yet. Do not mark complete or start another task until all DoD checks are evidenced.
+ 
+## Evidence Log — 2026-12-26 profiling-only session
+
+### Measured Render process/workload evidence
+Render service: `EURUSD-V6-staging` (`srv-dcj9crrncjis73frkjg0`), 512 MiB memory limit, one service instance. Service start command is `uvicorn v6_app:app --host 0.0.0.0 --port $PORT`; no `--workers` argument is configured, so Uvicorn's default single worker applies.
+
+| Measurement | RSS start | RSS peak/end | Delta | Duration | Interpretation |
+|---|---:|---:|---:|---:|---|
+| Process startup, 2026-12-22 | — | 164.2 MB | — | — | Baseline startup RSS |
+| Currency refresh, 2026-12-22 | 193.8 MB | 279.0 MB | +85.1 MB | 103.7 s | Largest measured currency-refresh increment on old instance |
+| Currency refresh, 2026-12-26 | 160.1 MB | 251.7 MB | +91.5 MB | 91.4 s | Largest measured currency-refresh increment in current evidence |
+| Forecast-path, 2026-12-25 | 414.2 MB | 497.5 MB | +83.3 MB | 191.9 s | Reached exact RSS reported in Validation rejection |
+| Forecast-path, 2026-12-25 | 357.3 MB | 384.6 MB | +27.3 MB | 21.0 s | Additional observed forecast-path increment |
+| Forecast-path, 2026-12-25 | 328.4 MB | 350.3 MB | +21.9 MB | 17.7 s | Additional observed forecast-path increment |
+
+A separate process-start measurement on 2026-12-26 showed 167.4 MB; a second new instance showed 170.6 MB. The older instance started at 164.2 MB on 2026-12-22 and later reached 497.5 MB. This shows workload-associated RSS growth, not a 497 MB static import baseline. Workload deltas are observations at different points in the process lifetime and are not independent heap allocations; do not sum them as an allocation ledger.
+
+### Static import-cost proxy (local isolated Python 3.13.5, not Render)
+The clean `python -S` import sequence in the profiling container measured these incremental RSS deltas: FastAPI +26.5 MiB; Uvicorn +4.3 MiB; NumPy +8.5 MiB; pandas +29.0 MiB; SciPy +1.0 MiB; statsmodels +14.4 MiB; scikit-learn +38.6 MiB; Numba +38.9 MiB; requests +4.6 MiB. `arch` and `yfinance` were not installed in that container. These are host-specific sequential import deltas, not Render measurements and not all necessarily additive in the deployed import graph.
+
+V6 source review shows:
+- `v6_app.py` loads the V6 routers; `v6.forecast_api`, `v6.forecast_path_api` and `v6.adaptive_accuracy` import NumPy/pandas at module load.
+- `v6.research_models` imports NumPy/pandas/requests at module load, but explicitly defers Numba; statsmodels and `arch` imports are inside ARIMA/GARCH functions. Numba only loads when `V6_ENABLE_MSM_NUMBA=1`.
+- V6 requirements include FastAPI, Uvicorn, pandas, yfinance, requests, statsmodels, arch, scikit-learn and numba. Actual Render per-import deltas remain unmeasured.
+- Provider candle caches retain DataFrames. User-reported counts (M15 4,999; H1 4,999; H4 1,249; D1 4,999) would represent approximately 0.62 MiB for four float64 OHLC columns plus datetime indexes before extra columns, object overhead and copies. Candle row count alone does not explain the observed multi-hundred-MB growth.
+- `v6.market_cache._CACHE` stores deep copies and keys include `minimum_candles`; expired entries are ignored on lookup but no general expiry sweep is evident.
+- `v6.job_runner.ResearchJobRegistry._jobs` retains completed research results without a TTL or max completed-result count. This is an identified retention risk, but retained bytes have not yet been measured.
+- `v6.arima_jobs._JOBS` has an explicit one-hour TTL and max retained count of 32.
+- No evidence of a precomputed 5,000-path matrix retained at module scope was found. The 5,000 x 72 float64 path matrix itself is about 2.75 MiB; peak Python/native allocations and serialized/copy buffers still need runtime measurement.
+
+### Current top observed memory drivers (workload deltas, not proven retained allocations)
+1. Currency refresh: +91.5 MB (current instance, 2026-12-26).
+2. Currency refresh: +85.1 MB (older instance, 2026-12-22).
+3. Forecast-path: +83.3 MB (older instance, reached 497.5 MB).
+4. Forecast-path: +27.3 MB (older instance).
+5. Forecast-path: +21.9 MB (older instance).
+
+These are the largest observed event deltas. They do not establish whether memory is retained by Python objects, allocator arenas, NumPy/native libraries, caches, or OS page residency.
+
+### Coverage against RSS and conclusion
+- Older process startup-to-peak RSS change: 164.2 MB to 497.5 MB = +333.3 MB.
+- The measured workload deltas show large increments, but cannot be allocated into unique, non-overlapping contributors. Static import deltas are from a different container and cannot be used to close that gap.
+- **Measured unique allocation total that can be defensibly reconciled to the 497.5 MB RSS: not yet available. Coverage is below the required 80%; root cause is not conclusive.**
+- Top-level import profiling on the deployed Render runtime is incomplete. Per-cache resident bytes, per-DataFrame shape/dtypes/bytes, and native allocator attribution are still missing.
+
+### Temporary diagnostic instrumentation
+- Commit: `7411c8c07617db44b0cae2214fa2e174eee21e21` (`v6_app.py` only).
+- `V6_MEM_PROFILE=1` was set on Render without triggering a deploy. Code is gated by that variable and logs only; no debug endpoint was added.
+- It records RSS, loaded heavy-module counts, bounded byte estimates/counts for selected caches/jobs, and recent heavy-run records at module import completion, startup completion, and once after the first `/v6/forecast-path` and `/v6/adaptive-accuracy` request.
+- At the time of this journal update, the diagnostic commit's Render deployment was still `update_in_progress`; no `v6_mem_profile` log rows had appeared. GitHub CI had completed compile and application-import checks and was running unittest safety regressions; pytest was pending. Do not infer deployment success or test success yet.
+
+### Candidate fix (NOT APPROVED / NOT APPLIED)
+Bound and expire the market DataFrame cache and completed MSM research-result registry after measuring their live retained bytes. Expected MB saved: currently unquantifiable; do not claim a saving before the diagnostic log reports those byte totals. Regression risk: more provider fetches/rate-limit exposure and more research recomputation/cache misses; expiry must preserve in-flight coalescing, freshness rules and result semantics.
+
+### Credits / limits
+Exact platform credit consumption is not exposed by the available GitHub/Render connectors, so numeric credits used cannot be verified. No Floot AI code-generation call was used in this profiling session. No local validation, live validation request, forecast request, fix, or model change was executed by this diagnostic session.
+
+### Exact next measurement
+1. Confirm Render deploy for commit `7411c8c` is LIVE; read `v6_mem_profile` logs for `module_import_done` and `startup_done`.
+2. Record actual Render module counts and retained cache/job bytes.
+3. After confirming the heavy slot is idle, trigger exactly one normal forecast-path request and inspect `after_first_forecast`.
+4. Trigger exactly one H1 adaptive-accuracy request with `max_origins=12` and `minimum_training_candles=400`; inspect `after_one_validation` and the corresponding `v6_resource_run` peak. No parallel run.
+5. Reconcile cache/job bytes plus import/allocator attribution to measured RSS. Proceed to a fix only if contributors are unambiguously identified and account for at least 80% of RSS.
+
+### Session status
+T01 remains IN_PROGRESS. T02–T08 remain BLOCKED. No fix has been applied. No model accuracy settings, sample counts, simulations, 64 MB safety margin, `trading_enabled`, promotion gates, or V4.4 files were changed.

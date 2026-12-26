@@ -40,7 +40,7 @@ The corrected rule is:
 - Missing, stale or asynchronous legs cause rejection. There is no silent forward-fill or interpolation.
 - Source identity and all component timestamps are retained.
 
-A production adapter must distinguish provider event timestamps from local receipt timestamps and establish whether the provider timestamps represent quote time, candle time or retrieval time. The core cannot correct inaccurate timestamp semantics.
+A production adapter must distinguish provider event timestamps from local receipt timestamps and establish whether the provider timestamps represent quote time, candle time or retrieval time. The core cannot correct inaccurate timestamp semantics. The reusable FXQuoteBook groups by currency pair, sorts once, and uses binary search for latest eligible event observations; it should be built once and reused across historical as-of queries. This avoids rescanning entire quote histories for every candle.
 
 Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 (printed pp. 207–209), explains how nonsynchronous observations can create spurious cross-correlations and apparent lead/lag effects. This is why a component-pair route must be synchronized before returns or forecast features are calculated.
 

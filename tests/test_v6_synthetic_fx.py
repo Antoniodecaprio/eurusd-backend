@@ -158,7 +158,9 @@ class SyntheticFXTests(unittest.TestCase):
         )
         result = route_agreement({"GBP": q1, "JPY": q2})
         self.assertEqual(result["route_count"], 2)
-        self.assertIn("executable_intersection_exists", result)
+        self.assertIn("bid_ask_intervals_overlap", result)
+        self.assertIn("source_independence_status", result)
+        self.assertNotIn("executable_intersection_exists", result)
         self.assertIn(result["status"], {"routes_agree_with_overlap", "route_intervals_disjoint"})
         self.assertNotIn("consensus_price", result)
 

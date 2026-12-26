@@ -79,7 +79,13 @@ def certify_candle(
     )
     def metric_or_inf(name: str) -> float:
         value = candle.get(name)
-        return float("inf") if value is None else float(value)
+        if value is None:
+            return float("inf")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return float("inf")
+        return parsed if isfinite(parsed) and parsed >= 0 else float("inf")
 
     max_gap = metric_or_inf("max_inter_observation_gap_seconds")
     max_age = metric_or_inf("max_component_age_ms")

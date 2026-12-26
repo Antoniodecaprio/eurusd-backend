@@ -148,8 +148,27 @@ class SyntheticCaptureService:
         with self._lock:
             result = dict(self._state)
             now = datetime.now(timezone.utc)
-            result["last_tick_by_symbol"] = dict(self._state["last_tick_by_symbol"])
-            last_ticks = self._state["last_tick_by_symbol"]
+            # Event freshness is based on the newest known source quote, whether
+            # it came from the short REST history seed or a live stream receipt.
+            # Receipt freshness stays None for historical records.
+            last_ticks: dict[str, dict[str, Any]] = {}
+            for symbol in DEFAULT_SYMBOLS:
+                quote = self._latest.get(symbol)
+                if quote is None:
+                    continue
+                last_ticks[symbol] = {
+                    "event_timestamp": quote.timestamp.isoformat(),
+                    "available_at": (
+                        quote.available_at.isoformat()
+                        if quote.available_at is not None else None
+                    ),
+                    "source": quote.source,
+                    "observation_origin": (
+                        "live_receipt" if quote.available_at is not None
+                        else "recent_history_seed"
+                    ),
+                }
+            result["last_tick_by_symbol"] = last_ticks
             result["last_tick_age_seconds_by_symbol"] = {
                 symbol: (
                     max(0.0, (now - datetime.fromisoformat(

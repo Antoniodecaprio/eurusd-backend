@@ -92,6 +92,18 @@ def test_429_sets_cooldown_and_suppresses_immediate_retry(mock_get):
 
 
 @patch("v6.oanda.requests.get")
+def test_transient_timeout_enters_cooldown_and_suppresses_repeat(mock_get):
+    mock_get.side_effect = requests.Timeout("network unavailable")
+    env = {"OANDA_API_TOKEN": "test-token", "OANDA_ACCOUNT_ID": "test-account"}
+    with patch.dict("os.environ", env):
+        with pytest.raises(provider.OandaTransientError, match="timed out"):
+            provider.fetch_candles("H1")
+        with pytest.raises(provider.OandaCooldownError, match="cooldown active"):
+            provider.fetch_candles("H1")
+    assert mock_get.call_count == 1
+
+
+@patch("v6.oanda.requests.get")
 def test_auth_error_does_not_leak_token(mock_get):
     mock_get.return_value = _response(401)
     env = {"OANDA_API_TOKEN": "very-secret-token", "OANDA_ACCOUNT_ID": "test-account"}

@@ -28,6 +28,29 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(data["demo_risk_limit_pct"], 0.5)
 
 
+    def test_status_reports_actual_provider_fallback_order_and_dukascopy_semantics(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {
+            "TWELVE_DATA_KEY": "test-key",
+            "OANDA_API_TOKEN": "",
+            "OANDA_ACCOUNT_ID": "",
+        }):
+            data = self.client.get("/v6/status").json()
+
+        self.assertIn("Dukascopy historical M15/H1 fallback", data["market_data_provider"])
+        self.assertEqual(data["market_data_fallback_order"][0], "Twelve Data (when configured)")
+        duka = data["market_data_sources"]["dukascopy"]
+        self.assertTrue(duka["adapter_enabled"])
+        self.assertTrue(duka["historical_only"])
+        self.assertFalse(duka["realtime_stream"])
+        self.assertTrue(duka["bid_ask_available"])
+        self.assertEqual(duka["supported_timeframes"], ["M15", "H1"])
+        self.assertEqual(duka["derived_timeframes"]["H4"], "aggregated from completed H1 candles")
+        self.assertEqual(data["market_data_sources"]["twelve_data"]["role"], "primary when configured")
+        self.assertFalse(data["market_data_sources"]["oanda"]["configured"])
+        self.assertIn("stale_persisted", data["market_data_sources"]["persisted_provider_snapshot"]["freshness"])
+
     def test_market_quality_returns_compact_summary_without_candles(self):
         from unittest.mock import patch
 

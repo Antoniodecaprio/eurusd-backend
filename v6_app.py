@@ -944,20 +944,38 @@ def provider_evidence(
         fetch_started = time.perf_counter()
         result = fetch_provider_evidence(requested)
         fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
+        # Persist BiQuote-derived observations for V6's internal research
+        # archive, but do not turn the backend into a public raw-feed endpoint.
+        # Its terms allow use inside our product and derived analytics, not
+        # redistribution of its raw OHLC/tick feed.
         persistence_ms = _persist_provider_evidence(result)
+        biquote_provider = result.get("providers", {}).get("BiQuote")
+        if isinstance(biquote_provider, dict):
+            biquote_provider["observations"] = []
+            biquote_provider["observations_redacted"] = True
+            biquote_provider["redaction_reason"] = "Raw BiQuote bars are retained internally; only provider quality and comparison metrics are exposed."
+            biquote_provider["observations_returned"] = 0
         result.pop("_source_snapshots", None)
         result["timings_ms"] = {"provider_fetch_ms": round(fetch_ms, 1), "persistence_ms": round(persistence_ms, 1)}
         total_ms = (time.perf_counter() - request_started) * 1000.0 if "request_started" in locals() else fetch_ms + persistence_ms
         logger.info(
             "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f persistence_ms=%.1f "
             "retrieval_state=%s comparison_status=%s matched_candles=%s twelve_status=%s twelve_count=%s "
-            "twelve_error=%s yahoo_status=%s yahoo_count=%s yahoo_error=%s memory_status=%s",
+            "twelve_error=%s biquote_status=%s biquote_count=%s biquote_error=%s "
+            "dukascopy_status=%s dukascopy_count=%s dukascopy_error=%s "
+            "yahoo_status=%s yahoo_count=%s yahoo_error=%s memory_status=%s",
             requested, total_ms, fetch_ms, persistence_ms, result.get("retrieval_state"),
             result.get("comparison", {}).get("status"),
             result.get("comparison", {}).get("matched_candles"),
             result.get("providers", {}).get("Twelve Data", {}).get("status"),
             result.get("providers", {}).get("Twelve Data", {}).get("observations_returned"),
             result.get("providers", {}).get("Twelve Data", {}).get("error"),
+            result.get("providers", {}).get("BiQuote", {}).get("status"),
+            result.get("providers", {}).get("BiQuote", {}).get("total_observations"),
+            result.get("providers", {}).get("BiQuote", {}).get("error"),
+            result.get("providers", {}).get("Dukascopy", {}).get("status"),
+            result.get("providers", {}).get("Dukascopy", {}).get("total_observations"),
+            result.get("providers", {}).get("Dukascopy", {}).get("error"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("status"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("observations_returned"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("error"),

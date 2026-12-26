@@ -35,7 +35,7 @@ PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0}
 
 # Yahoo's chart endpoint is an unofficial/public web interface, not a feed with
 # a published availability SLA. Protect it from repeated app polling.
-_YAHOO_CACHE_TTL_SECONDS = {"M15": 60, "H1": 300}
+_YAHOO_CACHE_TTL_SECONDS = {"M15": 60, "H1": 300, "D1": 3600}
 _YAHOO_COOLDOWN_BASE_SECONDS = 60
 _YAHOO_COOLDOWN_MAX_SECONDS = 900
 _YAHOO_TRANSIENT_COOLDOWN_SECONDS = 30

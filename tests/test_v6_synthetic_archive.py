@@ -1,0 +1,85 @@
+import unittest
+from datetime import datetime, timezone
+
+from v6.synthetic_archive import (
+    load_synthetic_candles,
+    persist_synthetic_candles,
+    persist_tick_quotes,
+)
+from v6.synthetic_fx import FXQuote
+
+
+class FakeStore:
+    def __init__(self):
+        self.rows = {}
+
+    def save_source_series_snapshot(self, snapshot):
+        self.rows[snapshot["snapshot_id"]] = dict(snapshot)
+        return True
+
+    def recent_source_series_by_id(self, series_id, limit=50):
+        rows = [
+            row for row in self.rows.values()
+            if row["series_id"] == series_id
+        ]
+        return sorted(rows, key=lambda row: row["retrieved_at"], reverse=True)[:limit]
+
+    def get_source_series_snapshot(self, snapshot_id):
+        return self.rows.get(snapshot_id)
+
+
+class SyntheticArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.store = FakeStore()
+
+    def test_raw_tick_snapshot_preserves_bid_ask_and_availability(self):
+        stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        quote = FXQuote(
+            "EUR", "GBP", .855, .8552, stamp,
+            "BiQuote:ScoreCM.com", stamp,
+        )
+        result = persist_tick_quotes("EURGBP", [quote], store=self.store)
+        self.assertEqual(result["status"], "persisted")
+        snapshot = next(iter(self.store.rows.values()))
+        row = snapshot["observations"][0]
+        self.assertEqual(row["bid"], .855)
+        self.assertEqual(row["ask"], .8552)
+        self.assertEqual(row["observed_at"], stamp.isoformat().replace("+00:00", "Z"))
+        self.assertTrue(row["availability_timestamp_verified"])
+
+    def test_synthetic_candle_archive_is_content_addressed_and_keeps_ineligible(self):
+        candle = {
+            "time": "2026-12-26T12:00:00Z",
+            "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+            "model_eligible": False, "complete": False,
+        }
+        first = persist_synthetic_candles("GBP", "M15", [candle], store=self.store)
+        second = persist_synthetic_candles("GBP", "M15", [candle], store=self.store)
+        self.assertEqual(first["snapshot_id"], second["snapshot_id"])
+        self.assertEqual(len(self.store.rows), 1)
+        rows = load_synthetic_candles("GBP", "M15", store=self.store)
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["model_eligible"])
+        self.assertEqual(load_synthetic_candles(
+            "GBP", "M15", store=self.store, model_eligible_only=True
+        ), [])
+
+    def test_latest_candle_revision_replaces_earlier_partial_bucket(self):
+        partial = {
+            "time": "2026-12-21T10:00:00Z",
+            "close": 1.0800, "model_eligible": False, "complete": False,
+        }
+        complete = {
+            "time": "2026-12-21T10:00:00Z",
+            "close": 1.0802, "model_eligible": True, "complete": True,
+        }
+        persist_synthetic_candles("JPY", "H1", [partial], store=self.store)
+        persist_synthetic_candles("JPY", "H1", [complete], store=self.store)
+        rows = load_synthetic_candles("JPY", "H1", store=self.store)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["close"], 1.0802)
+        self.assertTrue(rows[0]["model_eligible"])
+
+
+if __name__ == "__main__":
+    unittest.main()

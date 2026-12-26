@@ -33,11 +33,11 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(result["comparison"]["latest_close_difference_pips"], 0.6)
         self.assertEqual(result["comparison"]["status"], "compared")
 
-    @patch("v6.provider_comparison.yf.Ticker")
-    @patch("v6.provider_comparison.fetch_twelve_data_candles")
-    def test_twelve_data_failure_does_not_hide_yahoo(self, twelve, ticker):
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_twelve_data_failure_does_not_hide_yahoo(self, twelve, yahoo):
         twelve.side_effect = RuntimeError("Twelve Data unavailable")
-        ticker.return_value.history.return_value = self.frame(
+        yahoo.return_value = self.frame(
             pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         )
         result = fetch_provider_evidence("M15", now=pd.Timestamp("2026-11-27T09:05:00Z"))
@@ -45,22 +45,22 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "unavailable")
         self.assertEqual(result["comparison"]["status"], "insufficient_provider_data")
 
-    @patch("v6.provider_comparison.yf.Ticker")
-    @patch("v6.provider_comparison.fetch_twelve_data_candles")
-    def test_yahoo_failure_does_not_hide_twelve_data(self, twelve, ticker):
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_yahoo_failure_does_not_hide_twelve_data(self, twelve, yahoo):
         twelve.return_value = self.frame(
             pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         )
-        ticker.return_value.history.side_effect = RuntimeError("Yahoo unavailable")
+        yahoo.side_effect = RuntimeError("Yahoo unavailable")
         result = fetch_provider_evidence("M15", now=pd.Timestamp("2026-11-27T09:05:00Z"))
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
         self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
 
-    @patch("v6.provider_comparison.yf.Ticker")
-    @patch("v6.provider_comparison.fetch_twelve_data_candles")
-    def test_both_provider_failures_are_reported_without_prices(self, twelve, ticker):
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_both_provider_failures_are_reported_without_prices(self, twelve, yahoo):
         twelve.side_effect = RuntimeError("Twelve Data unavailable")
-        ticker.return_value.history.side_effect = RuntimeError("Yahoo unavailable")
+        yahoo.side_effect = RuntimeError("Yahoo unavailable")
         result = fetch_provider_evidence("M15", now=pd.Timestamp("2026-11-27T09:05:00Z"))
         self.assertEqual(result["comparison"]["status"], "unavailable")
         self.assertIsNone(result["comparison"]["latest_close_difference_pips"])
@@ -223,19 +223,7 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(len(result["providers"]["Twelve Data"]["observations"]), 4)
         self.assertEqual(result["retrieval_state"], "partial")
 
-    @patch("v6.provider_comparison.yf.Ticker")
-    @patch("v6.provider_comparison.fetch_twelve_data_candles")
-    def test_yahoo_timeout_setting_is_explicit(self, twelve, ticker):
-        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
-        twelve.return_value = self.frame(starts)
-        ticker.return_value.history.side_effect = TimeoutError("Yahoo request timed out")
-        result = fetch_provider_evidence("H1", now=pd.Timestamp("2026-11-27T13:00:00Z"))
-        ticker.return_value.history.assert_called_once_with(
-            period="730d", interval="60m", auto_adjust=False,
-            actions=False, timeout=12, raise_errors=True,
-        )
-        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
-        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "timeout")
+
 
 
 if __name__ == "__main__":

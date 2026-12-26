@@ -206,3 +206,17 @@ The detailed candle, direct-comparison and challenger endpoints require the back
 BiQuote's terms permit use of its data within an application and storage for that application, but prohibit redistributing its raw feed, exposing its quotes/OHLC through a public API, bulk data downloads, or presenting a competing market-data service. They also describe the prices as indicative and potentially delayed, incomplete or wrong. The V6 design therefore confines detailed derived observations to an authenticated research surface and must not market them as an independent consolidated price feed. See [BiQuote Terms of Use](https://api.biquote.io/terms.html), last updated 30 September 2026.
 
 The backend key is intended for a trusted server-side application proxy, not embedding in browser JavaScript. Until a secure app-to-backend proxy is configured, those detailed endpoints remain inaccessible to unauthenticated clients.
+
+
+## Live quote freshness semantics
+
+The capture service separates socket connectivity from source event-time freshness and local receipt-time freshness. A SignalR connection can remain healthy while the provider replays an old cached quote; receipt age alone must never make that old event appear to be a current market price.
+
+- Event age = current UTC time minus the provider's source event timestamp.
+- Receipt age = current UTC time minus the local time the process received that message.
+- A live-data status is based on event age, not receipt age.
+- The status distinguishes disconnected, connected with no quotes seen, connected with stale quote events, mixed quote freshness, and receiving recent market quotes.
+- The initial operational event-age threshold is 120 seconds. It is an alarm threshold, not a market-hours classifier or an accuracy claim.
+- Route reconstruction independently rejects component observations that exceed the stricter configured age, event-skew and receipt-skew limits.
+
+This prevents a healthy network connection or a newly delivered cached message from being reported as a fresh EUR/USD observation.

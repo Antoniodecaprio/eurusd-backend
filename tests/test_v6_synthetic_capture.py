@@ -111,6 +111,13 @@ class SyntheticCaptureTests(unittest.TestCase):
         service._latest["EURGBP"] = FXQuote(
             "EUR", "GBP", .8552, .8554, newest, "BiQuote:ScoreCM.com", receipt
         )
+        service._state["last_tick_by_symbol"]["EURGBP"] = {
+            "event_timestamp": newest.isoformat(),
+            "available_at": receipt.isoformat(),
+            "source": "BiQuote:ScoreCM.com",
+            "bid": .8552,
+            "ask": .8554,
+        }
         service._accept_live_tick("EURGBP", {
             "symbol": "EURGBP", "bid": .8540, "ask": .8542,
             "timestamp": old.isoformat().replace("+00:00", "Z"),

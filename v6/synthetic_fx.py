@@ -52,9 +52,10 @@ class FXQuote:
 class FXQuoteBook:
     """Reusable event-time index for historical FX quote reconstruction.
 
-    Construction is O(N log N). A lookup is O(log N) plus a short backwards
-    scan over quotes with unavailable receipt times. Reuse the same book for
-    many as-of timestamps; do not rebuild it inside a replay loop.
+    Construction is O(N log N). A lookup starts with O(log N) binary search;
+    it may scan older event-time groups when the latest event group was not
+    yet received at the requested as-of time. Reuse the same book across replay
+    timestamps rather than rebuilding it for each query.
     """
 
     def __init__(self, quotes: Iterable[FXQuote]) -> None:

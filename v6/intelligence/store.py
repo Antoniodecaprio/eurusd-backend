@@ -110,7 +110,11 @@ class IntelligenceStore:
         safe_ids = [str(item).strip() for item in series_ids if str(item).strip()]
         if not safe_ids:
             return True
-        encoded = ",".join(safe_ids)
+        quoted_ids = [
+            '"' + item.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            for item in safe_ids
+        ]
+        encoded = ",".join(quoted_ids)
         self._request(
             "DELETE",
             "v6_source_series_snapshots",
@@ -148,7 +152,7 @@ class IntelligenceStore:
         )
         return self._request("GET", "v6_source_series_snapshots", params={
             "select": fields,
-            "series_id": f"eq.{series_id}",
+            "series_id": f'eq."{series_id.replace(chr(34), chr(92) + chr(34))}"',
             "order": "retrieved_at.desc",
             "limit": str(max(1, min(int(limit), 100))),
             "offset": str(max(0, int(offset))),

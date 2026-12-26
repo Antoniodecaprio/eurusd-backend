@@ -1,7 +1,8 @@
-"""Bounded background capture of synthetic EUR/USD quote paths.
+"""Bounded background capture of direct and synthetic EUR/USD quote paths.
 
-One SignalR connection subscribes to the six legs needed for the GBP, JPY and
-CHF paths. Raw ticks and completed quote-derived candles are persisted through
+One SignalR connection subscribes to the six cross legs plus direct EURUSD.
+Direct quotes remain separate from reconstructed route observations. Raw ticks
+and completed quote-derived candles are persisted through
 the existing immutable V6 source-series archive. This service is research-only.
 """
 from __future__ import annotations
@@ -86,6 +87,8 @@ class SyntheticCaptureService:
             "status": "disabled" if not self.enabled else "initializing",
             "enabled": self.enabled,
             "provider": "BiQuote public SignalR and recent-history REST",
+        "direct_reference_symbol": "EURUSD",
+        "direct_reference_role": "separate indicative direct quote; never used to construct synthetic routes",
             "symbols": list(DEFAULT_SYMBOLS),
             "connected": False,
             "last_connected_at": None,

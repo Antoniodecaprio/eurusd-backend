@@ -178,6 +178,11 @@ def fetch_candles(timeframe: str) -> pd.DataFrame:
                 errors.append(
                     f"{current.date()}:{type(exc).__name__}:{' '.join(str(exc).split())[:120]}"
                 )
+                # A repeated 403 is an access-level failure, not a bad
+                # individual date. Stop instead of sending one more request
+                # for every remaining day in the lookback.
+                if _is_http_403(exc):
+                    break
             current = chunk_end
 
         frame = _aggregate_midpoint_ticks(ticks, tf, now=now)

@@ -393,6 +393,12 @@ def aggregate_synthetic_candles(
                 "one candle aggregation call must contain observations from exactly one route"
             )
         source_signatures = sorted({"+".join(q.component_sources) for q in rows})
+        unique_event_times = sorted({q.timestamp for q in rows})
+        max_inter_gap = max(
+            ((unique_event_times[index] - unique_event_times[index - 1]).total_seconds()
+             for index in range(1, len(unique_event_times))),
+            default=0.0,
+        )
         candles.append({
             "time": start.isoformat().replace("+00:00", "Z"),
             "open": o, "high": h, "low": l, "close": c,
@@ -412,8 +418,11 @@ def aggregate_synthetic_candles(
             "range_variance_garman_klass": gk,
             "range_variance_rogers_satchell": rs,
             "observation_count": len(rows),
-            "unique_event_seconds": len({q.timestamp for q in rows}),
-            "same_second_update_count": len(rows) - len({q.timestamp for q in rows}),
+            "unique_event_seconds": len(unique_event_times),
+            "same_second_update_count": len(rows) - len(unique_event_times),
+            "first_quote_event_at": unique_event_times[0].isoformat().replace("+00:00", "Z"),
+            "last_quote_event_at": unique_event_times[-1].isoformat().replace("+00:00", "Z"),
+            "max_inter_observation_gap_seconds": max_inter_gap,
             "max_component_skew_ms": max(q.component_skew_ms for q in rows),
             "max_component_age_ms": max(q.max_component_age_ms for q in rows),
             "available_at": max(q.available_at for q in rows).isoformat().replace("+00:00", "Z"),

@@ -84,7 +84,13 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
     )
     delta = pd.Timedelta(minutes=15) if timeframe == "M15" else pd.Timedelta(hours=1)
     rows = []
-    retrieved = datetime.now(timezone.utc).isoformat()
+    # Preserve the original provider fetch timestamp. A cache hit must not
+    # make old candles appear newly retrieved.
+    retrieved = (
+        frame.attrs.get("source_fetched_at_utc")
+        or frame.attrs.get("retrieved_at_utc")
+        or datetime.now(timezone.utc).isoformat()
+    )
     for timestamp, candle in clean.iterrows():
         rows.append({
             "provider": provider,
@@ -124,6 +130,11 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "total_observations": 0, "observations_returned": 0,
                 "observations_truncated": False,
                 "quality": None, "error": "No data returned",
+                "freshness_status": "unavailable",
+                "source_fetched_at_utc": None,
+                "cache_status": "unavailable",
+                "cache_age_seconds": None,
+                "stale_cache_fallback": False,
             }
             continue
         try:
@@ -131,6 +142,15 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             full_rows[name] = rows
             total_observations = len(rows)
             returned_rows = rows[-MAX_RETURNED_OBSERVATIONS:]
+            session_status = quality.get("market_session_status", "unknown")
+            source_cache_status = frame.attrs.get("cache_status", "unknown")
+            freshness_status = (
+                "unavailable" if not rows else
+                "market_closed" if session_status != "open" else
+                "stale" if quality.get("stale") else
+                "stale_cache" if source_cache_status == "stale_if_error" else
+                "fresh"
+            )
             providers[name] = {
                 "status": "available" if rows else "unavailable",
                 "observations": returned_rows,
@@ -138,6 +158,14 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "observations_returned": len(returned_rows),
                 "observations_truncated": total_observations > len(returned_rows),
                 "quality": quality,
+                "freshness_status": freshness_status,
+                "source_fetched_at_utc": (
+                    frame.attrs.get("source_fetched_at_utc")
+                    or frame.attrs.get("retrieved_at_utc")
+                ),
+                "cache_status": source_cache_status,
+                "cache_age_seconds": frame.attrs.get("cache_age_seconds"),
+                "stale_cache_fallback": bool(frame.attrs.get("stale_cache_fallback")),
                 "error": None if rows else "No completed valid candles",
             }
         except Exception as exc:
@@ -147,6 +175,11 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "total_observations": 0, "observations_returned": 0,
                 "observations_truncated": False,
                 "quality": None, "error": f"Invalid provider data: {type(exc).__name__}",
+                "freshness_status": "invalid",
+                "source_fetched_at_utc": None,
+                "cache_status": "unknown",
+                "cache_age_seconds": None,
+                "stale_cache_fallback": False,
             }
 
     # Compare the complete cleaned series, not the mobile response excerpts.
@@ -271,6 +304,8 @@ def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
                 raise ValueError("Yahoo chart response contained no complete OHLC candles")
             frame.attrs["source"] = "Yahoo Finance (chart API)"
             frame.attrs["symbol"] = YAHOO_SYMBOL
+            frame.attrs["source_fetched_at_utc"] = datetime.now(timezone.utc).isoformat()
+            frame.attrs["retrieved_at_utc"] = frame.attrs["source_fetched_at_utc"]
             _YAHOO_429_STREAK = 0
             _YAHOO_COOLDOWN_UNTIL = 0.0
             return frame
@@ -295,16 +330,43 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
         now = time.monotonic()
         cached = _YAHOO_CACHE.get(key)
         ttl = _YAHOO_CACHE_TTL_SECONDS.get(tf.upper(), 60)
-        if cached and now - cached[0] < ttl:
-            return cached[1].copy()
+        cached_age = now - cached[0] if cached else None
+        if cached and cached_age is not None and cached_age < ttl:
+            frame = cached[1].copy(deep=True)
+            frame.attrs = dict(cached[1].attrs)
+            frame.attrs["cache_status"] = "hit"
+            frame.attrs["cache_age_seconds"] = round(cached_age, 2)
+            return frame
         if now < _YAHOO_COOLDOWN_UNTIL:
             remaining = int(_YAHOO_COOLDOWN_UNTIL - now)
+            if cached:
+                frame = cached[1].copy(deep=True)
+                frame.attrs = dict(cached[1].attrs)
+                frame.attrs["cache_status"] = "stale_if_error"
+                frame.attrs["cache_age_seconds"] = round(cached_age or 0.0, 2)
+                frame.attrs["stale_cache_fallback"] = True
+                frame.attrs["last_fetch_error"] = f"Yahoo rate-limit cooldown active ({remaining}s)"
+                return frame
             raise YahooRateLimitError(
                 f"Yahoo rate-limit cooldown active ({remaining}s remaining); "
-                "cached data unavailable or expired"
+                "no cached candles are available"
             )
-        frame = _fetch_yahoo_uncached(tf, interval, period)
-        _YAHOO_CACHE[key] = (time.monotonic(), frame.copy())
+        try:
+            frame = _fetch_yahoo_uncached(tf, interval, period)
+        except YahooRateLimitError as exc:
+            if cached:
+                frame = cached[1].copy(deep=True)
+                frame.attrs = dict(cached[1].attrs)
+                frame.attrs["cache_status"] = "stale_if_error"
+                frame.attrs["cache_age_seconds"] = round(cached_age or 0.0, 2)
+                frame.attrs["stale_cache_fallback"] = True
+                frame.attrs["last_fetch_error"] = str(exc)[:180]
+                return frame
+            raise
+        frame.attrs["cache_status"] = "miss"
+        frame.attrs["cache_age_seconds"] = 0.0
+        frame.attrs["stale_cache_fallback"] = False
+        _YAHOO_CACHE[key] = (time.monotonic(), frame.copy(deep=True))
         return frame
 
 

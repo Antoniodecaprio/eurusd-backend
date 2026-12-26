@@ -127,6 +127,24 @@ def test_local_per_minute_budget_prevents_excess_provider_requests(mock_get):
 
 
 @patch("v6.twelvedata.requests.get")
+def test_invalid_provider_credentials_enter_configuration_cooldown(mock_get):
+    response = Mock()
+    response.status_code = 401
+    response.headers = {}
+    response.json.return_value = {
+        "code": 401, "message": "Invalid API key", "status": "error"
+    }
+    mock_get.return_value = response
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
+        with pytest.raises(provider.TwelveDataConfigurationError, match="Invalid API key"):
+            provider.fetch_candles("H1")
+        with pytest.raises(provider.TwelveDataConfigurationError, match="cooldown active"):
+            provider.fetch_candles("H1")
+    assert mock_get.call_count == 1
+    assert provider._COOLDOWN_UNTIL - provider.monotonic() > 290
+
+
+@patch("v6.twelvedata.requests.get")
 def test_transient_timeout_without_cache_suppresses_immediate_retries(mock_get):
     mock_get.side_effect = requests.Timeout("upstream timeout")
     with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):

@@ -308,11 +308,15 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(service.status()["live_data_status"], "connected_no_quotes_seen")
 
         old = datetime.now(timezone.utc) - timedelta(seconds=180)
-        service._latest["EURGBP"] = FXQuote(
-            "EUR", "GBP", .855, .8552, old,
-            "BiQuote:ScoreCM.com", old,
-        )
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP",
+            "bid": .855,
+            "ask": .8552,
+            "timestamp": old.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
         state = service.status()
+        self.assertIn("EURGBP", state["last_tick_by_symbol"])
         self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
 
@@ -323,11 +327,15 @@ class SyntheticCaptureTests(unittest.TestCase):
         old_event = now - timedelta(hours=48)
         recent_receipt = now - timedelta(seconds=1)
         service._state["connected"] = True
-        service._latest["EURGBP"] = FXQuote(
-            "EUR", "GBP", .855, .8552, old_event,
-            "BiQuote:ScoreCM.com", recent_receipt,
-        )
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP",
+            "bid": .855,
+            "ask": .8552,
+            "timestamp": old_event.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
         state = service.status()
+        self.assertIn("EURGBP", state["last_tick_by_symbol"])
         self.assertEqual(
             state["live_data_status"],
             "connected_with_stale_quote_events",

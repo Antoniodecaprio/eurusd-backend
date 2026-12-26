@@ -62,14 +62,14 @@ def _retry_after_seconds(response: Any) -> float | None:
     if not raw:
         return None
     try:
-        return max(0.0, min(float(raw), _COOLDOWN_MAX_SECONDS))
+        return max(0.0, min(float(raw), 30.0 * 24.0 * 3600.0))
     except (TypeError, ValueError):
         try:
             retry_at = parsedate_to_datetime(raw)
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=timezone.utc)
             seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
-            return max(0.0, min(seconds, _COOLDOWN_MAX_SECONDS))
+            return max(0.0, min(seconds, 30.0 * 24.0 * 3600.0))
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -82,10 +82,11 @@ def _start_cooldown(seconds: float | None = None) -> float:
             _COOLDOWN_BASE_SECONDS * (2 ** min(_429_STREAK - 1, 4)),
             _COOLDOWN_MAX_SECONDS,
         )
-        duration = max(0.0, min(
-            seconds if seconds is not None else backoff,
-            _COOLDOWN_MAX_SECONDS,
-        ))
+        # A provider-supplied Retry-After takes precedence over our shorter
+        # exponential backoff. Never retry earlier than the upstream request.
+        duration = (
+            max(0.0, seconds) if seconds is not None else backoff
+        )
         _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + duration)
         return duration
 

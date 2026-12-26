@@ -30,6 +30,7 @@ def _payload():
 def _success_response():
     response = Mock()
     response.status_code = 200
+    response.headers = {"api-credits-used": "1", "api-credits-left": "7"}
     response.json.return_value = _payload()
     return response
 
@@ -45,6 +46,8 @@ def test_success_is_cached_and_source_fetch_time_is_preserved(mock_get):
     assert first.index.is_monotonic_increasing
     assert first.index.tz is not None
     assert first.attrs["cache_status"] == "miss"
+    assert first.attrs["api_credits_used"] == 1
+    assert first.attrs["api_credits_left"] == 7
     assert second.attrs["cache_status"] == "hit"
     assert second.attrs["source_fetched_at_utc"] == first.attrs["source_fetched_at_utc"]
     assert second.attrs["cache_age_seconds"] >= 0
@@ -54,12 +57,17 @@ def test_success_is_cached_and_source_fetch_time_is_preserved(mock_get):
 def test_http_429_respects_retry_after_and_suppresses_repeated_requests(mock_get):
     response = Mock()
     response.status_code = 429
-    response.headers = {"Retry-After": "120"}
+    response.headers = {"Retry-After": "120", "api-credits-used": "8", "api-credits-left": "0"}
+    response.json.return_value = {
+        "code": 429, "message": "API credits per minute reached", "status": "error"
+    }
     mock_get.return_value = response
 
     with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
-        with pytest.raises(provider.TwelveDataRateLimitError, match="HTTP 429"):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="API credits per minute reached") as error:
             provider.fetch_candles("H1")
+        assert "api_credits_used=8" in str(error.value)
+        assert "api_credits_left=0" in str(error.value)
         assert provider._COOLDOWN_UNTIL - provider.monotonic() > 110
         with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
             provider.fetch_candles("H1")

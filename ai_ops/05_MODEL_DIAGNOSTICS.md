@@ -31,3 +31,10 @@
 - Three main float64 matrices (close/high/low) are each approximately 1.83 MiB for 5,000 × 48, approximately 5.49 MiB combined. This is a lower-bound array accounting, not a full process memory profile.
 - Instrumentation commits: `d9d7e82c2a458b665d5485c9459401af93acf375` adds gated per-stage RSS and elapsed-time records; `89ad1079a10c16544fbe39bddcb5cfdabbee0219` adds post-response +2s/pre-GC and post-`gc.collect()` RSS samples.
 - Current conclusion: neither full-matrix response serialization nor multi-scenario matrix retention nor currency-derived fitting explains the observed 83.3 MB based on source. Root cause and 191.9s runtime breakdown remain unmeasured. Do not patch based on array-size arithmetic alone.
+
+
+## 2026-12-26 — T01 cold-import hypothesis
+- Static trace of the forecast-path call chain found no lazy imports or runtime use of sklearn, statsmodels, numba, arch, or scipy; no JIT call/decorator appears in the adaptive path simulation. The specific 40–80 MB lazy-import hypothesis is not supported by source.
+- Render deploy is live and `V6_MEM_PROFILE` is configured. CI passed.
+- Runtime module-count deltas and stage RSS remain unmeasured because this session could not issue a live API request. No RSS conclusion should be inferred from source inspection.
+- Next decisive measurement remains one H1/48/5000 request followed by stage and post-GC log retrieval.

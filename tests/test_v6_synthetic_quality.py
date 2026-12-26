@@ -54,7 +54,7 @@ class SyntheticQualityTests(unittest.TestCase):
         result = certify_candle(candle, "M15")
         self.assertFalse(result["model_eligible"])
         self.assertIn(
-            "component_receipt_timestamp_skew_exceeds_limit",
+            "component_receipt_timestamp_skew_missing",
             result["quality_reasons"],
         )
 
@@ -64,6 +64,10 @@ class SyntheticQualityTests(unittest.TestCase):
         result = certify_candle(candle, "M15")
         self.assertFalse(result["model_eligible"])
         self.assertIn("component_receipt_timestamps_unverified", result["quality_reasons"])
+        self.assertNotIn(
+            "component_receipt_timestamp_skew_exceeds_limit",
+            result["quality_reasons"],
+        )
 
     def test_sparse_or_gappy_candle_is_rejected(self):
         candle = self.candle()

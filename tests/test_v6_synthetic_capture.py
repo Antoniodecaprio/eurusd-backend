@@ -345,18 +345,47 @@ class SyntheticCaptureTests(unittest.TestCase):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)
         service._state["connected"] = True
-        service._state["last_tick_by_symbol"] = {
-            "EURGBP": {
-                "available_at": now.isoformat(),
-                "event_timestamp": now.isoformat(),
-                "source": "BiQuote:ScoreCM.com",
-            }
-        }
+        service._latest["EURGBP"] = FXQuote(
+            "EUR", "GBP", .855, .8552, now,
+            "BiQuote:ScoreCM.com", now,
+        )
         state = service.status()
         self.assertEqual(state["live_data_status"], "mixed_quote_freshness")
         self.assertEqual(state["fresh_quote_symbols_count"], 1)
         self.assertEqual(state["missing_quote_symbols_count"], 6)
         self.assertLess(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 5)
+
+
+    def test_recent_history_seed_is_reported_as_stale_not_missing_or_live(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc)
+        old_event = now - timedelta(hours=48)
+        for symbol, base, quote, bid in (
+            ("EURGBP", "EUR", "GBP", .855),
+            ("GBPUSD", "GBP", "USD", 1.27),
+            ("EURJPY", "EUR", "JPY", 160.0),
+            ("USDJPY", "USD", "JPY", 147.0),
+            ("EURCHF", "EUR", "CHF", .95),
+            ("USDCHF", "USD", "CHF", .88),
+            ("EURUSD", "EUR", "USD", 1.08),
+        ):
+            service._latest[symbol] = FXQuote(
+                base, quote, bid, bid + .0002, old_event, "BiQuote:ScoreCM.com"
+            )
+        service._state["connected"] = True
+        state = service.status()
+        self.assertEqual(state["fresh_quote_symbols_count"], 0)
+        self.assertEqual(state["stale_quote_symbols_count"], 7)
+        self.assertEqual(state["missing_quote_symbols_count"], 0)
+        self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
+        self.assertTrue(all(
+            item["observation_origin"] == "recent_history_seed"
+            for item in state["last_tick_by_symbol"].values()
+        ))
+        self.assertTrue(all(
+            value is None
+            for value in state["last_tick_receipt_age_seconds_by_symbol"].values()
+        ))
 
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)

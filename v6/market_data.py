@@ -177,7 +177,9 @@ def fetch_timeframe(
     if candles.empty:
         raise MarketDataError(f"No completed {tf} candles available")
     return candles, {
-        "symbol": SYMBOL,
+        "symbol": SYMBOL,  # legacy identifier retained for client compatibility
+        "normalized_symbol": "EUR/USD",
+        "provider_symbol": candles.attrs.get("symbol", SYMBOL),
         "timeframe": tf,
         "source": quality.get("source", "unknown"),
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),

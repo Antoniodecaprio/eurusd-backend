@@ -15,6 +15,7 @@ from .synthetic_fx import FXQuote
 
 RAW_TICK_SERIES_PREFIX = "BIQUOTE_TICK:"
 SYNTHETIC_CANDLE_SERIES_PREFIX = "SYNTHETIC_EURUSD:"
+SYNTHETIC_CLOSE_SERIES_PREFIX = "SYNTHETIC_EURUSD_CLOSE:"
 
 
 def _utc_iso(value: datetime | None) -> str | None:
@@ -44,9 +45,13 @@ def _content_snapshot(
         identity, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")).hexdigest()
     times = [
-        str(row.get("observed_at") or row.get("time"))
+        str(
+            row.get("observed_at")
+            or row.get("time")
+            or row.get("bar_open_time")
+        )
         for row in observations
-        if row.get("observed_at") or row.get("time")
+        if row.get("observed_at") or row.get("time") or row.get("bar_open_time")
     ]
     return {
         "snapshot_id": digest,
@@ -198,6 +203,69 @@ def load_tick_archive_watermarks(
             if stamp > latest.get(symbol, datetime.min.replace(tzinfo=timezone.utc)):
                 latest[symbol] = stamp
     return latest
+
+
+
+
+def persist_synthetic_close_series(
+    route_name: str,
+    timeframe: str,
+    observations: Iterable[dict[str, Any]],
+    *,
+    provider: str = "synthetic_fx_close_proxy_v1",
+    store: IntelligenceStore | None = None,
+) -> dict[str, Any]:
+    """Persist close-only derived cross series without misrepresenting OHLC."""
+    route = str(route_name).strip().upper()
+    tf = str(timeframe).strip().upper()
+    if route not in {"GBP", "JPY", "CHF"} or tf not in {"M15", "H1", "H4", "D1"}:
+        raise ValueError("unsupported synthetic close route or timeframe")
+    rows = [dict(row) for row in observations]
+    for row in rows:
+        if not row.get("bar_open_time") or row.get("close_proxy") is None:
+            raise ValueError("synthetic close row requires bar_open_time and close_proxy")
+        row["model_eligible"] = False
+        row["price_semantics"] = "synthetic_cross_of_completed_component_bar_closes"
+        row["has_intrabar_ohlc"] = False
+        row["has_bid_ask"] = False
+        row.setdefault("receipt_timing_verified", False)
+    snapshot = _content_snapshot(
+        f"{SYNTHETIC_CLOSE_SERIES_PREFIX}{route}:{tf}", provider, rows
+    )
+    target = store or IntelligenceStore(request_timeout=8.0)
+    saved = bool(target.save_source_series_snapshot(snapshot))
+    return {
+        "status": "saved_or_existing" if saved else "not_confirmed",
+        "snapshot_id": snapshot["snapshot_id"],
+        "series_id": snapshot["series_id"],
+        "rows": len(rows),
+        "model_eligible_rows": 0,
+    }
+
+
+def load_synthetic_close_series(
+    route_name: str,
+    timeframe: str,
+    *,
+    limit: int = 3000,
+    store: IntelligenceStore | None = None,
+) -> list[dict[str, Any]]:
+    """Load latest revision per bar-open timestamp from close-proxy snapshots."""
+    route = str(route_name).strip().upper()
+    tf = str(timeframe).strip().upper()
+    series_id = f"{SYNTHETIC_CLOSE_SERIES_PREFIX}{route}:{tf}"
+    snapshots = _load_series_snapshots(series_id, limit=100, store=store)
+    by_time: dict[str, dict[str, Any]] = {}
+    for snapshot in reversed(snapshots):
+        for row in snapshot.get("observations") or []:
+            stamp = str(row.get("bar_open_time") or "")
+            if stamp:
+                candidate = dict(row)
+                candidate["archive_snapshot_id"] = snapshot.get("snapshot_id")
+                by_time[stamp] = candidate
+    rows = [by_time[key] for key in sorted(by_time)]
+    requested = max(1, min(int(limit), 10000))
+    return rows[-requested:]
 
 
 def load_tick_quotes(

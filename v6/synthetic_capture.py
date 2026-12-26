@@ -28,7 +28,6 @@ from .synthetic_fx import (
     SyntheticFXError,
     aggregate_synthetic_candles,
     reconstruct_cross,
-    reconstruct_standard_routes_with_diagnostics,
 )
 from .synthetic_quality import certify_candles
 
@@ -45,6 +44,11 @@ ROUTE_COMPONENTS = {
     "GBP": frozenset({"EURGBP", "GBPUSD"}),
     "JPY": frozenset({"EURJPY", "USDJPY"}),
     "CHF": frozenset({"EURCHF", "USDCHF"}),
+}
+ROUTE_PATHS = {
+    "GBP": ("EUR", "GBP", "USD"),
+    "JPY": ("EUR", "JPY", "USD"),
+    "CHF": ("EUR", "CHF", "USD"),
 }
 
 
@@ -545,84 +549,90 @@ class SyntheticCaptureService:
                 self._history[symbol] = self._history[symbol][-MAX_QUOTES_PER_SYMBOL:]
             latest = dict(self._latest)
 
-        book = FXQuoteBook(latest.values())
-        route_result = reconstruct_standard_routes_with_diagnostics(
-            book,
-            as_of=received_at,
-            max_component_age=timedelta(seconds=10),
-            max_component_skew=timedelta(seconds=1),
-            max_component_receipt_skew=timedelta(seconds=1),
+        route_name = next(
+            (
+                name for name, component_symbols in ROUTE_COMPONENTS.items()
+                if symbol in component_symbols
+            ),
+            None,
         )
-        routes = route_result["routes"]
-        failures = route_result["failures"]
-        for route_name, component_symbols in ROUTE_COMPONENTS.items():
-            # A tick may update only the routes that actually contain that
-            # currency pair. Do not create artificial observations for
-            # untouched routes using unchanged cached quotes.
-            if symbol not in component_symbols:
-                continue
-            synthetic = routes.get(route_name)
-            if synthetic is None:
-                reason = failures.get(route_name, "route_unavailable")
-                with self._lock:
-                    counts = self._state["route_rejection_counts"][route_name]
-                    counts[reason] = counts.get(reason, 0) + 1
-                    self._state["last_route_rejections"][route_name] = {
-                        "reason": reason,
-                        "event_time": quote.timestamp.isoformat(),
-                        "received_at": received_at.isoformat(),
-                    }
-                continue
-            # Historical REST seed has no local receipt timestamps. It may
-            # initialise state, but it cannot enter a live-certified path until
-            # both component legs have been observed by this process.
-            if not synthetic.availability_timestamps_verified:
-                reason = "component_receipt_timestamps_unverified"
-                with self._lock:
-                    counts = self._state["route_rejection_counts"][route_name]
-                    counts[reason] = counts.get(reason, 0) + 1
-                    self._state["last_route_rejections"][route_name] = {
-                        "reason": reason,
-                        "event_time": quote.timestamp.isoformat(),
-                        "received_at": received_at.isoformat(),
-                    }
-                continue
-            identity = (synthetic.timestamp, synthetic.available_at)
+        # The direct EURUSD tick is a separate reference observation, not a
+        # component in any cross route. Do not run synthetic reconstruction.
+        if route_name is None:
+            return
+
+        book = FXQuoteBook(latest.values())
+        try:
+            synthetic = reconstruct_cross(
+                ROUTE_PATHS[route_name],
+                book,
+                as_of=received_at,
+                max_component_age=timedelta(seconds=10),
+                max_component_skew=timedelta(seconds=1),
+                max_component_receipt_skew=timedelta(seconds=1),
+            )
+        except SyntheticFXError as exc:
+            reason = str(exc)
             with self._lock:
-                if identity in self._route_seen[route_name]:
-                    continue
-                if self._route_seen[route_name]:
-                    newest = max(self._route_seen[route_name], key=lambda item: item[1])
-                    if synthetic.available_at <= newest[1]:
-                        continue
-                self._route_seen[route_name].add(identity)
-                if len(self._route_seen[route_name]) > 4000:
-                    self._route_seen[route_name] = set(sorted(
-                        self._route_seen[route_name], key=lambda item: item[1]
-                    )[-2000:])
-                self._state["route_observations"][route_name] += 1
-                self._state["live_route_observations"][route_name] += 1
-                bucket_keys = []
-                for timeframe, seconds in TIMEFRAMES.items():
-                    start = _bucket_start(synthetic.timestamp, seconds)
-                    key = (route_name, timeframe, start)
-                    if key in self._finalized:
-                        continue
-                    self._route_buckets.setdefault(key, []).append(synthetic)
-                    bucket_keys.append(key)
-                self._state["last_route_diagnostics"][route_name] = {
-                    "event_timestamp": synthetic.timestamp.isoformat(),
-                    "available_at": synthetic.available_at.isoformat(),
-                    "bid": synthetic.bid,
-                    "ask": synthetic.ask,
-                    "mid": synthetic.mid,
-                    "spread": synthetic.spread,
-                    "component_skew_ms": synthetic.component_skew_ms,
-                    "component_receipt_skew_ms": synthetic.component_receipt_skew_ms,
-                    "max_component_age_ms": synthetic.max_component_age_ms,
-                    "availability_timestamps_verified": synthetic.availability_timestamps_verified,
-                    "source_signature": list(synthetic.component_sources),
+                counts = self._state["route_rejection_counts"][route_name]
+                counts[reason] = counts.get(reason, 0) + 1
+                self._state["last_route_rejections"][route_name] = {
+                    "reason": reason,
+                    "event_time": quote.timestamp.isoformat(),
+                    "received_at": received_at.isoformat(),
                 }
+            return
+
+        # Historical REST seed has no local receipt timestamps. It may
+        # initialise state, but it cannot enter a live-certified path until
+        # both component legs have been observed by this process.
+        if not synthetic.availability_timestamps_verified:
+            reason = "component_receipt_timestamps_unverified"
+            with self._lock:
+                counts = self._state["route_rejection_counts"][route_name]
+                counts[reason] = counts.get(reason, 0) + 1
+                self._state["last_route_rejections"][route_name] = {
+                    "reason": reason,
+                    "event_time": quote.timestamp.isoformat(),
+                    "received_at": received_at.isoformat(),
+                }
+            return
+
+        identity = (synthetic.timestamp, synthetic.available_at)
+        with self._lock:
+            if identity in self._route_seen[route_name]:
+                return
+            if self._route_seen[route_name]:
+                newest = max(self._route_seen[route_name], key=lambda item: item[1])
+                if synthetic.available_at <= newest[1]:
+                    return
+            self._route_seen[route_name].add(identity)
+            if len(self._route_seen[route_name]) > 4000:
+                self._route_seen[route_name] = set(sorted(
+                    self._route_seen[route_name], key=lambda item: item[1]
+                )[-2000:])
+            self._state["route_observations"][route_name] += 1
+            self._state["live_route_observations"][route_name] += 1
+            for timeframe, seconds in TIMEFRAMES.items():
+                start = _bucket_start(synthetic.timestamp, seconds)
+                key = (route_name, timeframe, start)
+                if key in self._finalized:
+                    continue
+                self._route_buckets.setdefault(key, []).append(synthetic)
+            self._state["last_route_diagnostics"][route_name] = {
+                "event_timestamp": synthetic.timestamp.isoformat(),
+                "available_at": synthetic.available_at.isoformat(),
+                "bid": synthetic.bid,
+                "ask": synthetic.ask,
+                "mid": synthetic.mid,
+                "spread": synthetic.spread,
+                "component_skew_ms": synthetic.component_skew_ms,
+                "component_receipt_skew_ms": synthetic.component_receipt_skew_ms,
+                "max_component_age_ms": synthetic.max_component_age_ms,
+                "availability_timestamps_verified": synthetic.availability_timestamps_verified,
+                "source_signature": list(synthetic.component_sources),
+            }
+
 
     def _finalize_due_buckets(self, now: datetime) -> None:
         grace = max(5.0, min(180.0, float(os.getenv("V6_SYNTHETIC_BUCKET_GRACE_SECONDS", "60"))))

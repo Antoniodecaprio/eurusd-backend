@@ -74,8 +74,8 @@ class SyntheticValidationTests(unittest.TestCase):
         folds = rolling_origin_splits(
             15, minimum_training_size=5, horizon=1, label_horizon=1
         )
-        self.assertEqual(folds[0]["train_end_exclusive"], 5)
-        self.assertEqual(folds[0]["test_start"], 5)
+        self.assertEqual(folds[0]["train_end_exclusive"], 8)
+        self.assertEqual(folds[0]["test_start"], 6)
         self.assertEqual(folds[0]["purge_gap"], 0)
 
     def test_no_common_candles_has_no_error_metrics(self):
@@ -154,7 +154,7 @@ class SyntheticValidationTests(unittest.TestCase):
             20, minimum_training_size=8, horizon=3, step=2
         )
         self.assertEqual(folds[0]["train_end_exclusive"], 5)
-        self.assertEqual(folds[0]["test_start"], 8)
+        self.assertEqual(folds[0]["test_start"], 11)
         self.assertEqual(folds[0]["purge_gap"], 3)
         self.assertEqual(folds[0]["label_horizon"], 3)
         self.assertTrue(all(

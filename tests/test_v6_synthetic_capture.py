@@ -67,6 +67,38 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertNotIn("EURGBP", service._latest)
         self.assertEqual(service.status()["ticks_rejected"], 1)
 
+
+    def test_capture_records_rejection_reason_for_receipt_skew(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc)
+        event = now.replace(microsecond=0)
+        seed_event = event - timedelta(seconds=1)
+        delayed_receipt = now - timedelta(seconds=2)
+        service._latest["GBPUSD"] = FXQuote(
+            "GBP", "USD", 1.2700, 1.2702,
+            seed_event, "BiQuote:ScoreCM.com", delayed_receipt,
+        )
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP",
+            "bid": .8550,
+            "ask": .8552,
+            "timestamp": event.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(state["route_observations"]["GBP"], 0)
+        self.assertIn("GBP", state["last_route_rejections"])
+        self.assertIn(
+            "receipt timestamps",
+            state["last_route_rejections"]["GBP"]["reason"],
+        )
+        self.assertGreater(
+            state["route_rejection_counts"]["GBP"][
+                state["last_route_rejections"]["GBP"]["reason"]
+            ],
+            0,
+        )
+
     def test_out_of_order_live_tick_does_not_replace_newer_quote(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)

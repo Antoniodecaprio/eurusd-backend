@@ -188,9 +188,11 @@ def fetch_provider_evidence(timeframe: str, *,
         twelve_error = f"Twelve Data request failed: {type(exc).__name__}"
 
     try:
+        # Bound the Yahoo request so a stalled provider cannot hold the
+        # synchronous Provider Audit route open indefinitely.
         yahoo_frame = yf.Ticker(YAHOO_SYMBOL).history(
             period=period, interval=interval, auto_adjust=False,
-            actions=False, raise_errors=True,
+            actions=False, timeout=12, raise_errors=True,
         )
         if yahoo_frame is not None and yahoo_frame.empty:
             yahoo_frame = None

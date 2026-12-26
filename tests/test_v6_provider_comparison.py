@@ -39,6 +39,22 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["comparison"]["matched_candles"], 4)
         self.assertAlmostEqual(result["comparison"]["latest_close_difference_pips"], 0.6)
         self.assertEqual(result["comparison"]["status"], "compared")
+        pair = result["comparison"]["pairwise_comparisons"][0]
+        self.assertEqual(pair["matched_candles"], 4)
+        self.assertAlmostEqual(
+            pair["close_difference_metrics"]["mean_absolute_difference_pips"], 0.6
+        )
+        self.assertEqual(
+            pair["close_difference_metrics"]["above_tolerance_count"], 4
+        )
+        self.assertEqual(
+            pair["close_difference_metrics"]["above_tolerance_pct"], 100.0
+        )
+        self.assertAlmostEqual(
+            pair["ohlc_difference_metrics"]["high"]["max_absolute_difference_pips"],
+            0.6,
+        )
+        self.assertEqual(len(pair["largest_ohlc_divergences"]["close"]), 3)
 
     @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.provider_comparison._fetch_twelve")
@@ -54,6 +70,26 @@ class ProviderComparisonTests(unittest.TestCase):
 
     @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.provider_comparison._fetch_twelve")
+    def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
+        left = self.frame(starts, [1.10, 1.10, 1.10, 1.10])
+        right = self.frame(starts, [1.10, 1.10006, 1.10008, 1.10])
+        result = compare_provider_frames(
+            left, right, "M15", now=pd.Timestamp("2026-11-27T09:05:00Z")
+        )
+        pair = result["comparison"]["pairwise_comparisons"][0]
+        metrics = pair["close_difference_metrics"]
+        self.assertEqual(pair["matched_candles"], 4)
+        self.assertAlmostEqual(metrics["mean_signed_difference_pips"], -0.35)
+        self.assertAlmostEqual(metrics["mean_absolute_difference_pips"], 0.35)
+        self.assertAlmostEqual(metrics["max_absolute_difference_pips"], 0.8)
+        self.assertEqual(metrics["above_tolerance_count"], 2)
+        self.assertEqual(metrics["above_tolerance_pct"], 50.0)
+        self.assertEqual(
+            pair["largest_ohlc_divergences"]["close"][0]["candle_open_utc"],
+            starts[2].isoformat(),
+        )
+
     def test_yahoo_failure_does_not_hide_twelve_data(self, twelve, yahoo):
         twelve.return_value = self.frame(
             pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

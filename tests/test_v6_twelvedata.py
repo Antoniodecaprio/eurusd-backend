@@ -60,9 +60,24 @@ def test_http_429_respects_retry_after_and_suppresses_repeated_requests(mock_get
     with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
         with pytest.raises(provider.TwelveDataRateLimitError, match="HTTP 429"):
             provider.fetch_candles("H1")
+        assert provider._COOLDOWN_UNTIL - provider.monotonic() > 110
         with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
             provider.fetch_candles("H1")
 
+    assert mock_get.call_count == 1
+
+
+@patch("v6.twelvedata.requests.get")
+def test_long_provider_retry_after_is_not_shortened_by_local_backoff(mock_get):
+    response = Mock()
+    response.status_code = 429
+    response.headers = {"Retry-After": "1800"}
+    mock_get.return_value = response
+
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="HTTP 429"):
+            provider.fetch_candles("M15")
+    assert provider._COOLDOWN_UNTIL - provider.monotonic() > 1700
     assert mock_get.call_count == 1
 
 

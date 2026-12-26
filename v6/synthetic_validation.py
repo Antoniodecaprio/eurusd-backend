@@ -174,6 +174,7 @@ def score_directional_probabilities(
         "baseline_probability": baseline_probability,
         "brier_score": brier,
         "log_loss": logloss,
+        "brier_skill_vs_baseline": skill,
         "brier_skill_vs_climatology": skill,
         "expected_calibration_error": ece,
         "max_calibration_error": max_calibration_error,
@@ -194,18 +195,18 @@ def rolling_origin_splits(
 
     horizon is the test-block length. label_horizon is the number of future bars
     needed to resolve each training target. For an H-bar return target, a
-    training row at t is usable at origin T only when t+H <= T. At least H-1
-    rows immediately before the test origin must therefore be excluded.
+    training row at t is usable at origin T only when t+H <= T. Training labels must mature strictly before the test origin, matching the
+    V6 currency-forecast training cutoff, so H rows are purged.
     """
     if n_observations < 1 or minimum_training_size < 1 or horizon < 1:
         raise SyntheticValidationError("sample size, training size and horizon must be positive")
     target_horizon = horizon if label_horizon is None else label_horizon
     if target_horizon < 1:
         raise SyntheticValidationError("label_horizon must be positive")
-    minimum_gap = target_horizon - 1
+    minimum_gap = target_horizon
     gap = minimum_gap if purge_gap is None else purge_gap
     if gap < minimum_gap:
-        raise SyntheticValidationError("purge_gap cannot be smaller than label_horizon - 1")
+        raise SyntheticValidationError("purge_gap cannot be smaller than label_horizon")
     stride = horizon if step is None else step
     if stride < 1:
         raise SyntheticValidationError("step must be positive")

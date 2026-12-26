@@ -397,8 +397,14 @@ def aggregate_synthetic_candles(
             "route": list(rows[0].route),
             "source_signatures": source_signatures,
             "source_mix_changed": len(source_signatures) > 1,
+            "price_semantics": "synthetic_quote_mid",
             "complete": False,
-            "completeness_note": "minimum quote count met; session coverage and gap policy not yet certified",
+            "model_eligible": False,
+            "quality_status": "coverage_not_certified",
+            "completeness_note": (
+                "minimum quote count met only; session coverage, inter-observation gaps, "
+                "source continuity and receipt-time availability must be certified before modelling"
+            ),
         })
     return candles
 

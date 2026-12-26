@@ -79,8 +79,8 @@ class SyntheticCaptureService:
             "ticks_rejected": 0,
             "out_of_order_ticks": 0,
             "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
-            "raw_tick_snapshots_persisted": 0,
-            "synthetic_candle_snapshots_persisted": 0,
+            "raw_tick_snapshots_saved_or_confirmed": 0,
+            "synthetic_candle_snapshots_saved_or_confirmed": 0,
             "last_error": None,
             "history_seed": {},
             "last_route_diagnostics": {},
@@ -141,8 +141,8 @@ class SyntheticCaptureService:
             from .synthetic_archive import persist_tick_quotes
             result = persist_tick_quotes(symbol, ticks, provider="BiQuote")
             with self._lock:
-                if result.get("status") == "persisted":
-                    self._state["raw_tick_snapshots_persisted"] += 1
+                if result.get("status") == "saved_or_existing":
+                    self._state["raw_tick_snapshots_saved_or_confirmed"] += 1
         except Exception as exc:
             self._update_state(last_archive_error=f"raw_ticks:{type(exc).__name__}")
             LOGGER.warning("Synthetic raw tick archive failed for %s: %s", symbol, type(exc).__name__)
@@ -154,8 +154,8 @@ class SyntheticCaptureService:
             from .synthetic_archive import persist_synthetic_candles
             result = persist_synthetic_candles(route, timeframe, candles)
             with self._lock:
-                if result.get("status") == "persisted":
-                    self._state["synthetic_candle_snapshots_persisted"] += 1
+                if result.get("status") == "saved_or_existing":
+                    self._state["synthetic_candle_snapshots_saved_or_confirmed"] += 1
                 self._state["last_candle_quality"][f"{route}:{timeframe}"] = {
                     "rows": len(candles),
                     "model_eligible_rows": result.get("model_eligible_rows", 0),
@@ -181,7 +181,8 @@ class SyntheticCaptureService:
                 try:
                     quotes, meta = future.result()
                     histories[symbol] = quotes
-                    self._archive_ticks(symbol, quotes)
+                    # Raw pair histories are appended below in one bounded
+                    # combined batch, reducing Supabase write amplification.
                     with self._lock:
                         self._state["history_seed"][symbol] = {
                             "status": "available",
@@ -227,6 +228,8 @@ class SyntheticCaptureService:
                     key=lambda item: (item.timestamp, item.available_at or item.timestamp),
                 )[-MAX_QUOTES_PER_SYMBOL:]
         if all_quotes:
+            for start in range(0, len(all_quotes), 500):
+                self._archive_ticks("ALL", all_quotes[start:start + 500])
             self._replay_history(all_quotes)
         self._update_state(
             history_seed_status="partial" if errors else "available",
@@ -417,14 +420,15 @@ class SyntheticCaptureService:
             for symbol in due:
                 self._raw_buffer[symbol].clear()
             elapsed = monotonic() - self._last_flush_monotonic
-            if elapsed >= 30.0:
+            if elapsed >= 300.0:
                 for symbol, buffer in self._raw_buffer.items():
                     if buffer and symbol not in due:
                         due[symbol] = list(buffer)
                         buffer.clear()
                 self._last_flush_monotonic = monotonic()
-        for symbol, ticks in due.items():
-            self._archive_ticks(symbol, ticks)
+        combined = [quote for ticks in due.values() for quote in ticks]
+        for start in range(0, len(combined), 500):
+            self._archive_ticks("ALL", combined[start:start + 500])
 
     def _run(self) -> None:
         if not self.enabled:

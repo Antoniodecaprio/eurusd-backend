@@ -34,6 +34,26 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertGreater(status["open_bucket_count"], 0)
 
 
+
+    def test_raw_archive_buffer_keeps_latest_quote_per_pair_and_event_second(self):
+        service = SyntheticCaptureService(enabled=False)
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP", "bid": .8550, "ask": .8552,
+            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        service._accept_live_tick("EURGBP", {
+            "symbol": "EURGBP", "bid": .8551, "ask": .8553,
+            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        archive_buffer = service._raw_buffer["EURGBP"]
+        self.assertEqual(len(archive_buffer), 1)
+        self.assertAlmostEqual(archive_buffer[0].bid, .8551)
+        # The raw audit buffer is sampled; live route aggregation still receives
+        # every distinct quote update when the other leg is available.
+
     def test_future_dated_live_quote_is_rejected_before_latest_state(self):
         service = SyntheticCaptureService(enabled=False)
         future = datetime.now(timezone.utc) + timedelta(seconds=20)

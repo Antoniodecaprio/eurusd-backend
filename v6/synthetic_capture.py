@@ -224,7 +224,31 @@ class SyntheticCaptureService:
             )
             LOGGER.warning("Raw synthetic tick archive cleanup failed: %s", type(exc).__name__)
 
+    def _load_raw_archive_watermarks(self) -> None:
+        """Restore per-pair durable event watermarks after process restart."""
+        try:
+            from .synthetic_archive import load_tick_archive_watermarks
+            watermarks = load_tick_archive_watermarks(limit=20)
+            with self._lock:
+                for symbol, stamp in watermarks.items():
+                    if symbol not in self._last_raw_archive_event:
+                        continue
+                    previous = self._last_raw_archive_event[symbol]
+                    if previous is None or stamp > previous:
+                        self._last_raw_archive_event[symbol] = stamp
+            self._update_state(
+                raw_archive_watermarks_loaded=len(watermarks),
+                raw_archive_watermarks_status="available",
+            )
+        except Exception as exc:
+            self._update_state(
+                raw_archive_watermarks_loaded=0,
+                raw_archive_watermarks_status=f"unavailable:{type(exc).__name__}",
+            )
+            LOGGER.warning("Raw archive watermark load failed: %s", type(exc).__name__)
+
     def _seed_history(self) -> None:
+        self._load_raw_archive_watermarks()
         histories: dict[str, list[FXQuote]] = {}
         errors: dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="biquote-history") as pool:

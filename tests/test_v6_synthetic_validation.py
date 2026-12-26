@@ -98,7 +98,7 @@ class SyntheticValidationTests(unittest.TestCase):
         self.assertGreater(result["brier_skill_vs_baseline"], 0)
         self.assertEqual(sum(x["count"] for x in result["calibration_bins"]), 4)
         self.assertGreater(result["log_loss"], 0)
-        self.assertAlmostEqual(result["brier_skill_vs_climatology"], 0.82)
+        self.assertAlmostEqual(result["brier_skill_vs_baseline"], 0.82)
         self.assertGreaterEqual(result["expected_calibration_error"], 0.0)
 
 
@@ -119,7 +119,7 @@ class SyntheticValidationTests(unittest.TestCase):
 
     def test_brier_skill_is_not_reported_without_origin_available_baseline(self):
         result = score_directional_probabilities([0.9, 0.1], [1, 0])
-        self.assertIsNone(result["brier_skill_vs_climatology"])
+        self.assertIsNone(result["brier_skill_vs_baseline"])
         self.assertIsNone(result["baseline_probability"])
 
     def test_invalid_baseline_probability_rejected(self):

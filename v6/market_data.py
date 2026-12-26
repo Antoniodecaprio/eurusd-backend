@@ -16,10 +16,11 @@ import yfinance as yf
 
 from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
+from . import oanda
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; Yahoo Finance fallback"
+SOURCE = "Twelve Data primary; OANDA authenticated fallback; Yahoo Finance secondary fallback"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -71,6 +72,17 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             if "429" in provider_error or "rate" in provider_error.lower() or "credit" in provider_error.lower():
                 with _cache_lock:
                     _rate_limited_until[key] = monotonic() + 120
+
+    # OANDA is an optional broker-authenticated independent source. It is
+    # preferred over Yahoo because its completed-candle endpoint is documented.
+    if frame is None and oanda.is_configured():
+        try:
+            frame = oanda.fetch_candles(
+                {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
+            )
+            frame.attrs["source"] = frame.attrs.get("source", "OANDA v20")
+        except Exception as exc:
+            provider_error = provider_error or f"OANDA request failed: {type(exc).__name__}"
 
     if frame is None:
         try:

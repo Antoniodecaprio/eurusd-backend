@@ -8,6 +8,13 @@ from v6.provider_comparison import compare_provider_frames, fetch_provider_evide
 
 
 class ProviderComparisonTests(unittest.TestCase):
+    def setUp(self):
+        # Provider retrieval tests must remain offline and deterministic.
+        patcher = patch("v6.provider_comparison.dukascopy_data.fetch_candles",
+                        side_effect=RuntimeError("Dukascopy disabled in unit test"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def frame(self, starts, closes=None):
         closes = closes or [1.10] * len(starts)
         return pd.DataFrame(

@@ -50,10 +50,11 @@ Route diagnostics report:
 - max-minus-min route midpoint in pips;
 - median absolute deviation of route log-midpoints, converted approximately to pips;
 - maximum route deviation from the log-median;
-- whether executable bid/ask intervals intersect;
-- route spread and source signatures.
+- whether route bid/ask quote intervals overlap (descriptive, not an execution or arbitrage test);
+- route spread and source signatures;
+- an explicit statement that source independence is not inferred from route diversity.
 
-These diagnostics do not manufacture a consensus price. Distinct currency paths may share the same provider, liquidity pool or upstream pricing source. Different routes are not necessarily independent observations. Source provenance must be considered separately from path diversity.
+These diagnostics do not manufacture a consensus price. Distinct currency paths may share the same provider, liquidity pool or upstream pricing source. Different routes are not necessarily independent observations. Source provenance must be considered separately from path diversity. A bid/ask interval is only an executable bound if the underlying component quotes are firm, simultaneously available and tradable; this core module does not yet verify those properties. The BIS describes spot FX as decentralized and fragmented across OTC venues and dealer liquidity pools, so there is no single universal consolidated spot price. The 2025 BIS execution-landscape review is relevant to this limitation.
 
 ## Synthetic candle construction
 
@@ -104,11 +105,12 @@ Evaluation must use:
 - point metrics (MAE, RMSE and signed bias) for price/return forecasts;
 - probability metrics (Brier score and log loss), reliability bins and calibration curves for directional forecasts;
 - prediction-interval empirical coverage, mean width and interval score, plus posterior-predictive checks before trusting simulated price distributions (Gelman et al., *Bayesian Data Analysis*, Chapter 6);
-- purging and embargo where target/label intervals overlap (López de Prado, *Advances in Financial Machine Learning*, Chapter 7);
+- a horizon-aware purge: if a training target at row t uses a future close at t+H, the target must mature strictly before a validation origin T; the current V6 currency forecaster uses the strict condition t+H < T. The helper therefore removes at least H rows before each test origin;
+- purging and embargo where target/label intervals overlap in non-chronological validation schemes (López de Prado, *Advances in Financial Machine Learning*, Chapter 7). In an expanding-window split with no post-test training rows, a separate post-test embargo is not needed; overlapping test blocks still create dependent errors and are marked;
 - regime-transition probabilities only where state definitions and transition estimates are fitted on past data and validated out of sample (Ross, *Introduction to Probability Models*, Chapter 4);
 - a baseline comparison against the current V6 model and simple random-walk/naive benchmarks.
 
-A candle source should only influence forecast probabilities after it demonstrates incremental out-of-sample value and stable calibration. A better-looking chart or lower in-sample error is not evidence.
+Brier skill is only reported when a baseline probability fixed using information available at the forecast origin is supplied; the realised prevalence of the scored test sample is not used as an oracle baseline. Reliability-bin ECE is reported as a descriptive calibration diagnostic and must be interpreted with bin counts and sample size. A candle source should only influence forecast probabilities after it demonstrates incremental out-of-sample value and stable calibration. A better-looking chart or lower in-sample error is not evidence.
 
 ## Dependency policy
 
@@ -119,6 +121,8 @@ The mathematical module uses only Python's standard library. No new runtime pack
 - Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading”, printed pp. 207–209; §5.2 “Bid-Ask Spread”.
 - Rob J. Hyndman and George Athanasopoulos, *Forecasting: Principles and Practice*, uploaded edition, §5.1 “Cross-validation”, pp. 58–59; Chapter 2, §2.6 “Evaluating forecast accuracy”.
 - Marcos López de Prado, *Advances in Financial Machine Learning*, Chapter 7, “Cross-Validation in Finance”, including purging and embargoing.
+- Chaboud, Chiquoine, Hjalmarsson and Loretan, Federal Reserve IFDP 905 (revised 2009) / BIS Working Paper 249 (2008), “Frequency of Observation and the Estimation of Integrated Volatility in Deep and Liquid Financial Markets”: sampling-frequency recommendations are market- and estimator-specific; their EUR/USD results must not be transferred mechanically to other provider pairs or quote feeds.
+- BIS, “The FX trade execution landscape through the prism of the 2025 BIS Triennial Survey” (December 2025): OTC fragmentation and dealer internalisation mean provider quotes are venue-specific observations rather than one consolidated universal price.
 - Andrew Gelman et al., *Bayesian Data Analysis*, 3rd ed., Chapter 6, “Model Checking”, especially posterior predictive checking; Chapter 7, information criteria and cross-validation.
 - Sheldon M. Ross, *Introduction to Probability Models*, 12th ed., Chapter 4, “Markov Chains”, for conditional transition probabilities and state dependence.
 - Fenn, Howison, and others, “The Mirage of Triangular Arbitrage”, for executable bid/ask constraints and the importance of distinguishing indicative from executable prices.

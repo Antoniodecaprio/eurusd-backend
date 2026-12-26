@@ -81,6 +81,12 @@ RV = sum(r_i^2).
 A bipower-variation diagnostic:
 BV = (pi / 2) * sum(|r_i| * |r_{i-1}|).
 
+For two component log returns, cross-return variance must retain covariance:
+- Product route: Var(r1 + r2) = Var(r1) + Var(r2) + 2 Cov(r1,r2).
+- Ratio route: Var(r1 - r2) = Var(r1) + Var(r2) - 2 Cov(r1,r2).
+
+The implementation includes a covariance-aware two-leg propagation helper and rejects covariance values outside the positive-semidefinite bound |Cov| <= sqrt(Var(r1) Var(r2)). Assuming zero covariance without testing it can materially misstate synthetic volatility.
+
 For candle open O, high H, low L and close C, the module also reports:
 - Parkinson variance: ln(H/L)^2 / (4 ln 2)
 - Garman-Klass variance: 0.5 ln(H/L)^2 - (2 ln 2 - 1) ln(C/O)^2

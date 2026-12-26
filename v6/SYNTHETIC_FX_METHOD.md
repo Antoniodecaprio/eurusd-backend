@@ -138,3 +138,59 @@ The mathematical module uses only Python's standard library. No new runtime pack
 - Hyndman, “Measuring Forecast Accuracy”, for the distinction between genuine out-of-sample forecast errors and in-sample residuals.
 
 These sources motivate the controls; they do not establish that our synthetic candles are more accurate than Twelve Data or Dukascopy. That must be measured.
+
+
+## BiQuote component-pair ingestion and limitations
+
+The V6 adapter uses BiQuote's public read-only REST tick history and SignalR tick hub:
+- REST: `GET https://biquote.io/api/{symbol}/history?count=1000`
+- SignalR: `https://biquote.io/hubs/tick`, `Subscribe(string[] symbols)`, `ReceiveTick` events.
+
+Official documentation says REST reads require no API key, history is a recent rolling window capped at 1,000 ticks per symbol, and the history endpoint is oldest-first. The adapter therefore seeds only recent history; it does not claim multi-year historical quote availability. See [BiQuote API documentation](https://biquote.io/docs/).
+
+The stream reports quote timestamps in UTC at whole-second precision. Multiple sampled price updates can share one timestamp second; there are no sequence numbers, and older updates may be dropped under load. The adapter:
+- preserves distinct same-second live updates when local receipt timestamps differ;
+- collapses same-second REST history records to the last returned record because their sub-second ordering/receipt times are unavailable;
+- rejects out-of-order live events from replacing a newer per-symbol state;
+- reconnects with exponential backoff and re-seeds from the recent history endpoint after reconnect;
+- only appends a live synthetic route observation when the arriving symbol is a component of that route and all route legs have verified local receipt timestamps.
+
+BiQuote's FX tick data reports zero for trade volume/last price. Tick update counts are quote-update counts, not traded volume. The engine does not expose them as volume or use them as a liquidity-volume proxy.
+
+BiQuote OHLC bars are midpoint bars and can include backfilled bars with source-specific differences. The synthetic engine does not multiply BiQuote component OHLC highs/lows; it constructs its own quote path from bid/ask ticks. The live tick stream is sampled, not a consolidated exchange tape.
+
+## Capture, persistence and quality certification
+
+The background capture service is disabled by `V6_SYNTHETIC_STREAM_ENABLED=0`; by default it starts with the V6 staging process. It uses one WebSocket/SignalR connection for the six required pairs, bounded in-memory quote buffers, per-pair raw tick batches and immutable content-addressed snapshots in the existing `v6_source_series_snapshots` archive. No new database table is required.
+
+Series identifiers:
+- `BIQUOTE_TICK:{PAIR}` for raw quote observations.
+- `SYNTHETIC_EURUSD:{ROUTE}:{TIMEFRAME}` for reconstructed candles.
+
+A completed candle is persisted even when it fails quality certification, with explicit quality reasons. Only candles that pass all configured gates receive `complete=true` and `model_eligible=true`. Initial defaults require minimum unique source-event seconds, bounded first/last quote distance from bucket boundaries, bounded inter-observation gaps, verified receipt times, bounded component age/skew, stable source signatures, and a valid FX session. These are provisional engineering policies, not published universal market thresholds; they must be calibrated from coverage distributions and realised forecast errors for each feed/timeframe.
+
+The Render instance may sleep or restart. Capture gaps are expected in that environment; a restart seeds only from the provider's recent 1,000-tick window. Persisted snapshots survive process restarts, but missing market intervals are not interpolated or fabricated.
+
+## Synthetic probability challenger
+
+The challenger uses certified synthetic features but keeps direct EUR/USD candles as the supervised target:
+- direct-only technical/return features form the baseline;
+- direct plus exact-time synthetic route returns, spreads and route dispersion form the challenger;
+- both models share identical validation origins and matured labels;
+- target direction is based on the H-bar future direct close return;
+- training rows are allowed only when the H-bar outcome endpoint is strictly before the validation origin;
+- test origins are spaced by at least the target horizon to avoid overlapping outcome intervals;
+- Brier score, log loss, reliability bins, ECE and HAC diagnostics for paired loss differences are reported.
+
+The current forecast is exposed only as a research challenger probability. The module cannot change main V6 forecast probabilities, promote a model, or enable trading. A single provider family and distinct currency routes do not establish independent market-data sources. The current architecture therefore records source-lineage uncertainty and does not infer independence from route diversity.
+
+## Research and source basis
+
+The implementation follows the methodological distinctions in:
+- Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5 §§5.1–5.2 (nonsynchronous observations and bid-ask effects), and Chapter 3's realized-volatility discussion.
+- Hyndman & Athanasopoulos, *Forecasting: Principles and Practice*, §2.6 (forecast accuracy) and §5.1 (time-series cross-validation).
+- López de Prado, *Advances in Financial Machine Learning*, Chapter 7 (purging and embargo).
+- Gelman et al., *Bayesian Data Analysis*, 3rd ed., §6.3 (posterior predictive checks).
+- Ross, *Introduction to Probability Models*, Chapter 4 (Markov chains and state-transition probabilities).
+
+The current model evaluation is a paired research challenger, not evidence that synthetic candles are more accurate than direct feeds. Direct-vs-synthetic reconstruction error and forecast improvement are reported separately.

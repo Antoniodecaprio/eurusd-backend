@@ -322,3 +322,31 @@ def aggregate_synthetic_candles(
             "completeness_note": "minimum quote count met; session coverage and gap policy not yet certified",
         })
     return candles
+
+
+def reconstruct_standard_routes_with_diagnostics(
+    quotes: Iterable[FXQuote],
+    *,
+    as_of: datetime,
+    max_component_age: timedelta = timedelta(seconds=2),
+    max_component_skew: timedelta = timedelta(milliseconds=500),
+) -> dict[str, object]:
+    """Return valid routes and explicit failure reasons instead of hiding gaps."""
+    quote_list = tuple(quotes)
+    valid: dict[str, SyntheticQuote] = {}
+    failures: dict[str, str] = {}
+    for name, route in STANDARD_ROUTES.items():
+        try:
+            valid[name] = reconstruct_cross(
+                route, quote_list, as_of=as_of,
+                max_component_age=max_component_age,
+                max_component_skew=max_component_skew,
+            )
+        except SyntheticFXError as exc:
+            failures[name] = str(exc)
+    agreement: dict[str, object]
+    try:
+        agreement = route_agreement(valid) if valid else {"route_count": 0, "status": "unavailable"}
+    except SyntheticFXError as exc:
+        agreement = {"route_count": len(valid), "status": "not_comparable", "reason": str(exc)}
+    return {"routes": valid, "failures": failures, "agreement": agreement}

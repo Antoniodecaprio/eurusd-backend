@@ -249,6 +249,8 @@ def fetch_timeframe(
         "provider_cache_age_seconds": candles.attrs.get("cache_age_seconds"),
         "provider_api_credits_used": candles.attrs.get("api_credits_used"),
         "provider_api_credits_left": candles.attrs.get("api_credits_left"),
+        "persistent_snapshot_id": candles.attrs.get("persistent_snapshot_id"),
+        "persistent_snapshot_provider_family": candles.attrs.get("persistent_snapshot_provider_family"),
         "market_data_cache_status": candles.attrs.get("market_data_cache_status", "unknown"),
         "market_data_cache_age_seconds": candles.attrs.get("market_data_cache_age_seconds"),
         "stale_cache_fallback": bool(
@@ -337,6 +339,8 @@ def fetch_market_snapshot(
                     "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
                     "source_fetched_at_utc": raw_frames[tf].attrs.get("source_fetched_at_utc"),
                     "provider_cache_status": raw_frames[tf].attrs.get("cache_status", "unknown"),
+                    "persistent_snapshot_id": raw_frames[tf].attrs.get("persistent_snapshot_id"),
+                    "persistent_snapshot_provider_family": raw_frames[tf].attrs.get("persistent_snapshot_provider_family"),
                     "provider_cache_age_seconds": raw_frames[tf].attrs.get("cache_age_seconds"),
                     "market_data_cache_status": raw_frames[tf].attrs.get("market_data_cache_status", "unknown"),
                     "market_data_cache_age_seconds": raw_frames[tf].attrs.get("market_data_cache_age_seconds"),

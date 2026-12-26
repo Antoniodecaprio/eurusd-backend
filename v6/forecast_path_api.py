@@ -27,10 +27,26 @@ from .forecast_products import (
 )
 from .technical_context import build_technical_context
 from .scenario_forecasts import build_factor_scenarios
-from .runtime_guard import HEAVY, HeavyGateRejected, estimate_forecast_path_mb
+from .runtime_guard import HEAVY, HeavyGateRejected, estimate_forecast_path_mb, rss_mb
 
 logger = logging.getLogger("eurusd_v6.forecast_path")
 router = APIRouter()
+_MEM_PROFILE_ENABLED = __import__("os").getenv("V6_MEM_PROFILE", "").strip() == "1"
+
+
+def _profile_stage(name: str, started_at: float, **details: Any) -> None:
+    """Emit opt-in per-stage RSS and elapsed time without exposing market data."""
+    if not _MEM_PROFILE_ENABLED:
+        return
+    record = {
+        "route": "/v6/forecast-path",
+        "stage": name,
+        "elapsed_ms": round((perf_counter() - started_at) * 1000.0, 1),
+        "rss_mb": rss_mb(),
+        **details,
+        "trading_enabled": False,
+    }
+    logger.info("v6_forecast_path_profile %s", __import__("json").dumps(record, sort_keys=True))
 
 
 def completed_bar_close_time(last_bar_open: Any, timeframe: str) -> pd.Timestamp:
@@ -246,6 +262,7 @@ def timestamped_forecast_path(
             "status": "bad_request", "reason": "Use M15, H1, H4 or D1", "trading_enabled": False,
         })
     request_started = perf_counter()
+    _profile_stage("request_entered", request_started, timeframe=tf, horizon_bars=horizon_bars, simulations=simulations)
     timings: dict[str, float] = {}
     section_status: dict[str, dict] = {}
     stage = "fetch_and_gate"
@@ -277,15 +294,20 @@ def timestamped_forecast_path(
         with HEAVY.reserve("forecast-path", estimate_forecast_path_mb(simulations, horizon_bars)):
             stage_started = perf_counter()
             fit = fit_adaptive(prices)
+            _profile_stage("adaptive_fit_complete", stage_started, model=fit.get("model"))
+            simulation_started = perf_counter()
             paths = simulate_adaptive_paths(
                 fit, reference_price=reference, steps=horizon_bars,
                 simulations=simulations, seed=seed,
             )
+            _profile_stage("close_path_simulation_complete", simulation_started, path_shape=list(paths.shape), path_bytes=int(paths.nbytes))
+            summary_started = perf_counter()
             origin = completed_bar_close_time(frame.index[-1], tf)
             future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
             summary = summarise_simulated_paths(
                 paths, timestamps=future_times, reference_price=reference,
             )
+            _profile_stage("distribution_summary_complete", summary_started, summary_rows=len(summary["path"]))
             timings["fit_simulate_and_summarise"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
             stage = "technical_context"
@@ -317,6 +339,7 @@ def timestamped_forecast_path(
                     "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
                 }
                 logger.warning("forecast-path factor scenarios unavailable: %s", _section_error(exc))
+            _profile_stage("factor_scenarios_complete", stage_started, scenario_count=len((factor_scenarios or {}).get("factor_scenarios", [])))
             timings["factor_scenarios"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
             stage = "path_dynamics"
@@ -406,6 +429,7 @@ def timestamped_forecast_path(
                     "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
                 }
                 logger.warning("forecast-path trade plan unavailable: %s", _section_error(exc))
+            _profile_stage("trade_plan_and_ohlc_complete", stage_started, close_path_bytes=int(paths.nbytes), high_path_bytes=int(high_paths.nbytes) if trade_data else 0, low_path_bytes=int(low_paths.nbytes) if trade_data else 0)
             timings["trade_plan"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
             terminal = summary["path"][-1]
@@ -556,6 +580,7 @@ def timestamped_forecast_path(
                 "non_finite_values_nulled": counter["n"],
                 "timestamp_alignment": _timestamp_alignment(origin, quality),
             }
+            _profile_stage("response_payload_built", request_started, response_top_level_keys=len(response), response_path_rows=len(response.get("forecast_path", [])), response_factor_scenarios=len((response.get("factor_scenarios") or {}).get("factor_scenarios", [])))
             return response
     except HeavyGateRejected as rejection:
         raise HTTPException(

@@ -18,6 +18,7 @@ from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
 from . import oanda
 from . import dukascopy_data
+from . import alpha_vantage
 
 
 SYMBOL = "EURUSD=X"
@@ -156,6 +157,21 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             )
             if frame is None:
                 frame = twelve_fallback
+
+    # Alpha Vantage FX_DAILY is a daily reference only. Its FX_INTRADAY
+    # endpoint is premium, so never route this source into M15/H1 forecasts.
+    if interval == "1d" and (
+        frame is None or (frame.attrs.get("stale_cache_fallback") if frame is not None else False)
+    ) and alpha_vantage.is_configured():
+        previous_frame = frame
+        try:
+            frame = alpha_vantage.fetch_daily_candles()
+        except Exception as exc:
+            provider_error = provider_error or (
+                f"Alpha Vantage daily request failed: {type(exc).__name__}"
+            )
+            if frame is None:
+                frame = previous_frame
 
     if frame is None:
         try:

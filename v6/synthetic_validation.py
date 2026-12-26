@@ -181,3 +181,44 @@ def rolling_origin_splits(
         })
         origin += stride
     return folds
+
+
+def score_prediction_intervals(
+    actual: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    *,
+    nominal_coverage: float = 0.90,
+) -> dict[str, float]:
+    """Evaluate central prediction intervals using coverage, width and interval score."""
+    if not actual or len(actual) != len(lower) or len(actual) != len(upper):
+        raise SyntheticValidationError("actual, lower and upper must have equal non-zero length")
+    if not (0 < nominal_coverage < 1):
+        raise SyntheticValidationError("nominal_coverage must be between zero and one")
+    ys, los, his = [], [], []
+    for y, lo, hi in zip(actual, lower, upper):
+        y, lo, hi = float(y), float(lo), float(hi)
+        if not all(isfinite(x) for x in (y, lo, hi)) or lo > hi:
+            raise SyntheticValidationError("interval values must be finite with lower <= upper")
+        ys.append(y)
+        los.append(lo)
+        his.append(hi)
+    alpha = 1.0 - nominal_coverage
+    widths = [hi - lo for lo, hi in zip(los, his)]
+    scores = [
+        (hi - lo)
+        + (2.0 / alpha) * (lo - y) if y < lo else
+        (hi - lo)
+        + (2.0 / alpha) * (y - hi) if y > hi else
+        (hi - lo)
+        for y, lo, hi in zip(ys, los, his)
+    ]
+    covered = [lo <= y <= hi for y, lo, hi in zip(ys, los, his)]
+    return {
+        "observations": float(len(ys)),
+        "nominal_coverage": nominal_coverage,
+        "empirical_coverage": sum(covered) / len(covered),
+        "mean_interval_width": sum(widths) / len(widths),
+        "mean_interval_score": sum(scores) / len(scores),
+        "coverage_error": sum(covered) / len(covered) - nominal_coverage,
+    }

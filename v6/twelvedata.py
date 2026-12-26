@@ -100,7 +100,7 @@ def _start_cooldown(seconds: float | None = None, *, reason: str = "rate_limit")
 
 def _reserve_request_slot() -> None:
     """Enforce the documented Basic-plan budget locally before sending HTTP."""
-    global _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT
+    global _DAILY_REQUEST_DATE, _DAILY_REQUEST_COUNT, _COOLDOWN_UNTIL, _COOLDOWN_REASON
     now_mono = monotonic()
     today = datetime.now(timezone.utc).date()
     with _CONDITION:
@@ -114,7 +114,7 @@ def _reserve_request_slot() -> None:
         daily_limit = _limit_from_env("TWELVE_DATA_DAILY_LIMIT", 800)
         if per_minute and len(_REQUEST_TIMES) >= per_minute:
             retry = max(1, int(60.0 - (now_mono - _REQUEST_TIMES[0])))
-            duration = _start_cooldown(retry)
+            duration = _start_cooldown(retry, reason="local_budget")
             raise TwelveDataRateLimitError(
                 f"local Twelve Data minute budget reached; retry in {int(duration)}s"
             )
@@ -123,6 +123,7 @@ def _reserve_request_slot() -> None:
             duration = max(1.0, (next_day - datetime.now(timezone.utc)).total_seconds())
             with _CONDITION:
                 _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, monotonic() + duration)
+                _COOLDOWN_REASON = "local_daily_limit"
             raise TwelveDataRateLimitError("local Twelve Data daily Basic-plan budget reached")
         _REQUEST_TIMES.append(now_mono)
         _DAILY_REQUEST_COUNT += 1
@@ -289,7 +290,7 @@ def fetch_candles(
                         last_error=f"provider cooldown active ({int(remaining)}s)",
                     )
                 message = f"Twelve Data cooldown active ({int(remaining)}s remaining)"
-                if _COOLDOWN_REASON == "rate_limit":
+                if _COOLDOWN_REASON in {"rate_limit", "local_budget", "local_daily_limit"}:
                     raise TwelveDataRateLimitError(message)
                 raise TwelveDataCooldownError(message)
             event = _INFLIGHT.get(key)

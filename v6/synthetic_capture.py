@@ -28,6 +28,7 @@ from .synthetic_fx import (
     aggregate_synthetic_candles,
     reconstruct_cross,
     reconstruct_standard_routes,
+    reconstruct_standard_routes_with_diagnostics,
 )
 from .synthetic_quality import certify_candles
 
@@ -94,6 +95,8 @@ class SyntheticCaptureService:
             "ticks_rejected": 0,
             "out_of_order_ticks": 0,
             "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
+            "route_rejection_counts": {"GBP": {}, "JPY": {}, "CHF": {}},
+            "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
             "synthetic_candle_snapshots_saved_or_confirmed": 0,
             "last_error": None,
@@ -133,6 +136,11 @@ class SyntheticCaptureService:
             result = dict(self._state)
             result["last_tick_by_symbol"] = dict(self._state["last_tick_by_symbol"])
             result["route_observations"] = dict(self._state["route_observations"])
+            result["route_rejection_counts"] = {
+                route: dict(counts)
+                for route, counts in self._state["route_rejection_counts"].items()
+            }
+            result["last_route_rejections"] = dict(self._state["last_route_rejections"])
             result["history_seed"] = dict(self._state["history_seed"])
             result["last_route_diagnostics"] = dict(self._state["last_route_diagnostics"])
             result["last_candle_quality"] = dict(self._state["last_candle_quality"])
@@ -464,23 +472,46 @@ class SyntheticCaptureService:
             latest = dict(self._latest)
 
         book = FXQuoteBook(latest.values())
-        routes = reconstruct_standard_routes(
+        route_result = reconstruct_standard_routes_with_diagnostics(
             book,
             as_of=received_at,
             max_component_age=timedelta(seconds=10),
             max_component_skew=timedelta(seconds=1),
             max_component_receipt_skew=timedelta(seconds=1),
         )
-        for route_name, synthetic in routes.items():
+        routes = route_result["routes"]
+        failures = route_result["failures"]
+        for route_name, component_symbols in ROUTE_COMPONENTS.items():
             # A tick may update only the routes that actually contain that
             # currency pair. Do not create artificial observations for
             # untouched routes using unchanged cached quotes.
-            if symbol not in ROUTE_COMPONENTS[route_name]:
+            if symbol not in component_symbols:
+                continue
+            synthetic = routes.get(route_name)
+            if synthetic is None:
+                reason = failures.get(route_name, "route_unavailable")
+                with self._lock:
+                    counts = self._state["route_rejection_counts"][route_name]
+                    counts[reason] = counts.get(reason, 0) + 1
+                    self._state["last_route_rejections"][route_name] = {
+                        "reason": reason,
+                        "event_time": quote.timestamp.isoformat(),
+                        "received_at": received_at.isoformat(),
+                    }
                 continue
             # Historical REST seed has no local receipt timestamps. It may
             # initialise state, but it cannot enter a live-certified path until
             # both component legs have been observed by this process.
             if not synthetic.availability_timestamps_verified:
+                reason = "component_receipt_timestamps_unverified"
+                with self._lock:
+                    counts = self._state["route_rejection_counts"][route_name]
+                    counts[reason] = counts.get(reason, 0) + 1
+                    self._state["last_route_rejections"][route_name] = {
+                        "reason": reason,
+                        "event_time": quote.timestamp.isoformat(),
+                        "received_at": received_at.isoformat(),
+                    }
                 continue
             identity = (synthetic.timestamp, synthetic.available_at)
             with self._lock:

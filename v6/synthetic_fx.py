@@ -273,6 +273,11 @@ def aggregate_synthetic_candles(
             (3.141592653589793 / 2.0)
             * sum(abs(returns[i]) * abs(returns[i - 1]) for i in range(1, len(returns)))
         ) if len(returns) >= 2 else None
+        route_signatures = {q.route for q in rows}
+        if len(route_signatures) != 1:
+            raise SyntheticFXError(
+                "one candle aggregation call must contain observations from exactly one route"
+            )
         source_signatures = sorted({"+".join(q.component_sources) for q in rows})
         candles.append({
             "time": start.isoformat().replace("+00:00", "Z"),

@@ -75,6 +75,7 @@ class SyntheticCaptureService:
             name: set() for name in ("GBP", "JPY", "CHF")
         }
         self._finalized: set[tuple[str, str, datetime]] = set()
+        self._archive_retry_at: dict[tuple[str, str, datetime], float] = {}
         self._last_flush_monotonic = monotonic()
         self._state: dict[str, Any] = {
             "status": "disabled" if not self.enabled else "initializing",
@@ -144,39 +145,50 @@ class SyntheticCaptureService:
         with self._lock:
             self._state.update(updates)
 
-    def _archive_ticks(self, symbol: str, ticks: list[FXQuote]) -> None:
+    def _archive_ticks(self, symbol: str, ticks: list[FXQuote]) -> bool:
         if not ticks:
-            return
+            return True
         try:
             from .synthetic_archive import persist_tick_quotes
             result = persist_tick_quotes(symbol, ticks, provider="BiQuote")
-            with self._lock:
-                if result.get("status") == "saved_or_existing":
+            saved = result.get("status") == "saved_or_existing"
+            if saved:
+                with self._lock:
                     self._state["raw_tick_snapshots_saved_or_confirmed"] += 1
+            else:
+                self._update_state(last_archive_error="raw_ticks:not_confirmed")
+            return bool(saved)
         except Exception as exc:
             self._update_state(last_archive_error=f"raw_ticks:{type(exc).__name__}")
             LOGGER.warning("Synthetic raw tick archive failed for %s: %s", symbol, type(exc).__name__)
+            return False
 
-    def _archive_candles(self, route: str, timeframe: str, candles: list[dict[str, Any]]) -> None:
+    def _archive_candles(
+        self, route: str, timeframe: str, candles: list[dict[str, Any]]
+    ) -> bool:
         if not candles:
-            return
+            return True
         try:
             from .synthetic_archive import persist_synthetic_candles
             result = persist_synthetic_candles(route, timeframe, candles)
+            saved = result.get("status") == "saved_or_existing"
             with self._lock:
-                if result.get("status") == "saved_or_existing":
+                if saved:
                     self._state["synthetic_candle_snapshots_saved_or_confirmed"] += 1
                 self._state["last_candle_quality"][f"{route}:{timeframe}"] = {
                     "rows": len(candles),
                     "model_eligible_rows": result.get("model_eligible_rows", 0),
                     "last_time": candles[-1].get("time"),
+                    "archive_status": result.get("status"),
                 }
+            return bool(saved)
         except Exception as exc:
             self._update_state(last_archive_error=f"synthetic_candles:{type(exc).__name__}")
             LOGGER.warning(
                 "Synthetic candle archive failed route=%s timeframe=%s error=%s",
                 route, timeframe, type(exc).__name__,
             )
+            return False
 
     def _cleanup_raw_archive(self, *, force: bool = False) -> None:
         """Bound raw tick retention; synthetic candle snapshots are retained."""
@@ -469,32 +481,47 @@ class SyntheticCaptureService:
 
     def _finalize_due_buckets(self, now: datetime) -> None:
         grace = max(5.0, min(180.0, float(os.getenv("V6_SYNTHETIC_BUCKET_GRACE_SECONDS", "60"))))
+        now_mono = monotonic()
         due = []
         with self._lock:
             for key, observations in list(self._route_buckets.items()):
                 route, timeframe, start = key
                 end = start + timedelta(seconds=TIMEFRAMES[timeframe])
-                if now >= end + timedelta(seconds=grace):
+                retry_at = self._archive_retry_at.get(key, 0.0)
+                if now >= end + timedelta(seconds=grace) and now_mono >= retry_at:
                     due.append((key, observations))
                     self._route_buckets.pop(key, None)
-                    self._finalized.add(key)
             if len(self._finalized) > 2000:
                 self._finalized = set(sorted(
                     self._finalized, key=lambda key: key[2]
                 )[-1000:])
-        for (route, timeframe, _start), observations in due:
+        for key, observations in due:
+            route, timeframe, _start = key
             try:
                 raw = aggregate_synthetic_candles(
                     observations, timeframe=timeframe, minimum_observations=2
                 )
                 certified = certify_candles(raw, timeframe)
-                self._archive_candles(route, timeframe, certified)
+                saved = self._archive_candles(route, timeframe, certified)
             except Exception as exc:
                 LOGGER.warning(
                     "Synthetic candle finalization failed route=%s timeframe=%s error=%s",
                     route, timeframe, type(exc).__name__,
                 )
+                saved = False
 
+            with self._lock:
+                if saved:
+                    self._finalized.add(key)
+                    self._archive_retry_at.pop(key, None)
+                else:
+                    # Do not discard a completed candle on transient storage
+                    # failure. Retain observations and retry after a bounded delay.
+                    self._route_buckets.setdefault(key, []).extend(observations)
+                    self._archive_retry_at[key] = monotonic() + 60.0
+                    self._state["last_candle_archive_retry_at"] = datetime.now(
+                        timezone.utc
+                    ).isoformat()
     def _flush_raw_buffers(self, force: bool = False) -> None:
         with self._lock:
             due = {
@@ -508,16 +535,40 @@ class SyntheticCaptureService:
                     if buffer and symbol not in due:
                         due[symbol] = list(buffer)
                 self._last_flush_monotonic = monotonic()
-            for symbol, ticks in due.items():
-                if ticks:
-                    last_event = max(item.timestamp for item in ticks)
-                    previous = self._last_raw_archive_event[symbol]
-                    if previous is None or last_event > previous:
-                        self._last_raw_archive_event[symbol] = last_event
+            for symbol in due:
                 self._raw_buffer[symbol].clear()
+
         combined = [quote for ticks in due.values() for quote in ticks]
+        failed: list[FXQuote] = []
         for start in range(0, len(combined), 500):
-            self._archive_ticks("ALL", combined[start:start + 500])
+            batch = combined[start:start + 500]
+            if not self._archive_ticks("ALL", batch):
+                failed.extend(batch)
+
+        with self._lock:
+            for quote in combined:
+                if quote in failed:
+                    continue
+                symbol = quote.base + quote.quote
+                previous = self._last_raw_archive_event.get(symbol)
+                if previous is None or quote.timestamp > previous:
+                    self._last_raw_archive_event[symbol] = quote.timestamp
+            for quote in failed:
+                symbol = quote.base + quote.quote
+                if symbol not in self._raw_buffer:
+                    continue
+                buffer = self._raw_buffer[symbol]
+                same_index = next(
+                    (i for i in range(len(buffer) - 1, -1, -1)
+                     if buffer[i].timestamp == quote.timestamp),
+                    None,
+                )
+                if same_index is None:
+                    buffer.append(quote)
+                elif quote.knowledge_time > buffer[same_index].knowledge_time:
+                    buffer[same_index] = quote
+                if len(buffer) > MAX_RAW_BUFFER_PER_SYMBOL:
+                    self._raw_buffer[symbol] = buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
 
     def _run(self) -> None:
         if not self.enabled:

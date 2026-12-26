@@ -532,7 +532,22 @@ def status():
         "environment": "staging",
         "mode": "research_only",
         "supported_timeframes": ["M15", "H1", "H4", "D1"],
-        "market_data_provider": ("Twelve Data primary; Yahoo Finance fallback" if os.getenv("TWELVE_DATA_KEY", "").strip() else "Yahoo Finance (research feed; Twelve Data key not configured)"),
+        "market_data_provider": (
+            "Twelve Data primary; OANDA authenticated fallback; Yahoo Finance secondary"
+            if os.getenv("TWELVE_DATA_KEY", "").strip()
+            else "OANDA authenticated primary fallback; Yahoo Finance secondary"
+            if os.getenv("OANDA_API_TOKEN", "").strip() and os.getenv("OANDA_ACCOUNT_ID", "").strip()
+            else "Yahoo Finance research fallback; configure Twelve Data or OANDA for documented candle data"
+        ),
+        "market_data_sources": {
+            "twelve_data": {"configured": bool(os.getenv("TWELVE_DATA_KEY", "").strip()), "role": "primary"},
+            "oanda": {
+                "configured": bool(os.getenv("OANDA_API_TOKEN", "").strip() and os.getenv("OANDA_ACCOUNT_ID", "").strip()),
+                "environment": os.getenv("OANDA_API_ENV", "practice").strip().lower(),
+                "role": "authenticated independent broker feed and fallback",
+            },
+            "yahoo_finance": {"configured": True, "role": "secondary research fallback", "availability": "best_effort"},
+        },
         "forecast_models_enabled": True,
         "forecast_arena_enabled": True,
         "aire_architecture_registered": True,

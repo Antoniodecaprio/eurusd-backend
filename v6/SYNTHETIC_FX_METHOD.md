@@ -273,3 +273,25 @@ The adapter records the tick count, per-candle quote-update count, median observ
 The V6 provider comparison runs Twelve Data, Yahoo, Dukascopy and BiQuote direct EUR/USD data independently, plus OANDA only if legitimately configured. It compares completed candles on exact matching UTC candle-open timestamps, never averages provider prices, and records the reference pair selected for the top-level comparison. Each source keeps its own cache/freshness and price-basis metadata. The whole comparison has a 25-second deadline; a slow source is marked timeout while completed sources remain available.
 
 BiQuote direct OHLC is intentionally not a fallback for the public market-candle endpoint: its terms prohibit exposing its raw OHLC/quotes through our public API. Its data is used internally for source comparison, captured inside the app, and represented publicly only by non-raw quality and pairwise-difference diagnostics. Dukascopy and Twelve Data remain separate provider data sources, with their own retrieval status.
+
+
+## Alpha Vantage and D1 comparison
+
+Alpha Vantage is included only through its `FX_DAILY` endpoint. The free intraday FX endpoint is not assumed available. Its daily response date is a provider calendar-date label; the adapter stores the label as a UTC-normalised index for deterministic date matching and records that this is not proof of the provider's actual session-open instant. The D1 comparison therefore reports price differences on matching provider date labels and retains the session-boundary caveat. It must not silently imply that Alpha Vantage's daily OHLC high/low were sampled over the same session window as Twelve Data, BiQuote or an MT5 broker.
+
+The D1 source set is Twelve Data, Alpha Vantage FX_DAILY when configured, BiQuote recent-history D1 bars and Yahoo Finance where available. Dukascopy is deliberately absent from D1 because its current adapter supports only historical M15/H1 tick aggregation. Daily source integrity is assessed separately from intraday integrity.
+
+The provider-evidence API accepts `M15`, `H1` and `D1`. Alpha Vantage's raw daily observations are not subject to BiQuote's redaction rule; BiQuote raw observations remain persisted internally and redacted from this public comparison response. The API key is read only from the server environment and is never returned or logged.
+
+## Provider integrity, price agreement and forecast accuracy
+
+These are separate measurements:
+- **Integrity:** timestamp validity, completed-bucket status, OHLC envelope, duplicates, missing intervals, freshness, session inclusion, source-cache age and data semantics.
+- **Agreement:** pairwise differences on the same timestamp/date labels. Agreement does not prove correctness because feeds can share liquidity venues, upstream aggregators or session conventions.
+- **Forecast accuracy:** incremental performance on later unseen outcomes. A feed should influence forecast features only after it improves chronological out-of-sample loss against the same benchmark and target series.
+
+BiQuote's six cross-pair legs are not six independent vendors. They originate from one BiQuote connection/provider family. GBP, JPY and CHF paths are alternative mathematical reconstructions, not three new independent price sources. Archive lineage for BiQuote therefore remains `unknown` unless its upstream quote lineage can be independently verified.
+
+The data-source promotion gate uses completed-candle exact date/time alignment and reports pairwise signed bias, mean absolute difference, median absolute difference, 90th-percentile absolute difference and maximum divergence in pips. For the model-level assessment, evaluate the direct and synthetic candidates against untouched later target candles using Brier score/skill for directional probabilities, CRPS for distributions, pinball loss for quantiles, empirical prediction-interval coverage and QLIKE for volatility. A 90% interval should be checked for approximately 90% empirical coverage across multiple chronological windows; low-width intervals alone are not better if they under-cover. The feature/source choice must use purged chronological walk-forward validation, a separate calibration block and an untouched final test block. Do not select or calibrate on the same observations used for the reported final score.
+
+The initial provider deviation thresholds (M15 0.5 pips, H1 1 pip, D1 2 pips) are diagnostics only, not truth tolerances or universal market-quality standards. They flag disagreement; they do not automatically reject either provider or declare the smaller deviation more accurate.

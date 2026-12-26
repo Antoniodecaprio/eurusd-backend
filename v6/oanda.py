@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import math
 import os
 from threading import Event, RLock
 from time import monotonic
@@ -157,6 +158,21 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
         if candle.get("complete") is not True:
             continue
         mid = candle.get("mid") or {}
+        # OANDA calls this field "volume", but defines it as the number of
+        # prices created during the candle. It is an activity count, not
+        # traded quantity. Preserve it under an unambiguous name only.
+        raw_price_count = candle.get("volume")
+        try:
+            numeric_price_count = float(raw_price_count)
+            price_count = (
+                int(numeric_price_count)
+                if math.isfinite(numeric_price_count)
+                and numeric_price_count >= 0
+                and numeric_price_count.is_integer()
+                else None
+            )
+        except (TypeError, ValueError, OverflowError):
+            price_count = None
         try:
             rows.append({
                 "time": pd.to_datetime(candle["time"], utc=True, errors="raise"),
@@ -164,7 +180,7 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
                 "High": float(mid["h"]),
                 "Low": float(mid["l"]),
                 "Close": float(mid["c"]),
-                "Volume": float(candle.get("volume", 0) or 0),
+                "PriceCount": price_count,
             })
         except (KeyError, TypeError, ValueError):
             continue
@@ -185,6 +201,12 @@ def _fetch_uncached(timeframe: str, count: int, environment: str) -> pd.DataFram
         "stale_cache_fallback": False,
         "price_component": "mid",
         "environment": environment,
+        "activity_measure_column": "PriceCount",
+        "activity_measure_semantics": "price_count",
+        "activity_measure_definition": "number of prices created during the candle",
+        "volume_semantics": "not_traded_volume",
+        "traded_volume_available": False,
+        "centralized_traded_volume_available": False,
     })
     with _LOCK:
         _COOLDOWN_UNTIL.pop(environment, None)

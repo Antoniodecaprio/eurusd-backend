@@ -100,6 +100,24 @@ class CandleQualityTests(unittest.TestCase):
         self.assertIn("Weekend and major full-day FX closures are excluded", quality.as_dict()["missing_interval_interpretation"])
         self.assertTrue(quality.ready)
 
+    def test_fallback_candles_are_never_marked_ready_for_trading(self):
+        starts = pd.date_range("2026-11-25T10:00:00Z", periods=4, freq="15min")
+        frame = self.make_frame(starts)
+        frame.attrs.update({
+            "cache_status": "stale_persisted",
+            "stale_cache_fallback": True,
+            "source_fetched_at_utc": "2026-11-25T11:00:00+00:00",
+        })
+        _, quality = normalise_candles(
+            frame, "M15", "Twelve Data",
+            now=pd.Timestamp("2026-11-25T11:05:00Z"),
+            minimum_candles=1,
+        )
+        self.assertFalse(quality.stale)
+        self.assertTrue(quality.source_cache_fallback)
+        self.assertFalse(quality.ready)
+        self.assertIn("source_cache_fallback", quality.reasons)
+
     def test_m15_freshness_limit_is_thirty_minutes(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")
         frame = self.make_frame(starts)

@@ -13,7 +13,6 @@ from time import monotonic
 from typing import Any
 
 import pandas as pd
-import yfinance as yf
 
 from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
@@ -88,23 +87,23 @@ def _download(interval: str, period: str) -> pd.DataFrame:
 
     if frame is None:
         try:
-            frame = yf.Ticker(SYMBOL).history(
-                period=period,
-                interval=interval,
-                auto_adjust=False,
-                actions=False,
-                raise_errors=True,
-            )
-            if frame is not None and not frame.empty:
-                frame.attrs["source"] = "Yahoo Finance (yfinance)"
-        except Exception as exc:
-            name = type(exc).__name__
-            if "RateLimit" in name or "TooManyRequests" in name:
-                with _cache_lock:
-                    _rate_limited_until[key] = monotonic() + 120
-                provider_error = provider_error or f"Yahoo rate limit: {name}"
+            # Reuse the exact same Yahoo adapter/cache/circuit-breaker as
+            # provider comparison. Separate yfinance and chart-API callers used
+            # to bypass each other's cooldowns and duplicate rate-limited calls.
+            from .provider_comparison import _fetch_yahoo
+
+            tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
+            if tf in {"M15", "H1"}:
+                frame = _fetch_yahoo(tf, interval, period)
             else:
-                provider_error = provider_error or f"Yahoo request failed: {name}"
+                # The chart adapter is intentionally limited to M15/H1; keep
+                # unsupported Yahoo daily requests explicit rather than opening
+                # a second unmanaged provider client.
+                raise MarketDataError("Yahoo daily fallback is disabled; use Twelve Data or configured OANDA")
+        except Exception as exc:
+            provider_error = provider_error or (
+                f"Yahoo request failed: {type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
+            )
 
     if frame is None or frame.empty:
         raise MarketDataError(provider_error or f"{SOURCE} returned no {interval} candles")
@@ -138,7 +137,7 @@ def fetch_timeframe(
     if tf == "H4":
         if base_h1 is None:
             base = _download(*INTERVALS["H1"])
-            base_source = base.attrs.get("source", "Yahoo Finance (yfinance)")
+            base_source = base.attrs.get("source", "unknown")
             clean_h1, base_quality = normalise_candles(
                 base, "H1", base_source, now=current, minimum_candles=minimum_candles * 4
             )
@@ -178,7 +177,7 @@ def fetch_timeframe(
             raise ValueError(f"Unsupported timeframe: {timeframe}")
         interval, period = INTERVALS[tf]
         raw = _download(interval, period)
-        source_used = raw.attrs.get("source", "Yahoo Finance (yfinance)")
+        source_used = raw.attrs.get("source", "unknown")
         candles, q = normalise_candles(
             raw, tf, source_used, now=current, minimum_candles=minimum_candles
         )
@@ -253,7 +252,7 @@ def fetch_market_snapshot(
 
     h1_base: tuple[pd.DataFrame, DataQuality] | None = None
     if "H1" in raw_frames:
-        h1_source = raw_frames["H1"].attrs.get("source", "Yahoo Finance (yfinance)")
+        h1_source = raw_frames["H1"].attrs.get("source", "unknown")
         h1_clean, h1_quality = normalise_candles(
             raw_frames["H1"], "H1", h1_source, minimum_candles=minimum_candles
         )
@@ -270,7 +269,7 @@ def fetch_market_snapshot(
             elif tf in errors:
                 raise MarketDataError(errors[tf])
             elif tf in raw_frames:
-                source_used = raw_frames[tf].attrs.get("source", "Yahoo Finance (yfinance)")
+                source_used = raw_frames[tf].attrs.get("source", "unknown")
                 candles, q = normalise_candles(
                     raw_frames[tf], tf, source_used, minimum_candles=minimum_candles
                 )

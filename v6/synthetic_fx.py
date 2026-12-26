@@ -165,13 +165,13 @@ def _oriented_bid_ask(quote: FXQuote, source: str, target: str) -> tuple[float, 
 
 def reconstruct_cross(
     route: Sequence[str],
-    quotes: Iterable[FXQuote],
+    quotes: Iterable[FXQuote] | FXQuoteBook,
     *,
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
 ) -> SyntheticQuote:
-    """Reconstruct one cross using only component quotes observable by as_of.
+    """Reconstruct one cross using only component quotes available by as_of.
 
     The synthetic event timestamp is the latest component timestamp. At that
     instant every selected component quote is already observable. Labelling the
@@ -225,7 +225,7 @@ STANDARD_ROUTES = {
 
 
 def reconstruct_standard_routes(
-    quotes: Iterable[FXQuote],
+    quotes: Iterable[FXQuote] | FXQuoteBook,
     *,
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),
@@ -404,7 +404,7 @@ def aggregate_synthetic_candles(
 
 
 def reconstruct_standard_routes_with_diagnostics(
-    quotes: Iterable[FXQuote],
+    quotes: Iterable[FXQuote] | FXQuoteBook,
     *,
     as_of: datetime,
     max_component_age: timedelta = timedelta(seconds=2),

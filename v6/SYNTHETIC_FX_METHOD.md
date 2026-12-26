@@ -167,7 +167,7 @@ Series identifiers:
 - `BIQUOTE_TICK:{PAIR}` for raw quote observations.
 - `SYNTHETIC_EURUSD:{ROUTE}:{TIMEFRAME}` for reconstructed candles.
 
-A completed candle is persisted even when it fails quality certification, with explicit quality reasons. Only candles that pass all configured gates receive `complete=true` and `model_eligible=true`. Initial defaults require minimum unique source-event seconds, bounded first/last quote distance from bucket boundaries, bounded inter-observation gaps, verified receipt times, bounded component age/skew, stable source signatures, and a valid FX session. These are provisional engineering policies, not published universal market thresholds; they must be calibrated from coverage distributions and realised forecast errors for each feed/timeframe.
+A completed candle is persisted even when it fails quality certification, with explicit quality reasons. Only candles that pass all configured gates receive `complete=true` and `model_eligible=true`. Initial defaults require minimum unique source-event seconds, bounded first/last quote distance from bucket boundaries, bounded inter-observation gaps, verified receipt times, bounded component age/skew, stable source signatures, and a valid FX session. These are provisional engineering policies, not published universal market thresholds; they must be calibrated from coverage distributions and realised forecast errors for each feed/timeframe. Passing this gate is a provisional research-data policy, not proof of a consolidated or complete market tape.
 
 The Render instance may sleep or restart. Capture gaps are expected in that environment; a restart seeds only from the provider's recent 1,000-tick window. Persisted snapshots survive process restarts, but missing market intervals are not interpolated or fabricated.
 
@@ -184,6 +184,8 @@ The challenger uses certified synthetic features but keeps direct EUR/USD candle
 
 The current forecast is exposed only as a research challenger probability. The module cannot change main V6 forecast probabilities, promote a model, or enable trading. A single provider family and distinct currency routes do not establish independent market-data sources. The current architecture therefore records source-lineage uncertainty and does not infer independence from route diversity.
 
+The challenger uses candle-close availability timestamps, not candle-open labels: OHLC-derived features are shifted to the bucket close before joining to future direct EUR/USD outcomes. Training labels must mature strictly before each forecast origin, including the current challenger estimate.
+
 ## Research and source basis
 
 The implementation follows the methodological distinctions in:
@@ -194,3 +196,12 @@ The implementation follows the methodological distinctions in:
 - Ross, *Introduction to Probability Models*, Chapter 4 (Markov chains and state-transition probabilities).
 
 The current model evaluation is a paired research challenger, not evidence that synthetic candles are more accurate than direct feeds. Direct-vs-synthetic reconstruction error and forecast improvement are reported separately.
+
+
+## Access and permitted use of the BiQuote-derived research data
+
+The detailed candle, direct-comparison and challenger endpoints require the backend-only `V6_SYNTHETIC_API_KEY` header and are disabled with HTTP 503 until that secret is configured. The public status endpoint is sanitized and omits quote prices. Raw tick archive data is not exposed through a public route.
+
+BiQuote's terms permit use of its data within an application and storage for that application, but prohibit redistributing its raw feed, exposing its quotes/OHLC through a public API, bulk data downloads, or presenting a competing market-data service. They also describe the prices as indicative and potentially delayed, incomplete or wrong. The V6 design therefore confines detailed derived observations to an authenticated research surface and must not market them as an independent consolidated price feed. See [BiQuote Terms of Use](https://api.biquote.io/terms.html), last updated 30 September 2026.
+
+The backend key is intended for a trusted server-side application proxy, not embedding in browser JavaScript. Until a secure app-to-backend proxy is configured, those detailed endpoints remain inaccessible to unauthenticated clients.

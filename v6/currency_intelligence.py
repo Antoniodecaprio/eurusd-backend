@@ -518,6 +518,45 @@ def fetch_currency_inputs(
     merge_started = time.perf_counter()
     histories = merge_currency_histories(histories, archived)
     stage_timings_ms["archive_merge"] = round((time.perf_counter() - merge_started) * 1000, 2)
+    synthetic_close_metadata: dict[str, Any] = {
+        "status": "unavailable",
+        "model_eligible": False,
+    }
+    synthetic_close_started = time.perf_counter()
+    try:
+        # This is a close-only diagnostic product. It never fabricates OHLC
+        # or bid/ask and is not injected into the existing currency-strength
+        # feature matrix or the main V6 forecast.
+        from .synthetic_close import (
+            build_synthetic_close_routes,
+            persist_new_synthetic_close_rows,
+        )
+        close_routes, synthetic_close_metadata = build_synthetic_close_routes(
+            histories,
+            pair_metadata,
+            timeframe=tf,
+            direct_candles=candles,
+        )
+        if close_routes:
+            synthetic_close_metadata["archive_write"] = persist_new_synthetic_close_rows(
+                close_routes, tf
+            )
+        else:
+            synthetic_close_metadata["archive_write"] = {"status": "no_routes"}
+        synthetic_close_metadata["status"] = (
+            "available" if close_routes else "warming"
+        )
+        synthetic_close_metadata["forecast_input_enabled"] = False
+    except Exception as exc:
+        synthetic_close_metadata = {
+            "status": "degraded",
+            "error": f"{type(exc).__name__}:{str(exc)[:160]}",
+            "model_eligible": False,
+            "forecast_input_enabled": False,
+        }
+    stage_timings_ms["synthetic_close_reconstruction"] = round(
+        (time.perf_counter() - synthetic_close_started) * 1000, 2
+    )
     if cancel_event is not None and cancel_event.is_set():
         raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
     reference_started = time.perf_counter()
@@ -532,6 +571,7 @@ def fetch_currency_inputs(
         "live_pairs": sorted(pair_metadata),
         "source_independence_status": "not_assumed",
         "source_independence_note": "Cross-pair prices are correlated market observations, not independent confirmations.",
+        "synthetic_close_reconstruction": synthetic_close_metadata,
         "pair_fetch_timeout_seconds": CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS,
         "pair_fetch_concurrency": min(5, len(pairs)),
         "stage_timings_ms": stage_timings_ms,

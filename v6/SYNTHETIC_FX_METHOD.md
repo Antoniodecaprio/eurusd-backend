@@ -63,6 +63,10 @@ These diagnostics do not manufacture a consensus price. Distinct currency paths 
 
 Synthetic OHLC is aggregated from the timestamped synthetic quote path. It is never calculated by multiplying component OHLC highs or lows, since those extrema may have occurred at different instants.
 
+These are quote-derived candles, not transaction candles. They do not imply traded volume, a consolidated order book or a unique market-wide price. Spot FX is decentralized and fragmented across dealers and venues; route diversity does not create a universal consolidated tape.
+
+A historical target built from EUR/GBP, GBP/USD, EUR/JPY or USD/JPY shares the lineage of those same component series. It must not be presented as independent ground truth when compared with models or features built from the same inputs. For forecast evaluation, preserve a direct EUR/USD holdout with independently verified source lineage where possible. At a forecast origin T, use only component observations available by T to form predictors; a synthetic target at T+H is an outcome, not a contemporaneous feature. This distinction prevents algebraic reconstruction from being mistaken for predictive skill.
+
 Each candle retains:
 - midpoint OHLC;
 - bid OHLC and ask OHLC;

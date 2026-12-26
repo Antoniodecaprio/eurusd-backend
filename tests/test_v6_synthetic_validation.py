@@ -161,7 +161,11 @@ class SyntheticValidationTests(unittest.TestCase):
             x["train_end_exclusive"] + x["label_horizon"] - 1 < x["test_start"]
             for x in folds
         ))
-        self.assertEqual(folds[-1]["test_end_exclusive"], 20)
+        self.assertEqual(folds[-1]["test_end_exclusive"], 16)
+        self.assertTrue(all(
+            fold["test_end_exclusive"] - 1 + fold["label_horizon"] < 20
+            for fold in folds
+        ))
 
 
 if __name__ == "__main__":

@@ -200,8 +200,27 @@ class SyntheticCaptureService:
             if not rows:
                 continue
             with self._lock:
-                self._history[symbol] = rows[-MAX_QUOTES_PER_SYMBOL:]
-                self._latest[symbol] = rows[-1]
+                previous = self._latest.get(symbol)
+                newest_history = rows[-1]
+                # A REST reconnect seed must never overwrite a newer quote that
+                # this process already received live.
+                if previous is None or newest_history.timestamp > previous.timestamp:
+                    self._latest[symbol] = newest_history
+                elif (
+                    newest_history.timestamp == previous.timestamp
+                    and previous.available_at is None
+                    and newest_history.available_at is not None
+                ):
+                    self._latest[symbol] = newest_history
+                combined = self._history[symbol] + rows
+                unique = {}
+                for item in combined:
+                    key = (item.timestamp, item.available_at)
+                    unique[key] = item
+                self._history[symbol] = sorted(
+                    unique.values(),
+                    key=lambda item: (item.timestamp, item.available_at or item.timestamp),
+                )[-MAX_QUOTES_PER_SYMBOL:]
         if all_quotes:
             self._replay_history(all_quotes)
         self._update_state(

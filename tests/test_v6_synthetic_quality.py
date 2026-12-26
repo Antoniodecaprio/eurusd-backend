@@ -26,6 +26,16 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertEqual(result["quality_status"], "coverage_certified")
         self.assertEqual(result["source_independence_status"], "not_verified_by_route_diversity")
 
+
+    def test_zero_component_age_and_skew_are_valid_not_missing(self):
+        candle = self.candle()
+        candle["max_component_age_ms"] = 0
+        candle["max_component_skew_ms"] = 0
+        result = certify_candle(candle, "M15")
+        self.assertTrue(result["model_eligible"])
+        self.assertEqual(result["coverage"]["max_component_age_ms"], 0)
+        self.assertEqual(result["coverage"]["max_component_skew_ms"], 0)
+
     def test_unverified_history_is_never_model_eligible(self):
         candle = self.candle()
         candle["availability_timestamps_verified"] = False

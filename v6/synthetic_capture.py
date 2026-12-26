@@ -235,20 +235,43 @@ class SyntheticCaptureService:
         )
 
     def _replay_history(self, quotes: list[FXQuote]) -> None:
-        """Replay one quote state per whole source second; receipt timing is unverified."""
+        """Replay each route only on timestamps belonging to its component legs.
+
+        REST records have event timestamps but no verified local receipt times.
+        They are useful for initial structural candles, but certification keeps
+        them ineligible for forecast model inputs.
+        """
         book = FXQuoteBook(quotes)
-        event_times = sorted({quote.timestamp for quote in quotes})
-        route_paths: dict[str, list[Any]] = {"GBP": [], "JPY": [], "CHF": []}
-        for event_time in event_times:
-            routes = reconstruct_standard_routes(
-                book,
-                as_of=event_time,
-                max_component_age=timedelta(seconds=20),
-                max_component_skew=timedelta(seconds=1),
-            )
-            for route, observation in routes.items():
-                if not observation.availability_timestamps_verified:
-                    route_paths[route].append(observation)
+        route_symbols = {
+            "GBP": ("EURGBP", "GBPUSD"),
+            "JPY": ("EURJPY", "USDJPY"),
+            "CHF": ("EURCHF", "USDCHF"),
+        }
+        route_paths: dict[str, list[Any]] = {name: [] for name in route_symbols}
+        for route, symbols in route_symbols.items():
+            route_times = sorted({
+                quote.timestamp
+                for quote in quotes
+                if quote.base + quote.quote in symbols
+                or quote.quote + quote.base in symbols
+            })
+            observations = route_paths[route]
+            for event_time in route_times:
+                try:
+                    observation = reconstruct_standard_routes(
+                        book,
+                        as_of=event_time,
+                        max_component_age=timedelta(seconds=20),
+                        max_component_skew=timedelta(seconds=1),
+                    ).get(route)
+                except SyntheticFXError:
+                    continue
+                if observation is None or observation.availability_timestamps_verified:
+                    continue
+                if observations and observation.timestamp <= observations[-1].timestamp:
+                    continue
+                observations.append(observation)
+
         for route, observations in route_paths.items():
             if not observations:
                 continue
@@ -257,8 +280,6 @@ class SyntheticCaptureService:
                     candles = aggregate_synthetic_candles(
                         observations, timeframe=timeframe, minimum_observations=2
                     )
-                    # REST history never carries local receipt times; quality
-                    # certification intentionally leaves these candles ineligible.
                     certified = certify_candles(candles, timeframe)
                     self._archive_candles(route, timeframe, certified)
                 except SyntheticFXError as exc:

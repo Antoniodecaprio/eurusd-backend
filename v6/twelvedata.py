@@ -11,6 +11,7 @@ from collections import deque
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import os
+import re
 from threading import Condition, Event
 from time import monotonic
 from typing import Any
@@ -129,6 +130,31 @@ def _reserve_request_slot() -> None:
         _DAILY_REQUEST_COUNT += 1
 
 
+def _response_message(response: Any) -> str:
+    """Extract a bounded provider explanation without leaking request credentials."""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            message = str(payload.get("message") or payload.get("detail") or "")
+        else:
+            message = ""
+    except (ValueError, TypeError):
+        message = ""
+    if not message:
+        message = str(getattr(response, "text", "") or "")
+    message = " ".join(message.split())[:220]
+    message = re.sub(r"(?i)(apikey|api_key|token)=([^&\\s]+)", r"\\1=[redacted]", message)
+    return message
+
+
+def _credit_header(response: Any, name: str) -> int | None:
+    value = (getattr(response, "headers", None) or {}).get(name)
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
     global _COOLDOWN_UNTIL, _COOLDOWN_REASON, _429_STREAK
     api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
@@ -165,15 +191,27 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
     if response.status_code == 429:
         retry_after = _retry_after_seconds(response)
         cooldown = _start_cooldown(retry_after, reason="rate_limit")
+        detail = _response_message(response)
+        used = _credit_header(response, "api-credits-used")
+        left = _credit_header(response, "api-credits-left")
+        usage = (
+            f"; api_credits_used={used}; api_credits_left={left}"
+            if used is not None or left is not None else ""
+        )
         raise TwelveDataRateLimitError(
-            f"Twelve Data HTTP 429; cooldown {int(cooldown)}s"
+            f"Twelve Data HTTP 429; {detail or 'provider quota reached'}"
+            f"{usage}; cooldown {int(cooldown)}s"
         )
     if response.status_code >= 500:
         raise TwelveDataTransportError(
             f"Twelve Data upstream HTTP {response.status_code}"
         )
     if response.status_code >= 400:
-        raise TwelveDataError(f"Twelve Data HTTP {response.status_code}")
+        detail = _response_message(response)
+        raise TwelveDataError(
+            f"Twelve Data HTTP {response.status_code}"
+            + (f": {detail}" if detail else "")
+        )
 
     try:
         payload: dict[str, Any] = response.json()
@@ -221,6 +259,8 @@ def _fetch_uncached(timeframe: str, outputsize: int) -> pd.DataFrame:
     frame.attrs["symbol"] = SYMBOL
     frame.attrs["source_fetched_at_utc"] = fetched_at
     frame.attrs["retrieved_at_utc"] = fetched_at
+    frame.attrs["api_credits_used"] = _credit_header(response, "api-credits-used")
+    frame.attrs["api_credits_left"] = _credit_header(response, "api-credits-left")
     frame.attrs["cache_status"] = "miss"
     frame.attrs["cache_age_seconds"] = 0.0
     with _CONDITION:

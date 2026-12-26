@@ -49,6 +49,15 @@ class FXQuote:
         return self.available_at if self.available_at is not None else self.timestamp
 
 
+    @property
+    def mid(self) -> float:
+        return (self.bid + self.ask) / 2.0
+
+    @property
+    def spread(self) -> float:
+        return self.ask - self.bid
+
+
 class FXQuoteBook:
     """Reusable event-time index for historical FX quote reconstruction.
 

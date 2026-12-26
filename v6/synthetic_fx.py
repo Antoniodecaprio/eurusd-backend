@@ -25,7 +25,7 @@ class FXQuote:
     bid: float
     ask: float
     timestamp: datetime
-    source: str = "unknown"
+    source: str
     available_at: datetime | None = None
 
     def __post_init__(self) -> None:
@@ -34,8 +34,8 @@ class FXQuote:
             raise SyntheticFXError("FX quote requires two distinct currency codes")
         if not (isfinite(self.bid) and isfinite(self.ask) and 0 < self.bid <= self.ask):
             raise SyntheticFXError("FX quote must have finite positive bid <= ask")
-        if not str(self.source).strip():
-            raise SyntheticFXError("quote source must be identified")
+        if not str(self.source).strip() or str(self.source).strip().lower() in {"unknown", "none", "null"}:
+            raise SyntheticFXError("quote source must be explicitly identified")
         _require_utc(self.timestamp)
         if self.available_at is not None:
             _require_utc(self.available_at)

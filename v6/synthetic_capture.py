@@ -26,6 +26,7 @@ from .synthetic_fx import (
     FXQuoteBook,
     SyntheticFXError,
     aggregate_synthetic_candles,
+    reconstruct_cross,
     reconstruct_standard_routes,
 )
 from .synthetic_quality import certify_candles
@@ -374,12 +375,15 @@ class SyntheticCaptureService:
             observations = route_paths[route]
             for event_time in route_times:
                 try:
-                    observation = reconstruct_standard_routes(
+                    observation = reconstruct_cross(
+                        ("EUR", "GBP", "USD") if route == "GBP" else
+                        ("EUR", "JPY", "USD") if route == "JPY" else
+                        ("EUR", "CHF", "USD"),
                         book,
                         as_of=event_time,
                         max_component_age=timedelta(seconds=20),
                         max_component_skew=timedelta(seconds=1),
-                    ).get(route)
+                    )
                 except SyntheticFXError:
                     continue
                 if observation is None or observation.availability_timestamps_verified:

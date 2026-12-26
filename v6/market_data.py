@@ -24,7 +24,6 @@ SOURCE = "Twelve Data primary; OANDA authenticated fallback; Yahoo Finance secon
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
-_rate_limited_until: dict[tuple[str, str], float] = {}
 _cache_lock = Lock()
 INTERVALS = {
     "M15": ("15m", "60d"),
@@ -49,15 +48,6 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             frame.attrs["market_data_cache_status"] = "hit"
             frame.attrs["market_data_cache_age_seconds"] = round(now_mono - cached[0], 2)
             return frame
-        if now_mono < _rate_limited_until.get(key, 0.0):
-            if cached:
-                frame = cached[1].copy(deep=True)
-                frame.attrs = dict(cached[1].attrs)
-                frame.attrs["market_data_cache_status"] = "stale_if_error"
-                frame.attrs["market_data_cache_age_seconds"] = round(now_mono - cached[0], 2)
-                return frame
-            raise MarketDataError(f"{SOURCE} rate-limit cooldown active for {interval}")
-
     frame = None
     provider_error = None
     # Prefer Twelve Data when configured. If it is unavailable or rate-limited,
@@ -70,9 +60,9 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             frame.attrs["source"] = "Twelve Data"
         except (TwelveDataError, ValueError) as exc:
             provider_error = str(exc)
-            if "429" in provider_error or "rate" in provider_error.lower() or "credit" in provider_error.lower():
-                with _cache_lock:
-                    _rate_limited_until[key] = monotonic() + 120
+            # Provider adapters own their cooldowns. Do not place a market-wide
+            # cooldown here: it would block OANDA/Yahoo even while Twelve Data
+            # alone is rate-limited.
 
     # OANDA is an optional broker-authenticated independent source. It is
     # preferred over Yahoo because its completed-candle endpoint is documented.
@@ -95,11 +85,10 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
             if tf in {"M15", "H1"}:
                 frame = _fetch_yahoo(tf, interval, period)
+            elif tf == "D1":
+                frame = _fetch_yahoo(tf, interval, "5y")
             else:
-                # The chart adapter is intentionally limited to M15/H1; keep
-                # unsupported Yahoo daily requests explicit rather than opening
-                # a second unmanaged provider client.
-                raise MarketDataError("Yahoo daily fallback is disabled; use Twelve Data or configured OANDA")
+                raise MarketDataError(f"Yahoo fallback does not support {tf}")
         except Exception as exc:
             provider_error = provider_error or (
                 f"Yahoo request failed: {type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
@@ -111,7 +100,6 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     frame.attrs["market_data_cache_age_seconds"] = 0.0
     with _cache_lock:
         _cache[key] = (monotonic(), frame.copy(deep=True))
-        _rate_limited_until.pop(key, None)
     return frame
 
 

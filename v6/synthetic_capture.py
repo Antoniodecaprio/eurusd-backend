@@ -232,7 +232,7 @@ class SyntheticCaptureService:
         """Restore per-pair durable event watermarks after process restart."""
         try:
             from .synthetic_archive import load_tick_archive_watermarks
-            watermarks = load_tick_archive_watermarks(limit=20)
+            watermarks = load_tick_archive_watermarks(limit=100)
             with self._lock:
                 for symbol, stamp in watermarks.items():
                     if symbol not in self._last_raw_archive_event:

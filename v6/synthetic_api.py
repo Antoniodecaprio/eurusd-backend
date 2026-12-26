@@ -40,6 +40,11 @@ def _safe_capture_status(state: dict) -> dict:
     result["last_tick_age_seconds_by_symbol"] = dict(
         state.get("last_tick_age_seconds_by_symbol") or {}
     )
+    result["last_tick_receipt_age_seconds_by_symbol"] = dict(
+        state.get("last_tick_receipt_age_seconds_by_symbol") or {}
+    )
+    result["fresh_quote_symbols_count"] = state.get("fresh_quote_symbols_count", 0)
+    result["stale_quote_symbols_count"] = state.get("stale_quote_symbols_count", 0)
     result["live_data_status"] = state.get("live_data_status", "unknown")
     result["last_route_diagnostics"] = {
         route: {

@@ -130,6 +130,59 @@ class SyntheticCaptureTests(unittest.TestCase):
             self.assertTrue(archived[(route, "M15")])
             self.assertEqual(archived[(route, "M15")][0]["observation_count"], 3)
 
+
+    def test_raw_tick_batch_is_requeued_after_archive_failure(self):
+        service = SyntheticCaptureService(enabled=False)
+        stamp = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+        quote = FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com", stamp)
+        service._raw_buffer["EURGBP"].append(quote)
+        service._archive_ticks = lambda *_args: False
+        service._flush_raw_buffers(force=True)
+        self.assertEqual(len(service._raw_buffer["EURGBP"]), 1)
+        self.assertIsNone(service._last_raw_archive_event["EURGBP"])
+
+        service._archive_ticks = lambda *_args: True
+        service._flush_raw_buffers(force=True)
+        self.assertEqual(service._raw_buffer["EURGBP"], [])
+        self.assertEqual(service._last_raw_archive_event["EURGBP"], stamp)
+
+    def test_completed_candle_bucket_is_retained_after_archive_failure(self):
+        from v6.synthetic_fx import reconstruct_cross
+
+        service = SyntheticCaptureService(enabled=False)
+        start = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        observations = [
+            reconstruct_cross(
+                ("EUR", "GBP", "USD"),
+                [
+                    FXQuote("EUR", "GBP", .855 + i*.0001, .8552 + i*.0001,
+                            start + timedelta(seconds=i*30), "BiQuote:ScoreCM.com",
+                            start + timedelta(seconds=i*30)),
+                    FXQuote("GBP", "USD", 1.27, 1.2702,
+                            start + timedelta(seconds=i*30), "BiQuote:ScoreCM.com",
+                            start + timedelta(seconds=i*30)),
+                ],
+                as_of=start + timedelta(seconds=i*30),
+                max_component_age=timedelta(seconds=1),
+                max_component_skew=timedelta(0),
+            )
+            for i in range(2)
+        ]
+        key = ("GBP", "M15", start)
+        service._route_buckets[key] = observations
+        service._archive_candles = lambda *_args: False
+        service._finalize_due_buckets(start + timedelta(minutes=16))
+        self.assertIn(key, service._route_buckets)
+        self.assertNotIn(key, service._finalized)
+        self.assertGreater(service._archive_retry_at[key], 0)
+
+        service._archive_retry_at[key] = 0
+        service._archive_candles = lambda *_args: True
+        service._finalize_due_buckets(start + timedelta(minutes=17))
+        self.assertNotIn(key, service._route_buckets)
+        self.assertIn(key, service._finalized)
+        self.assertNotIn(key, service._archive_retry_at)
+
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)
         service.start()

@@ -30,6 +30,7 @@ def reset_yahoo_state():
     with provider._YAHOO_CACHE_LOCK:
         provider._YAHOO_CACHE.clear()
         provider._YAHOO_COOLDOWN_UNTIL = 0.0
+        provider._YAHOO_COOLDOWN_REASON = None
         provider._YAHOO_429_STREAK = 0
     yield
     with provider._YAHOO_CACHE_LOCK:
@@ -110,6 +111,40 @@ def test_yahoo_long_retry_after_is_not_shortened(mock_get):
 
     assert provider._YAHOO_COOLDOWN_UNTIL - provider.time.monotonic() > 1700
     assert mock_get.call_count == 1
+
+
+@patch("v6.provider_comparison.requests.get")
+def test_yahoo_transient_failure_enters_cooldown_and_stops_repeated_requests(mock_get):
+    mock_get.side_effect = requests.Timeout("provider timeout")
+
+    with pytest.raises(RuntimeError, match="Yahoo Finance chart API failed"):
+        provider._fetch_yahoo("H1", "60m", "60d")
+    with pytest.raises(provider.YahooProviderCooldownError, match="cooldown active"):
+        provider._fetch_yahoo("H1", "60m", "60d")
+
+    assert mock_get.call_count == 2  # one attempt per hostname, then the circuit opens
+
+
+@patch("v6.provider_comparison.requests.get")
+def test_yahoo_transient_failure_uses_last_good_cache_with_original_timestamp(mock_get):
+    success = Mock()
+    success.status_code = 200
+    success.json.return_value = _chart_payload()
+    success.raise_for_status.return_value = None
+    mock_get.side_effect = [
+        success,
+        requests.Timeout("query1 timeout"),
+        requests.Timeout("query2 timeout"),
+    ]
+
+    with patch.dict(provider._YAHOO_CACHE_TTL_SECONDS, {"H1": 0}):
+        first = provider._fetch_yahoo("H1", "60m", "60d")
+        fallback = provider._fetch_yahoo("H1", "60m", "60d")
+
+    assert mock_get.call_count == 3
+    assert fallback.attrs["cache_status"] == "stale_if_error"
+    assert fallback.attrs["stale_cache_fallback"] is True
+    assert fallback.attrs["source_fetched_at_utc"] == first.attrs["source_fetched_at_utc"]
 
 
 @patch("v6.provider_comparison.requests.get")

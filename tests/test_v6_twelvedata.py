@@ -118,6 +118,35 @@ def test_local_per_minute_budget_prevents_excess_provider_requests(mock_get):
 
 
 @patch("v6.twelvedata.requests.get")
+def test_transient_timeout_without_cache_suppresses_immediate_retries(mock_get):
+    mock_get.side_effect = requests.Timeout("upstream timeout")
+    with patch.dict("os.environ", {"TWELVE_DATA_KEY": "test-key"}):
+        with pytest.raises(provider.TwelveDataTransportError, match="timed out"):
+            provider.fetch_candles("M15")
+        with pytest.raises(provider.TwelveDataCooldownError, match="cooldown active"):
+            provider.fetch_candles("M15")
+    assert mock_get.call_count == 1
+
+
+@patch("v6.twelvedata.requests.get")
+def test_daily_basic_plan_limit_is_enforced_without_an_http_request(mock_get):
+    today = provider.datetime.now(provider.timezone.utc).date()
+    env = {
+        "TWELVE_DATA_KEY": "test-key",
+        "TWELVE_DATA_REQUESTS_PER_MINUTE": "8",
+        "TWELVE_DATA_DAILY_LIMIT": "800",
+    }
+    with patch.dict("os.environ", env), patch.object(
+        provider, "_DAILY_REQUEST_DATE", today
+    ), patch.object(provider, "_DAILY_REQUEST_COUNT", 800):
+        with pytest.raises(provider.TwelveDataRateLimitError, match="daily Basic-plan budget"):
+            provider.fetch_candles("H1")
+        with pytest.raises(provider.TwelveDataRateLimitError, match="cooldown active"):
+            provider.fetch_candles("H1")
+    mock_get.assert_not_called()
+
+
+@patch("v6.twelvedata.requests.get")
 def test_timeout_can_use_last_good_cache_but_preserves_original_fetch_time(mock_get):
     mock_get.side_effect = [_success_response(), requests.Timeout("upstream timeout")]
 

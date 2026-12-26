@@ -143,12 +143,12 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     # Dukascopy is an independent historical research feed. It is not
     # represented as a streaming/live quote source. Prefer it to Yahoo when
     # the primary feed is unavailable or only has stale-if-error data.
-    if frame is None or (stale_twelve_data and frame.attrs.get("stale_cache_fallback")):
+    if interval in {"15m", "60m"} and (
+        frame is None or (stale_twelve_data and frame.attrs.get("stale_cache_fallback"))
+    ):
         twelve_fallback = frame
         try:
-            duka_frame = dukascopy_data.fetch_candles(
-                {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
-            )
+            duka_frame = dukascopy_data.fetch_candles({"15m": "M15", "60m": "H1"}[interval])
             frame = duka_frame
         except Exception as exc:
             provider_error = provider_error or (

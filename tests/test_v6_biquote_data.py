@@ -96,6 +96,9 @@ class BiQuoteDataTests(unittest.TestCase):
         self.assertEqual(len(frame), 2)
         self.assertEqual(frame.attrs["provider_timeframe"], "D1")
         self.assertEqual(frame.attrs["provider_returned_bar_count"], 2)
+        self.assertTrue(frame.attrs["historical_only"])
+        self.assertFalse(frame.attrs["realtime_stream"])
+        self.assertTrue(frame.attrs["rolling_window"])
         self.assertEqual(frame.attrs["activity_measure_semantics"], "quote_update_count")
 
     def test_fetch_candles_uses_documented_ohlc_endpoint_and_cache(self):

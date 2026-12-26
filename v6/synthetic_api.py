@@ -42,7 +42,8 @@ def _safe_capture_status(state: dict) -> dict:
             key: value.get(key)
             for key in (
                 "event_timestamp", "available_at", "component_skew_ms",
-                "max_component_age_ms", "availability_timestamps_verified",
+                "component_receipt_skew_ms", "max_component_age_ms",
+                "availability_timestamps_verified",
                 "source_signature",
             )
         }

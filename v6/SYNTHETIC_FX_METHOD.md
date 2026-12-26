@@ -238,3 +238,6 @@ The M15/H1 age limits are provisional availability cutoffs, not market-session c
 
 
 Receipt-time quality diagnostics distinguish missing receipt metadata from a measured receipt-time skew violation. Missing metadata is unverified, not evidence that the measured skew exceeded its threshold.
+
+
+Synthetic candle certification also checks the maximum observed bid/ask spread. The initial configurable ceiling is 5 pips; it is a conservative screening policy, not a universal FX spread or liquidity threshold, and must be calibrated against the actual feed and session.

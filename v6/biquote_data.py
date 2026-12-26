@@ -49,10 +49,8 @@ def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
     if not isinstance(bars, list):
         raise BiQuoteDataError("BiQuote OHLC bars are missing")
 
-    rows: list[dict[str, Any]] = []
-    open_count = 0
-    backfilled_count = 0
-    invalid_count = 0
+    valid_rows: list[tuple[Any, float, float, float, float, int]] = []
+    open_count = backfilled_count = invalid_count = 0
     for bar in bars:
         if not isinstance(bar, dict):
             invalid_count += 1
@@ -65,70 +63,31 @@ def _parse_bars(payload: Any, timeframe: str) -> pd.DataFrame:
             continue
         try:
             timestamp = pd.to_datetime(bar.get("openTime"), utc=True, errors="raise")
-            values = {
-                name: float(bar[name])
-                for name in ("open", "high", "low", "close")
-            }
-            if not all(pd.notna(value) and value > 0 for value in values.values()):
+            open_, high, low, close = (
+                float(bar[name]) for name in ("open", "high", "low", "close")
+            )
+            if not all(pd.notna(value) and value > 0 for value in (open_, high, low, close)):
                 raise ValueError("non-positive OHLC")
-            if (
-                values["high"] < max(values["open"], values["close"], values["low"])
-                or values["low"] > min(values["open"], values["close"], values["high"])
-            ):
+            if high < max(open_, close, low) or low > min(open_, close, high):
                 raise ValueError("invalid OHLC envelope")
             quote_updates = int(bar.get("tickVolume") or 0)
             if quote_updates < 0:
                 raise ValueError("negative quote update count")
-            rows.append({
-                "Open": values["open"],
-                "High": values["high"],
-                "Low": values["low"],
-                "Close": values["close"],
-                "QuoteUpdates": quote_updates,
-            })
+            valid_rows.append((timestamp, open_, high, low, close, quote_updates))
         except (KeyError, TypeError, ValueError, OverflowError):
             invalid_count += 1
-    if not rows:
+
+    if not valid_rows:
         raise BiQuoteDataError(
             "BiQuote returned no closed, non-backfilled, valid midpoint candles"
         )
-    frame = pd.DataFrame(rows, index=pd.DatetimeIndex(
-        [pd.to_datetime(bar["openTime"], utc=True) for bar in bars
-         if isinstance(bar, dict)
-         and not _truthy(bar.get("isOpen", False))
-         and not _truthy(bar.get("backfilled", False))
-         and bar.get("openTime") is not None
-         and all(key in bar for key in ("open", "high", "low", "close"))
-         and float(bar.get("open") or 0) > 0
-         and float(bar.get("high") or 0) > 0
-         and float(bar.get("low") or 0) > 0
-         and float(bar.get("close") or 0) > 0]
-    ))
-    # Rebuild the index directly from accepted rows; malformed input rows were
-    # excluded above, so preserve alignment by recording timestamps alongside
-    # values in the second pass below.
-    valid_rows = []
-    for bar in bars:
-        if not isinstance(bar, dict) or _truthy(bar.get("isOpen", False)) or _truthy(bar.get("backfilled", False)):
-            continue
-        try:
-            timestamp = pd.to_datetime(bar.get("openTime"), utc=True, errors="raise")
-            values = [float(bar[name]) for name in ("open", "high", "low", "close")]
-            if not all(pd.notna(value) and value > 0 for value in values):
-                continue
-            if values[1] < max(values[0], values[3], values[2]) or values[2] > min(values[0], values[3], values[1]):
-                continue
-            valid_rows.append((timestamp, values[0], values[1], values[2], values[3], int(bar.get("tickVolume") or 0)))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
     frame = pd.DataFrame(
-        [(o, h, l, c, ticks) for _, o, h, l, c, ticks in valid_rows],
+        [(open_, high, low, close, ticks)
+         for _, open_, high, low, close, ticks in valid_rows],
         index=pd.DatetimeIndex([row[0] for row in valid_rows], name="Datetime"),
         columns=["Open", "High", "Low", "Close", "QuoteUpdates"],
     )
     frame = frame[~frame.index.duplicated(keep="last")].sort_index()
-    if frame.empty:
-        raise BiQuoteDataError("BiQuote OHLC data became empty after validation")
     frame.attrs.update({
         "source": "BiQuote",
         "provider_family": "biquote",

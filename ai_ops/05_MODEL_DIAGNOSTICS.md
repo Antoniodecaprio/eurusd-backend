@@ -54,3 +54,12 @@
 - The existing added Yahoo test is below `unittest.main()`, so it is not discovered in normal test execution; it also checks the timeout argument rather than elapsed-time behavior. Move it into the test class and add behavioral timeout and HTTPError partial-preservation tests.
 - Frontend state uses `stale_partial` and `refresh_error`, but rendered stale labeling has not been verified. One post-deploy screenshot is required showing a terminal state and a visible stale label if stale data is retained.
 - T02 remains IN_PROGRESS; no live deployment or Provider Audit UI verification is claimed.
+
+
+## 2026-12-26 — T02 implementation update (not yet verified)
+- Provider fetches are now concurrent: Twelve Data connect/read timeout 4s/12s, Yahoo timeout 12s; expected provider-fetch ceiling is max(16s,12s) ≈16s rather than sequential 28s.
+- Provider snapshot persistence is bounded separately: IntelligenceStore request timeout set to 3s for this endpoint; up to three PostgREST writes per provider snapshot; both provider snapshots persisted concurrently. Approximate persistence ceiling 9s, nominal total ≈25s plus processing/serialization, intended to fit the 30s frontend cap. Live endpoint timing must confirm this assumption.
+- Frontend 30s abort remains; one retry only for a transport failure (status 0) arriving within 2s, with 0.5s delay. No retry for aborts or backend HTTP responses. Thus the retry cannot follow a slow backend timeout; worst-case request budget after an immediate first transport failure is approximately 32.5s including pause and second full timeout.
+- Tests moved above `unittest.main()`; behavioral tests simulate a delayed Yahoo timeout and HTTPError, assert Twelve Data observations survive, Yahoo has explicit timeout/unavailable state, retrieval_state is partial, and delayed parallel calls complete within a test budget. Final CI is queued, not yet passed.
+- UI now preserves backend retrieval_state rather than overwriting partial as complete; stale cached evidence renders a prominent stale/not-fresh warning. Fresh single-provider data is explicitly labelled LIVE PARTIAL. Typecheck clean; screenshot and live visual verification remain outstanding.
+- Commits: `13b20539`, `fb4d70e`, `3fe23db`, `dedbce69`; original `b3683eff` preserved as partial pre-work. T02 remains IN_PROGRESS pending final deployment, CI, endpoint, screenshot and regression evidence.

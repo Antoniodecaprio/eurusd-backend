@@ -113,6 +113,7 @@ class IntelligenceStore:
         limit: int = 50,
         *,
         include_observations: bool = False,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List immutable series snapshots, optionally including the JSON observations.
 
@@ -129,6 +130,7 @@ class IntelligenceStore:
             "series_id": f"eq.{series_id}",
             "order": "retrieved_at.desc",
             "limit": str(max(1, min(int(limit), 100))),
+            "offset": str(max(0, int(offset))),
         })
 
     def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:

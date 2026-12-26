@@ -12,3 +12,13 @@
 - Not yet established: Which imports, caches, dataframes, model objects, or native allocations account for the persistent RSS. No code fix has been applied or claimed.
 - Active task: T01 only. Do not start T02 until T01 passes its full DoD.
 - Date reconciliation: The supplied screenshot baseline labels itself 2026-12-29; that date is future relative to this log's actual date, 2026-12-26. The source snapshot is retained as user-reported pending clarification.
+
+
+## 2026-12-26 — T01 forecast-path call graph and instrumentation
+- Route identity confirmed: `GET /v6/forecast-path?timeframe=H1&horizon_bars=48&simulations=5000`, instance `srv-dcj9crrncjis73frkjg0-w4pqz`, 191.908s, RSS 414.2 → 497.5 MB (+83.3 MB); subsequent same-route 503s were observed in the earlier log query. Causal linkage to later Validation 503 remains unproven.
+- Source trace confirms one adaptive fit and one 5,000 × 48 close-path matrix; no currency-derived fit and no per-scenario simulation matrix. Response returns 48 summary rows, not all 5,000 paths.
+- OHLC trade-plan stage additionally builds high and low matrices. Three principal float64 path matrices total about 5.49 MiB; this does not explain +83.3 MB by itself.
+- Added gated per-stage RSS/timing logs: commits `d9d7e82c2a458b665d5485c9459401af93acf375` and `89ad1079a10c16544fbe39bddcb5cfdabbee0219`. Post-response sample waits 2 seconds, records pre-GC RSS, runs `gc.collect()`, and records post-GC RSS.
+- No optimization applied. No simulation count, horizon, validation settings, safety margin, trading flag, or model settings changed. T01 remains IN_PROGRESS; T02–T08 remain BLOCKED.
+- Stage RSS evidence is not yet available; historical small deltas cannot be decomposed retroactively. The 80% accounting gate is therefore not met. Exact next action is one controlled H1/48/5000 request after instrumentation is live, followed by analysis of stage timing/RSS and post-GC retention.
+- Credits: exact platform credit consumption is not exposed by the available connectors; no numeric spend claimed.

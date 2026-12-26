@@ -241,3 +241,35 @@ Receipt-time quality diagnostics distinguish missing receipt metadata from a mea
 
 
 Synthetic candle certification also checks the maximum observed bid/ask spread. The initial configurable ceiling is 5 pips; it is a conservative screening policy, not a universal FX spread or liquidity threshold, and must be calibrated against the actual feed and session.
+
+
+## Direct BiQuote EUR/USD reference and provider-use boundary
+
+The capture connection subscribes to seven symbols: the six component pairs used by the GBP/JPY/CHF synthetic routes, plus a separate direct EURUSD symbol. The direct EURUSD tick is archived under its own `BIQUOTE_TICK:EURUSD` series and contributes to source-freshness diagnostics; it is never used as an input to the synthetic route equations.
+
+A second adapter reads BiQuote's direct EURUSD M15/H1 OHLC endpoint for provider comparison. It:
+- excludes `isOpen=true` bars;
+- excludes provider-backfilled bars because the documentation warns that their price basis may be bid or last rather than live midpoint;
+- independently verifies that each bucket's full interval has elapsed, even if the provider marks it closed;
+- preserves tickVolume only as `QuoteUpdates`, never traded volume;
+- records rejected/open/backfilled/premature bar counts and its rolling-window scope.
+
+The OHLC endpoint is a rolling window, not a historical archive: current documentation lists 192 M15 and 168 H1 bars. It is therefore a recent direct comparison feed, not the main long-history training database. Raw BiQuote bars/ticks remain inside V6's application storage; the public provider-evidence endpoint redacts BiQuote candle observations and returns only provider status, quality counts and pairwise difference metrics. This follows BiQuote's stated no-redistribution rule.
+
+## Dukascopy historical tick reconstruction
+
+The Dukascopy adapter uses `dukascopy-python` `fetch_ticks` to request timestamped bid/ask ticks in bounded one-day chunks for EUR/USD. For every tick observation at timestamp t:
+
+[
+m_t=\frac{bid_t+ask_t}{2}
+]
+
+The M15/H1 synthetic-source OHLC is then formed from the ordered midpoint tick path inside each UTC bucket. This is materially different from averaging BID and ASK candle highs/lows: the two sides' extrema may not have occurred at the same timestamps.
+
+The adapter records the tick count, per-candle quote-update count, median observed spread, exact feed versions used and any failed date chunks. Quote-update counts are not trade volume. The source remains historical-only. Feed version 2 is attempted first; version 1 is tried only after an HTTP 403 from version 2, using the documented chart Origin/Referer request headers. If both are denied, the adapter stops rather than repeatedly retrying every day in the lookback window. A seven-day lookback and 5/15-minute M15/H1 cache refresh (5 minutes for M15, 15 minutes for H1) constrain network, CPU and memory use. Dukascopy availability is still determined by actual retrieval, not by successful code integration.
+
+## Provider comparison and runtime policy
+
+The V6 provider comparison runs Twelve Data, Yahoo, Dukascopy and BiQuote direct EUR/USD data independently, plus OANDA only if legitimately configured. It compares completed candles on exact matching UTC candle-open timestamps, never averages provider prices, and records the reference pair selected for the top-level comparison. Each source keeps its own cache/freshness and price-basis metadata. The whole comparison has a 25-second deadline; a slow source is marked timeout while completed sources remain available.
+
+BiQuote direct OHLC is intentionally not a fallback for the public market-candle endpoint: its terms prohibit exposing its raw OHLC/quotes through our public API. Its data is used internally for source comparison, captured inside the app, and represented publicly only by non-raw quality and pairwise-difference diagnostics. Dukascopy and Twelve Data remain separate provider data sources, with their own retrieval status.

@@ -14,6 +14,7 @@ class SyntheticQualityTests(unittest.TestCase):
             "max_inter_observation_gap_seconds": 60,
             "max_component_age_ms": 1500,
             "max_component_skew_ms": 500,
+            "max_component_receipt_skew_ms": 500,
             "availability_timestamps_verified": True,
             "source_mix_changed": False,
             "source_signatures": ["BiQuote:ScoreCM.com+BiQuote:ScoreCM.com"],
@@ -35,6 +36,27 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertTrue(result["model_eligible"])
         self.assertEqual(result["coverage"]["max_component_age_ms"], 0)
         self.assertEqual(result["coverage"]["max_component_skew_ms"], 0)
+
+
+    def test_component_receipt_skew_over_policy_rejects_candle(self):
+        candle = self.candle()
+        candle["max_component_receipt_skew_ms"] = 1500
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn(
+            "component_receipt_timestamp_skew_exceeds_limit",
+            result["quality_reasons"],
+        )
+
+    def test_missing_component_receipt_skew_is_not_certifiable(self):
+        candle = self.candle()
+        candle.pop("max_component_receipt_skew_ms")
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["model_eligible"])
+        self.assertIn(
+            "component_receipt_timestamp_skew_exceeds_limit",
+            result["quality_reasons"],
+        )
 
     def test_unverified_history_is_never_model_eligible(self):
         candle = self.candle()

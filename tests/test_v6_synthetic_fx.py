@@ -7,6 +7,7 @@ from v6.synthetic_fx import (
     aggregate_synthetic_candles,
     reconstruct_cross,
     reconstruct_standard_routes,
+    reconstruct_standard_routes_with_diagnostics,
     route_agreement,
 )
 
@@ -132,6 +133,17 @@ class SyntheticFXTests(unittest.TestCase):
         )
         self.assertEqual(set(routes), {"GBP", "JPY"})
         self.assertEqual(routes["GBP"].route, ("EUR", "GBP", "USD"))
+
+
+    def test_route_diagnostics_explain_unavailable_currency_legs(self):
+        result = reconstruct_standard_routes_with_diagnostics(
+            [self.q("EUR", "GBP", .855, .856)],
+            as_of=self.t0,
+        )
+        self.assertIn("GBP", result["failures"])
+        self.assertIn("JPY", result["failures"])
+        self.assertIn("CHF", result["failures"])
+        self.assertEqual(result["routes"], {})
 
     def test_route_agreement_reports_intersection_without_blending_prices(self):
         q1 = reconstruct_cross(

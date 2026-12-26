@@ -224,6 +224,44 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["retrieval_state"], "partial")
 
 
+    def test_oanda_is_used_as_comparison_pair_when_yahoo_is_unavailable(self):
+        starts = pd.date_range("2026-11-25T08:00:00Z", periods=4, freq="1h")
+        twelve = self.frame(starts, [1.1000] * 4)
+        oanda = self.frame(starts, [1.10008] * 4)
+        result = compare_provider_frames(
+            twelve, None, "H1",
+            now=pd.Timestamp("2026-11-25T13:00:00Z"),
+            additional_frames={"OANDA": oanda},
+        )
+        self.assertEqual(result["comparison"]["status"], "compared")
+        self.assertEqual(result["comparison"]["reference_pair"], ["Twelve Data", "OANDA"])
+        self.assertEqual(result["comparison"]["matched_candles"], 4)
+        self.assertAlmostEqual(result["comparison"]["latest_close_difference_pips"], 0.8)
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+        self.assertEqual(result["providers"]["OANDA"]["status"], "available")
+        self.assertIn("OANDA", result["_source_snapshots"])
+
+    @patch("v6.provider_comparison.oanda_is_configured", return_value=True)
+    @patch("v6.provider_comparison._fetch_oanda")
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
+    def test_provider_retrieval_includes_configured_oanda_when_yahoo_429s(
+        self, twelve, yahoo, oanda, _configured
+    ):
+        starts = pd.date_range("2026-11-25T08:00:00Z", periods=4, freq="1h")
+        twelve.return_value = self.frame(starts, [1.1000] * 4)
+        oanda.return_value = self.frame(starts, [1.10005] * 4)
+        yahoo.side_effect = RuntimeError("Yahoo HTTP 429")
+        result = fetch_provider_evidence(
+            "H1", now=pd.Timestamp("2026-11-25T13:00:00Z")
+        )
+        self.assertEqual(result["retrieval_state"], "partial")
+        self.assertEqual(result["comparison"]["status"], "compared")
+        self.assertEqual(result["comparison"]["reference_pair"], ["Twelve Data", "OANDA"])
+        self.assertEqual(result["providers"]["OANDA"]["status"], "available")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+
+
 
 
 if __name__ == "__main__":

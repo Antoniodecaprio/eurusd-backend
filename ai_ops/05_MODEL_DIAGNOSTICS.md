@@ -63,3 +63,10 @@
 - Tests moved above `unittest.main()`; behavioral tests simulate a delayed Yahoo timeout and HTTPError, assert Twelve Data observations survive, Yahoo has explicit timeout/unavailable state, retrieval_state is partial, and delayed parallel calls complete within a test budget. Final CI is queued, not yet passed.
 - UI now preserves backend retrieval_state rather than overwriting partial as complete; stale cached evidence renders a prominent stale/not-fresh warning. Fresh single-provider data is explicitly labelled LIVE PARTIAL. Typecheck clean; screenshot and live visual verification remain outstanding.
 - Commits: `13b20539`, `fb4d70e`, `3fe23db`, `dedbce69`; original `b3683eff` preserved as partial pre-work. T02 remains IN_PROGRESS pending final deployment, CI, endpoint, screenshot and regression evidence.
+
+
+## T02 follow-through — 2026-12-26
+- Source audit confirms concurrent independent provider retrieval. Timeout exceptions are classified separately from other provider failures; successful provider observations remain in the response. Matching requires exact completed candle-open timestamps. If Yahoo returns no observations, `INSUFFICIENT_PROVIDER_DATA` and zero matches are the correct outcome; no price gap or consensus should be fabricated.
+- The user-supplied terminal screenshot verifies Twelve Data 200 observations available and Yahoo unavailable with zero observations. This verifies partial-result presentation, not Yahoo timeout cause, successful cross-provider comparison, or live endpoint duration.
+- Render logs did not provide the screenshot request's elapsed time or provider-specific failure exception. New structured endpoint completion log added in `15d50b70` to expose total/fetch/persistence milliseconds and each provider's status/count/error. This is operational observability, not a public debug endpoint.
+- Backend CI run 878 passed for `dedbce69`; latest observability commit CI and Render deploy remain pending. Stale-state code path exists but still needs runtime verification after a failed refresh. T02 stays IN_PROGRESS.

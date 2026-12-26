@@ -48,6 +48,7 @@ class DataQuality:
     reasons: tuple[str, ...]
     market_session_status: str = "unknown"
     session_closed_candle_count: int = 0
+    source_cache_fallback: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -66,6 +67,7 @@ class DataQuality:
             ),
             "market_session_status": self.market_session_status,
             "session_closed_candle_count": self.session_closed_candle_count,
+            "source_cache_fallback": self.source_cache_fallback,
             "ready": self.ready,
             "reasons": list(self.reasons),
         }
@@ -186,6 +188,10 @@ def normalise_candles(
 
     data = frame.copy()
     original_attrs = dict(getattr(frame, "attrs", {}))
+    source_cache_fallback = bool(
+        original_attrs.get("stale_cache_fallback")
+        or original_attrs.get("cache_status") in {"stale_if_error", "stale_persisted"}
+    )
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = [str(col[-1]).strip().lower() for col in data.columns]
     else:
@@ -252,12 +258,15 @@ def normalise_candles(
 
     if session_status != "open":
         reasons.append("fx_market_closed")
+    if source_cache_fallback:
+        reasons.append("source_cache_fallback")
     if len(data) < minimum_candles:
         reasons.append("insufficient_completed_candles")
     ready = bool(
         len(data) >= minimum_candles
         and not stale
         and session_status == "open"
+        and not source_cache_fallback
         and duplicate_count == 0
         and invalid_count == 0
     )
@@ -281,6 +290,7 @@ def normalise_candles(
         reasons=tuple(dict.fromkeys(reasons)),
         market_session_status=session_status,
         session_closed_candle_count=session_closed_count,
+        source_cache_fallback=source_cache_fallback,
     )
     return data, quality
 

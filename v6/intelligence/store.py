@@ -8,9 +8,10 @@ from typing import Any
 
 
 class IntelligenceStore:
-    def __init__(self) -> None:
+    def __init__(self, *, request_timeout: float = 25.0) -> None:
         self.url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
         self.key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        self.request_timeout = max(1.0, float(request_timeout))
         if not self.url or not self.key:
             raise RuntimeError("intelligence_supabase_configuration_required")
 
@@ -21,7 +22,7 @@ class IntelligenceStore:
         if prefer:
             headers["Prefer"] = prefer
         response = requests.request(method, f"{self.url}/rest/v1/{table}",
-                                    params=params, json=payload, headers=headers, timeout=25)
+                                    params=params, json=payload, headers=headers, timeout=self.request_timeout)
         response.raise_for_status()
         return response.json() if response.content else []
 

@@ -220,3 +220,7 @@ The capture service separates socket connectivity from source event-time freshne
 - Route reconstruction independently rejects component observations that exceed the stricter configured age, event-skew and receipt-skew limits.
 
 This prevents a healthy network connection or a newly delivered cached message from being reported as a fresh EUR/USD observation.
+
+## Render free-instance runtime limitation
+
+Render documents that free web services spin down after 15 minutes without inbound traffic. A service can remain active while it receives qualifying inbound HTTP requests or WebSocket messages from clients connected to it. The BiQuote connection in this architecture is initiated outbound by V6, so it must not be assumed to keep the Render web service awake by itself. Capture on the free V6 service is therefore opportunistic while the web service is awake; the frontend should request the app's backend while in use, and gaps on spin-down/restart must be recorded rather than filled with fabricated candles. A continuously running collector requires an always-on runtime or another legitimate inbound activity pattern, subject to Render's plan/usage limits. See [Render free instances](https://render.com/docs/free) and [the February 24, 2026 WebSocket idle-spin-down clarification](https://render.com/changelog/free-web-services-now-remain-active-while-receiving-websocket-messages).

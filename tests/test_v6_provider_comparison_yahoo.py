@@ -96,6 +96,23 @@ def test_yahoo_429_does_not_trigger_second_host_or_immediate_retry(mock_get):
 
 
 @patch("v6.provider_comparison.requests.get")
+def test_yahoo_long_retry_after_is_not_shortened(mock_get):
+    response = Mock()
+    response.status_code = 429
+    response.headers = {"Retry-After": "1800"}
+    response.raise_for_status.side_effect = requests.HTTPError(
+        "429 Too Many Requests", response=response
+    )
+    mock_get.return_value = response
+
+    with pytest.raises(provider.YahooRateLimitError, match="cooldown 1800s"):
+        provider._fetch_yahoo("H1", "60m", "60d")
+
+    assert provider._YAHOO_COOLDOWN_UNTIL - provider.time.monotonic() > 1700
+    assert mock_get.call_count == 1
+
+
+@patch("v6.provider_comparison.requests.get")
 def test_successful_yahoo_response_is_cached(mock_get):
     response = Mock()
     response.status_code = 200

@@ -186,6 +186,8 @@ def fetch_timeframe(
         "source_fetched_at_utc": candles.attrs.get("source_fetched_at_utc"),
         "provider_cache_status": candles.attrs.get("cache_status", "unknown"),
         "provider_cache_age_seconds": candles.attrs.get("cache_age_seconds"),
+        "provider_api_credits_used": candles.attrs.get("api_credits_used"),
+        "provider_api_credits_left": candles.attrs.get("api_credits_left"),
         "market_data_cache_status": candles.attrs.get("market_data_cache_status", "unknown"),
         "market_data_cache_age_seconds": candles.attrs.get("market_data_cache_age_seconds"),
         "stale_cache_fallback": bool(

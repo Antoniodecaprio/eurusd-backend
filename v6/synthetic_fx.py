@@ -303,6 +303,7 @@ def route_agreement(
     routes: dict[str, SyntheticQuote],
     pip_size: float = 0.0001,
     max_route_skew: timedelta = timedelta(milliseconds=500),
+    max_component_receipt_skew: timedelta = timedelta(seconds=1),
 ) -> dict[str, object]:
     """Compare synchronized same-pair routes without implying executable arbitrage.
 
@@ -311,8 +312,8 @@ def route_agreement(
     """
     if not isfinite(pip_size) or pip_size <= 0:
         raise SyntheticFXError("pip_size must be finite and positive")
-    if max_route_skew < timedelta(0):
-        raise SyntheticFXError("max_route_skew must be non-negative")
+    if max_route_skew < timedelta(0) or max_component_receipt_skew < timedelta(0):
+        raise SyntheticFXError("route skew limits must be non-negative")
     if not routes:
         return {"route_count": 0, "status": "unavailable"}
     values = list(routes.values())
@@ -327,6 +328,20 @@ def route_agreement(
     availability_skew = max(availability_times) - min(availability_times)
     if availability_skew > max_route_skew:
         raise SyntheticFXError("route availability times exceed cross-route synchronization skew")
+    verified_receipt_skews = [
+        q.component_receipt_skew_ms
+        for q in values
+        if q.availability_timestamps_verified
+        and q.component_receipt_skew_ms is not None
+    ]
+    maximum_receipt_skew_ms = (
+        max(verified_receipt_skews) if verified_receipt_skews else None
+    )
+    if (
+        maximum_receipt_skew_ms is not None
+        and maximum_receipt_skew_ms > max_component_receipt_skew.total_seconds() * 1000.0
+    ):
+        raise SyntheticFXError("component receipt-time skew exceeds route comparison limit")
     mids = [q.mid for q in values]
     log_mids = [q.log_mid for q in values]
     centre = median(log_mids)
@@ -342,6 +357,7 @@ def route_agreement(
         "route_count": len(values),
         "route_timestamp_skew_ms": route_skew.total_seconds() * 1000.0,
         "route_availability_skew_ms": availability_skew.total_seconds() * 1000.0,
+        "maximum_component_receipt_skew_ms": maximum_receipt_skew_ms,
         "availability_timestamps_verified": all(
             q.availability_timestamps_verified for q in values
         ),

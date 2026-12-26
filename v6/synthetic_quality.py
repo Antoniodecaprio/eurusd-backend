@@ -1,0 +1,143 @@
+"""Coverage and provenance certification for synthetic quote-derived candles.
+
+A sufficient tick count alone is not completeness. Certification requires
+verified receipt timestamps, an in-session bucket, bounded quote gaps, stable
+source signatures, and bounded component age/skew. Thresholds are deliberately
+configurable and should be recalibrated from each feed's observed coverage.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from math import isfinite
+from typing import Any, Mapping
+from zoneinfo import ZoneInfo
+
+from .data_quality import _candle_in_fx_session
+from .synthetic_fx import SyntheticFXError
+
+_NEW_YORK = ZoneInfo("America/New_York")
+
+DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
+    "M15": {
+        "minimum_unique_event_seconds": 12,
+        "maximum_inter_observation_gap_seconds": 180,
+        "maximum_boundary_gap_seconds": 120,
+        "maximum_component_age_ms": 10_000,
+        "maximum_component_skew_ms": 1_000,
+    },
+    "H1": {
+        "minimum_unique_event_seconds": 45,
+        "maximum_inter_observation_gap_seconds": 300,
+        "maximum_boundary_gap_seconds": 180,
+        "maximum_component_age_ms": 10_000,
+        "maximum_component_skew_ms": 1_000,
+    },
+    "H4": {
+        "minimum_unique_event_seconds": 120,
+        "maximum_inter_observation_gap_seconds": 600,
+        "maximum_boundary_gap_seconds": 300,
+        "maximum_component_age_ms": 10_000,
+        "maximum_component_skew_ms": 1_000,
+    },
+}
+
+
+def _parse_stamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("timestamp_missing")
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("timestamp_must_be_timezone_aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def certify_candle(
+    candle: Mapping[str, Any],
+    timeframe: str,
+    *,
+    policy: Mapping[str, float | int] | None = None,
+) -> dict[str, Any]:
+    """Return a quality-enriched candle without hiding the reason for rejection."""
+    tf = str(timeframe).strip().upper()
+    if tf not in DEFAULT_POLICIES:
+        raise SyntheticFXError(f"unsupported certification timeframe: {tf}")
+    limits = dict(DEFAULT_POLICIES[tf])
+    if policy:
+        limits.update(policy)
+    start = _parse_stamp(candle.get("time"))
+    delta_seconds = {"M15": 900, "H1": 3600, "H4": 14400}[tf]
+    end = start + timedelta(seconds=delta_seconds)
+    unique_count = int(candle.get("unique_event_seconds") or 0)
+    observation_count = int(candle.get("observation_count") or 0)
+    first_at = _parse_stamp(candle.get("first_quote_event_at")) if candle.get("first_quote_event_at") else None
+    last_at = _parse_stamp(candle.get("last_quote_event_at")) if candle.get("last_quote_event_at") else None
+    first_gap = (
+        max(0.0, (first_at - start).total_seconds()) if first_at else float("inf")
+    )
+    last_gap = (
+        max(0.0, (end - last_at).total_seconds()) if last_at else float("inf")
+    )
+    max_gap = float(candle.get("max_inter_observation_gap_seconds") or float("inf"))
+    max_age = float(candle.get("max_component_age_ms") or float("inf"))
+    max_skew = float(candle.get("max_component_skew_ms") or float("inf"))
+    availability_verified = bool(candle.get("availability_timestamps_verified"))
+    source_mix_changed = bool(candle.get("source_mix_changed"))
+    source_signatures = list(candle.get("source_signatures") or [])
+    reasons: list[str] = []
+
+    if observation_count < 2 or unique_count < int(limits["minimum_unique_event_seconds"]):
+        reasons.append("insufficient_unique_quote_event_seconds")
+    if not availability_verified:
+        reasons.append("component_receipt_timestamps_unverified")
+    if first_gap > float(limits["maximum_boundary_gap_seconds"]):
+        reasons.append("first_quote_too_far_after_bucket_open")
+    if last_gap > float(limits["maximum_boundary_gap_seconds"]):
+        reasons.append("last_quote_too_far_before_bucket_close")
+    if max_gap > float(limits["maximum_inter_observation_gap_seconds"]):
+        reasons.append("inter_observation_gap_exceeds_limit")
+    if max_age > float(limits["maximum_component_age_ms"]):
+        reasons.append("component_quote_too_old")
+    if max_skew > float(limits["maximum_component_skew_ms"]):
+        reasons.append("component_timestamp_skew_exceeds_limit")
+    if source_mix_changed:
+        reasons.append("component_source_signature_changed_within_candle")
+    if not source_signatures:
+        reasons.append("component_source_lineage_missing")
+    if not _candle_in_fx_session(start, tf):
+        reasons.append("candle_bucket_outside_known_fx_session")
+
+    # A candle can be internally complete while its upstream market-data
+    # source independence remains unknown. Keep that distinction explicit.
+    model_eligible = not reasons
+    result = dict(candle)
+    result.update({
+        "complete": model_eligible,
+        "model_eligible": model_eligible,
+        "quality_status": "coverage_certified" if model_eligible else "rejected",
+        "quality_reasons": reasons,
+        "certification_policy": {
+            "timeframe": tf,
+            **limits,
+        },
+        "coverage": {
+            "unique_event_seconds": unique_count,
+            "observation_count": observation_count,
+            "first_quote_after_open_seconds": first_gap if isfinite(first_gap) else None,
+            "last_quote_before_close_seconds": last_gap if isfinite(last_gap) else None,
+            "max_inter_observation_gap_seconds": max_gap if isfinite(max_gap) else None,
+            "max_component_age_ms": max_age if isfinite(max_age) else None,
+            "max_component_skew_ms": max_skew if isfinite(max_skew) else None,
+        },
+        "source_independence_status": "not_verified_by_route_diversity",
+        "volume_semantics": "quote_update_count_not_traded_volume",
+    })
+    return result
+
+
+def certify_candles(
+    candles: list[Mapping[str, Any]],
+    timeframe: str,
+    *,
+    policy: Mapping[str, float | int] | None = None,
+) -> list[dict[str, Any]]:
+    return [certify_candle(candle, timeframe, policy=policy) for candle in candles]

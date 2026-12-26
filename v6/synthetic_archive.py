@@ -84,14 +84,23 @@ def persist_tick_quotes(
     store: IntelligenceStore | None = None,
 ) -> dict[str, Any]:
     pair = str(symbol).strip().upper()
-    records = [quote_to_record(item) for item in quotes]
+    quote_list = list(quotes)
+    if pair != "ALL":
+        expected = pair
+        if len(expected) != 6 or any(
+            item.base + item.quote != expected
+            and item.quote + item.base != expected
+            for item in quote_list
+        ):
+            raise ValueError("tick batch contains a quote outside the requested symbol")
+    records = [quote_to_record(item) for item in quote_list]
     snapshot = _content_snapshot(
         f"{RAW_TICK_SERIES_PREFIX}{pair}", provider, records
     )
     target = store or IntelligenceStore(request_timeout=8.0)
     saved = bool(target.save_source_series_snapshot(snapshot))
     return {
-        "status": "persisted" if saved else "duplicate_or_unconfirmed",
+        "status": "saved_or_existing" if saved else "not_confirmed",
         "snapshot_id": snapshot["snapshot_id"],
         "series_id": snapshot["series_id"],
         "rows": len(records),
@@ -125,7 +134,7 @@ def persist_synthetic_candles(
     target = store or IntelligenceStore(request_timeout=8.0)
     saved = bool(target.save_source_series_snapshot(snapshot))
     return {
-        "status": "persisted" if saved else "duplicate_or_unconfirmed",
+        "status": "saved_or_existing" if saved else "not_confirmed",
         "snapshot_id": snapshot["snapshot_id"],
         "series_id": snapshot["series_id"],
         "rows": len(records),
@@ -170,13 +179,21 @@ def load_tick_quotes(
     store: IntelligenceStore | None = None,
 ) -> list[FXQuote]:
     pair = str(symbol).strip().upper()
-    snapshots = _load_series_snapshots(
-        f"{RAW_TICK_SERIES_PREFIX}{pair}", limit=limit, store=store
+    series_ids = (
+        f"{RAW_TICK_SERIES_PREFIX}ALL",
+        f"{RAW_TICK_SERIES_PREFIX}{pair}",
     )
+    snapshots = []
+    for series_id in series_ids:
+        snapshots.extend(_load_series_snapshots(series_id, limit=limit, store=store))
     latest_by_identity: dict[tuple[str, str | None], FXQuote] = {}
-    for snapshot in reversed(snapshots):
+    for snapshot in sorted(snapshots, key=lambda item: item.get("retrieved_at") or ""):
         for row in snapshot.get("observations") or []:
             try:
+                base = str(row["base"]).upper()
+                quote_ccy = str(row["quote"]).upper()
+                if base + quote_ccy != pair and quote_ccy + base != pair:
+                    continue
                 timestamp = datetime.fromisoformat(
                     str(row["observed_at"]).replace("Z", "+00:00")
                 )
@@ -185,7 +202,7 @@ def load_tick_quotes(
                     if row.get("available_at") else None
                 )
                 quote = FXQuote(
-                    pair[:3], pair[3:],
+                    base, quote_ccy,
                     float(row["bid"]), float(row["ask"]),
                     timestamp.astimezone(timezone.utc),
                     str(row.get("source") or snapshot.get("provider") or "archive:source_unreported"),

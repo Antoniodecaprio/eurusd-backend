@@ -5,6 +5,7 @@ from v6.synthetic_archive import (
     load_synthetic_candles,
     persist_synthetic_candles,
     persist_tick_quotes,
+    load_tick_quotes,
 )
 from v6.synthetic_fx import FXQuote
 

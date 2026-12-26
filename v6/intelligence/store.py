@@ -123,6 +123,36 @@ class IntelligenceStore:
             "order": "retrieved_at.desc", "limit": str(max(1, min(int(limit), 100))),
         })
 
+    def latest_market_snapshot(
+        self,
+        *,
+        symbol: str = "EUR/USD",
+        timeframe: str,
+        provider_families: tuple[str, ...] = ("twelve_data", "oanda_v20", "yahoo_finance"),
+    ) -> dict[str, Any] | None:
+        """Load the most recent durable candle snapshot for provider outage fallback."""
+        params = {
+            "select": "snapshot_id,symbol,timeframe,provider,provider_family,retrieved_at,observation_count,quality",
+            "symbol": f"eq.{symbol}",
+            "timeframe": f"eq.{timeframe.upper()}",
+            "order": "retrieved_at.desc",
+            "limit": "10",
+        }
+        if provider_families:
+            encoded = ",".join(provider_families)
+            params["provider_family"] = f"in.({encoded})"
+        rows = self._request("GET", "v6_data_snapshots", params=params)
+        for row in rows or []:
+            snapshot_id = row.get("snapshot_id")
+            if not snapshot_id:
+                continue
+            observations = self.snapshot_observations(str(snapshot_id))
+            if observations:
+                result = dict(row)
+                result["observations"] = observations
+                return result
+        return None
+
     def recent_focus(self, limit: int = 20) -> list[dict[str, Any]]:
         return self._request("GET", "v6_focus_decisions", params={
             "select": "*", "order": "generated_at.desc", "limit": str(max(1, min(int(limit), 100))),

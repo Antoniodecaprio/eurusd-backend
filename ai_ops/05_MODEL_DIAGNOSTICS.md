@@ -21,3 +21,13 @@
 - `ResearchJobRegistry` is not called by the currency refresh endpoint; its call site is the separate `/v6/research/msm-rolling-backtest` route. Currency-refresh-shaped simulation therefore leaves `RESEARCH_JOBS._jobs` at 0 entries / 0 retained result bytes. Its retention remains a separate MSM endpoint concern, not an explanation for the currency-refresh RSS delta.
 - Stronger next suspect is temporary/retained work inside `v6.currency_intelligence.fit_currency_derived_forecast` and its cross-pair feature construction: nine EUR/USD-related crosses are fetched with up to five concurrent workers, histories are merged with archived observations, and multiple pandas/NumPy feature matrices are built. This is a source-based lead only; profile the stages and resident arrays before changing anything.
 - Do not apply cache eviction/key normalization based on the currency-refresh signal: the endpoint-shaped local evidence does not support it as the cause of the observed +85–91 MB.
+
+
+## 2026-12-26 — forecast-path source trace (T01)
+- Route: `v6/forecast_path_api.py::timestamped_forecast_path`.
+- Direct pipeline: fetch and quality gates → adaptive model fit → one close-path simulation → empirical quantile summary → technical context → deterministic factor scenario projection → path dynamics → OHLC excursion simulation → BUY/SELL first-touch trade plans → JSON-safe payload.
+- No call to the nine-pair currency-derived fitting pipeline is present in this route.
+- No independent simulation ensemble per model or factor scenario is present. The 5,000 × 48 output matrix is a single close-path array. The response contains summary rows only (48 for H1/48), not raw simulations.
+- Three main float64 matrices (close/high/low) are each approximately 1.83 MiB for 5,000 × 48, approximately 5.49 MiB combined. This is a lower-bound array accounting, not a full process memory profile.
+- Instrumentation commits: `d9d7e82c2a458b665d5485c9459401af93acf375` adds gated per-stage RSS and elapsed-time records; `89ad1079a10c16544fbe39bddcb5cfdabbee0219` adds post-response +2s/pre-GC and post-`gc.collect()` RSS samples.
+- Current conclusion: neither full-matrix response serialization nor multi-scenario matrix retention nor currency-derived fitting explains the observed 83.3 MB based on source. Root cause and 191.9s runtime breakdown remain unmeasured. Do not patch based on array-size arithmetic alone.

@@ -62,14 +62,44 @@ class SyntheticValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(SyntheticValidationError, "OHLC high"):
             compare_candle_series(rows, self.candles())
 
+
+    def test_rolling_origin_rejects_insufficient_purge_gap(self):
+        with self.assertRaisesRegex(SyntheticValidationError, "purge_gap"):
+            rolling_origin_splits(
+                30, minimum_training_size=10, horizon=5,
+                label_horizon=8, purge_gap=2,
+            )
+
+    def test_rolling_origin_supports_one_step_labels_without_gap(self):
+        folds = rolling_origin_splits(
+            15, minimum_training_size=5, horizon=1, label_horizon=1
+        )
+        self.assertEqual(folds[0]["train_end_exclusive"], 5)
+        self.assertEqual(folds[0]["test_start"], 5)
+        self.assertEqual(folds[0]["purge_gap"], 0)
+
+    def test_no_common_candles_has_no_error_metrics(self):
+        left = self.candles()
+        right = [
+            {**row, "time": row["time"].replace("10:00", "11:00").replace("10:15", "11:15")}
+            for row in self.candles()
+        ]
+        result = compare_candle_series(left, right)
+        self.assertEqual(result["status"], "no_exact_timestamp_matches")
+        self.assertEqual(result["matched_candles"], 0)
+        self.assertIsNone(result["ohlc"])
+
     def test_brier_logloss_and_calibration(self):
         result = score_directional_probabilities(
-            [0.8, 0.7, 0.2, 0.1], [1, 1, 0, 0], bins=5
+            [0.8, 0.7, 0.2, 0.1], [1, 1, 0, 0], bins=5,
+            baseline_probability=0.5,
         )
         self.assertAlmostEqual(result["brier_score"], 0.045)
         self.assertGreater(result["brier_skill_vs_climatology"], 0)
         self.assertEqual(sum(x["count"] for x in result["calibration_bins"]), 4)
         self.assertGreater(result["log_loss"], 0)
+        self.assertAlmostEqual(result["brier_skill_vs_climatology"], 0.82)
+        self.assertGreaterEqual(result["expected_calibration_error"], 0.0)
 
 
     def test_prediction_interval_coverage_width_and_score(self):
@@ -86,6 +116,15 @@ class SyntheticValidationTests(unittest.TestCase):
     def test_invalid_prediction_interval_rejected(self):
         with self.assertRaises(SyntheticValidationError):
             score_prediction_intervals([1.0], [2.0], [1.0])
+
+    def test_brier_skill_is_not_reported_without_origin_available_baseline(self):
+        result = score_directional_probabilities([0.9, 0.1], [1, 0])
+        self.assertIsNone(result["brier_skill_vs_climatology"])
+        self.assertIsNone(result["baseline_probability"])
+
+    def test_invalid_baseline_probability_rejected(self):
+        with self.assertRaisesRegex(SyntheticValidationError, "baseline_probability"):
+            score_directional_probabilities([0.5], [1], baseline_probability=1.5)
 
     def test_bad_probabilities_and_labels_rejected(self):
         with self.assertRaises(SyntheticValidationError):
@@ -114,9 +153,14 @@ class SyntheticValidationTests(unittest.TestCase):
         folds = rolling_origin_splits(
             20, minimum_training_size=8, horizon=3, step=2
         )
-        self.assertEqual(folds[0]["train_end_exclusive"], 8)
+        self.assertEqual(folds[0]["train_end_exclusive"], 6)
         self.assertEqual(folds[0]["test_start"], 8)
-        self.assertTrue(all(x["train_end_exclusive"] <= x["test_start"] for x in folds))
+        self.assertEqual(folds[0]["purge_gap"], 2)
+        self.assertEqual(folds[0]["label_horizon"], 3)
+        self.assertTrue(all(
+            x["train_end_exclusive"] + x["label_horizon"] - 1 <= x["test_start"]
+            for x in folds
+        ))
         self.assertEqual(folds[-1]["test_end_exclusive"], 19)
 
 

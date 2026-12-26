@@ -1,54 +1,117 @@
 # V6 Synthetic FX reconstruction — method and validation contract
 
-## Scope
+## Purpose and boundaries
 
-This component reconstructs a cross currency from timestamped bid/ask quotes. It does not fetch provider data, infer ticks from OHLC bars, claim exchange-wide truth, or feed the forecast model automatically. The initial implementation is a deterministic mathematical core.
+This component reconstructs EUR/USD from timestamped component-pair bid/ask quotes. It is a deterministic mathematical core, not a market-data source and not proof of an exchange-wide "true" price. It does not yet fetch pair feeds, persist synthetic candles, or feed the V6 forecast model. Provider integration and forecast adoption remain separate gates.
 
-## Cross-rate arithmetic
+## Executable cross-rate arithmetic
 
-For a conversion leg quoted directly as A/B, conversion A -> B uses bid and ask as supplied. For a reverse conversion B -> A, executable sides reverse:
+For a direct quote A/B, conversion A -> B uses bid and ask as supplied. For the inverse conversion B -> A:
 
 - bid(B -> A) = 1 / ask(A/B)
 - ask(B -> A) = 1 / bid(A/B)
 
-For a route C0 -> C1 -> ... -> Cn, multiply the oriented bid rates to obtain the route bid and multiply the oriented ask rates to obtain the route ask. This produces the executable cross bid/ask bounds under the supplied component quotes. Midpoint is calculated only after cross bid and ask are constructed.
+For a route C0 -> C1 -> ... -> Cn, multiply all oriented bid legs to obtain the executable route bid, and multiply all oriented ask legs to obtain the executable route ask. Calculate midpoint only after constructing those bounds:
 
-Initial routes:
+- cross bid = product(leg bids)
+- cross ask = product(leg asks)
+- cross mid = (cross bid + cross ask) / 2
+- relative spread (bps) = 10,000 * (ask - bid) / mid
+
+This side-aware arithmetic is consistent with executable triangular-arbitrage formulations. Indicative midpoints alone are not sufficient to establish executable arbitrage; see Fenn et al., *The Mirage of Triangular Arbitrage* and the cited high-frequency FX literature.
+
+Initial paths:
 - EUR -> GBP -> USD
 - EUR -> JPY -> USD
 - EUR -> CHF -> USD
 
-## Event-time and causality contract
+## Event-time, synchronization and causality
 
-- All timestamps are timezone-aware UTC.
-- A component quote later than the requested as-of time is never eligible.
-- Each component must satisfy a maximum age.
-- The difference between the newest and oldest selected component timestamps must satisfy a maximum synchronization skew.
-- The synthetic quote timestamp is the oldest component timestamp, not the request time or newest leg timestamp.
-- Missing, stale, or excessively asynchronous legs cause route rejection; there is no silent forward fill or interpolation.
-- Source identity and component timestamps are retained in the synthetic observation.
+The first implementation contained a material timestamp defect: it selected the latest available quote for each leg but labelled the reconstructed observation with the oldest component timestamp. If one leg was observed later than another, the composite value could therefore be assigned to a time before all its inputs existed. That is look-ahead leakage.
 
-This is deliberately conservative. A provider adapter must establish the semantics and quality of its timestamps before these controls can be calibrated.
+The corrected rule is:
+- Every selected component timestamp must be <= the as-of time.
+- Every component must be no older than the configured maximum age relative to as-of.
+- The difference between newest and oldest component timestamps must be within the synchronization skew.
+- The synthetic event timestamp is the **newest** component timestamp. At that event time all selected quotes are already observable.
+- If multiple providers publish different quotes for the same pair at the same latest timestamp, the route is rejected as ambiguous rather than choosing by input order.
+- Missing, stale or asynchronous legs cause rejection. There is no silent forward-fill or interpolation.
+- Source identity and all component timestamps are retained.
 
-## Candle construction
+A production adapter must distinguish provider event timestamps from local receipt timestamps and establish whether the provider timestamps represent quote time, candle time or retrieval time. The core cannot correct inaccurate timestamp semantics.
 
-Synthetic OHLC is aggregated from a sequence of synchronized synthetic quotes. It is not calculated by multiplying component OHLC highs or lows, because those extrema may occur at different instants.
+Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 (printed pp. 207–209), explains how nonsynchronous observations can create spurious cross-correlations and apparent lead/lag effects. This is why a component-pair route must be synchronized before returns or forecast features are calculated.
 
-The aggregator retains midpoint OHLC plus separate bid OHLC, ask OHLC and spread observations. A minimum quote count is only a basic eligibility condition. The first implementation labels candles as not yet session-certified; it does not claim complete time coverage from a count threshold.
+## Route agreement, not automatic blending
 
-## Validation and deployment boundary
+Route diagnostics report:
+- number of available paths;
+- median route midpoint;
+- max-minus-min route midpoint in pips;
+- median absolute deviation of route log-midpoints, converted approximately to pips;
+- maximum route deviation from the log-median;
+- whether executable bid/ask intervals intersect;
+- route spread and source signatures.
 
-The current module is not connected to a live pair-feed adapter or the V6 forecast path. It must not be described as a live synthetic EUR/USD feed until:
-1. Pair-level quote sources, symbol conventions and timestamp semantics are verified.
-2. Source and route provenance are persisted.
-3. Session coverage, gaps, duplicate events and outliers are measured.
-4. A chronological reconstruction comparison is completed against direct EUR/USD observations.
-5. Forecast impact is evaluated using rolling-origin out-of-sample tests, with purging/embargo where labels overlap.
+These diagnostics do not manufacture a consensus price. Distinct currency paths may share the same provider, liquidity pool or upstream pricing source. Different routes are not necessarily independent observations. Source provenance must be considered separately from path diversity.
 
-## Research basis
+## Synthetic candle construction
 
-- Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading” (printed pages 207–209): asynchronous observations can distort measured relationships. This motivates strict quote-time synchronization and prohibits mixing component OHLC extrema.
-- Rob J. Hyndman and George Athanasopoulos, *Forecasting: Principles and Practice*, §5.10 “Forecasting evaluation” / rolling-origin evaluation: forecast evaluation must preserve time order and use only information available at each origin.
-- Marcos López de Prado, *Advances in Financial Machine Learning*, Chapter 7, “Cross-Validation in Finance”: purging and embargo address leakage when financial labels overlap in time.
+Synthetic OHLC is aggregated from the timestamped synthetic quote path. It is never calculated by multiplying component OHLC highs or lows, since those extrema may have occurred at different instants.
 
-These references motivate validation discipline; they do not establish that the synthetic series is more accurate than any direct provider.
+Each candle retains:
+- midpoint OHLC;
+- bid OHLC and ask OHLC;
+- spread OHLC and relative spread;
+- log return;
+- observation count;
+- maximum component age and inter-leg skew;
+- route and source signatures;
+- explicit incomplete/session-coverage status.
+
+A minimum observation count is not proof of complete coverage. Session boundaries, expected observation frequency, gaps, duplicates and quote arrival delays must be measured by the feed adapter before any candle can be marked complete.
+
+## Volatility diagnostics
+
+For midpoint path m_0,...,m_n, log returns are r_i = ln(m_i / m_{i-1}).
+
+Observed-path realized variance:
+RV = sum(r_i^2).
+
+A bipower-variation diagnostic:
+BV = (pi / 2) * sum(|r_i| * |r_{i-1}|).
+
+For candle open O, high H, low L and close C, the module also reports:
+- Parkinson variance: ln(H/L)^2 / (4 ln 2)
+- Garman-Klass variance: 0.5 ln(H/L)^2 - (2 ln 2 - 1) ln(C/O)^2
+- Rogers-Satchell variance: ln(H/C) ln(H/O) + ln(L/C) ln(L/O)
+
+These are within-candle range estimators, not annualized volatility forecasts. Their assumptions and sampling sensitivity differ. They must not be averaged blindly or treated as interchangeable with quote-path realized variance. Sparse observations and market microstructure noise can distort high-frequency realized measures; sampling frequency must be validated empirically.
+
+## Forecasting-app integration policy
+
+Synthetic candles are a candidate data representation, not a forecast improvement by definition. The V6 app must keep direct and synthetic histories side by side and preserve provenance. Forecast features must be computed from data available at each forecast origin.
+
+Evaluation must use:
+- rolling-origin chronological evaluation, with no future observations in training (Hyndman & Athanasopoulos, *Forecasting: Principles and Practice*, §5.1, pp. 58–59 in the uploaded edition);
+- separate evaluation by horizon, timeframe, session and volatility regime;
+- point metrics (MAE, RMSE and signed bias) for price/return forecasts;
+- probability metrics (Brier score and log loss), calibration curves and interval coverage for directional and distribution forecasts;
+- purging and embargo where target/label intervals overlap (López de Prado, *Advances in Financial Machine Learning*, Chapter 7);
+- a baseline comparison against the current V6 model and simple random-walk/naive benchmarks.
+
+A candle source should only influence forecast probabilities after it demonstrates incremental out-of-sample value and stable calibration. A better-looking chart or lower in-sample error is not evidence.
+
+## Dependency policy
+
+The mathematical module uses only Python's standard library. No new runtime package is required. Pandas and the current V6 data stack remain relevant only when a future provider adapter loads and aligns historical observations. This keeps the arithmetic core lightweight and independently testable.
+
+## Research references
+
+- Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading”, printed pp. 207–209; §5.2 “Bid-Ask Spread”.
+- Rob J. Hyndman and George Athanasopoulos, *Forecasting: Principles and Practice*, uploaded edition, §5.1 “Cross-validation”, pp. 58–59; Chapter 2, §2.6 “Evaluating forecast accuracy”.
+- Marcos López de Prado, *Advances in Financial Machine Learning*, Chapter 7, “Cross-Validation in Finance”, including purging and embargoing.
+- Fenn, Howison, and others, “The Mirage of Triangular Arbitrage”, for executable bid/ask constraints and the importance of distinguishing indicative from executable prices.
+- Hyndman, “Measuring Forecast Accuracy”, for the distinction between genuine out-of-sample forecast errors and in-sample residuals.
+
+These sources motivate the controls; they do not establish that our synthetic candles are more accurate than Twelve Data or Dukascopy. That must be measured.

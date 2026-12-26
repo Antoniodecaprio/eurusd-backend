@@ -484,7 +484,7 @@ def fetch_provider_evidence(timeframe: str, *,
             "Twelve Data": None, "Yahoo Finance": None, "Dukascopy": None
         }
         errors: dict[str, str | None] = {
-            "Twelve Data": None, "Yahoo Finance": None
+            "Twelve Data": None, "Yahoo Finance": None, "Dukascopy": None
         }
         if oanda_configured:
             frames["OANDA"] = None
@@ -510,7 +510,10 @@ def fetch_provider_evidence(timeframe: str, *,
 
     result = compare_provider_frames(
         frames["Twelve Data"], frames["Yahoo Finance"], tf, now=now,
-        additional_frames={"OANDA": frames["OANDA"]} if oanda_configured else None,
+        additional_frames={
+            "Dukascopy": frames["Dukascopy"],
+            **({"OANDA": frames["OANDA"]} if oanda_configured else {}),
+        },
     )
     for name, error in errors.items():
         if error:

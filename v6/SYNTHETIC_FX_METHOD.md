@@ -4,21 +4,21 @@
 
 This component reconstructs EUR/USD from timestamped component-pair bid/ask quotes. It is a deterministic mathematical core, not a market-data source and not proof of an exchange-wide "true" price. It does not yet fetch pair feeds, persist synthetic candles, or feed the V6 forecast model. Provider integration and forecast adoption remain separate gates.
 
-## Executable cross-rate arithmetic
+## Bid/ask cross-rate arithmetic
 
 For a direct quote A/B, conversion A -> B uses bid and ask as supplied. For the inverse conversion B -> A:
 
 - bid(B -> A) = 1 / ask(A/B)
 - ask(B -> A) = 1 / bid(A/B)
 
-For a route C0 -> C1 -> ... -> Cn, multiply all oriented bid legs to obtain the executable route bid, and multiply all oriented ask legs to obtain the executable route ask. Calculate midpoint only after constructing those bounds:
+For a route C0 -> C1 -> ... -> Cn, multiply all oriented bid legs to obtain the route bid bound and multiply all oriented ask legs to obtain the route ask bound. Calculate midpoint only after constructing those bounds:
 
 - cross bid = product(leg bids)
 - cross ask = product(leg asks)
 - cross mid = (cross bid + cross ask) / 2
 - relative spread (bps) = 10,000 * (ask - bid) / mid
 
-This side-aware arithmetic is consistent with executable triangular-arbitrage formulations. Indicative midpoints alone are not sufficient to establish executable arbitrage; see Fenn et al., *The Mirage of Triangular Arbitrage* and the cited high-frequency FX literature.
+This side-aware arithmetic is consistent with triangular cross-rate construction. However, the module does not establish that input quotes are firm, executable or simultaneously tradable. A route's bid/ask output is only executable if every component quote has those properties and their market/venue constraints are satisfied. Indicative midpoints alone are not sufficient to establish executable arbitrage.
 
 Initial paths:
 - EUR -> GBP -> USD
@@ -27,13 +27,15 @@ Initial paths:
 
 ## Event-time, synchronization and causality
 
-The first implementation contained a material timestamp defect: it selected the latest available quote for each leg but labelled the reconstructed observation with the oldest component timestamp. If one leg was observed later than another, the composite value could therefore be assigned to a time before all its inputs existed. That is look-ahead leakage.
+The first implementation contained a material timestamp defect: it selected the latest available quote for each leg but labelled the reconstructed observation with the oldest component timestamp. If one leg was observed later than another, the composite value could therefore be assigned to a time before all its inputs existed. That is look-ahead leakage. A second timestamp is now retained for receipt/availability time because a provider can deliver a quote after its market-event timestamp.
 
 The corrected rule is:
 - Every selected component timestamp must be <= the as-of time.
 - Every component must be no older than the configured maximum age relative to as-of.
 - The difference between newest and oldest component timestamps must be within the synchronization skew.
-- The synthetic event timestamp is the **newest** component timestamp. At that event time all selected quotes are already observable.
+- The synthetic market-event timestamp is the **newest** component event timestamp.
+- Each input can also carry an available-at/receipt timestamp. A quote is not eligible before its receipt time, even if its event timestamp is earlier. The synthetic available-at timestamp is the latest component receipt time.
+- If receipt timestamps are absent, event time is used as a proxy and the output explicitly marks availability timing as unverified. Such data cannot support a fully latency-aware historical backtest.
 - If multiple providers publish different quotes for the same pair at the same latest timestamp, the route is rejected as ambiguous rather than choosing by input order.
 - Missing, stale or asynchronous legs cause rejection. There is no silent forward-fill or interpolation.
 - Source identity and all component timestamps are retained.
@@ -51,6 +53,7 @@ Route diagnostics report:
 - median absolute deviation of route log-midpoints, converted approximately to pips;
 - maximum route deviation from the log-median;
 - whether route bid/ask quote intervals overlap (descriptive, not an execution or arbitrage test);
+- event-time and receipt-time synchronization across routes;
 - route spread and source signatures;
 - an explicit statement that source independence is not inferred from route diversity.
 
@@ -67,6 +70,7 @@ Each candle retains:
 - log return;
 - observation count;
 - maximum component age and inter-leg skew;
+- the latest receipt/availability time and whether all component receipt timestamps were verified;
 - route and source signatures;
 - explicit incomplete/session-coverage status.
 
@@ -93,7 +97,7 @@ For candle open O, high H, low L and close C, the module also reports:
 - Garman-Klass variance: 0.5 ln(H/L)^2 - (2 ln 2 - 1) ln(C/O)^2
 - Rogers-Satchell variance: ln(H/C) ln(H/O) + ln(L/C) ln(L/O)
 
-These are within-candle range estimators, not annualized volatility forecasts. Their assumptions and sampling sensitivity differ. They must not be averaged blindly or treated as interchangeable with quote-path realized variance. Sparse observations and market microstructure noise can distort high-frequency realized measures; sampling frequency must be validated empirically.
+These are within-candle range estimators, not annualized volatility forecasts. Their assumptions and sampling sensitivity differ. They must not be averaged blindly or treated as interchangeable with quote-path realized variance. Sparse observations and market microstructure noise can distort high-frequency realized measures; sampling frequency must be validated empirically. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.2, describes bid-ask bounce and sampling-frequency effects. Chaboud et al. (Federal Reserve IFDP 905 / BIS Working Paper 249) found that standard realized-volatility estimates for their EUR/USD data tolerated roughly 15–20 second sampling, while a realized-kernel estimator supported finer sampling. Those findings are specific to their data and estimator; they are not a universal sampling rule for our component feeds. We should estimate volatility signature plots for each actual source/path before fixing a sampling frequency.
 
 ## Forecasting-app integration policy
 
@@ -118,7 +122,7 @@ The mathematical module uses only Python's standard library. No new runtime pack
 
 ## Research references
 
-- Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading”, printed pp. 207–209; §5.2 “Bid-Ask Spread”.
+- Ruey S. Tsay, *Analysis of Financial Time Series*, 3rd ed., Chapter 5, §5.1 “Nonsynchronous Trading”, printed pp. 207–209; §5.2 “Bid-Ask Spread” and realized-volatility sampling discussion.
 - Rob J. Hyndman and George Athanasopoulos, *Forecasting: Principles and Practice*, uploaded edition, §5.1 “Cross-validation”, pp. 58–59; Chapter 2, §2.6 “Evaluating forecast accuracy”.
 - Marcos López de Prado, *Advances in Financial Machine Learning*, Chapter 7, “Cross-Validation in Finance”, including purging and embargoing.
 - Chaboud, Chiquoine, Hjalmarsson and Loretan, Federal Reserve IFDP 905 (revised 2009) / BIS Working Paper 249 (2008), “Frequency of Observation and the Estimation of Integrated Volatility in Deep and Liquid Financial Markets”: sampling-frequency recommendations are market- and estimator-specific; their EUR/USD results must not be transferred mechanically to other provider pairs or quote feeds.

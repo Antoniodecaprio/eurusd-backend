@@ -212,7 +212,9 @@ def rolling_origin_splits(
         raise SyntheticValidationError("step must be positive")
     folds = []
     origin = minimum_training_size + gap
-    while origin + horizon <= n_observations:
+    # Every test target must also be fully matured inside the observed sample.
+    # Last test row is test_end_exclusive - 1; its target endpoint must be < n.
+    while origin + horizon + target_horizon - 1 < n_observations:
         train_end = origin - gap
         if train_end >= minimum_training_size:
             folds.append({

@@ -140,13 +140,13 @@ def _load_series_snapshots(
     store: IntelligenceStore | None = None,
 ) -> list[dict[str, Any]]:
     target = store or IntelligenceStore(request_timeout=8.0)
-    manifests = target.recent_source_series_by_id(series_id, limit=limit)
-    loaded = []
-    for manifest in manifests:
-        snapshot = target.get_source_series_snapshot(str(manifest["snapshot_id"]))
-        if snapshot and isinstance(snapshot.get("observations"), list):
-            loaded.append(snapshot)
-    return loaded
+    manifests = target.recent_source_series_by_id(
+        series_id, limit=limit, include_observations=True
+    )
+    return [
+        snapshot for snapshot in manifests
+        if isinstance(snapshot.get("observations"), list)
+    ]
 
 
 def load_tick_quotes(

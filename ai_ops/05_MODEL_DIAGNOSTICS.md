@@ -38,3 +38,19 @@
 - Render deploy is live and `V6_MEM_PROFILE` is configured. CI passed.
 - Runtime module-count deltas and stage RSS remain unmeasured because this session could not issue a live API request. No RSS conclusion should be inferred from source inspection.
 - Next decisive measurement remains one H1/48/5000 request followed by stage and post-GC log retrieval.
+
+
+## 2026-12-26 — T01 BOUNDED_PARTIAL_FIX / T01b follow-up
+- Historical 497.5 MB event remains unexplained. No memory fix was applied; do not describe non-reproduction as remediation.
+- Historical run: instance `srv-dcj9crrncjis73frkjg0-w4pqz`, RSS 414.2 → 497.5 MB (+83.3 MB), 191.908s.
+- Two later H1/48/5000 requests: 179.1 → 196.9 MB (+17.8 MB), 0.894s; and 170.7 → 188.3 MB (+17.7 MB), 0.775s. These later runs did not reproduce the peak but are not controlled before/after measurements.
+- The older instance's multi-day workload history is relevant context, not a confirmed causal contributor. Sustained-load accumulation remains a hypothesis.
+- T01 closure classification: BOUNDED_PARTIAL_FIX only to separate the completed bounded profiling/reproduction check from the unresolved historical cause. The 80% accounting gate was not met. T01b (P1) is the required follow-up: 10–20 sequential H1/48/5000 requests on one fresh instance with per-request RSS and post-GC measurements; identify retention or falsify growth through N=20.
+
+## 2026-12-26 — T02 scope and known implementation defects
+- Existing commit b3683eff is preserved as partial pre-work, not verified.
+- Twelve Data uses requests timeout (connect=4s, read=12s); Yahoo history uses timeout=12s. Fetches are sequential, giving an approximate provider wait budget of 28s before processing overhead.
+- Frontend request timeout is 30s and one client retry is enabled with 1.5s pause. The aggregate wait can approach 61.5s; this is unsafe and must be corrected. Preferred fix: run independent provider fetches concurrently, then verify measured worst-case backend duration plus processing margin remains below the 30s client timeout. Retry must apply only to true transport failures, not backend slow/timeout responses.
+- The existing added Yahoo test is below `unittest.main()`, so it is not discovered in normal test execution; it also checks the timeout argument rather than elapsed-time behavior. Move it into the test class and add behavioral timeout and HTTPError partial-preservation tests.
+- Frontend state uses `stale_partial` and `refresh_error`, but rendered stale labeling has not been verified. One post-deploy screenshot is required showing a terminal state and a visible stale label if stale data is retained.
+- T02 remains IN_PROGRESS; no live deployment or Provider Audit UI verification is claimed.

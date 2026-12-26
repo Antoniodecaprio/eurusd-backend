@@ -106,6 +106,28 @@ class MarketDataAdapterTests(unittest.TestCase):
 
 
 
+    @patch("v6.intelligence.store.IntelligenceStore")
+    def test_persisted_snapshot_loader_keeps_real_source_timestamp(self, store_class):
+        store_class.return_value.latest_market_snapshot.return_value = {
+            "snapshot_id": "snap-123",
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "provider": "Twelve Data",
+            "provider_family": "twelve_data",
+            "retrieved_at": "2026-11-25T20:00:00+00:00",
+            "observations": [{
+                "time": "2026-11-25T19:00:00+00:00",
+                "open": 1.10, "high": 1.11, "low": 1.09, "close": 1.105,
+            }],
+        }
+        frame = market_data._load_persisted_candles("H1")
+        self.assertEqual(len(frame), 1)
+        self.assertEqual(frame.attrs["source_fetched_at_utc"], "2026-11-25T20:00:00+00:00")
+        self.assertEqual(frame.attrs["cache_status"], "stale_persisted")
+        self.assertTrue(frame.attrs["stale_cache_fallback"])
+        self.assertEqual(frame.attrs["persistent_snapshot_id"], "snap-123")
+
+
     @patch("v6.market_data._load_persisted_candles")
     @patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("Yahoo HTTP 429"))
     @patch("v6.market_data.oanda.is_configured", return_value=False)

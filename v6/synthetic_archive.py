@@ -172,6 +172,34 @@ def _load_series_snapshots(
     return loaded[:requested]
 
 
+def load_tick_archive_watermarks(
+    *,
+    limit: int = 20,
+    store: IntelligenceStore | None = None,
+) -> dict[str, datetime]:
+    """Return latest per-pair event timestamps from recent combined raw batches."""
+    snapshots = _load_series_snapshots(
+        f"{RAW_TICK_SERIES_PREFIX}ALL",
+        limit=max(1, min(int(limit), 100)),
+        store=store,
+    )
+    latest: dict[str, datetime] = {}
+    for snapshot in snapshots:
+        for row in snapshot.get("observations") or []:
+            try:
+                symbol = str(row["base"]).upper() + str(row["quote"]).upper()
+                if len(symbol) != 6:
+                    continue
+                stamp = datetime.fromisoformat(
+                    str(row["observed_at"]).replace("Z", "+00:00")
+                ).astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if stamp > latest.get(symbol, datetime.min.replace(tzinfo=timezone.utc)):
+                latest[symbol] = stamp
+    return latest
+
+
 def load_tick_quotes(
     symbol: str,
     *,

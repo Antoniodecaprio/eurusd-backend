@@ -447,6 +447,8 @@ class SyntheticCaptureService:
                 backoff = 5.0
                 while not self._stop.is_set():
                     events = connection.receive(timeout=2.0)
+                    if monotonic() - connection.last_message_monotonic > 60.0:
+                        raise BiQuoteError("biquote_signalr_heartbeat_missing")
                     for symbol, payload in events:
                         self._accept_live_tick(symbol, payload)
                     now = datetime.now(timezone.utc)

@@ -11,7 +11,7 @@ import os
 from typing import Any
 
 import pandas as pd
-import yfinance as yf
+import requests
 
 from .data_quality import normalise_candles
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
@@ -176,11 +176,64 @@ def _fetch_twelve(tf: str) -> pd.DataFrame:
 
 
 def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
-    # yfinance passes this bounded timeout to its underlying request layer.
-    return yf.Ticker(YAHOO_SYMBOL).history(
-        period=period, interval=interval, auto_adjust=False,
-        actions=False, timeout=12, raise_errors=True,
-    )
+    """Fetch Yahoo's public chart endpoint directly, avoiding yfinance crumb/session failures.
+
+    Yahoo's chart API returns epoch timestamps and quote arrays. Try both public
+    chart hosts, with a bounded request timeout; never silently substitute
+    Twelve Data candles into the Yahoo evidence slot.
+    """
+    last_error: Exception | None = None
+    params = {"interval": interval, "range": period, "events": "history"}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+    }
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{YAHOO_SYMBOL}"
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=(4, 8))
+            response.raise_for_status()
+            payload = response.json()
+            chart = payload.get("chart") or {}
+            if chart.get("error"):
+                detail = chart["error"]
+                raise RuntimeError(
+                    f"Yahoo chart error {detail.get('code', 'unknown')}: "
+                    f"{str(detail.get('description', 'provider error'))[:140]}"
+                )
+            results = chart.get("result") or []
+            if not results:
+                raise ValueError("Yahoo chart response contained no result")
+            result = results[0]
+            timestamps = result.get("timestamp") or []
+            quote_list = (result.get("indicators") or {}).get("quote") or []
+            quote = quote_list[0] if quote_list else {}
+            if not timestamps or not quote:
+                raise ValueError("Yahoo chart response contained no timestamped OHLC data")
+            frame = pd.DataFrame({
+                "Open": quote.get("open", []),
+                "High": quote.get("high", []),
+                "Low": quote.get("low", []),
+                "Close": quote.get("close", []),
+                "Volume": quote.get("volume", []),
+            }, index=pd.to_datetime(timestamps, unit="s", utc=True))
+            frame.index.name = "Datetime"
+            frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
+            frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+            if frame.empty:
+                raise ValueError("Yahoo chart response contained no complete OHLC candles")
+            frame.attrs["source"] = "Yahoo Finance (chart API)"
+            frame.attrs["symbol"] = YAHOO_SYMBOL
+            return frame
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(
+        f"Yahoo Finance chart API failed on both hosts: "
+        f"{type(last_error).__name__}: {str(last_error)[:180]}"
+    ) from last_error
 
 
 def fetch_provider_evidence(timeframe: str, *,

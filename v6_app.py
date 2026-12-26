@@ -20,7 +20,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 
 from v6.market_cache import fetch_market_snapshot
-from v6.provider_comparison import fetch_provider_evidence
+from v6.provider_comparison import (
+    fetch_provider_evidence,
+    redact_biquote_raw_observations,
+)
 from v6.forecast_api import router as forecast_router
 from v6.forecast_path_api import router as forecast_path_router
 from v6.adaptive_accuracy import router as adaptive_accuracy_router
@@ -949,12 +952,7 @@ def provider_evidence(
         # Its terms allow use inside our product and derived analytics, not
         # redistribution of its raw OHLC/tick feed.
         persistence_ms = _persist_provider_evidence(result)
-        biquote_provider = result.get("providers", {}).get("BiQuote")
-        if isinstance(biquote_provider, dict):
-            biquote_provider["observations"] = []
-            biquote_provider["observations_redacted"] = True
-            biquote_provider["redaction_reason"] = "Raw BiQuote bars are retained internally; only provider quality and comparison metrics are exposed."
-            biquote_provider["observations_returned"] = 0
+        redact_biquote_raw_observations(result)
         result.pop("_source_snapshots", None)
         result["timings_ms"] = {"provider_fetch_ms": round(fetch_ms, 1), "persistence_ms": round(persistence_ms, 1)}
         total_ms = (time.perf_counter() - request_started) * 1000.0 if "request_started" in locals() else fetch_ms + persistence_ms

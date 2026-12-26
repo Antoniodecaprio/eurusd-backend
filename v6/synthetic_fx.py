@@ -1,20 +1,20 @@
-"""Causality-safe FX cross-rate reconstruction and synthetic candle aggregation.
+"""Causal FX cross-rate reconstruction from timestamped executable bid/ask quotes.
 
-Prices are reconstructed from timestamped bid/ask quotes. This module deliberately
-does not infer executable quotes from OHLC bars: component quotes must be
-synchronized first, then synthetic observations are aggregated into candles.
-All timestamps are timezone-aware UTC datetimes.
+The core is provider-independent. It never derives executable quotes from OHLC
+extremes and never labels an asynchronous quote bundle with a time before all
+of its components were observable.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from math import isfinite
-from typing import Iterable, Mapping, Sequence
+from math import isfinite, log
+from statistics import median
+from typing import Iterable, Sequence
 
 
 class SyntheticFXError(ValueError):
-    """Raised when an FX quote, route, or synchronization window is invalid."""
+    """Invalid quote, route, timing or candle input."""
 
 
 @dataclass(frozen=True)
@@ -32,9 +32,12 @@ class FXQuote:
             raise SyntheticFXError("FX quote requires two distinct currency codes")
         if not (isfinite(self.bid) and isfinite(self.ask) and 0 < self.bid <= self.ask):
             raise SyntheticFXError("FX quote must have finite positive bid <= ask")
+        if not str(self.source).strip():
+            raise SyntheticFXError("quote source must be identified")
         _require_utc(self.timestamp)
         object.__setattr__(self, "base", base)
         object.__setattr__(self, "quote", quote)
+        object.__setattr__(self, "source", str(self.source).strip())
 
 
 @dataclass(frozen=True)
@@ -48,14 +51,23 @@ class SyntheticQuote:
     component_sources: tuple[str, ...]
     route: tuple[str, ...]
     component_skew_ms: float
+    max_component_age_ms: float
 
     @property
     def mid(self) -> float:
         return (self.bid + self.ask) / 2.0
 
     @property
+    def log_mid(self) -> float:
+        return log(self.mid)
+
+    @property
     def spread(self) -> float:
         return self.ask - self.bid
+
+    @property
+    def relative_spread_bps(self) -> float:
+        return 10_000.0 * self.spread / self.mid
 
 
 def _require_utc(value: datetime) -> None:
@@ -66,11 +78,14 @@ def _require_utc(value: datetime) -> None:
 
 
 def _oriented_bid_ask(quote: FXQuote, source: str, target: str) -> tuple[float, float]:
-    """Return executable conversion bid/ask for source -> target."""
+    """Executable conversion bounds for source -> target.
+
+    Direct A/B: bid(A->B)=bid(A/B), ask(A->B)=ask(A/B).
+    Inverse B/A: bid(B->A)=1/ask(A/B), ask(B->A)=1/bid(A/B).
+    """
     if quote.base == source and quote.quote == target:
         return quote.bid, quote.ask
     if quote.base == target and quote.quote == source:
-        # Inverting a quote reverses the sides: bid=1/ask, ask=1/bid.
         return 1.0 / quote.ask, 1.0 / quote.bid
     raise SyntheticFXError(f"quote {quote.base}/{quote.quote} cannot convert {source}->{target}")
 
@@ -79,12 +94,20 @@ def _latest_not_after(
     quotes: Sequence[FXQuote], source: str, target: str, as_of: datetime
 ) -> FXQuote | None:
     candidates = [
-        item for item in quotes
-        if ((item.base == source and item.quote == target)
-            or (item.base == target and item.quote == source))
-        and item.timestamp <= as_of
+        q for q in quotes
+        if ((q.base == source and q.quote == target)
+            or (q.base == target and q.quote == source))
+        and q.timestamp <= as_of
     ]
-    return max(candidates, key=lambda item: item.timestamp) if candidates else None
+    if not candidates:
+        return None
+    latest_time = max(q.timestamp for q in candidates)
+    latest = [q for q in candidates if q.timestamp == latest_time]
+    # Same-time cross-provider selection must be explicit, not input-order dependent.
+    identities = {(q.source, q.bid, q.ask) for q in latest}
+    if len(identities) > 1:
+        raise SyntheticFXError(f"ambiguous same-time sources for {source}/{target}")
+    return latest[0]
 
 
 def reconstruct_cross(
@@ -95,49 +118,55 @@ def reconstruct_cross(
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
 ) -> SyntheticQuote:
-    """Reconstruct a cross along a currency route using only quotes known at as_of.
+    """Reconstruct one cross using only component quotes observable by as_of.
 
-    Example routes: EUR->GBP->USD, EUR->JPY->USD, EUR->CHF->USD.
-    The oldest component determines the effective observation timestamp. This
-    avoids assigning a synthetic quote a timestamp later than all its inputs.
+    The synthetic event timestamp is the latest component timestamp. At that
+    instant every selected component quote is already observable. Labelling the
+    bundle with its oldest component would introduce look-ahead leakage whenever
+    another leg had a newer timestamp.
     """
     _require_utc(as_of)
     if max_component_age < timedelta(0) or max_component_skew < timedelta(0):
         raise SyntheticFXError("age and skew limits must be non-negative")
-    nodes = tuple(str(node).upper().strip() for node in route)
-    if len(nodes) < 2 or any(not node for node in nodes) or len(set(nodes)) != len(nodes):
+    nodes = tuple(str(n).upper().strip() for n in route)
+    if len(nodes) < 2 or any(not n for n in nodes) or len(set(nodes)) != len(nodes):
         raise SyntheticFXError("route must contain at least two distinct currency codes")
     available = tuple(quotes)
     selected: list[FXQuote] = []
-    bid, ask = 1.0, 1.0
+    bid = ask = 1.0
     for source, target in zip(nodes, nodes[1:]):
-        item = _latest_not_after(available, source, target, as_of)
-        if item is None:
+        q = _latest_not_after(available, source, target, as_of)
+        if q is None:
             raise SyntheticFXError(f"missing non-future quote for {source}/{target}")
-        age = as_of - item.timestamp
-        if age > max_component_age:
+        if as_of - q.timestamp > max_component_age:
             raise SyntheticFXError(f"stale component quote for {source}/{target}")
-        leg_bid, leg_ask = _oriented_bid_ask(item, source, target)
+        leg_bid, leg_ask = _oriented_bid_ask(q, source, target)
         bid *= leg_bid
         ask *= leg_ask
-        selected.append(item)
-    stamps = tuple(item.timestamp for item in selected)
-    skew = max(stamps) - min(stamps)
+        selected.append(q)
+
+    stamps = tuple(q.timestamp for q in selected)
+    event_time = max(stamps)
+    skew = event_time - min(stamps)
     if skew > max_component_skew:
         raise SyntheticFXError("component quote timestamps exceed synchronization skew")
+    max_age = max((as_of - stamp).total_seconds() * 1000.0 for stamp in stamps)
     if not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
         raise SyntheticFXError("reconstructed cross is not a valid bid/ask quote")
     return SyntheticQuote(
-        base=nodes[0],
-        quote=nodes[-1],
-        bid=bid,
-        ask=ask,
-        timestamp=min(stamps),
-        component_timestamps=stamps,
-        component_sources=tuple(item.source for item in selected),
-        route=nodes,
-        component_skew_ms=skew.total_seconds() * 1000.0,
+        base=nodes[0], quote=nodes[-1], bid=bid, ask=ask,
+        timestamp=event_time, component_timestamps=stamps,
+        component_sources=tuple(q.source for q in selected),
+        route=nodes, component_skew_ms=skew.total_seconds() * 1000.0,
+        max_component_age_ms=max_age,
     )
+
+
+STANDARD_ROUTES = {
+    "GBP": ("EUR", "GBP", "USD"),
+    "JPY": ("EUR", "JPY", "USD"),
+    "CHF": ("EUR", "CHF", "USD"),
+}
 
 
 def reconstruct_standard_routes(
@@ -147,34 +176,54 @@ def reconstruct_standard_routes(
     max_component_age: timedelta = timedelta(seconds=2),
     max_component_skew: timedelta = timedelta(milliseconds=500),
 ) -> dict[str, SyntheticQuote]:
-    """Attempt the initial GBP, JPY and CHF routes independently.
-
-    A failed route is omitted; callers should retain its failure reason separately
-    if they need a detailed diagnostic report.
-    """
-    routes = {
-        "GBP": ("EUR", "GBP", "USD"),
-        "JPY": ("EUR", "JPY", "USD"),
-        "CHF": ("EUR", "CHF", "USD"),
-    }
+    """Attempt standard routes independently; unavailable routes are omitted."""
     quote_list = tuple(quotes)
-    results: dict[str, SyntheticQuote] = {}
-    for name, route in routes.items():
+    result: dict[str, SyntheticQuote] = {}
+    for name, route in STANDARD_ROUTES.items():
         try:
-            results[name] = reconstruct_cross(
+            result[name] = reconstruct_cross(
                 route, quote_list, as_of=as_of,
                 max_component_age=max_component_age,
                 max_component_skew=max_component_skew,
             )
         except SyntheticFXError:
             continue
-    return results
+    return result
+
+
+def route_agreement(routes: dict[str, SyntheticQuote], pip_size: float = 0.0001) -> dict[str, object]:
+    """Robust route agreement diagnostics; deliberately does not invent a consensus."""
+    if not isfinite(pip_size) or pip_size <= 0:
+        raise SyntheticFXError("pip_size must be finite and positive")
+    if not routes:
+        return {"route_count": 0, "status": "unavailable"}
+    mids = [q.mid for q in routes.values()]
+    log_mids = [q.log_mid for q in routes.values()]
+    centre = median(log_mids)
+    deviations_pips = [abs(x - centre) * median(mids) / pip_size for x in log_mids]
+    bids = [q.bid for q in routes.values()]
+    asks = [q.ask for q in routes.values()]
+    overlap_bid, overlap_ask = max(bids), min(asks)
+    return {
+        "route_count": len(routes),
+        "route_mid_median": median(mids),
+        "route_mid_range_pips": (max(mids) - min(mids)) / pip_size,
+        "route_log_mid_mad_pips": median(deviations_pips),
+        "max_route_deviation_from_log_median_pips": max(deviations_pips),
+        "executable_intersection_exists": overlap_bid <= overlap_ask,
+        "executable_intersection_bid": overlap_bid if overlap_bid <= overlap_ask else None,
+        "executable_intersection_ask": overlap_ask if overlap_bid <= overlap_ask else None,
+        "route_spread_median_pips": median([q.spread for q in routes.values()]) / pip_size,
+        "source_signatures": sorted({"+".join(q.component_sources) for q in routes.values()}),
+        "status": "single_route_no_cross_check" if len(routes) == 1 else (
+            "routes_agree_with_overlap" if overlap_bid <= overlap_ask else "route_intervals_disjoint"
+        ),
+    }
 
 
 def _bucket_start(timestamp: datetime, timeframe: str) -> datetime:
     _require_utc(timestamp)
-    durations = {"M15": 900, "H1": 3600, "H4": 14400}
-    seconds = durations.get(timeframe.upper())
+    seconds = {"M15": 900, "H1": 3600, "H4": 14400}.get(timeframe.upper())
     if seconds is None:
         raise SyntheticFXError(f"unsupported synthetic timeframe: {timeframe}")
     epoch = int(timestamp.timestamp())
@@ -187,51 +236,69 @@ def aggregate_synthetic_candles(
     timeframe: str,
     minimum_observations: int = 2,
 ) -> list[dict[str, object]]:
-    """Aggregate one route's synchronized synthetic quotes into midpoint OHLC.
+    """Aggregate quote paths into OHLC and within-candle volatility diagnostics.
 
-    Bid and ask OHLC are retained separately. Incomplete buckets are not
-    silently forward-filled; callers must decide session/completeness policy.
+    Realized variance uses observed quote-to-quote log returns. Parkinson,
+    Garman-Klass and Rogers-Satchell are range estimators with diffusion and
+    sampling assumptions; they are diagnostics, not annualized forecasts.
     """
-    if minimum_observations < 1:
-        raise SyntheticFXError("minimum_observations must be at least one")
-    ordered = sorted(observations, key=lambda item: item.timestamp)
+    if minimum_observations < 2:
+        raise SyntheticFXError("minimum_observations must be at least two")
+    ordered = sorted(observations, key=lambda q: q.timestamp)
     buckets: dict[datetime, list[SyntheticQuote]] = {}
     seen: set[datetime] = set()
-    for item in ordered:
-        if item.timestamp in seen:
+    for q in ordered:
+        _require_utc(q.timestamp)
+        if not (isfinite(q.bid) and isfinite(q.ask) and 0 < q.bid <= q.ask):
+            raise SyntheticFXError("invalid synthetic quote supplied to candle aggregator")
+        if q.timestamp in seen:
             raise SyntheticFXError("duplicate synthetic observation timestamp")
-        seen.add(item.timestamp)
-        buckets.setdefault(_bucket_start(item.timestamp, timeframe), []).append(item)
+        seen.add(q.timestamp)
+        buckets.setdefault(_bucket_start(q.timestamp, timeframe), []).append(q)
+
     candles: list[dict[str, object]] = []
     for start, rows in sorted(buckets.items()):
         if len(rows) < minimum_observations:
             continue
-        mids = [row.mid for row in rows]
-        bids = [row.bid for row in rows]
-        asks = [row.ask for row in rows]
+        mids = [q.mid for q in rows]
+        bids, asks = [q.bid for q in rows], [q.ask for q in rows]
+        o, h, l, c = mids[0], max(mids), min(mids), mids[-1]
+        log_hl, log_co = log(h / l), log(c / o)
+        parkinson = log_hl ** 2 / (4.0 * log(2.0))
+        gk = 0.5 * log_hl ** 2 - (2.0 * log(2.0) - 1.0) * log_co ** 2
+        rs = log(h / c) * log(h / o) + log(l / c) * log(l / o)
+        returns = [log(mids[i] / mids[i - 1]) for i in range(1, len(mids))]
+        realized_variance = sum(r * r for r in returns)
+        bipower = (
+            (3.141592653589793 / 2.0)
+            * sum(abs(returns[i]) * abs(returns[i - 1]) for i in range(1, len(returns)))
+        ) if len(returns) >= 2 else None
+        source_signatures = sorted({"+".join(q.component_sources) for q in rows})
         candles.append({
             "time": start.isoformat().replace("+00:00", "Z"),
-            "open": mids[0],
-            "high": max(mids),
-            "low": min(mids),
-            "close": mids[-1],
-            "bid_open": bids[0],
-            "bid_high": max(bids),
-            "bid_low": min(bids),
-            "bid_close": bids[-1],
-            "ask_open": asks[0],
-            "ask_high": max(asks),
-            "ask_low": min(asks),
-            "ask_close": asks[-1],
+            "open": o, "high": h, "low": l, "close": c,
+            "bid_open": bids[0], "bid_high": max(bids), "bid_low": min(bids), "bid_close": bids[-1],
+            "ask_open": asks[0], "ask_high": max(asks), "ask_low": min(asks), "ask_close": asks[-1],
             "spread_open": asks[0] - bids[0],
             "spread_high": max(a - b for a, b in zip(asks, bids)),
             "spread_low": min(a - b for a, b in zip(asks, bids)),
             "spread_close": asks[-1] - bids[-1],
+            "relative_spread_bps_median": median([
+                10_000.0 * (a - b) / ((a + b) / 2.0) for a, b in zip(asks, bids)
+            ]),
+            "log_return": log(c / o),
+            "realized_variance_observed_path": realized_variance,
+            "realized_bipower_variation_observed_path": bipower,
+            "range_variance_parkinson": parkinson,
+            "range_variance_garman_klass": gk,
+            "range_variance_rogers_satchell": rs,
             "observation_count": len(rows),
-            "max_component_skew_ms": max(row.component_skew_ms for row in rows),
+            "max_component_skew_ms": max(q.component_skew_ms for q in rows),
+            "max_component_age_ms": max(q.max_component_age_ms for q in rows),
             "route": list(rows[0].route),
-            "component_sources": list(rows[0].component_sources),
+            "source_signatures": source_signatures,
+            "source_mix_changed": len(source_signatures) > 1,
             "complete": False,
-            "completeness_note": "quote-count threshold met; session coverage not yet certified",
+            "completeness_note": "minimum quote count met; session coverage and gap policy not yet certified",
         })
     return candles

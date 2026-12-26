@@ -222,6 +222,8 @@ def rolling_origin_splits(
                 "test_end_exclusive": origin + horizon,
                 "purge_gap": gap,
                 "label_horizon": target_horizon,
+                "test_windows_overlap": stride < horizon,
+                "training_label_endpoint_rule": "strictly_before_test_origin",
             })
         origin += stride
     return folds

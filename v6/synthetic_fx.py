@@ -6,6 +6,7 @@ of its components were observable.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import isfinite, log
@@ -46,6 +47,66 @@ class FXQuote:
     def knowledge_time(self) -> datetime:
         """Local receipt/availability time; event time is a fallback proxy only."""
         return self.available_at if self.available_at is not None else self.timestamp
+
+
+class FXQuoteBook:
+    """Reusable event-time index for historical FX quote reconstruction.
+
+    Construction is O(N log N). A lookup is O(log N) plus a short backwards
+    scan over quotes with unavailable receipt times. Reuse the same book for
+    many as-of timestamps; do not rebuild it inside a replay loop.
+    """
+
+    def __init__(self, quotes: Iterable[FXQuote]) -> None:
+        grouped: dict[tuple[str, str], list[FXQuote]] = {}
+        for quote in quotes:
+            if not isinstance(quote, FXQuote):
+                raise SyntheticFXError("FXQuoteBook accepts FXQuote objects only")
+            key = tuple(sorted((quote.base, quote.quote)))
+            grouped.setdefault(key, []).append(quote)
+        self._quotes: dict[tuple[str, str], tuple[FXQuote, ...]] = {}
+        self._event_times: dict[tuple[str, str], tuple[datetime, ...]] = {}
+        for key, rows in grouped.items():
+            ordered = tuple(sorted(
+                rows,
+                key=lambda item: (
+                    item.timestamp, item.knowledge_time,
+                    item.source, item.bid, item.ask,
+                ),
+            ))
+            self._quotes[key] = ordered
+            self._event_times[key] = tuple(item.timestamp for item in ordered)
+
+    def __len__(self) -> int:
+        return sum(len(rows) for rows in self._quotes.values())
+
+    def latest(
+        self, base: str, quote: str, *, as_of: datetime
+    ) -> FXQuote | None:
+        """Find the latest market event quote actually available by as_of."""
+        _require_utc(as_of)
+        key = tuple(sorted((base.upper(), quote.upper())))
+        rows = self._quotes.get(key, ())
+        times = self._event_times.get(key, ())
+        position = bisect_right(times, as_of) - 1
+        while position >= 0:
+            event_time = times[position]
+            first = position
+            while first > 0 and times[first - 1] == event_time:
+                first -= 1
+            eligible = [
+                item for item in rows[first:position + 1]
+                if item.knowledge_time <= as_of
+            ]
+            if eligible:
+                identities = {(item.source, item.bid, item.ask) for item in eligible}
+                if len(identities) > 1:
+                    raise SyntheticFXError(
+                        f"ambiguous same-time sources for {base}/{quote}"
+                    )
+                return eligible[0]
+            position = first - 1
+        return None
 
 
 @dataclass(frozen=True)
@@ -100,25 +161,6 @@ def _oriented_bid_ask(quote: FXQuote, source: str, target: str) -> tuple[float, 
     raise SyntheticFXError(f"quote {quote.base}/{quote.quote} cannot convert {source}->{target}")
 
 
-def _latest_not_after(
-    quotes: Sequence[FXQuote], source: str, target: str, as_of: datetime
-) -> FXQuote | None:
-    candidates = [
-        q for q in quotes
-        if ((q.base == source and q.quote == target)
-            or (q.base == target and q.quote == source))
-        and q.timestamp <= as_of
-        and q.knowledge_time <= as_of
-    ]
-    if not candidates:
-        return None
-    latest_time = max(q.timestamp for q in candidates)
-    latest = [q for q in candidates if q.timestamp == latest_time]
-    # Same-time cross-provider selection must be explicit, not input-order dependent.
-    identities = {(q.source, q.bid, q.ask) for q in latest}
-    if len(identities) > 1:
-        raise SyntheticFXError(f"ambiguous same-time sources for {source}/{target}")
-    return latest[0]
 
 
 def reconstruct_cross(
@@ -142,11 +184,11 @@ def reconstruct_cross(
     nodes = tuple(str(n).upper().strip() for n in route)
     if len(nodes) < 2 or any(not n for n in nodes) or len(set(nodes)) != len(nodes):
         raise SyntheticFXError("route must contain at least two distinct currency codes")
-    available = tuple(quotes)
+    book = quotes if isinstance(quotes, FXQuoteBook) else FXQuoteBook(quotes)
     selected: list[FXQuote] = []
     bid = ask = 1.0
     for source, target in zip(nodes, nodes[1:]):
-        q = _latest_not_after(available, source, target, as_of)
+        q = book.latest(source, target, as_of=as_of)
         if q is None:
             raise SyntheticFXError(f"missing non-future quote for {source}/{target}")
         if as_of - q.timestamp > max_component_age:
@@ -190,12 +232,12 @@ def reconstruct_standard_routes(
     max_component_skew: timedelta = timedelta(milliseconds=500),
 ) -> dict[str, SyntheticQuote]:
     """Attempt standard routes independently; unavailable routes are omitted."""
-    quote_list = tuple(quotes)
+    book = quotes if isinstance(quotes, FXQuoteBook) else FXQuoteBook(quotes)
     result: dict[str, SyntheticQuote] = {}
     for name, route in STANDARD_ROUTES.items():
         try:
             result[name] = reconstruct_cross(
-                route, quote_list, as_of=as_of,
+                route, book, as_of=as_of,
                 max_component_age=max_component_age,
                 max_component_skew=max_component_skew,
             )
@@ -369,13 +411,13 @@ def reconstruct_standard_routes_with_diagnostics(
     max_component_skew: timedelta = timedelta(milliseconds=500),
 ) -> dict[str, object]:
     """Return valid routes and explicit failure reasons instead of hiding gaps."""
-    quote_list = tuple(quotes)
+    book = quotes if isinstance(quotes, FXQuoteBook) else FXQuoteBook(quotes)
     valid: dict[str, SyntheticQuote] = {}
     failures: dict[str, str] = {}
     for name, route in STANDARD_ROUTES.items():
         try:
             valid[name] = reconstruct_cross(
-                route, quote_list, as_of=as_of,
+                route, book, as_of=as_of,
                 max_component_age=max_component_age,
                 max_component_skew=max_component_skew,
             )

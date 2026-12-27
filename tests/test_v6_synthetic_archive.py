@@ -99,8 +99,11 @@ class SyntheticArchiveTests(unittest.TestCase):
         result = persist_synthetic_candles("DIRECT", "M15", rows, store=store)
         self.assertEqual(result["status"], "saved_or_existing")
         self.assertEqual(result["model_eligible_rows"], 0)
-        self.assertEqual(store.saved["series_id"], "SYNTHETIC_EURUSD:DIRECT:M15")
-        archived = store.saved["observations"][0]
+        archived_snapshot = next(
+            row for row in store.rows.values()
+            if row["series_id"] == "SYNTHETIC_EURUSD:DIRECT:M15"
+        )
+        archived = archived_snapshot["observations"][0]
         self.assertFalse(archived["model_eligible"])
         self.assertEqual(
             archived["price_semantics"],

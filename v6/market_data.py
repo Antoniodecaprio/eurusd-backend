@@ -157,13 +157,6 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             if frame is None:
                 frame = twelve_fallback
 
-    # Alpha Vantage FX_DAILY is a date-labelled daily reference. Its
-    # session boundary is not verified against Twelve Data/MT5 D1. It is
-    # intentionally excluded from the model-input D1 fallback; compare it
-    # through /v6/provider-evidence?timeframe=D1 instead.
-    if interval == "1d":
-        pass
-
     if frame is None:
         try:
             # Reuse the exact same Yahoo adapter/cache/circuit-breaker as

@@ -81,7 +81,19 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertEqual(metadata["future_dated_rows_rejected"], 1)
         self.assertEqual(metadata["rejected_rows"], 1)
 
-    def test_boolean_bid_ask_values_are_rejected(self):
+
+    def test_history_rejects_even_small_future_timestamp_skew(self):
+        now = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+        quotes, metadata = parse_history(
+            "EURGBP",
+            [
+                {"bid": .855, "ask": .8552,
+                 "timestamp": "2026-12-27T10:00:01Z", "source": "A"},
+            ],
+            now=now,
+        )
+        self.assertEqual(quotes, [])
+\n    def test_boolean_bid_ask_values_are_rejected(self):
         with self.assertRaisesRegex(BiQuoteError, "boolean_invalid"):
             parse_tick("EURGBP", {
                 "bid": True, "ask": .856,

@@ -1194,7 +1194,10 @@ class SyntheticCaptureService:
                             "missing_symbols=%d "
                             "live_routes=%s historical_routes=%s "
                             "route_rejections=%s raw_snapshots=%d candle_snapshots=%d "
-                            "archive_dropped=%d open_buckets=%d",
+                            "archive_dropped=%d open_buckets=%d "
+                            "subscription_ack=%s ack_wait_ms=%s first_tick_ms=%s "
+                            "negotiate_ms=%s ws_open_ms=%s signalr_handshake_ms=%s "
+                            "subscribe_send_ms=%s ping_send_ms=%s server_ping_interval_s=%s",
                             state["connected"],
                             state["ticks_received"],
                             state["ticks_rejected"],
@@ -1217,6 +1220,15 @@ class SyntheticCaptureService:
                             state["synthetic_candle_snapshots_saved_or_confirmed"],
                             state["raw_archive_buffer_dropped_quotes"],
                             state["open_bucket_count"],
+                            state.get("subscription_ack_received"),
+                            state.get("last_subscription_ack_wait_ms"),
+                            state.get("time_to_first_tick_after_subscribe_ms"),
+                            state.get("last_negotiate_duration_ms"),
+                            state.get("last_websocket_transport_open_duration_ms"),
+                            state.get("last_signalr_handshake_duration_ms"),
+                            state.get("last_subscription_send_duration_ms"),
+                            state.get("last_client_ping_send_duration_ms"),
+                            state.get("last_server_ping_interval_seconds"),
                         )
                         self._last_metrics_log_monotonic = monotonic()
             except Exception as exc:

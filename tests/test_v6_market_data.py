@@ -207,8 +207,30 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertIn("Twelve Data", metadata["source"])
         self.assertTrue(metadata["quality"]["ready"])
         self.assertEqual(len(candles), 2)
-        synthetic.assert_not_called()
+        synthetic.assert_called_once()
 
+
+    def test_market_snapshot_still_resolves_h4_when_h1_provider_is_unavailable(self):
+        from v6.data_quality import DataQuality
+        h4 = self.make_provider_frame(periods=3, freq="4h")
+        quality = DataQuality(
+            timeframe="H4", source="BiQuote synthetic EUR/USD JPY cross",
+            candle_count=3, last_candle_close_utc="2026-12-16T12:00:00+00:00",
+            age_seconds=3600.0, stale=False, duplicate_count=0,
+            invalid_count=0, missing_interval_count=0, ready=True,
+            reasons=(), market_session_status="open",
+        ).as_dict()
+        metadata = {"source":"BiQuote synthetic EUR/USD JPY cross","quality":quality}
+        with patch("v6.market_data._download", side_effect=MarketDataError("H1 provider unavailable")), \
+             patch("v6.market_data.fetch_timeframe", return_value=(h4, metadata)) as resolver:
+            result = market_data.fetch_market_snapshot(
+                ("H1", "H4"), minimum_candles=2, include_candles=True
+            )
+        resolver.assert_called_once()
+        self.assertIsNone(resolver.call_args.kwargs["base_h1"])
+        self.assertEqual(result["timeframes"]["H4"]["status"], "ready")
+        self.assertEqual(len(result["timeframes"]["H4"]["candles"]), 3)
+        self.assertEqual(result["timeframes"]["H1"]["status"], "unavailable")
 
     def test_h4_uses_certified_synthetic_source_only_after_primary_not_ready(self):
         index = pd.date_range("2026-12-16T04:00:00Z", periods=8, freq="1h")

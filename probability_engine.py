@@ -166,9 +166,53 @@ def _target_class_counts(values):
     return {str(key): int(value) for key, value in counts.items()}
 
 
+def _minimum_class_support():
+    """Return the configured minimum observations required for each target class."""
+    raw = os.getenv("PROBABILITY_MIN_CLASS_SUPPORT", "5").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("PROBABILITY_MIN_CLASS_SUPPORT must be a positive integer.")
+    if value < 1:
+        raise ValueError("PROBABILITY_MIN_CLASS_SUPPORT must be a positive integer.")
+    return value
+
+
+def _class_support(values, minimum=None):
+    """Return binary class counts and whether both meet the shared support gate."""
+    minimum = _minimum_class_support() if minimum is None else int(minimum)
+    arr = np.asarray(values, dtype=int)
+    counts = {str(label): int(np.sum(arr == label)) for label in (0, 1)}
+    return counts, bool(min(counts.values()) >= minimum)
+
+
+def _smoothed_prior_fallback(y, reason, minimum, class_counts=None):
+    """Build a labelled prevalence fallback; it is not a learned directional edge."""
+    values = np.asarray(y, dtype=int)
+    counts = class_counts or {str(label): int(np.sum(values == label)) for label in (0, 1)}
+    prior = float((int(np.sum(values)) + 1.0) / (len(values) + 2.0))
+    return {
+        "mode": "constant_prior_fallback",
+        "prior_probability": prior,
+        "l2": None,
+        "l3": None,
+        "calibrator": None,
+        "calibration_gate": 0.0,
+        "calibration_status": "smoothed_prevalence_fallback",
+        "fallback_reason": reason,
+        "fallback_sample_count": int(len(values)),
+        "fallback_class_counts": counts,
+        "minimum_class_support": int(minimum),
+    }
+
+
 def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40,
-                            diagnostics=None):
+                            diagnostics=None, min_class_support=None):
     """Build expanding folds and retain explicit reasons for every excluded split."""
+    minimum_support = (_minimum_class_support() if min_class_support is None
+                       else int(min_class_support))
+    if minimum_support < 1:
+        raise ValueError("min_class_support must be a positive integer.")
     n = len(frame)
     if n < min_train + min_test:
         if diagnostics is not None:
@@ -208,13 +252,19 @@ def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40,
                     "train_class_counts": class_counts,
                 })
             continue
-        if train["target"].nunique() < 2:
+        support_counts, support_ok = _class_support(
+            train["target"], minimum=minimum_support
+        )
+        if not support_ok:
             if diagnostics is not None:
                 diagnostics.append({
                     "fold": int(i + 1), "status": "skipped",
-                    "reason": "single_class_after_purge",
+                    "reason": ("single_class_after_purge"
+                               if train["target"].nunique() < 2
+                               else "class_support_below_minimum"),
                     "train_rows_after_purge": int(len(train)),
-                    "train_class_counts": class_counts,
+                    "train_class_counts": support_counts,
+                    "minimum_class_support": int(minimum_support),
                     "test_rows": int(len(test)),
                 })
             continue
@@ -222,7 +272,8 @@ def _expanding_purged_folds(frame, n_folds=2, min_train=100, min_test=40,
             diagnostics.append({
                 "fold": int(i + 1), "status": "eligible",
                 "train_rows_after_purge": int(len(train)),
-                "train_class_counts": class_counts,
+                "train_class_counts": support_counts,
+                "minimum_class_support": int(minimum_support),
                 "test_rows": int(len(test)),
             })
         result.append((train, test))
@@ -285,12 +336,17 @@ def _meta_matrix(base_frame, names):
     return base_frame[names].to_numpy(dtype=float)
 
 
-def _crossfit_meta(base_frame, names, meta_class_weight="balanced"):
+def _crossfit_meta(base_frame, names, meta_class_weight="balanced",
+                   min_class_support=None, diagnostics=None):
     """Cross-fit level-2 learners with target-window purging at every boundary.
 
     meta_class_weight may be None for a natural-prior probability challenger;
     weighted classification scores are not assumed to be calibrated probabilities.
     """
+    minimum_support = (_minimum_class_support() if min_class_support is None
+                       else int(min_class_support))
+    if minimum_support < 1:
+        raise ValueError("min_class_support must be a positive integer.")
     n = len(base_frame)
     if n < 120 or "target_end_time" not in base_frame:
         return None, None, None, None
@@ -306,7 +362,28 @@ def _crossfit_meta(base_frame, names, meta_class_weight="balanced"):
         validation_start = base_frame.index[left]
         eligible = (target_ends.iloc[:left] < validation_start).to_numpy()
         train_idx = np.flatnonzero(eligible)
-        if len(train_idx) < 50 or len(np.unique(y[train_idx])) < 2:
+        if len(train_idx) < 50:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "status": "skipped", "reason": "meta_train_below_minimum",
+                    "train_rows": int(len(train_idx)),
+                    "minimum_train_rows": 50,
+                })
+            continue
+        train_counts, train_support_ok = _class_support(
+            y[train_idx], minimum=minimum_support
+        )
+        if not train_support_ok:
+            if diagnostics is not None:
+                diagnostics.append({
+                    "status": "skipped",
+                    "reason": ("meta_single_class_after_purge"
+                               if len(np.unique(y[train_idx])) < 2
+                               else "meta_class_support_below_minimum"),
+                    "train_rows": int(len(train_idx)),
+                    "train_class_counts": train_counts,
+                    "minimum_class_support": int(minimum_support),
+                })
             continue
         linear = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         linear.fit(X[train_idx], y[train_idx])
@@ -321,7 +398,28 @@ def _crossfit_meta(base_frame, names, meta_class_weight="balanced"):
         targets.extend(y[left:right].tolist())
         times.extend(base_frame.index[left:right].tolist())
         ends.extend(target_ends.iloc[left:right].tolist())
-    if len(targets) < 40 or len(np.unique(targets)) < 2:
+        if diagnostics is not None:
+            diagnostics.append({
+                "status": "eligible",
+                "train_rows": int(len(train_idx)),
+                "train_class_counts": train_counts,
+                "minimum_class_support": int(minimum_support),
+                "validation_rows": int(right - left),
+            })
+    target_counts, target_support_ok = _class_support(
+        targets, minimum=minimum_support
+    )
+    if len(targets) < 40 or not target_support_ok:
+        if diagnostics is not None:
+            diagnostics.append({
+                "status": "skipped",
+                "reason": ("meta_oof_single_class"
+                           if len(set(targets)) < 2
+                           else "meta_oof_class_support_below_minimum"),
+                "meta_oof_rows": int(len(targets)),
+                "meta_oof_class_counts": target_counts,
+                "minimum_class_support": int(minimum_support),
+            })
         return None, None, None, None
     return (np.asarray(rows, dtype=float), np.asarray(targets, dtype=int),
             pd.DatetimeIndex(times), pd.DatetimeIndex(ends))
@@ -330,37 +428,36 @@ def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
     """Fit L2/L3 stackers and a past-only, gated residual probability map."""
     X = _meta_matrix(base_oof, names)
     y = base_oof["target"].to_numpy(dtype=int)
+    minimum_support = _minimum_class_support()
+    base_counts, base_support_ok = _class_support(y, minimum=minimum_support)
+    if not base_support_ok:
+        reason = ("single_class_inner_oof" if len(np.unique(y)) < 2
+                  else "inner_oof_class_support_below_minimum")
+        logger.warning(
+            "Using smoothed prevalence fallback reason=%s rows=%d class_counts=%s minimum_class_support=%d",
+            reason, len(y), base_counts, minimum_support,
+        )
+        return _smoothed_prior_fallback(
+            y, reason=reason, minimum=minimum_support, class_counts=base_counts
+        )
 
+    meta_diagnostics = []
     crossfit_l2, crossfit_y, crossfit_times, crossfit_ends = _crossfit_meta(
-        base_oof, names, meta_class_weight=meta_class_weight
+        base_oof, names, meta_class_weight=meta_class_weight,
+        min_class_support=minimum_support, diagnostics=meta_diagnostics,
     )
     if crossfit_l2 is None:
-        # When the matured inner OOF window contains one class, logistic
-        # regression is undefined. Preserve a usable, explicitly labelled
-        # prevalence forecast rather than crashing or inventing model evidence.
-        if len(np.unique(y)) < 2:
-            smoothed_prior = float((np.sum(y) + 1.0) / (len(y) + 2.0))
-            logger.warning(
-                "Using smoothed inner-OOF prevalence fallback: one class in %d matured rows",
-                len(y),
-            )
-            return {
-                "mode": "constant_prior_fallback",
-                "prior_probability": smoothed_prior,
-                "l2": None,
-                "l3": None,
-                "calibrator": None,
-                "calibration_gate": 0.0,
-                "calibration_status": "single_class_inner_oof_prevalence_fallback",
-                "fallback_sample_count": int(len(y)),
-            }
-
-        # Low-sample fallback with both classes: regularized linear stack only.
+        # Both classes meet the shared support gate in the eligible outer-training
+        # OOF sample, so a regularized single-layer fallback is statistically
+        # defined even when nested meta cross-fitting lacks sufficient history.
         l2 = LogisticRegression(C=0.12, max_iter=1000, class_weight=meta_class_weight)
         l2.fit(X, y)
         return {"mode": "single_layer_fallback", "l2": l2, "l3": None,
                 "calibrator": None, "calibration_gate": 0.0,
-                "calibration_status": "insufficient_crossfit_history"}
+                "calibration_status": "insufficient_crossfit_history",
+                "minimum_class_support": int(minimum_support),
+                "training_class_counts": base_counts,
+                "meta_crossfit_diagnostics": meta_diagnostics}
 
     l3 = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
     l3.fit(crossfit_l2, crossfit_y)
@@ -383,9 +480,9 @@ def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
         holdout_idx = np.arange(split2, n_meta)
         if (len(first_idx) >= 35 and len(middle_idx) >= 20
                 and len(holdout_idx) >= 25
-                and len(np.unique(crossfit_y[first_idx])) == 2
-                and len(np.unique(crossfit_y[middle_idx])) == 2
-                and len(np.unique(crossfit_y[holdout_idx])) == 2):
+                and _class_support(crossfit_y[first_idx], minimum_support)[1]
+                and _class_support(crossfit_y[middle_idx], minimum_support)[1]
+                and _class_support(crossfit_y[holdout_idx], minimum_support)[1]):
             l3_pre = LogisticRegression(C=0.2, max_iter=1000, class_weight=meta_class_weight)
             l3_pre.fit(crossfit_l2[first_idx], crossfit_y[first_idx])
             middle_raw = _safe_probability(l3_pre, crossfit_l2[middle_idx]).reshape(-1, 1)
@@ -410,7 +507,10 @@ def _fit_stack_and_calibrator(base_oof, names, meta_class_weight="balanced"):
             "calibrator": calibrator, "calibration_gate": gate,
             "calibration_status": status, "calibrated_validation_brier": cal_brier,
             "calibrated_validation_log_loss": cal_logloss,
-            "calibrated_validation_sample_count": cal_sample_count}
+            "calibrated_validation_sample_count": cal_sample_count,
+            "minimum_class_support": int(minimum_support),
+            "training_class_counts": base_counts,
+            "meta_crossfit_diagnostics": meta_diagnostics}
 
 
 def _stack_predict(bank, stack):

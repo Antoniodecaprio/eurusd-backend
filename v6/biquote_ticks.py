@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Callable, Iterable
-from time import monotonic
+from time import monotonic, perf_counter
 from urllib.parse import urlencode
 
 import requests

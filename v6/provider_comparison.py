@@ -630,46 +630,87 @@ def redact_biquote_raw_observations(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _timed_provider_call(fetcher, *args) -> tuple[pd.DataFrame | None, dict[str, Any], str | None]:
+    """Measure one provider call; request latency is not source-data freshness."""
+    started_at = datetime.now(timezone.utc)
+    started_mono = time.perf_counter()
+    try:
+        frame = fetcher(*args)
+        completed_at = datetime.now(timezone.utc)
+        timing = {
+            "status": "succeeded" if frame is not None and not frame.empty else "empty",
+            "started_at_utc": started_at.isoformat(),
+            "completed_at_utc": completed_at.isoformat(),
+            "request_duration_ms": round((time.perf_counter() - started_mono) * 1000.0, 2),
+        }
+        if frame is None or frame.empty:
+            return None, timing, "provider_returned_no_candles"
+        return frame, timing, None
+    except Exception as exc:
+        completed_at = datetime.now(timezone.utc)
+        timing = {
+            "status": "failed",
+            "started_at_utc": started_at.isoformat(),
+            "completed_at_utc": completed_at.isoformat(),
+            "request_duration_ms": round((time.perf_counter() - started_mono) * 1000.0, 2),
+            "error_type": type(exc).__name__,
+        }
+        detail = " ".join(str(exc).split())[:220]
+        return None, timing, f"{type(exc).__name__}: {detail}"
+
+
+def _comparison_sample_sufficiency(matched: int) -> str:
+    """Describe the size of an agreement sample, not statistical proof of accuracy."""
+    if matched < 10:
+        return "insufficient_for_series_diagnostics"
+    if matched < 100:
+        return "short_window_diagnostic_only"
+    if matched < 500:
+        return "moderate_agreement_sample_not_accuracy_validation"
+    return "larger_agreement_sample_still_not_forecast_validation"
+
+
 def fetch_provider_evidence(timeframe: str, *,
                             now: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Fetch timeframe-appropriate EUR/USD feeds concurrently with a bounded wait.
+    """Fetch timeframe-appropriate EUR/USD feeds with per-provider timings.
 
-    M15/H1: Twelve Data, Yahoo, Dukascopy historical ticks and BiQuote direct
-    midpoint candles. D1 additionally uses Alpha Vantage FX_DAILY. Dukascopy is
-    never misrepresented as a daily or live source.
+    Provider fetch wall time, cache age and candle age are kept distinct:
+    - request_duration_ms: time spent calling the adapter (including a cache hit);
+    - cache_age_seconds: age of the provider adapter's cached response;
+    - quality.age_seconds: age of the latest completed candle at comparison time.
     """
     tf = timeframe.upper()
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
     oanda_configured = oanda_is_configured()
-    submitted = {
-        "Twelve Data": lambda pool: pool.submit(_fetch_twelve, tf),
-        "Yahoo Finance": lambda pool: pool.submit(
-            _fetch_yahoo, tf, interval, period
-        ),
-        "BiQuote": lambda pool: pool.submit(biquote_data.fetch_candles, tf),
+    fetchers = {
+        "Twelve Data": (_fetch_twelve, (tf,)),
+        "Yahoo Finance": (_fetch_yahoo, (tf, interval, period)),
+        "BiQuote": (biquote_data.fetch_candles, (tf,)),
     }
     if tf in {"M15", "H1"}:
-        submitted["Dukascopy"] = lambda pool: pool.submit(
-            dukascopy_data.fetch_candles, tf
-        )
+        fetchers["Dukascopy"] = (dukascopy_data.fetch_candles, (tf,))
     if tf == "D1" and alpha_vantage.is_configured():
-        submitted["Alpha Vantage"] = lambda pool: pool.submit(
-            alpha_vantage.fetch_daily_candles
-        )
+        fetchers["Alpha Vantage"] = (alpha_vantage.fetch_daily_candles, ())
     if oanda_configured:
-        submitted["OANDA"] = lambda pool: pool.submit(_fetch_oanda, tf)
+        fetchers["OANDA"] = (_fetch_oanda, (tf,))
 
     pool = ThreadPoolExecutor(
-        max_workers=len(submitted),
+        max_workers=len(fetchers),
         thread_name_prefix="provider-audit",
     )
-    futures = {name: submit(pool) for name, submit in submitted.items()}
-    frames: dict[str, pd.DataFrame | None] = {
-        name: None for name in submitted
+    submitted_at = datetime.now(timezone.utc)
+    submitted_mono = time.perf_counter()
+    futures = {
+        name: pool.submit(_timed_provider_call, fetcher, *args)
+        for name, (fetcher, args) in fetchers.items()
     }
-    errors: dict[str, str | None] = {name: None for name in submitted}
+    frames: dict[str, pd.DataFrame | None] = {
+        name: None for name in fetchers
+    }
+    errors: dict[str, str | None] = {name: None for name in fetchers}
+    timings: dict[str, dict[str, Any]] = {}
     done, pending = wait(
         list(futures.values()),
         timeout=PROVIDER_FETCH_TIMEOUT_SECONDS,
@@ -678,22 +719,38 @@ def fetch_provider_evidence(timeframe: str, *,
     for future in done:
         name = reverse_names[future]
         try:
-            frame = future.result()
-            if frame is None or frame.empty:
-                errors[name] = f"{name} returned no candles"
-            else:
-                frames[name] = frame
+            frame, timing, error = future.result()
+            timings[name] = timing
+            frames[name] = frame
+            if error:
+                errors[name] = f"{name} request failed: {error}"
         except Exception as exc:
             detail = " ".join(str(exc).split())[:220]
             errors[name] = f"{name} request failed: {type(exc).__name__}: {detail}"
+            timings[name] = {
+                "status": "failed",
+                "started_at_utc": None,
+                "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+                "request_duration_ms": None,
+                "error_type": type(exc).__name__,
+            }
     for future in pending:
         name = reverse_names[future]
         future.cancel()
+        elapsed_ms = round((time.perf_counter() - submitted_mono) * 1000.0, 2)
+        timings[name] = {
+            "status": "timeout",
+            "submitted_at_utc": submitted_at.isoformat(),
+            "completed_at_utc": None,
+            "request_duration_ms": elapsed_ms,
+            "deadline_seconds": PROVIDER_FETCH_TIMEOUT_SECONDS,
+            "note": "Timed out at evidence deadline; Python worker may continue until adapter-level timeout/deadline.",
+        }
         errors[name] = (
             f"{name} request exceeded {PROVIDER_FETCH_TIMEOUT_SECONDS:.0f}s provider-evidence deadline"
         )
-    # Running Python threads cannot be force-killed. Each adapter therefore
-    # carries its own short HTTP timeout and bounded retry/deadline policy.
+    # Running Python threads cannot be force-killed. Every adapter therefore
+    # has a separate short network timeout or its own maximum fetch deadline.
     pool.shutdown(wait=False, cancel_futures=True)
 
     additional = {
@@ -707,19 +764,27 @@ def fetch_provider_evidence(timeframe: str, *,
         now=now,
         additional_frames=additional,
     )
+    for name, timing in timings.items():
+        provider = result["providers"][name]
+        provider["request_timing"] = timing
+        provider["source_data_age_seconds"] = (
+            (provider.get("quality") or {}).get("age_seconds")
+        )
+        provider["source_cache_age_seconds"] = provider.get("cache_age_seconds")
     for name, error in errors.items():
         if error:
             result["providers"][name]["error"] = error
             if "exceeded" in error or "Timeout" in error:
                 result["providers"][name]["status"] = "timeout"
 
-    configured_names = list(frames)
+    configured_names = list(fetchers)
     available_names = [
         name for name in configured_names
         if result["providers"][name]["status"] == "available"
     ]
     result["configured_providers"] = configured_names
     result["provider_fetch_timeout_seconds"] = PROVIDER_FETCH_TIMEOUT_SECONDS
+    result["provider_fetch_timings"] = timings
     result["retrieval_state"] = (
         "complete" if len(available_names) == len(configured_names)
         else "partial" if available_names
@@ -734,6 +799,12 @@ def fetch_provider_evidence(timeframe: str, *,
         result["optional_source_status"] = {
             "Alpha Vantage": "not_configured"
         }
+    matched = int(result["comparison"].get("matched_candles") or 0)
+    result["comparison"]["sample_sufficiency"] = _comparison_sample_sufficiency(matched)
+    result["comparison"]["accuracy_interpretation"] = (
+        "Pairwise candle differences measure agreement only. They do not identify true market price or forecast accuracy. "
+        "Forecast accuracy requires later realised targets and chronological out-of-sample evaluation."
+    )
     if not available_names:
         result["comparison"]["status"] = "unavailable"
     return result

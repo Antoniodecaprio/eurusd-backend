@@ -110,7 +110,7 @@ class BiQuoteTickTests(unittest.TestCase):
             def settimeout(self, _timeout):
                 return None
             def recv(self):
-                return '{"type":7,"error":"server maintenance"}\\x1e'
+                return '{"type":7,"error":"server maintenance"}\x1e'
 
         connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
         with self.assertRaisesRegex(BiQuoteError, "server_closed:server maintenance"):

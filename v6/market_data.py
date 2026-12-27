@@ -261,6 +261,169 @@ def _fetch_synthetic_timeframe(
     return candles, report
 
 
+
+def _resolve_h4_candidates(
+    *, now: pd.Timestamp, minimum_candles: int,
+    base_h1: tuple[pd.DataFrame, DataQuality] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Evaluate bounded H1-derived and certified synthetic H4 peer candidates.
+
+    Selection is lexicographic: eligible first, newest completed close next,
+    then history depth. No provider priority score, averaging or row mixing.
+    """
+    candidates: list[tuple[pd.DataFrame, dict[str, Any]]] = []
+
+    def add_h1(label: str, raw: pd.DataFrame | None) -> None:
+        if raw is None or raw.empty:
+            return
+        try:
+            source = str(raw.attrs.get("source") or label)
+            clean, base_q = normalise_candles(
+                raw, "H1", source, now=now,
+                minimum_candles=minimum_candles * 4,
+            )
+            h4 = resample_completed(clean, "H1", "H4", now=now)
+            last_close = h4.index[-1] + pd.Timedelta(hours=4) if not h4.empty else None
+            age = max(0.0, (now - last_close).total_seconds()) if last_close is not None else None
+            stale = age is None or age > pd.Timedelta(hours=6).total_seconds()
+            stale_cache = _is_stale_cache_fallback(raw)
+            eligible = bool(
+                len(h4) >= minimum_candles and base_q.ready and not stale
+                and not stale_cache and last_close is not None and last_close <= now
+            )
+            reasons = list(base_q.reasons)
+            if len(h4) < minimum_candles: reasons.append("insufficient_h4_history")
+            if stale: reasons.append("stale_or_missing_completed_h4")
+            if stale_cache: reasons.append("stale_cache_fallback")
+            if last_close is not None and last_close > now: reasons.append("future_completed_close")
+            h4.attrs = dict(raw.attrs)
+            h4.attrs.update({"source": source, "provider_family": raw.attrs.get("provider_family", label.lower().replace(" ", "_"))})
+            report = {
+                "source": source, "provider_family": h4.attrs.get("provider_family"),
+                "source_role": "peer_selected_market_data_source",
+                "candle_count": int(len(h4)),
+                "last_candle_close_utc": last_close.isoformat() if last_close is not None else None,
+                "age_seconds": age, "stale": stale, "ready": eligible,
+                "eligible": eligible, "reasons": list(dict.fromkeys(reasons)),
+                "base_quality": base_q.as_dict(),
+                "source_fetched_at_utc": raw.attrs.get("source_fetched_at_utc"),
+                "retrieved_at_utc": raw.attrs.get("retrieved_at_utc"),
+                "cache_status": raw.attrs.get("cache_status"),
+                "cache_age_seconds": raw.attrs.get("cache_age_seconds"),
+                "missing_interval_count": base_q.missing_interval_count,
+                "history_depth": int(len(h4)),
+            }
+            candidates.append((h4, report))
+        except Exception as exc:
+            candidates.append((pd.DataFrame(), {
+                "source": label, "eligible": False, "ready": False,
+                "reasons": [f"candidate_validation_failed:{type(exc).__name__}"],
+            }))
+
+    if base_h1 is not None:
+        add_h1(str(base_h1[0].attrs.get("source") or "provided H1 source"), base_h1[0])
+    else:
+        try:
+            if os.getenv("TWELVE_DATA_KEY", "").strip():
+                raw = fetch_twelve_data_candles("H1")
+                raw.attrs["source"] = "Twelve Data"
+                raw.attrs.setdefault("provider_family", "twelve_data")
+                add_h1("Twelve Data", raw)
+        except Exception:
+            pass
+
+    # Independent optional candidates are isolated: one provider failure does
+    # not prevent the others from being considered.
+    try:
+        raw = dukascopy_data.fetch_candles("H1")
+        raw.attrs.setdefault("source", "Dukascopy")
+        raw.attrs.setdefault("provider_family", "dukascopy")
+        add_h1("Dukascopy", raw)
+    except Exception:
+        pass
+    try:
+        from .provider_comparison import _fetch_yahoo
+        raw = _fetch_yahoo("H1", "60m", "60d")
+        raw.attrs.setdefault("source", "Yahoo Finance")
+        raw.attrs.setdefault("provider_family", "yahoo")
+        add_h1("Yahoo Finance", raw)
+    except Exception:
+        pass
+    try:
+        synthetic, synthetic_quality = _fetch_synthetic_timeframe(
+            "H4", now=now, minimum_candles=minimum_candles
+        )
+        raw_attrs = dict(synthetic.attrs)
+        last_close = synthetic.index[-1] + pd.Timedelta(hours=4) if not synthetic.empty else None
+        age = max(0.0, (now - last_close).total_seconds()) if last_close is not None else None
+        stale = age is None or age > pd.Timedelta(hours=6).total_seconds()
+        eligible = bool(
+            synthetic_quality.get("ready") and not stale
+            and not _is_stale_cache_fallback(synthetic)
+            and last_close is not None and last_close <= now
+        )
+        synthetic.attrs.update({
+            "source": synthetic_quality.get("source", "BiQuote synthetic EUR/USD cross"),
+            "provider_family": "biquote_currency_cross",
+        })
+        synthetic_quality.update({
+            "provider_family": "biquote_currency_cross",
+            "source_role": "peer_selected_market_data_source",
+            "eligible": eligible, "ready": eligible, "stale": stale,
+            "age_seconds": age,
+            "last_candle_close_utc": last_close.isoformat() if last_close is not None else None,
+            "history_depth": int(len(synthetic)),
+            "reasons": list(synthetic_quality.get("reasons", [])) + (["stale_or_missing_completed_h4"] if stale else []),
+            "source_fetched_at_utc": raw_attrs.get("source_fetched_at_utc"),
+            "retrieved_at_utc": raw_attrs.get("retrieved_at_utc"),
+            "cache_status": raw_attrs.get("cache_status"),
+            "cache_age_seconds": raw_attrs.get("cache_age_seconds"),
+        })
+        candidates.append((synthetic, synthetic_quality))
+    except Exception as exc:
+        candidates.append((pd.DataFrame(), {
+            "source": "BiQuote synthetic EUR/USD cross",
+            "provider_family": "biquote_currency_cross",
+            "eligible": False, "ready": False,
+            "reasons": [f"synthetic_unavailable:{type(exc).__name__}"],
+        }))
+
+    eligible = [(frame, report) for frame, report in candidates if report.get("eligible") and not frame.empty]
+    # No fabricated score: freshness then coverage/depth then stable source name.
+    eligible.sort(key=lambda item: (
+        item[1].get("last_candle_close_utc") or "",
+        int(item[1].get("history_depth") or 0),
+        str(item[1].get("source") or ""),
+    ), reverse=True)
+    if eligible:
+        selected, report = eligible[0]
+    else:
+        usable = [(frame, report) for frame, report in candidates if not frame.empty]
+        if not usable:
+            raise MarketDataError("No H4 candidate returned usable completed candles")
+        usable.sort(key=lambda item: (
+            item[1].get("last_candle_close_utc") or "",
+            int(item[1].get("history_depth") or 0),
+        ), reverse=True)
+        selected, report = usable[0]
+    alternatives = [dict(item[1]) for item in candidates]
+    report = dict(report)
+    report.update({
+        "timeframe": "H4",
+        "source": report.get("source", selected.attrs.get("source", "unknown")),
+        "source_role": "peer_selected_market_data_source",
+        "provider_family": selected.attrs.get("provider_family", report.get("provider_family")),
+        "synthetic_route": selected.attrs.get("synthetic_route"),
+        "alternatives_considered": alternatives,
+        "selection_rule": "eligible > newest completed H4 close > history depth > stable source name",
+        "source_independence_status": (
+            "single_biquote_upstream_family_not_independent_routes"
+            if report.get("provider_family") == "biquote_currency_cross"
+            else "provider_family_distinct"
+        ),
+    })
+    return selected, report
+
 def fetch_timeframe(
     timeframe: str,
     *,
@@ -281,81 +444,9 @@ def fetch_timeframe(
         current = current.tz_convert("UTC")
 
     if tf == "H4":
-        primary_error = None
-        candles = pd.DataFrame(columns=["open", "high", "low", "close"])
-        quality: dict[str, Any] | None = None
-        try:
-            if base_h1 is None:
-                base = _download(*INTERVALS["H1"])
-                base_source = base.attrs.get("source", "unknown")
-                clean_h1, base_quality = normalise_candles(
-                    base, "H1", base_source, now=current,
-                    minimum_candles=minimum_candles * 4,
-                )
-            else:
-                clean_h1, base_quality = base_h1
-            candles = resample_completed(clean_h1, "H1", "H4", now=current)
-            last_close = (
-                candles.index[-1] + pd.Timedelta(hours=4)
-                if not candles.empty else None
-            )
-            age = (
-                max(0.0, (current - last_close).total_seconds())
-                if last_close is not None else None
-            )
-            h4_stale = age is None or age > pd.Timedelta(hours=6).total_seconds()
-            ready = bool(
-                len(candles) >= minimum_candles and not h4_stale
-                and base_quality.ready
-            )
-            quality = {
-                "timeframe": "H4",
-                "source": clean_h1.attrs.get("source", "derived from H1"),
-                "base_timeframe": "H1",
-                "candle_count": int(len(candles)),
-                "last_candle_close_utc": last_close.isoformat() if last_close is not None else None,
-                "age_seconds": age,
-                "stale": h4_stale,
-                "ready": ready,
-                "market_session_status": base_quality.market_session_status,
-                "session_closed_candle_count": base_quality.session_closed_candle_count,
-                "reasons": (
-                    [] if ready else
-                    ["fx_market_closed"] if base_quality.market_session_status != "open"
-                    else ["h4_or_base_h1_quality_check_failed"]
-                ),
-                "base_quality": base_quality.as_dict(),
-            }
-        except Exception as exc:
-            primary_error = f"{type(exc).__name__}:{str(exc)[:160]}"
-
-        # Keep direct H1-derived H4 candles preferred. The synthetic stream is a
-        # fallback only when the primary path is unavailable or not ready.
-        if quality is None or not quality.get("ready"):
-            try:
-                synthetic_candles, synthetic_quality = _fetch_synthetic_timeframe(
-                    "H4", now=current, minimum_candles=minimum_candles
-                )
-                if synthetic_quality.get("ready") or quality is None or candles.empty:
-                    candles, quality = synthetic_candles, synthetic_quality
-                else:
-                    quality["synthetic_fallback"] = {
-                        "status": "available_but_not_ready",
-                        "source": synthetic_quality.get("source"),
-                        "candle_count": synthetic_quality.get("candle_count"),
-                        "reasons": synthetic_quality.get("reasons", []),
-                    }
-            except Exception as exc:
-                if quality is None:
-                    raise MarketDataError(
-                        "H4 primary and synthetic sources unavailable: "
-                        f"{primary_error or 'primary_h1_unavailable'}; "
-                        f"synthetic:{type(exc).__name__}"
-                    ) from exc
-                quality["synthetic_fallback"] = {
-                    "status": "unavailable",
-                    "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
-                }
+        candles, quality = _resolve_h4_candidates(
+            now=current, minimum_candles=minimum_candles, base_h1=base_h1,
+        )
     else:
         if tf not in INTERVALS:
             raise ValueError(f"Unsupported timeframe: {timeframe}")

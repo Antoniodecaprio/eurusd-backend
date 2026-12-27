@@ -43,6 +43,21 @@ def _safe_capture_status(state: dict) -> dict:
     result["last_tick_receipt_age_seconds_by_symbol"] = dict(
         state.get("last_tick_receipt_age_seconds_by_symbol") or {}
     )
+    # Safe transport/ping/ingestion telemetry; price values remain removed.
+    for key in (
+        "socket_connected", "connected_semantics", "subscription_state",
+        "connection_attempts", "successful_socket_connections", "reconnect_count",
+        "last_connection_open_duration_ms", "last_connection_opened_at_utc",
+        "last_subscription_request_at_utc", "last_history_seed_started_at_utc",
+        "last_history_seed_completed_at_utc", "last_history_seed_duration_ms",
+        "last_socket_message_at_utc", "last_client_ping_at_utc",
+        "last_server_ping_at_utc", "client_ping_count", "server_ping_count",
+        "socket_messages_received", "last_tick_event_to_receipt_offset_ms_by_symbol",
+        "last_tick_event_to_receipt_offset_note", "fresh_live_quote_symbols",
+        "unverified_recent_history_symbols",
+        "unverified_recent_history_symbols_count", "stale_quote_symbols",
+    ):
+        result[key] = state.get(key)
     result["fresh_quote_symbols_count"] = state.get("fresh_quote_symbols_count", 0)
     result["stale_quote_symbols_count"] = state.get("stale_quote_symbols_count", 0)
     result["missing_quote_symbols_count"] = state.get("missing_quote_symbols_count", 0)

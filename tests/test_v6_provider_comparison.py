@@ -108,6 +108,14 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
         self.assertEqual(result["providers"]["BiQuote"]["status"], "available")
         self.assertEqual(result["providers"]["Dukascopy"]["status"], "unavailable")
+        for name in ("Twelve Data", "Yahoo Finance", "Dukascopy", "BiQuote"):
+            timing = result["providers"][name]["request_timing"]
+            self.assertIn(timing["status"], {"succeeded", "failed", "empty"})
+            self.assertGreaterEqual(timing["request_duration_ms"], 0)
+        self.assertEqual(
+            result["comparison"]["sample_sufficiency"],
+            "insufficient_for_series_diagnostics",
+        )
         self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
         self.assertEqual(result["comparison"]["status"], "compared")
         self.assertIn("BiQuote", result["configured_providers"])
@@ -167,6 +175,14 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertNotIn("Dukascopy", result["configured_providers"])
         self.assertEqual(result["providers"]["Alpha Vantage"]["status"], "available")
         self.assertEqual(result["retrieval_state"], "complete")
+        for name in ("Twelve Data", "Yahoo Finance", "BiQuote", "Alpha Vantage"):
+            timing = result["providers"][name]["request_timing"]
+            self.assertEqual(timing["status"], "succeeded")
+            self.assertGreaterEqual(timing["request_duration_ms"], 0)
+        self.assertEqual(
+            result["comparison"]["sample_sufficiency"],
+            "insufficient_for_series_diagnostics",
+        )
         dukascopy.assert_not_called()
 
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):

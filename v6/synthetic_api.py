@@ -58,6 +58,10 @@ def _safe_capture_status(state: dict) -> dict:
         "last_tick_event_to_receipt_offset_note", "fresh_live_quote_symbols",
         "unverified_recent_history_symbols",
         "unverified_recent_history_symbols_count", "stale_quote_symbols",
+        "late_route_observations_rejected", "candle_buckets_finalized_count",
+        "candle_buckets_without_candidate_count",
+        "candle_buckets_coverage_rejected_count",
+        "candle_buckets_archive_failure_count", "last_candle_finalization",
     ):
         result[key] = state.get(key)
     result["fresh_quote_symbols_count"] = state.get("fresh_quote_symbols_count", 0)

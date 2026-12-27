@@ -197,7 +197,9 @@ class MarketDataAdapterTests(unittest.TestCase):
             invalid_count=0, missing_interval_count=0, ready=True,
             reasons=(), market_session_status="open",
         )
-        with patch("v6.synthetic_provider.fetch_candles") as synthetic:
+        with patch("v6.synthetic_provider.fetch_candles") as synthetic, \
+             patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("offline")), \
+             patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("offline")):
             candles, metadata = fetch_timeframe(
                 "H4", now=pd.Timestamp("2026-12-16T13:00:00Z"),
                 minimum_candles=2, base_h1=(h1, base_quality),
@@ -238,7 +240,9 @@ class MarketDataAdapterTests(unittest.TestCase):
             "synthetic_route": "JPY",
         })
         now = pd.Timestamp("2026-12-16T13:00:00Z")
-        with patch("v6.synthetic_provider.fetch_candles", return_value=synthetic):
+        with patch("v6.synthetic_provider.fetch_candles", return_value=synthetic), \
+             patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("offline")), \
+             patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("offline")):
             candles, metadata = fetch_timeframe(
                 "H4", now=now, minimum_candles=2,
                 base_h1=(h1, base_quality),

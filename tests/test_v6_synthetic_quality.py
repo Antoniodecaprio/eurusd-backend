@@ -112,6 +112,9 @@ class SyntheticQualityTests(unittest.TestCase):
             "time": "2026-12-18T20:00:00Z",  # Friday 15:00 New York
             "first_quote_event_at": "2026-12-18T20:00:30Z",
             "last_quote_event_at": "2026-12-18T23:59:00Z",  # after 17:00 New York close
+            "unique_event_seconds": 120,
+            "observation_count": 120,
+            "max_inter_observation_gap_seconds": 121,
         })
         result = certify_candle(candle, "H4")
         self.assertFalse(result["complete"])
@@ -128,6 +131,9 @@ class SyntheticQualityTests(unittest.TestCase):
             "time": "2026-12-21T08:00:00Z",  # Monday 03:00 New York
             "first_quote_event_at": "2026-12-21T08:00:30Z",
             "last_quote_event_at": "2026-12-21T11:59:00Z",
+            "unique_event_seconds": 120,
+            "observation_count": 120,
+            "max_inter_observation_gap_seconds": 121,
         })
         result = certify_candle(candle, "H4")
         self.assertTrue(result["complete"], result["quality_reasons"])

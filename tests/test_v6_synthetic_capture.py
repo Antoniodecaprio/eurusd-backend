@@ -121,23 +121,6 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
 
 
-    def test_direct_eurusd_live_tick_is_stored_without_creating_synthetic_route(self):
-        service = SyntheticCaptureService(enabled=False)
-        stamp = datetime.now(timezone.utc).replace(microsecond=0)
-        service._accept_live_tick("EURUSD", {
-            "symbol": "EURUSD",
-            "bid": 1.0800,
-            "ask": 1.0802,
-            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
-            "source": "ScoreCM.com",
-        })
-        state = service.status()
-        self.assertEqual(state["ticks_received_by_symbol"]["EURUSD"], 1)
-        self.assertIn("EURUSD", state["last_tick_by_symbol"])
-        self.assertEqual(state["route_observations"], {"GBP": 0, "JPY": 0, "CHF": 0})
-        self.assertEqual(state["open_bucket_count"], 0)
-        self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
-
     def test_out_of_order_live_tick_does_not_replace_newer_quote(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)
@@ -317,7 +300,8 @@ class SyntheticCaptureTests(unittest.TestCase):
         })
         state = service.status()
         self.assertIn("EURGBP", state["last_tick_by_symbol"])
-        self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
+        self.assertEqual(state["live_data_status"], "connected_but_no_fresh_live_quotes")
+        self.assertEqual(state["fresh_quote_symbols_count"], 0)
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
 
 
@@ -338,8 +322,9 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertIn("EURGBP", state["last_tick_by_symbol"])
         self.assertEqual(
             state["live_data_status"],
-            "connected_with_stale_quote_events",
+            "connected_but_no_fresh_live_quotes",
         )
+        self.assertEqual(state["fresh_quote_symbols_count"], 0)
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
         self.assertLess(state["last_tick_receipt_age_seconds_by_symbol"]["EURGBP"], 5)
 
@@ -352,7 +337,7 @@ class SyntheticCaptureTests(unittest.TestCase):
             "BiQuote:ScoreCM.com", now,
         )
         state = service.status()
-        self.assertEqual(state["live_data_status"], "mixed_quote_freshness")
+        self.assertEqual(state["live_data_status"], "receiving_partial_fresh_live_quotes")
         self.assertEqual(state["fresh_quote_symbols_count"], 1)
         self.assertEqual(state["missing_quote_symbols_count"], 6)
         self.assertLess(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 5)
@@ -379,7 +364,8 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(state["fresh_quote_symbols_count"], 0)
         self.assertEqual(state["stale_quote_symbols_count"], 7)
         self.assertEqual(state["missing_quote_symbols_count"], 0)
-        self.assertEqual(state["live_data_status"], "connected_with_stale_quote_events")
+        self.assertEqual(state["live_data_status"], "connected_but_no_fresh_live_quotes")
+        self.assertEqual(state["fresh_quote_symbols_count"], 0)
         self.assertTrue(all(
             item["observation_origin"] == "recent_history_seed"
             for item in state["last_tick_by_symbol"].values()
@@ -388,6 +374,44 @@ class SyntheticCaptureTests(unittest.TestCase):
             value is None
             for value in state["last_tick_receipt_age_seconds_by_symbol"].values()
         ))
+
+
+    def test_recent_rest_history_is_not_counted_as_fresh_live_quotes(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc)
+        for symbol, base, quote, bid in (
+            ("EURGBP", "EUR", "GBP", .855),
+            ("GBPUSD", "GBP", "USD", 1.27),
+            ("EURJPY", "EUR", "JPY", 160.0),
+            ("USDJPY", "USD", "JPY", 147.0),
+            ("EURCHF", "EUR", "CHF", .95),
+            ("USDCHF", "USD", "CHF", .88),
+            ("EURUSD", "EUR", "USD", 1.08),
+        ):
+            service._latest[symbol] = FXQuote(
+                base, quote, bid, bid + .0002, now, "BiQuote:ScoreCM.com"
+            )
+        service._state["connected"] = True
+        service._connection = type("FakeConnection", (), {
+            "last_message_at_utc": now,
+            "last_client_ping_at_utc": now,
+            "last_server_ping_at_utc": now,
+            "client_ping_count": 1,
+            "server_ping_count": 1,
+            "messages_received": 2,
+            "socket_open_duration_ms": 150.0,
+            "subscription_request_sent_at_utc": now,
+        })()
+        state = service.status()
+        self.assertEqual(state["live_data_status"], "connected_with_unverified_history_only")
+        self.assertEqual(state["fresh_quote_symbols_count"], 0)
+        self.assertEqual(state["unverified_recent_history_symbols_count"], 7)
+        self.assertTrue(state["socket_connected"])
+        self.assertEqual(state["client_ping_count"], 1)
+        self.assertEqual(state["server_ping_count"], 1)
+        self.assertEqual(state["socket_messages_received"], 2)
+        self.assertEqual(state["last_connection_open_duration_ms"], 150.0)
+        self.assertEqual(state["subscription_state"], "not_connected")
 
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)

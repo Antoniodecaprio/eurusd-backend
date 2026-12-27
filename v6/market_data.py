@@ -465,31 +465,13 @@ def fetch_timeframe(
                 quality = q.as_dict()
             except Exception as exc:
                 primary_error = f"{type(exc).__name__}:{str(exc)[:160]}"
-            if quality is None or not quality.get("ready"):
-                try:
-                    synthetic_candles, synthetic_quality = _fetch_synthetic_timeframe(
-                        "D1", now=current, minimum_candles=minimum_candles
-                    )
-                    if synthetic_quality.get("ready") or quality is None or candles.empty:
-                        candles, quality = synthetic_candles, synthetic_quality
-                    else:
-                        quality["synthetic_fallback"] = {
-                            "status": "available_but_not_ready",
-                            "source": synthetic_quality.get("source"),
-                            "candle_count": synthetic_quality.get("candle_count"),
-                            "reasons": synthetic_quality.get("reasons", []),
-                        }
-                except Exception as exc:
-                    if quality is None:
-                        raise MarketDataError(
-                            "D1 direct and synthetic sources unavailable: "
-                            f"{primary_error or 'direct_d1_unavailable'}; "
-                            f"synthetic:{type(exc).__name__}"
-                        ) from exc
-                    quality["synthetic_fallback"] = {
-                        "status": "unavailable",
-                        "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
-                    }
+            # UTC-calendar BiQuote D1 bars are retained in provider evidence only.
+            # They are not interchangeable with provider/broker daily sessions.
+            if quality is None:
+                raise MarketDataError(
+                    "D1 direct provider unavailable; UTC-calendar synthetic D1 is diagnostic-only"
+                )
+            quality["synthetic_daily_policy"] = "diagnostic_only_unaligned_daily_reference"
             quality["broker_alignment_verified"] = False
             quality.setdefault(
                 "session_boundary",

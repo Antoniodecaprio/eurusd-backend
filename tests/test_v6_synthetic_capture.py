@@ -189,6 +189,24 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertAlmostEqual(candle["open"], observations[0].mid)
         self.assertAlmostEqual(candle["close"], observations[-1].mid)
 
+
+    def test_stale_direct_stream_replay_is_archived_but_not_added_to_live_candles(self):
+        service = SyntheticCaptureService(enabled=False)
+        stamp = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=30)
+        service._accept_live_tick("EURUSD", {
+            "symbol": "EURUSD", "bid": 1.0800, "ask": 1.0802,
+            "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(state["ticks_received_by_symbol"]["EURUSD"], 1)
+        self.assertEqual(state["direct_route_stale_observations_rejected"], 1)
+        self.assertEqual(state["route_observations"]["DIRECT"], 0)
+        self.assertEqual(
+            [key for key in service._route_buckets if key[0] == "DIRECT"], []
+        )
+        self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
+
     def test_direct_tick_after_finalized_bucket_is_not_reopened(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc).replace(microsecond=0)

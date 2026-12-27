@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from v6.synthetic_capture import SyntheticCaptureService, _fetch_history_timed
+from v6.synthetic_capture import SyntheticCaptureService, _bucket_start, _fetch_history_timed
 from v6.synthetic_fx import FXQuote
 
 
@@ -192,7 +192,7 @@ class SyntheticCaptureTests(unittest.TestCase):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         old_event = now - timedelta(minutes=20)
-        old_bucket = service._bucket_start(old_event, 900)
+        old_bucket = _bucket_start(old_event, 900)
         service._finalized.add(("DIRECT", "M15", old_bucket))
         service._accept_live_tick("EURUSD", {
             "symbol": "EURUSD", "bid": 1.0800, "ask": 1.0802,

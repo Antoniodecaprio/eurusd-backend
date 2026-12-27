@@ -131,6 +131,15 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
             "error": None,
         })
     quality_report = quality.as_dict()
+    window_completeness = frame.attrs.get("history_completeness")
+    if window_completeness == "partial":
+        quality_report["ready"] = False
+        quality_report["history_window_complete"] = False
+        quality_report["reasons"] = list(quality_report.get("reasons") or []) + [
+            "provider_history_window_partially_retrieved"
+        ]
+    elif window_completeness == "complete_for_requested_lookback":
+        quality_report["history_window_complete"] = True
     if date_label_only:
         # Alpha Vantage supplies a calendar-date label, not a proven D1
         # session-open timestamp. The generic normaliser's date+24h test is
@@ -256,9 +265,23 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             rows, quality = _observations(frame, tf, name, current)
             full_rows[name] = rows
             total_observations = len(rows)
+            partial_history = frame.attrs.get("history_completeness") == "partial"
+            daily_session_unverified = (
+                tf == "D1"
+                and frame.attrs.get("timestamp_convention")
+                == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+            )
             quality["provider_data_quality_ready"] = bool(quality.get("ready"))
-            quality["comparison_sample_ready"] = total_observations >= 100
-            quality["evaluation_sample_ready"] = total_observations >= 500
+            quality["comparison_sample_ready"] = (
+                total_observations >= 100
+                and not partial_history
+                and not daily_session_unverified
+            )
+            quality["evaluation_sample_ready"] = (
+                total_observations >= 500
+                and not partial_history
+                and not daily_session_unverified
+            )
             quality["sample_sufficiency"] = (
                 "insufficient_for_series_diagnostics" if total_observations < 10 else
                 "short_window_diagnostic_only" if total_observations < 100 else

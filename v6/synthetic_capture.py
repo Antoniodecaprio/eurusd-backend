@@ -237,9 +237,10 @@ class SyntheticCaptureService:
             result["unverified_recent_history_symbols"] = unverified_recent_history_symbols
             result["unverified_recent_history_symbols_count"] = len(unverified_recent_history_symbols)
             result["missing_quote_symbols_count"] = missing_count
-            result["socket_connected"] = bool(
-                self._state["connected"] and self._connection is not None
-            )
+            # The state flag is set only after the WebSocket handshake and is
+            # reset on disconnect. The object reference can be temporarily
+            # absent while status is being inspected during a reconnect.
+            result["socket_connected"] = bool(self._state["connected"])
             result["connected_semantics"] = (
                 "WebSocket handshake completed; this alone does not prove that the subscription is delivering fresh ticks."
             )
@@ -963,6 +964,8 @@ class SyntheticCaptureService:
                     self._state["socket_connected"] = False
                     if self._state.get("subscription_state") == "subscribe_request_sent_unconfirmed":
                         self._state["subscription_state"] = "socket_disconnected_before_tick_confirmation"
+                    elif self._state.get("subscription_state") == "receiving_ticks":
+                        self._state["subscription_state"] = "socket_disconnected_after_tick_delivery"
             self._flush_raw_buffers(force=True)
             if not self._stop.is_set():
                 self._stop.wait(backoff)

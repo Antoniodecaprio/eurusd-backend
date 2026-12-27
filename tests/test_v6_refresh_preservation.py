@@ -71,11 +71,6 @@ class CurrencyForecastRefreshPreservationTests(unittest.TestCase):
     @patch("v6.forecast_api.fetch_timeframe")
     @patch("v6.currency_store.load_currency_forecast")
     @patch("v6.currency_intelligence.fit_currency_derived_forecast")
-
-    @patch.dict(os.environ, {"V6_CURRENCY_REFRESH_SECRET": "test-secret"})
-    @patch("v6.forecast_api.fetch_timeframe")
-    @patch("v6.currency_store.load_currency_forecast")
-    @patch("v6.currency_intelligence.fit_currency_derived_forecast")
     def test_timezone_naive_latest_candle_timestamp_fails_closed(
         self, fit, load, fetch
     ):
@@ -102,6 +97,10 @@ class CurrencyForecastRefreshPreservationTests(unittest.TestCase):
         )
         fit.assert_not_called()
 
+    @patch.dict(os.environ, {"V6_CURRENCY_REFRESH_SECRET": "test-secret"})
+    @patch("v6.forecast_api.fetch_timeframe")
+    @patch("v6.currency_store.load_currency_forecast")
+    @patch("v6.currency_intelligence.fit_currency_derived_forecast")
     def test_failed_fit_does_not_claim_preservation_when_no_cached_forecast(
         self, fit, load, fetch
     ):

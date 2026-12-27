@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from v6.synthetic_api import (
     _assert_synthetic_research_access,
     _safe_capture_status,
+    synthetic_fx_candles,
 )
 
 
@@ -32,6 +33,23 @@ class SyntheticApiSecurityTests(unittest.TestCase):
     def test_direct_route_is_accepted_as_separate_reference_candle_series(self):
         from v6.synthetic_api import _validated_route
         self.assertEqual(_validated_route("direct"), "DIRECT")
+
+    def test_d1_synthetic_candle_endpoint_is_available_with_correct_session_note(self):
+        rows = [{
+            "time": "2026-12-21T00:00:00Z",
+            "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+            "complete": True, "model_eligible": True,
+        }]
+        with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}), \
+             patch("v6.synthetic_api.load_synthetic_candles", return_value=rows):
+            result = synthetic_fx_candles(
+                route="GBP", timeframe="D1", limit=10,
+                model_eligible_only=True, x_v6_synthetic_key="test-secret",
+            )
+        self.assertEqual(result["timeframe"], "D1")
+        self.assertEqual(result["observations_returned"], 1)
+        self.assertIn("UTC calendar day", result["session_boundary"])
+
 
     def test_public_status_removes_bid_ask_mid_and_spread_values(self):
         state = {

@@ -20,7 +20,7 @@ from . import dukascopy_data
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; Dukascopy historical M15/H1 fallback; Yahoo Finance best-effort fallback; Alpha Vantage D1 comparison-only"
+SOURCE = "Twelve Data primary; Dukascopy historical M15/H1 fallback; Yahoo Finance fallback; certified BiQuote synthetic-cross H4/D1 fallback; persisted snapshot last resort; Alpha Vantage D1 comparison-only"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -225,6 +225,42 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     return frame
 
 
+def _fetch_synthetic_timeframe(
+    timeframe: str,
+    *,
+    now: pd.Timestamp,
+    minimum_candles: int,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Load one archived, coverage-certified synthetic route for an OHLC fallback."""
+    from .synthetic_provider import fetch_candles as fetch_synthetic_candles
+
+    raw = fetch_synthetic_candles(
+        timeframe,
+        limit=min(5000, max(600, minimum_candles * 2)),
+        now=now,
+    )
+    source = str(raw.attrs.get("source") or "BiQuote synthetic EUR/USD cross")
+    candles, quality = normalise_candles(
+        raw, timeframe, source, now=now, minimum_candles=minimum_candles
+    )
+    report = quality.as_dict()
+    report["source_role"] = "certified_derived_market_data_fallback"
+    report["source_independence_status"] = raw.attrs.get(
+        "source_independence_status", "not_verified_by_route_diversity"
+    )
+    report["synthetic_route"] = raw.attrs.get("synthetic_route")
+    report["route_selection"] = raw.attrs.get("route_selection")
+    if timeframe.upper() == "D1":
+        report["session_boundary"] = (
+            "UTC calendar day; not verified against every broker's New York-close D1 candle"
+        )
+        report["broker_alignment_verified"] = False
+    else:
+        report["session_boundary"] = "UTC-aligned 4-hour bucket"
+        report["broker_alignment_verified"] = False
+    return candles, report
+
+
 def fetch_timeframe(
     timeframe: str,
     *,
@@ -245,56 +281,136 @@ def fetch_timeframe(
         current = current.tz_convert("UTC")
 
     if tf == "H4":
-        if base_h1 is None:
-            base = _download(*INTERVALS["H1"])
-            base_source = base.attrs.get("source", "unknown")
-            clean_h1, base_quality = normalise_candles(
-                base, "H1", base_source, now=current, minimum_candles=minimum_candles * 4
+        primary_error = None
+        candles = pd.DataFrame(columns=["open", "high", "low", "close"])
+        quality: dict[str, Any] | None = None
+        try:
+            if base_h1 is None:
+                base = _download(*INTERVALS["H1"])
+                base_source = base.attrs.get("source", "unknown")
+                clean_h1, base_quality = normalise_candles(
+                    base, "H1", base_source, now=current,
+                    minimum_candles=minimum_candles * 4,
+                )
+            else:
+                clean_h1, base_quality = base_h1
+            candles = resample_completed(clean_h1, "H1", "H4", now=current)
+            last_close = (
+                candles.index[-1] + pd.Timedelta(hours=4)
+                if not candles.empty else None
             )
-        else:
-            clean_h1, base_quality = base_h1
-        candles = resample_completed(clean_h1, "H1", "H4", now=current)
-        last_close = (
-            candles.index[-1] + pd.Timedelta(hours=4)
-            if not candles.empty else None
-        )
-        age = (
-            max(0.0, (current - last_close).total_seconds())
-            if last_close is not None else None
-        )
-        h4_stale = age is None or age > pd.Timedelta(hours=6).total_seconds()
-        ready = bool(len(candles) >= minimum_candles and not h4_stale and base_quality.ready)
-        quality = {
-            "timeframe": "H4",
-            "source": clean_h1.attrs.get("source", "derived from H1"),
-            "base_timeframe": "H1",
-            "candle_count": int(len(candles)),
-            "last_candle_close_utc": last_close.isoformat() if last_close is not None else None,
-            "age_seconds": age,
-            "stale": h4_stale,
-            "ready": ready,
-            "market_session_status": base_quality.market_session_status,
-            "session_closed_candle_count": base_quality.session_closed_candle_count,
-            "reasons": (
-                [] if ready else
-                ["fx_market_closed"] if base_quality.market_session_status != "open"
-                else ["h4_or_base_h1_quality_check_failed"]
-            ),
-            "base_quality": base_quality.as_dict(),
-        }
+            age = (
+                max(0.0, (current - last_close).total_seconds())
+                if last_close is not None else None
+            )
+            h4_stale = age is None or age > pd.Timedelta(hours=6).total_seconds()
+            ready = bool(
+                len(candles) >= minimum_candles and not h4_stale
+                and base_quality.ready
+            )
+            quality = {
+                "timeframe": "H4",
+                "source": clean_h1.attrs.get("source", "derived from H1"),
+                "base_timeframe": "H1",
+                "candle_count": int(len(candles)),
+                "last_candle_close_utc": last_close.isoformat() if last_close is not None else None,
+                "age_seconds": age,
+                "stale": h4_stale,
+                "ready": ready,
+                "market_session_status": base_quality.market_session_status,
+                "session_closed_candle_count": base_quality.session_closed_candle_count,
+                "reasons": (
+                    [] if ready else
+                    ["fx_market_closed"] if base_quality.market_session_status != "open"
+                    else ["h4_or_base_h1_quality_check_failed"]
+                ),
+                "base_quality": base_quality.as_dict(),
+            }
+        except Exception as exc:
+            primary_error = f"{type(exc).__name__}:{str(exc)[:160]}"
+
+        # Keep direct H1-derived H4 candles preferred. The synthetic stream is a
+        # fallback only when the primary path is unavailable or not ready.
+        if quality is None or not quality.get("ready"):
+            try:
+                synthetic_candles, synthetic_quality = _fetch_synthetic_timeframe(
+                    "H4", now=current, minimum_candles=minimum_candles
+                )
+                if synthetic_quality.get("ready") or quality is None or candles.empty:
+                    candles, quality = synthetic_candles, synthetic_quality
+                else:
+                    quality["synthetic_fallback"] = {
+                        "status": "available_but_not_ready",
+                        "source": synthetic_quality.get("source"),
+                        "candle_count": synthetic_quality.get("candle_count"),
+                        "reasons": synthetic_quality.get("reasons", []),
+                    }
+            except Exception as exc:
+                if quality is None:
+                    raise MarketDataError(
+                        "H4 primary and synthetic sources unavailable: "
+                        f"{primary_error or 'primary_h1_unavailable'}; "
+                        f"synthetic:{type(exc).__name__}"
+                    ) from exc
+                quality["synthetic_fallback"] = {
+                    "status": "unavailable",
+                    "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
+                }
     else:
         if tf not in INTERVALS:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
         interval, period = INTERVALS[tf]
-        raw = _download(interval, period)
-        source_used = raw.attrs.get("source", "unknown")
-        candles, q = normalise_candles(
-            raw, tf, source_used, now=current, minimum_candles=minimum_candles
-        )
-        quality = q.as_dict()
+        primary_error = None
+        candles = pd.DataFrame(columns=["open", "high", "low", "close"])
+        quality = None
         if tf == "D1":
-            quality["session_boundary"] = f"{source_used} provider-defined daily session"
+            try:
+                raw = _download(interval, period)
+                source_used = raw.attrs.get("source", "unknown")
+                candles, q = normalise_candles(
+                    raw, tf, source_used, now=current,
+                    minimum_candles=minimum_candles,
+                )
+                quality = q.as_dict()
+            except Exception as exc:
+                primary_error = f"{type(exc).__name__}:{str(exc)[:160]}"
+            if quality is None or not quality.get("ready"):
+                try:
+                    synthetic_candles, synthetic_quality = _fetch_synthetic_timeframe(
+                        "D1", now=current, minimum_candles=minimum_candles
+                    )
+                    if synthetic_quality.get("ready") or quality is None or candles.empty:
+                        candles, quality = synthetic_candles, synthetic_quality
+                    else:
+                        quality["synthetic_fallback"] = {
+                            "status": "available_but_not_ready",
+                            "source": synthetic_quality.get("source"),
+                            "candle_count": synthetic_quality.get("candle_count"),
+                            "reasons": synthetic_quality.get("reasons", []),
+                        }
+                except Exception as exc:
+                    if quality is None:
+                        raise MarketDataError(
+                            "D1 direct and synthetic sources unavailable: "
+                            f"{primary_error or 'direct_d1_unavailable'}; "
+                            f"synthetic:{type(exc).__name__}"
+                        ) from exc
+                    quality["synthetic_fallback"] = {
+                        "status": "unavailable",
+                        "reason": f"{type(exc).__name__}:{str(exc)[:160]}",
+                    }
             quality["broker_alignment_verified"] = False
+            quality.setdefault(
+                "session_boundary",
+                "provider-defined daily session; broker alignment not verified",
+            )
+        else:
+            raw = _download(interval, period)
+            source_used = raw.attrs.get("source", "unknown")
+            candles, q = normalise_candles(
+                raw, tf, source_used, now=current, minimum_candles=minimum_candles
+            )
+            quality = q.as_dict()
 
     if candles.empty:
         raise MarketDataError(f"No completed {tf} candles available")

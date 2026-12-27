@@ -553,13 +553,14 @@ def status():
         "supported_timeframes": ["M15", "H1", "H4", "D1"],
         "market_data_provider": (
             "Twelve Data first when configured; Dukascopy historical M15/H1 fallback; "
-            "Yahoo Finance best-effort fallback; "
+            "Yahoo Finance best-effort fallback; certified BiQuote synthetic-cross H4/D1 fallback; "
             "persisted provider snapshot last resort"
         ),
         "market_data_fallback_order": [
             "Twelve Data (when configured)",
             "Dukascopy historical BID/ASK-derived midpoint candles for M15/H1; H4 is derived from H1",
             "Yahoo Finance best-effort fallback (D1 does not use Dukascopy)",
+            "Certified BiQuote synthetic cross-route H4/D1 fallback only when direct provider data is unavailable or unready; never averaged with another source",
             "Persisted provider snapshot, explicitly marked stale",
         ],
         "market_data_sources": {
@@ -578,6 +579,20 @@ def status():
                 "price_component": "midpoint_from_bid_ask",
                 "spread_measure": "ask_minus_bid",
                 "derived_timeframes": {"H4": "aggregated from completed H1 candles"},
+            },
+            "biquote_synthetic_cross": {
+                "configured": os.getenv("V6_SYNTHETIC_STREAM_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"},
+                "role": "quality-certified derived fallback for H4 and D1; direct providers remain preferred",
+                "supported_timeframes": ["H4", "D1"],
+                "routes": {
+                    "GBP": "EUR/GBP × GBP/USD",
+                    "JPY": "EUR/JPY ÷ USD/JPY",
+                    "CHF": "EUR/CHF ÷ USD/CHF",
+                },
+                "price_semantics": "midpoint of causally reconstructed bid/ask cross quotes aggregated into OHLC",
+                "d1_session_boundary": "UTC calendar day; not verified against every broker New York-close D1 candle",
+                "source_independence_status": "not_verified_by_route_diversity; all routes share BiQuote upstream",
+                "direct_eurusd_reference_used": False,
             },
             "yahoo_finance": {
                 "configured": True,

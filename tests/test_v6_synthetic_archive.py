@@ -162,6 +162,21 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(len(limited), 40)
         self.assertEqual(limited[0]["time"], loaded[-40]["time"])
 
+    def test_d1_synthetic_candle_archive_accepts_utc_daily_buckets(self):
+        candle = {
+            "time": "2026-12-21T00:00:00Z",
+            "open": 1.0800, "high": 1.0810, "low": 1.0790, "close": 1.0805,
+            "complete": True, "model_eligible": True,
+            "forecast_feature_eligible": True,
+        }
+        saved = persist_synthetic_candles("GBP", "D1", [candle], store=self.store)
+        self.assertEqual(saved["status"], "saved_or_existing")
+        loaded = load_synthetic_candles("GBP", "D1", limit=10, store=self.store)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["time"], "2026-12-21T00:00:00Z")
+        self.assertTrue(loaded[0]["model_eligible"])
+
+
     def test_latest_revision_replaces_partial_same_bucket(self):
         partial = {"time": "2026-12-21T10:00:00Z", "close": 1.08,
                    "model_eligible": False, "complete": False}

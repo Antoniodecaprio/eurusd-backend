@@ -124,10 +124,10 @@ def persist_synthetic_candles(
 ) -> dict[str, Any]:
     route = str(route_name).strip().upper()
     tf = str(timeframe).strip().upper()
-    if route not in {"GBP", "JPY", "CHF", "DIRECT"} or tf not in {"M15", "H1", "H4"}:
+    if route not in {"GBP", "JPY", "CHF", "DIRECT"} or tf not in {"M15", "H1", "H4", "D1"}:
         raise ValueError("unsupported synthetic or direct reference route/timeframe")
     records = [dict(row) for row in candles]
-    bucket_seconds = {"M15": 900, "H1": 3600, "H4": 14400}[tf]
+    bucket_seconds = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[tf]
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     for row in records:
         raw_time = str(row.get("time") or "").strip()

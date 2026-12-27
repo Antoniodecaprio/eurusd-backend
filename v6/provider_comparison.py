@@ -16,16 +16,17 @@ from typing import Any
 import pandas as pd
 import requests
 
-from .data_quality import normalise_candles, interval_delta
+from .data_quality import normalise_candles, interval_delta, resample_completed
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
 
-from . import dukascopy_data, biquote_data, alpha_vantage
+from . import dukascopy_data, biquote_data, alpha_vantage, synthetic_provider
 
 
 YAHOO_SYMBOL = "EURUSD=X"
 YAHOO_INTERVALS = {
     "M15": ("15m", "60d"),
     "H1": ("60m", "60d"),
+    "H4": ("60m", "60d"),
     "D1": ("1d", "5y"),
 }
 TIMEFRAME_PIPS = 0.0001
@@ -34,7 +35,7 @@ MAX_RETURNED_OBSERVATIONS = 200
 PROVIDER_FETCH_TIMEOUT_SECONDS = 25.0
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
-PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0, "D1": 2.0}
+PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0, "H4": 1.5, "D1": 2.0}
 
 # Yahoo's chart endpoint is an unofficial/public web interface, not a feed with
 # a published availability SLA. Protect it from repeated app polling.
@@ -98,8 +99,10 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
     timestamp_convention = frame.attrs.get("timestamp_convention")
     date_label_only = bool(
         timeframe == "D1"
-        and timestamp_convention
-        == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+        and timestamp_convention in {
+            "provider_calendar_date_label_utc_midnight_not_verified_session_open",
+            "utc_calendar_day_open_not_verified_broker_session",
+        }
     )
     rows = []
     # Preserve the original provider fetch timestamp. A cache hit must not
@@ -270,7 +273,10 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             daily_session_unverified = (
                 tf == "D1"
                 and frame.attrs.get("timestamp_convention")
-                == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+                in {
+                    "provider_calendar_date_label_utc_midnight_not_verified_session_open",
+                    "utc_calendar_day_open_not_verified_broker_session",
+                }
             )
             quality["provider_data_quality_ready"] = bool(quality.get("ready"))
             quality["comparison_sample_ready"] = (
@@ -294,8 +300,10 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             source_cache_status = frame.attrs.get("cache_status", "unknown")
             date_label_only = (
                 tf == "D1"
-                and frame.attrs.get("timestamp_convention")
-                == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+                and frame.attrs.get("timestamp_convention") in {
+                    "provider_calendar_date_label_utc_midnight_not_verified_session_open",
+                    "utc_calendar_day_open_not_verified_broker_session",
+                }
             )
             window_completeness = frame.attrs.get("history_completeness")
             freshness_status = (
@@ -332,6 +340,8 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "stale_cache_fallback": bool(frame.attrs.get("stale_cache_fallback")),
                 "data_semantics": {
                     "provider_family": frame.attrs.get("provider_family"),
+                    "synthetic_route": frame.attrs.get("synthetic_route"),
+                    "source_independence_status": frame.attrs.get("source_independence_status"),
                     "price_component": frame.attrs.get("price_component"),
                     "bid_ask_available": frame.attrs.get("bid_ask_available"),
                     "price_basis_note": frame.attrs.get("price_basis_note"),
@@ -416,13 +426,21 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             })
 
     if tf == "D1":
-        # Alpha Vantage FX_DAILY uses a date label, not a verified common
-        # session-open timestamp. Keep its differences in pairwise diagnostics,
-        # but never use it as the top-level D1 reference anchor.
+        # UTC-day synthetic candles remain diagnostic-only for D1 comparison:
+        # they are not aligned to every provider's broker/New York-close session.
         preference = [
             ("Twelve Data", "BiQuote"),
             ("Twelve Data", "Yahoo Finance"),
             ("BiQuote", "Yahoo Finance"),
+        ]
+    elif tf == "H4":
+        preference = [
+            ("Twelve Data", "Dukascopy"),
+            ("Twelve Data", "Yahoo Finance"),
+            ("Twelve Data", "BiQuote synthetic GBP route"),
+            ("Twelve Data", "BiQuote synthetic JPY route"),
+            ("Twelve Data", "BiQuote synthetic CHF route"),
+            ("Dukascopy", "Yahoo Finance"),
         ]
     else:
         preference = [
@@ -448,6 +466,10 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             candidates = [
                 pair for pair in pairwise
                 if "Alpha Vantage" not in pair["providers"]
+                and not any(
+                    name.startswith("BiQuote synthetic ")
+                    for name in pair["providers"]
+                )
             ]
         selected_pair = next(
             (pair for pair in candidates if pair["matched_candles"] > 0),
@@ -519,7 +541,9 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             "Dukascopy provides historical bid/ask tick data aggregated here into same-timestamp midpoint candles; it is not a current streaming quote.",
             "Alpha Vantage FX_DAILY is a daily reference only. Its FX_INTRADAY endpoint is premium and is not used for free M15/H1 comparisons.",
             "Exact matching for D1 uses provider date labels; it does not prove identical daily session boundaries.",
-            "For M15/H1, exact candle-open timestamp matching does not prove identical venue or liquidity.",
+            "For M15/H1/H4, exact candle-open timestamp matching does not prove identical venue or liquidity.",
+            "BiQuote synthetic GBP/JPY/CHF routes share one upstream feed and do not provide three independent confirmations.",
+            "BiQuote synthetic D1 candles use UTC calendar days, not a verified broker New York-close session.",
             "No provider is assumed to be correct when prices disagree.",
             "Only completed, valid OHLC candles are included.",
         ],
@@ -528,6 +552,43 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
 
 def _fetch_twelve(tf: str) -> pd.DataFrame:
     return fetch_twelve_data_candles(tf)
+
+
+def _aggregate_h1_to_h4(frame: pd.DataFrame, source: str) -> pd.DataFrame:
+    clean, _quality = normalise_candles(frame, "H1", source, minimum_candles=4)
+    h4 = resample_completed(clean, "H1", "H4")
+    if h4.empty:
+        raise ValueError(f"{source} did not provide complete H4 buckets")
+    h4.attrs = dict(getattr(frame, "attrs", {}))
+    h4.attrs.update({
+        "source": f"{source} H1 aggregated to H4",
+        "provider_family": frame.attrs.get(
+            "provider_family", source.lower().replace(" ", "_")
+        ),
+        "provider_timeframe": "H1",
+        "timestamp_convention": "UTC_aligned_4h_bucket_open",
+    })
+    return h4
+
+
+def _fetch_h4_twelve() -> pd.DataFrame:
+    return _aggregate_h1_to_h4(_fetch_twelve("H1"), "Twelve Data")
+
+
+def _fetch_h4_yahoo() -> pd.DataFrame:
+    return _aggregate_h1_to_h4(
+        _fetch_yahoo("H1", "60m", "60d"), "Yahoo Finance"
+    )
+
+
+def _fetch_h4_dukascopy() -> pd.DataFrame:
+    return _aggregate_h1_to_h4(
+        dukascopy_data.fetch_candles("H1"), "Dukascopy historical"
+    )
+
+
+def _fetch_synthetic_route(tf: str, route: str) -> pd.DataFrame:
+    return synthetic_provider.fetch_route_candles(tf, route, limit=500)
 
 
 def _fetch_yahoo_uncached(tf: str, interval: str, period: str) -> pd.DataFrame:
@@ -746,15 +807,31 @@ def fetch_provider_evidence(timeframe: str, *,
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
-    fetchers = {
-        "Twelve Data": (_fetch_twelve, (tf,)),
-        "Yahoo Finance": (_fetch_yahoo, (tf, interval, period)),
-        "BiQuote": (biquote_data.fetch_candles, (tf,)),
-    }
-    if tf in {"M15", "H1"}:
-        fetchers["Dukascopy"] = (dukascopy_data.fetch_candles, (tf,))
-    if tf == "D1" and alpha_vantage.is_configured():
-        fetchers["Alpha Vantage"] = (alpha_vantage.fetch_daily_candles, ())
+    if tf == "H4":
+        fetchers = {
+            "Twelve Data": (_fetch_h4_twelve, ()),
+            "Yahoo Finance": (_fetch_h4_yahoo, ()),
+            "Dukascopy": (_fetch_h4_dukascopy, ()),
+        }
+        for route in ("GBP", "JPY", "CHF"):
+            fetchers[f"BiQuote synthetic {route} route"] = (
+                _fetch_synthetic_route, (tf, route)
+            )
+    else:
+        fetchers = {
+            "Twelve Data": (_fetch_twelve, (tf,)),
+            "Yahoo Finance": (_fetch_yahoo, (tf, interval, period)),
+            "BiQuote": (biquote_data.fetch_candles, (tf,)),
+        }
+        if tf in {"M15", "H1"}:
+            fetchers["Dukascopy"] = (dukascopy_data.fetch_candles, (tf,))
+        if tf == "D1" and alpha_vantage.is_configured():
+            fetchers["Alpha Vantage"] = (alpha_vantage.fetch_daily_candles, ())
+        if tf == "D1":
+            for route in ("GBP", "JPY", "CHF"):
+                fetchers[f"BiQuote synthetic {route} route"] = (
+                    _fetch_synthetic_route, (tf, route)
+                )
 
     pool = ThreadPoolExecutor(
         max_workers=len(fetchers),
@@ -853,7 +930,8 @@ def fetch_provider_evidence(timeframe: str, *,
     result["source_role_policy"] = {
         "M15": ["Twelve Data", "BiQuote", "Dukascopy historical", "Yahoo Finance"],
         "H1": ["Twelve Data", "BiQuote", "Dukascopy historical", "Yahoo Finance"],
-        "D1": ["Twelve Data", "Alpha Vantage FX_DAILY", "BiQuote", "Yahoo Finance"],
+        "H4": ["Twelve Data H1->H4", "Dukascopy H1->H4", "Yahoo Finance H1->H4", "BiQuote synthetic GBP/JPY/CHF routes"],
+        "D1": ["Twelve Data", "Alpha Vantage FX_DAILY", "BiQuote", "Yahoo Finance", "BiQuote synthetic GBP/JPY/CHF UTC-day routes"],
     }
     if tf == "D1":
         result["source_usage"] = {

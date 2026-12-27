@@ -45,6 +45,15 @@ DEFAULT_POLICIES: dict[str, dict[str, float | int]] = {
         "maximum_component_receipt_skew_ms": 1_000,
         "maximum_observed_spread_pips": 5.0,
     },
+    "D1": {
+        "minimum_unique_event_seconds": 720,
+        "maximum_inter_observation_gap_seconds": 1_800,
+        "maximum_boundary_gap_seconds": 14_400,
+        "maximum_component_age_ms": 10_000,
+        "maximum_component_skew_ms": 1_000,
+        "maximum_component_receipt_skew_ms": 1_000,
+        "maximum_observed_spread_pips": 5.0,
+    },
 }
 
 
@@ -71,7 +80,7 @@ def certify_candle(
     if policy:
         limits.update(policy)
     start = _parse_stamp(candle.get("time"))
-    delta_seconds = {"M15": 900, "H1": 3600, "H4": 14400}[tf]
+    delta_seconds = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[tf]
     end = start + timedelta(seconds=delta_seconds)
     unique_count = int(candle.get("unique_event_seconds") or 0)
     observation_count = int(candle.get("observation_count") or 0)
@@ -154,17 +163,26 @@ def certify_candle(
     import pandas as pd
     start_in_session = _candle_in_fx_session(pd.Timestamp(start), tf)
     final_in_bucket = end - timedelta(microseconds=1)
-    end_in_session = _candle_in_fx_session(pd.Timestamp(final_in_bucket), tf)
-    if not start_in_session:
-        reasons.append("candle_bucket_open_outside_known_fx_session")
-    if not end_in_session:
-        reasons.append("candle_bucket_close_outside_known_fx_session")
-    if not (start_in_session and end_in_session):
-        # Preserve the original coarse reason for existing consumers while
-        # exposing the exact boundary violation above.
-        reasons.append("candle_bucket_outside_known_fx_session")
-    if start_in_session and not end_in_session:
-        reasons.append("candle_bucket_crosses_fx_session_boundary")
+    if tf == "D1":
+        # A UTC-calendar D1 bucket includes the expected non-trading tail after
+        # the New York 17:00 FX close. Certify the UTC weekday/holiday bucket
+        # and observed quote coverage; do not falsely require trading at 23:59.
+        end_in_session = None
+        if not start_in_session:
+            reasons.append("candle_bucket_open_outside_known_fx_session")
+            reasons.append("candle_bucket_outside_known_fx_session")
+    else:
+        end_in_session = _candle_in_fx_session(pd.Timestamp(final_in_bucket), tf)
+        if not start_in_session:
+            reasons.append("candle_bucket_open_outside_known_fx_session")
+        if not end_in_session:
+            reasons.append("candle_bucket_close_outside_known_fx_session")
+        if not (start_in_session and end_in_session):
+            # Preserve the original coarse reason for existing consumers while
+            # exposing the exact boundary violation above.
+            reasons.append("candle_bucket_outside_known_fx_session")
+        if start_in_session and not end_in_session:
+            reasons.append("candle_bucket_crosses_fx_session_boundary")
 
     # A candle can be internally complete while its upstream market-data
     # source independence remains unknown. Keep that distinction explicit.
@@ -195,7 +213,13 @@ def certify_candle(
             ),
             "bucket_start_in_fx_session": start_in_session,
             "bucket_end_in_fx_session": end_in_session,
-            "entire_bucket_within_known_fx_session": start_in_session and end_in_session,
+            "entire_bucket_within_known_fx_session": (
+                None if tf == "D1" else start_in_session and end_in_session
+            ),
+            "session_boundary_assessment": (
+                "UTC daily bucket; expected non-trading tail is excluded from close-boundary test"
+                if tf == "D1" else "full intraday bucket must remain inside known FX session"
+            ),
         },
         "source_independence_status": "not_verified_by_route_diversity",
         "volume_semantics": "quote_update_count_not_traded_volume",

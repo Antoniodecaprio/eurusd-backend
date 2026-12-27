@@ -525,7 +525,36 @@ class SyntheticFXTests(unittest.TestCase):
             as_of=self.t0, max_component_skew=timedelta(0),
         )
         with self.assertRaisesRegex(SyntheticFXError, "unsupported"):
-            aggregate_synthetic_candles([quote], timeframe="D1", minimum_observations=2)
+            aggregate_synthetic_candles([quote], timeframe="W1", minimum_observations=2)
+
+    def test_d1_bucket_uses_utc_calendar_day_open(self):
+        first = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [
+                self.q("EUR", "GBP", .8550, .8552, seconds=60),
+                self.q("GBP", "USD", 1.2700, 1.2702, seconds=60),
+            ],
+            as_of=self.t0 + timedelta(seconds=60),
+            max_component_skew=timedelta(0),
+        )
+        second = reconstruct_cross(
+            ("EUR", "GBP", "USD"),
+            [
+                self.q("EUR", "GBP", .8551, .8553, seconds=120),
+                self.q("GBP", "USD", 1.2701, 1.2703, seconds=120),
+            ],
+            as_of=self.t0 + timedelta(seconds=120),
+            max_component_skew=timedelta(0),
+        )
+        candles = aggregate_synthetic_candles(
+            [first, second], timeframe="D1", minimum_observations=2
+        )
+        self.assertEqual(len(candles), 1)
+        expected = self.t0.replace(hour=0, minute=0, second=0, microsecond=0)
+        self.assertEqual(
+            candles[0]["time"],
+            expected.isoformat().replace("+00:00", "Z"),
+        )
 
 
 if __name__ == "__main__":

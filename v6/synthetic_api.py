@@ -145,11 +145,11 @@ def synthetic_fx_status():
                 "CHF": "EUR/CHF ÷ USD/CHF",
             "DIRECT": "BiQuote EUR/USD direct bid/ask tick midpoint path; reference-only",
             },
-            "timeframes": ["M15", "H1", "H4"],
+            "timeframes": ["M15", "H1", "H4", "D1"],
             "direct_reference_candles": "DIRECT route; direct EURUSD ticks; reference-only until independently validated",
             "source": "BiQuote public SignalR bid/ask stream plus recent tick-history seed",
             "source_independence": "not verified by route diversity",
-            "forecast_integration": "isolated research challenger only",
+            "forecast_integration": "not a standalone model; certified H4/D1 OHLC market-data fallback only",
             "trading_enabled": False,
         },
     }
@@ -166,8 +166,8 @@ def synthetic_fx_candles(
     _assert_synthetic_research_access(x_v6_synthetic_key)
     selected_route = _validated_route(route)
     tf = timeframe.strip().upper()
-    if tf not in {"M15", "H1", "H4"}:
-        raise HTTPException(status_code=400, detail="Use M15, H1 or H4.")
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1.")
     try:
         rows = load_synthetic_candles(
             selected_route, tf, limit=limit,
@@ -198,6 +198,10 @@ def synthetic_fx_candles(
         ),
         "forecast_feature_eligible_observations": sum(
             row.get("forecast_feature_eligible") is True for row in rows
+        ),
+        "session_boundary": (
+            "UTC calendar day; not verified against every broker's New York-close D1 candle"
+            if tf == "D1" else "UTC-aligned fixed interval subject to quote-coverage certification"
         ),
         "trading_enabled": False,
     }

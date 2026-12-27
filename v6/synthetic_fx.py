@@ -382,7 +382,7 @@ def route_agreement(
 
 def _bucket_start(timestamp: datetime, timeframe: str) -> datetime:
     _require_utc(timestamp)
-    seconds = {"M15": 900, "H1": 3600, "H4": 14400}.get(timeframe.upper())
+    seconds = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}.get(timeframe.upper())
     if seconds is None:
         raise SyntheticFXError(f"unsupported synthetic timeframe: {timeframe}")
     epoch = int(timestamp.timestamp())

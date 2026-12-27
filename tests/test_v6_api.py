@@ -33,8 +33,6 @@ class V6ApiTests(unittest.TestCase):
 
         with patch.dict("os.environ", {
             "TWELVE_DATA_KEY": "test-key",
-            "OANDA_API_TOKEN": "",
-            "OANDA_ACCOUNT_ID": "",
         }):
             data = self.client.get("/v6/status").json()
 
@@ -48,7 +46,11 @@ class V6ApiTests(unittest.TestCase):
         self.assertEqual(duka["supported_timeframes"], ["M15", "H1"])
         self.assertEqual(duka["derived_timeframes"]["H4"], "aggregated from completed H1 candles")
         self.assertEqual(data["market_data_sources"]["twelve_data"]["role"], "primary when configured")
-        self.assertFalse(data["market_data_sources"]["oanda"]["configured"])
+        self.assertNotIn("oanda", data["market_data_sources"])
+        synthetic = data["market_data_sources"]["biquote_synthetic_cross"]
+        self.assertEqual(synthetic["supported_timeframes"], ["H4", "D1"])
+        self.assertEqual(synthetic["source_independence_status"], "not_verified_by_route_diversity")
+        self.assertFalse(synthetic["direct_eurusd_reference_used"])
         self.assertIn("stale_persisted", data["market_data_sources"]["persisted_provider_snapshot"]["freshness"])
 
     def test_market_quality_returns_compact_summary_without_candles(self):

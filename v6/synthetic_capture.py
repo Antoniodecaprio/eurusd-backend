@@ -33,7 +33,7 @@ from .synthetic_fx import (
 from .synthetic_quality import certify_candles
 
 LOGGER = logging.getLogger("eurusd_v6.synthetic_capture")
-TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400}
+TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}
 MAX_QUOTES_PER_SYMBOL = 1500
 MAX_RAW_BUFFER_PER_SYMBOL = 250
 MAX_OPEN_BUCKETS_PER_ROUTE = 16
@@ -189,7 +189,7 @@ class SyntheticCaptureService:
             "last_route_diagnostics": {},
             "last_candle_quality": {},
             "trading_enabled": False,
-            "forecast_model_integration": "disabled_until_validation",
+            "forecast_model_integration": "not_a_standalone_model; certified H4/D1 OHLC market-data fallback only",
         }
 
     def start(self) -> None:

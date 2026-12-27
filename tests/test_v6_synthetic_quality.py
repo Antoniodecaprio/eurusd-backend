@@ -140,6 +140,30 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertTrue(result["coverage"]["entire_bucket_within_known_fx_session"])
 
 
+    def test_d1_utc_daily_bucket_can_be_certified_with_session_edge_gap(self):
+        candle = {
+            "time": "2026-12-18T00:00:00Z",
+            "observation_count": 800,
+            "unique_event_seconds": 800,
+            "first_quote_event_at": "2026-12-18T00:10:00Z",
+            "last_quote_event_at": "2026-12-18T21:55:00Z",
+            "max_inter_observation_gap_seconds": 1200,
+            "max_component_age_ms": 1500,
+            "max_component_skew_ms": 500,
+            "max_component_receipt_skew_ms": 500,
+            "spread_high": 0.00030,
+            "spread_close": 0.00020,
+            "availability_timestamps_verified": True,
+            "source_mix_changed": False,
+            "source_signatures": ["BiQuote:ScoreCM.com+BiQuote:ScoreCM.com"],
+        }
+        result = certify_candle(candle, "D1")
+        self.assertTrue(result["complete"], result["quality_reasons"])
+        self.assertTrue(result["model_eligible"])
+        self.assertIsNone(result["coverage"]["bucket_end_in_fx_session"])
+        self.assertIn("UTC daily bucket", result["coverage"]["session_boundary_assessment"])
+
+
     def test_first_or_last_quote_outside_bucket_is_rejected(self):
         for field, value, reason in (
             ("first_quote_event_at", "2026-12-21T09:59:59Z", "first_quote_before_bucket_open"),

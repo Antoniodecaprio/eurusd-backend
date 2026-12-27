@@ -425,44 +425,81 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["retrieval_state"], "partial")
 
 
-    def test_oanda_is_used_as_comparison_pair_when_yahoo_is_unavailable(self):
-        starts = pd.date_range("2026-11-25T08:00:00Z", periods=4, freq="1h")
-        twelve = self.frame(starts, [1.1000] * 4)
-        oanda = self.frame(starts, [1.10008] * 4)
-        result = compare_provider_frames(
-            twelve, None, "H1",
-            now=pd.Timestamp("2026-11-25T13:00:00Z"),
-            additional_frames={"OANDA": oanda},
-        )
-        self.assertEqual(result["comparison"]["status"], "compared")
-        self.assertEqual(result["comparison"]["reference_pair"], ["Twelve Data", "OANDA"])
-        self.assertEqual(result["comparison"]["matched_candles"], 4)
-        self.assertAlmostEqual(result["comparison"]["latest_close_difference_pips"], 0.8)
-        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
-        self.assertEqual(result["providers"]["OANDA"]["status"], "available")
-        self.assertIn("OANDA", result["_source_snapshots"])
 
-    @patch("v6.provider_comparison.oanda_is_configured", return_value=True)
-    @patch("v6.provider_comparison._fetch_oanda")
-    @patch("v6.provider_comparison._fetch_yahoo")
-    @patch("v6.provider_comparison._fetch_twelve")
-    def test_provider_retrieval_includes_configured_oanda_when_yahoo_429s(
-        self, twelve, yahoo, oanda, _configured
+
+    @patch("v6.provider_comparison._fetch_synthetic_route")
+    @patch("v6.provider_comparison._fetch_h4_dukascopy")
+    @patch("v6.provider_comparison._fetch_h4_yahoo")
+    @patch("v6.provider_comparison._fetch_h4_twelve")
+    def test_h4_provider_evidence_includes_synthetic_routes_as_data_sources(
+        self, twelve, yahoo, duka, synthetic
     ):
-        starts = pd.date_range("2026-11-25T08:00:00Z", periods=4, freq="1h")
-        twelve.return_value = self.frame(starts, [1.1000] * 4)
-        oanda.return_value = self.frame(starts, [1.10005] * 4)
-        yahoo.side_effect = RuntimeError("Yahoo HTTP 429")
+        starts = pd.date_range("2026-12-14T00:00:00Z", periods=160, freq="4h")
+        for mock in (twelve, yahoo, duka):
+            mock.return_value = self.frame(starts)
+        synthetic_frame = self.frame(starts, [1.10004] * len(starts))
+        synthetic_frame.attrs.update({
+            "source": "BiQuote synthetic EUR/USD GBP cross",
+            "provider_family": "biquote_synthetic_cross",
+            "synthetic_route": "GBP",
+            "source_independence_status": "not_verified_by_route_diversity",
+        })
+        def synthetic_route_loader(timeframe, route):
+            selected = synthetic_frame.copy()
+            selected.attrs = dict(synthetic_frame.attrs)
+            selected.attrs["synthetic_route"] = route
+            selected.attrs["source"] = f"BiQuote synthetic EUR/USD {route} cross"
+            return selected
+
+        synthetic.side_effect = synthetic_route_loader
         result = fetch_provider_evidence(
-            "H1", now=pd.Timestamp("2026-11-25T13:00:00Z")
+            "H4", now=pd.Timestamp("2026-12-16T13:00:00Z")
         )
-        self.assertEqual(result["retrieval_state"], "partial")
-        self.assertEqual(result["comparison"]["status"], "compared")
-        self.assertEqual(result["comparison"]["reference_pair"], ["Twelve Data", "OANDA"])
-        self.assertEqual(result["providers"]["OANDA"]["status"], "available")
-        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "unavailable")
+        name = "BiQuote synthetic GBP route"
+        self.assertEqual(result["providers"][name]["status"], "available")
+        self.assertEqual(
+            result["providers"][name]["data_semantics"]["synthetic_route"], "GBP"
+        )
+        synthetic.assert_any_call("H4", "GBP")
 
 
+    def test_d1_synthetic_sources_are_diagnostic_not_session_aligned_reference(self):
+        starts = pd.date_range("2026-12-14T00:00:00Z", periods=3, freq="1D")
+        direct = self.frame(starts, [1.1000, 1.1010, 1.1020])
+        biquote = self.frame(starts, [1.1001, 1.1011, 1.1021])
+        synthetic = self.frame(starts, [1.1002, 1.1012, 1.1022])
+        synthetic.attrs.update({
+            "source": "BiQuote synthetic EUR/USD CHF cross",
+            "provider_family": "biquote_synthetic_cross",
+            "synthetic_route": "CHF",
+            "source_independence_status": "not_verified_by_route_diversity",
+            "timestamp_convention": "utc_calendar_day_open_not_verified_broker_session",
+            "daily_session_alignment": "UTC_calendar_day_not_verified_broker_New_York_close",
+        })
+
+        def synthetic_route_loader(timeframe, route):
+            selected = synthetic.copy()
+            selected.attrs = dict(synthetic.attrs)
+            selected.attrs["synthetic_route"] = route
+            return selected
+
+        with patch("v6.provider_comparison._fetch_twelve", return_value=direct), \
+             patch("v6.provider_comparison._fetch_yahoo", return_value=direct), \
+             patch("v6.provider_comparison.biquote_data.fetch_candles", return_value=biquote), \
+             patch("v6.provider_comparison.alpha_vantage.is_configured", return_value=False), \
+             patch("v6.provider_comparison._fetch_synthetic_route", side_effect=synthetic_route_loader):
+            result = fetch_provider_evidence(
+                "D1", now=pd.Timestamp("2026-12-16T12:00:00Z")
+            )
+        provider = result["providers"]["BiQuote synthetic CHF route"]
+        self.assertEqual(provider["status"], "available")
+        self.assertEqual(provider["freshness_status"], "daily_session_boundary_unverified")
+        self.assertFalse(provider["quality"]["comparison_sample_ready"])
+        self.assertEqual(result["comparison"]["reference_pair"], ["Twelve Data", "BiQuote"])
+        self.assertTrue(any(
+            "BiQuote synthetic CHF route" in pair["providers"]
+            for pair in result["comparison"]["pairwise_comparisons"]
+        ))
 
 
 if __name__ == "__main__":

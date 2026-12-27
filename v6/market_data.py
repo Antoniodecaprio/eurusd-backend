@@ -427,6 +427,34 @@ def _resolve_h4_candidates(
             else "provider_family_distinct"
         ),
     })
+    # Exact completed-candle timestamp joins only; no interpolation or OHLC
+    # blending. Disagreement is reported, not used as an automatic rejection.
+    discrepancies = []
+    for other_frame, other_report in candidates:
+        if other_frame.empty or other_report.get("source") == report.get("source"):
+            continue
+        common = selected.index.intersection(other_frame.index)
+        if common.empty:
+            continue
+        left = pd.to_numeric(selected.loc[common, "close"], errors="coerce")
+        right = pd.to_numeric(other_frame.loc[common, "close"], errors="coerce")
+        gaps = (left - right).abs().dropna() / 0.0001
+        if gaps.empty:
+            continue
+        latest_stamp = common[-1]
+        latest_gap = float(gaps.loc[latest_stamp]) if latest_stamp in gaps.index else None
+        discrepancies.append({
+            "source": other_report.get("source"),
+            "provider_family": other_report.get("provider_family"),
+            "matched_completed_candles": int(len(gaps)),
+            "latest_matched_candle_open_utc": latest_stamp.isoformat(),
+            "latest_close_difference_pips": latest_gap,
+            "max_close_difference_pips": float(gaps.max()),
+            "above_provisional_tolerance": bool(latest_gap is not None and latest_gap > 1.5),
+            "tolerance_pips": 1.5,
+            "join_policy": "exact_completed_candle_open_timestamp",
+        })
+    report["pairwise_discrepancies"] = discrepancies
     return selected, report
 
 def fetch_timeframe(

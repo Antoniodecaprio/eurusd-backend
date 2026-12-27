@@ -135,6 +135,15 @@ class ProviderComparisonTests(unittest.TestCase):
             additional_frames={"Alpha Vantage": alpha},
         )
         self.assertEqual(result["providers"]["Alpha Vantage"]["status"], "available")
+        alpha_provider = result["providers"]["Alpha Vantage"]
+        self.assertEqual(
+            alpha_provider["freshness_status"],
+            "daily_session_boundary_unverified",
+        )
+        self.assertIsNone(alpha_provider["quality"]["age_seconds"])
+        self.assertIsNone(alpha_provider["quality"]["stale"])
+        self.assertFalse(alpha_provider["quality"]["ready"])
+        self.assertFalse(alpha_provider["quality"]["daily_session_boundary_verified"])
         pair = next(
             item for item in result["comparison"]["pairwise_comparisons"]
             if set(item["providers"]) == {"Twelve Data", "Alpha Vantage"}
@@ -184,6 +193,23 @@ class ProviderComparisonTests(unittest.TestCase):
             "insufficient_for_series_diagnostics",
         )
         dukascopy.assert_not_called()
+
+
+    def test_partial_provider_lookback_is_not_reported_as_complete(self):
+        dates = pd.date_range("2026-12-14T00:00:00Z", periods=5, freq="1D")
+        twelve = self.frame(dates, [1.10, 1.101, 1.102, 1.103, 1.104])
+        dukascopy = self.frame(dates, [1.1001, 1.1011, 1.1021, 1.1031, 1.1041])
+        dukascopy.attrs["history_completeness"] = "partial"
+        result = compare_provider_frames(
+            twelve, None, "D1",
+            now=pd.Timestamp("2026-12-20T12:00:00Z"),
+            additional_frames={"Dukascopy": dukascopy},
+        )
+        self.assertEqual(result["providers"]["Dukascopy"]["status"], "available")
+        self.assertEqual(
+            result["providers"]["Dukascopy"]["data_completeness_status"],
+            "partial",
+        )
 
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

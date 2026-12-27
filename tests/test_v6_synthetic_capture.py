@@ -503,6 +503,26 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertGreater(state["last_tick_age_seconds_by_symbol"]["EURGBP"], 120)
 
 
+    def test_first_delivered_stale_tick_does_not_satisfy_first_fresh_tick_metric(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc)
+        service._state["last_subscription_request_at_utc"] = (
+            now - timedelta(milliseconds=20)
+        ).isoformat()
+        old_event = now - timedelta(hours=50)
+        service._accept_live_tick("EURUSD", {
+            "symbol": "EURUSD",
+            "bid": 1.0800,
+            "ask": 1.0802,
+            "timestamp": old_event.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertGreaterEqual(state["time_to_first_tick_after_subscribe_ms"], 0)
+        self.assertFalse(state["first_tick_was_fresh_at_receipt"])
+        self.assertGreater(state["first_tick_event_age_at_receipt_seconds"], 120)
+        self.assertIsNone(state["time_to_first_fresh_tick_after_subscribe_ms"])
+
     def test_recent_receipt_of_stale_provider_tick_is_not_marked_fresh(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc)

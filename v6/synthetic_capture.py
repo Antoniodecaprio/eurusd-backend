@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 from threading import Event, RLock, Thread
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any
 
 from .biquote_ticks import (
@@ -56,6 +56,29 @@ ROUTE_PATHS = {
 def _bucket_start(timestamp: datetime, seconds: int) -> datetime:
     epoch = int(timestamp.timestamp())
     return datetime.fromtimestamp(epoch - epoch % seconds, tz=timezone.utc)
+
+
+def _fetch_history_timed(symbol: str) -> tuple[list[FXQuote], dict[str, Any], dict[str, Any], str | None]:
+    """Measure one history request inside its worker, excluding executor queue wait."""
+    started_at = datetime.now(timezone.utc)
+    started = perf_counter()
+    try:
+        quotes, metadata = fetch_history(symbol, count=1000)
+        completed_at = datetime.now(timezone.utc)
+        timing = {
+            "request_started_at_utc": started_at.isoformat(),
+            "request_completed_at_utc": completed_at.isoformat(),
+            "request_duration_ms": round((perf_counter() - started) * 1000.0, 2),
+        }
+        return quotes, metadata, timing, None
+    except Exception as exc:
+        completed_at = datetime.now(timezone.utc)
+        timing = {
+            "request_started_at_utc": started_at.isoformat(),
+            "request_completed_at_utc": completed_at.isoformat(),
+            "request_duration_ms": round((perf_counter() - started) * 1000.0, 2),
+        }
+        return [], {}, timing, f"{type(exc).__name__}:{str(exc)[:120]}"
 
 
 class SyntheticCaptureService:
@@ -104,6 +127,9 @@ class SyntheticCaptureService:
             "last_connection_open_duration_ms": None,
             "last_connection_opened_at_utc": None,
             "last_subscription_request_at_utc": None,
+            "subscription_ack_received": False,
+            "subscription_ack_at_utc": None,
+            "subscription_ack_error": None,
             "last_history_seed_started_at_utc": None,
             "last_history_seed_completed_at_utc": None,
             "last_history_seed_duration_ms": None,
@@ -427,13 +453,22 @@ class SyntheticCaptureService:
         errors: dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="biquote-history") as pool:
             futures = {
-                pool.submit(fetch_history, symbol, count=1000): symbol
+                pool.submit(_fetch_history_timed, symbol): symbol
                 for symbol in DEFAULT_SYMBOLS
             }
             for future in as_completed(futures):
                 symbol = futures[future]
                 try:
-                    quotes, meta = future.result()
+                    quotes, meta, timing, fetch_error = future.result()
+                    if fetch_error:
+                        errors[symbol] = fetch_error
+                        with self._lock:
+                            self._state["history_seed"][symbol] = {
+                                "status": "unavailable",
+                                "error": fetch_error,
+                                **timing,
+                            }
+                        continue
                     histories[symbol] = quotes
                     # Raw pair histories are appended below in one bounded
                     # combined batch, reducing Supabase write amplification.
@@ -447,6 +482,7 @@ class SyntheticCaptureService:
                             "availability_timestamps_verified": False,
                             "scope": meta.get("history_scope"),
                             "source_signatures": meta.get("source_signatures"),
+                            **timing,
                         }
                 except Exception as exc:
                     errors[symbol] = f"{type(exc).__name__}:{str(exc)[:120]}"
@@ -992,7 +1028,17 @@ class SyntheticCaptureService:
                         client_ping_count=connection.client_ping_count,
                         server_ping_count=connection.server_ping_count,
                         socket_messages_received=connection.messages_received,
+                        subscription_ack_received=connection.subscription_ack_received,
+                        subscription_ack_at_utc=(
+                            connection.subscription_ack_at_utc.isoformat()
+                            if connection.subscription_ack_at_utc else None
+                        ),
+                        subscription_ack_error=connection.subscription_ack_error,
                     )
+                    if connection.subscription_ack_received:
+                        with self._lock:
+                            if self._state["subscription_state"] == "subscribe_request_sent_unconfirmed":
+                                self._state["subscription_state"] = "subscription_acknowledged_waiting_for_ticks"
                     if monotonic() - connection.last_message_monotonic > 60.0:
                         raise BiQuoteError("biquote_signalr_heartbeat_missing")
                     for symbol, payload in events:

@@ -114,8 +114,8 @@ def _validated_timeframe(value: str) -> str:
 
 def _validated_route(value: str) -> str:
     route = value.strip().upper()
-    if route not in {"GBP", "JPY", "CHF"}:
-        raise HTTPException(status_code=400, detail="Route must be GBP, JPY or CHF.")
+    if route not in {"GBP", "JPY", "CHF", "DIRECT"}:
+        raise HTTPException(status_code=400, detail="Route must be GBP, JPY, CHF or DIRECT.")
     return route
 
 
@@ -130,6 +130,7 @@ def synthetic_fx_status():
                 "GBP": "EUR/GBP × GBP/USD",
                 "JPY": "EUR/JPY ÷ USD/JPY",
                 "CHF": "EUR/CHF ÷ USD/CHF",
+            "DIRECT": "BiQuote EUR/USD direct bid/ask tick midpoint path; reference-only",
             },
             "timeframes": ["M15", "H1", "H4"],
             "source": "BiQuote public SignalR bid/ask stream plus recent tick-history seed",
@@ -171,8 +172,19 @@ def synthetic_fx_candles(
         "total_loaded_from_recent_snapshots": len(rows),
         "model_eligible_only": model_eligible_only,
         "candles": rows[-limit:],
-        "price_semantics": "synthetic_quote_mid_ohlc_not_transaction_volume",
-        "source_independence_status": "not_verified_by_route_diversity",
+        "price_semantics": (
+            "direct_biquote_eurusd_bid_ask_tick_mid_ohlc_not_transaction_volume"
+            if selected_route == "DIRECT"
+            else "synthetic_quote_mid_ohlc_not_transaction_volume"
+        ),
+        "source_independence_status": (
+            "unknown_biquote_upstream_lineage"
+            if selected_route == "DIRECT"
+            else "not_verified_by_route_diversity"
+        ),
+        "forecast_feature_eligible_observations": sum(
+            row.get("forecast_feature_eligible") is True for row in rows
+        ),
         "trading_enabled": False,
     }
 
@@ -205,7 +217,11 @@ def synthetic_fx_compare(
         "status": comparison["status"] if synthetic_rows and direct_rows else "warming",
         "route": selected_route,
         "timeframe": tf,
-        "synthetic_provider": "BiQuote component-pair cross reconstruction",
+        "synthetic_provider": (
+            "BiQuote direct EUR/USD bid/ask tick midpoint reconstruction"
+            if selected_route == "DIRECT"
+            else "BiQuote component-pair cross reconstruction"
+        ),
         "direct_provider": direct_metadata.get("source") or direct_metadata.get("provider") or "direct_market_data_adapter",
         "synthetic_observations": len(synthetic_rows),
         "direct_observations": len(direct_rows),

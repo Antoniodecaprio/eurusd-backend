@@ -65,6 +65,22 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertEqual(metadata["history_scope"], "provider_recent_tick_window_max_1000_not_full_archive")
 
 
+
+    def test_history_rejects_future_dated_ticks_before_latest_watermark(self):
+        now = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+        quotes, metadata = parse_history(
+            "EURGBP",
+            [
+                {"bid": .855, "ask": .8552, "timestamp": "2026-12-27T09:59:59Z", "source": "A"},
+                {"bid": .999, "ask": .9992, "timestamp": "2026-12-27T10:00:10Z", "source": "A"},
+            ],
+            now=now,
+        )
+        self.assertEqual(len(quotes), 1)
+        self.assertAlmostEqual(quotes[0].bid, .855)
+        self.assertEqual(metadata["future_dated_rows_rejected"], 1)
+        self.assertEqual(metadata["rejected_rows"], 1)
+
     def test_boolean_bid_ask_values_are_rejected(self):
         with self.assertRaisesRegex(BiQuoteError, "boolean_invalid"):
             parse_tick("EURGBP", {
@@ -87,6 +103,18 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertEqual(connection.client_ping_count, 1)
         self.assertIsNotNone(connection.last_client_ping_at_utc)
         self.assertGreater(connection.last_client_ping_monotonic, 0)
+
+
+    def test_signalr_server_close_frame_raises_connection_error(self):
+        class FakeWebSocket:
+            def settimeout(self, _timeout):
+                return None
+            def recv(self):
+                return '{"type":7,"error":"server maintenance"}\\x1e'
+
+        connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
+        with self.assertRaisesRegex(BiQuoteError, "server_closed:server maintenance"):
+            connection.receive(timeout=0.1)
 
     def test_signalr_frames_decode_and_ignore_other_messages(self):
         frames = decode_signalr_frames(

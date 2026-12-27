@@ -105,6 +105,34 @@ class BiQuoteTickTests(unittest.TestCase):
         self.assertGreater(connection.last_client_ping_monotonic, 0)
 
 
+
+    def test_signalr_subscribe_invocation_ack_is_recorded(self):
+        class FakeWebSocket:
+            def settimeout(self, _timeout):
+                return None
+            def recv(self):
+                return '{"type":3,"invocationId":"synthetic-fx-v1"}\\x1e'
+
+        connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
+        events = connection.receive(timeout=0.1)
+        self.assertEqual(events, [])
+        self.assertTrue(connection.subscription_ack_received)
+        self.assertIsNotNone(connection.subscription_ack_at_utc)
+        self.assertIsNone(connection.subscription_ack_error)
+
+    def test_signalr_subscribe_invocation_error_is_not_treated_as_ack(self):
+        class FakeWebSocket:
+            def settimeout(self, _timeout):
+                return None
+            def recv(self):
+                return '{"type":3,"invocationId":"synthetic-fx-v1","error":"subscribe denied"}\\x1e'
+
+        connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
+        with self.assertRaisesRegex(BiQuoteError, "subscription_rejected:subscribe denied"):
+            connection.receive(timeout=0.1)
+        self.assertFalse(connection.subscription_ack_received)
+        self.assertEqual(connection.subscription_ack_error, "subscribe denied")
+
     def test_signalr_server_close_frame_raises_connection_error(self):
         class FakeWebSocket:
             def settimeout(self, _timeout):

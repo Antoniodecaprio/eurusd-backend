@@ -106,6 +106,90 @@ class BiQuoteTickTests(unittest.TestCase):
 
 
 
+
+    def test_open_requires_signalr_empty_handshake_response_and_measures_each_stage(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"connectionToken": "test-connection-token"}
+
+        class FakeSession:
+            def post(self, *_args, **_kwargs):
+                return FakeResponse()
+
+        class FakeWebSocket:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+            def send(self, value):
+                self.sent.append(value)
+            def recv(self):
+                return "{}\\x1e"
+            def settimeout(self, _timeout):
+                return None
+            def close(self):
+                self.closed = True
+
+        socket = FakeWebSocket()
+        connection = BiQuoteSignalRConnection.open(
+            ("EURGBP",),
+            timeout=1.0,
+            session=FakeSession(),
+            websocket_factory=lambda *_args, **_kwargs: socket,
+        )
+        self.assertEqual(socket.sent[0], '{"protocol": "json", "version": 1}\\x1e')
+        self.assertIn('"target": "Subscribe"', socket.sent[1])
+        for field in (
+            "negotiate_duration_ms",
+            "websocket_transport_open_duration_ms",
+            "signalr_handshake_duration_ms",
+            "subscription_send_duration_ms",
+            "socket_open_duration_ms",
+        ):
+            self.assertGreaterEqual(getattr(connection, field), 0.0)
+        self.assertIsNotNone(connection.subscription_request_sent_at_utc)
+
+    def test_open_rejects_nonempty_first_signalr_handshake_frame(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"connectionToken": "test-connection-token"}
+
+        class FakeSession:
+            def post(self, *_args, **_kwargs):
+                return FakeResponse()
+
+        class FakeWebSocket:
+            def __init__(self):
+                self.closed = False
+            def send(self, _value):
+                return None
+            def recv(self):
+                return '{"type":6}\\x1e'
+            def close(self):
+                self.closed = True
+
+        socket = FakeWebSocket()
+        with self.assertRaisesRegex(BiQuoteError, "handshake_rejected"):
+            BiQuoteSignalRConnection.open(
+                ("EURGBP",),
+                timeout=1.0,
+                session=FakeSession(),
+                websocket_factory=lambda *_args, **_kwargs: socket,
+            )
+        self.assertTrue(socket.closed)
+
+    def test_client_ping_measures_local_send_duration_not_network_rtt(self):
+        class FakeWebSocket:
+            def send(self, _value):
+                return None
+        connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
+        connection.ping()
+        self.assertGreaterEqual(connection.last_client_ping_send_duration_ms, 0.0)
+        self.assertEqual(connection.client_ping_count, 1)
+
     def test_signalr_subscribe_invocation_ack_is_recorded(self):
         class FakeWebSocket:
             def settimeout(self, _timeout):

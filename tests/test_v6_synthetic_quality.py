@@ -160,6 +160,12 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertIn("availability_verification_flag_invalid", result["quality_reasons"])
         self.assertIn("component_receipt_timestamps_unverified", result["quality_reasons"])
         self.assertIn("source_mix_flag_invalid", result["quality_reasons"])
+        candle["availability_timestamps_verified"] = 1
+        candle["source_mix_changed"] = 0
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["complete"])
+        self.assertIn("availability_verification_flag_invalid", result["quality_reasons"])
+        self.assertIn("source_mix_flag_invalid", result["quality_reasons"])
 
     def test_source_changes_and_weekend_buckets_are_rejected(self):
         candle = self.candle()

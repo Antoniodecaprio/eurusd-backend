@@ -211,6 +211,14 @@ class BiQuoteSignalRConnection:
     subscription_ack_at_utc: datetime | None = field(default=None, init=False)
     subscription_ack_error: str | None = field(default=None, init=False)
     socket_open_duration_ms: float = field(default=0.0, init=False)
+    negotiate_duration_ms: float = field(default=0.0, init=False)
+    websocket_transport_open_duration_ms: float = field(default=0.0, init=False)
+    signalr_handshake_duration_ms: float = field(default=0.0, init=False)
+    subscription_send_duration_ms: float = field(default=0.0, init=False)
+    last_client_ping_send_duration_ms: float = field(default=0.0, init=False)
+    last_server_ping_interval_seconds: float | None = field(default=None, init=False)
+    _last_server_ping_monotonic: float | None = field(default=None, init=False)
+    pending_frames: list[dict[str, Any]] = field(default_factory=list, init=False)
     subscription_request_sent_at_utc: datetime | None = field(default=None, init=False)
 
     @classmethod
@@ -227,6 +235,7 @@ class BiQuoteSignalRConnection:
         if not pairs or any(pair not in DEFAULT_SYMBOLS for pair in pairs):
             raise ValueError("SignalR subscription contains unsupported component pairs")
         client = session or requests
+        negotiate_started = monotonic()
         response = client.post(
             f"{TICK_HUB}/negotiate",
             params={"negotiateVersion": "1"},
@@ -234,6 +243,9 @@ class BiQuoteSignalRConnection:
         )
         response.raise_for_status()
         details = response.json()
+        negotiate_duration_ms = round((monotonic() - negotiate_started) * 1000.0, 2)
+        if not isinstance(details, dict):
+            raise BiQuoteError("biquote_signalr_negotiate_response_invalid")
         token = details.get("connectionToken") or details.get("connectionId")
         if not token:
             raise BiQuoteError("biquote_signalr_negotiate_missing_connection_token")
@@ -244,27 +256,58 @@ class BiQuoteSignalRConnection:
                 raise BiQuoteError("websocket_client_dependency_missing") from exc
             websocket_factory = websocket.create_connection
         ws_url = "wss://biquote.io/hubs/tick?" + urlencode({"id": token})
+        transport_started = monotonic()
         ws = websocket_factory(
             ws_url, timeout=timeout,
             header=["Origin: https://biquote.io"],
             enable_multithread=True,
         )
+        websocket_transport_duration_ms = round(
+            (monotonic() - transport_started) * 1000.0, 2
+        )
         try:
+            protocol_started = monotonic()
             ws.send(json.dumps({"protocol": "json", "version": 1}) + "\x1e")
-            hello = decode_signalr_frames(ws.recv())
-            if not hello or hello[0].get("error"):
+            hello_raw = ws.recv()
+            hello_received_at = datetime.now(timezone.utc)
+            hello = decode_signalr_frames(hello_raw)
+            signalr_handshake_duration_ms = round(
+                (monotonic() - protocol_started) * 1000.0, 2
+            )
+            if not hello or hello[0].get("error") or hello[0] != {}:
                 raise BiQuoteError("biquote_signalr_handshake_rejected")
+            # A ping can arrive in the same WebSocket read as the handshake
+            # response. Preserve these transport frames instead of dropping
+            # them; unexpected application messages before Subscribe are not
+            # treated as subscribed market ticks.
+            pending_frames = [
+                frame for frame in hello[1:]
+                if frame.get("type") in {6, 7}
+            ]
+            subscribe_started = monotonic()
             ws.send(json.dumps({
                 "type": 1,
                 "target": "Subscribe",
                 "arguments": [list(pairs)],
                 "invocationId": "synthetic-fx-v1",
             }) + "\x1e")
+            subscription_send_duration_ms = round(
+                (monotonic() - subscribe_started) * 1000.0, 2
+            )
             connection = cls(websocket=ws, symbols=pairs)
             connection.socket_open_duration_ms = round(
                 (monotonic() - open_started) * 1000.0, 2
             )
+            connection.negotiate_duration_ms = negotiate_duration_ms
+            connection.websocket_transport_open_duration_ms = websocket_transport_duration_ms
+            connection.signalr_handshake_duration_ms = signalr_handshake_duration_ms
+            connection.subscription_send_duration_ms = subscription_send_duration_ms
             connection.subscription_request_sent_at_utc = datetime.now(timezone.utc)
+            connection.pending_frames = pending_frames
+            if pending_frames:
+                connection.last_message_at_utc = hello_received_at
+                connection.last_message_monotonic = monotonic()
+                connection.messages_received = 1
             return connection
         except Exception:
             try:
@@ -276,32 +319,47 @@ class BiQuoteSignalRConnection:
     def ping(self) -> None:
         """Send a SignalR JSON-protocol client keep-alive (message type 6)."""
         # SignalR JSON messages require the actual U+001E record separator.
+        started = perf_counter()
         self.websocket.send(json.dumps({"type": 6}) + "\x1e")
+        self.last_client_ping_send_duration_ms = round(
+            (perf_counter() - started) * 1000.0, 3
+        )
         self.last_client_ping_monotonic = monotonic()
         self.last_client_ping_at_utc = datetime.now(timezone.utc)
         self.client_ping_count += 1
 
     def receive(self, timeout: float = 2.0) -> list[tuple[str, dict[str, Any]]]:
         """Read one message; normal socket idle timeouts return an empty list."""
-        try:
-            self.websocket.settimeout(timeout)
-            raw = self.websocket.recv()
-            self.last_message_monotonic = monotonic()
-            self.last_message_at_utc = datetime.now(timezone.utc)
-            self.messages_received += 1
-        except Exception as exc:
+        if self.pending_frames:
+            frames = self.pending_frames
+            self.pending_frames = []
+        else:
             try:
-                import websocket
-                is_timeout = isinstance(exc, websocket.WebSocketTimeoutException)
-            except ImportError:
-                is_timeout = False
-            if is_timeout or isinstance(exc, TimeoutError):
-                return []
-            raise
+                self.websocket.settimeout(timeout)
+                raw = self.websocket.recv()
+                self.last_message_monotonic = monotonic()
+                self.last_message_at_utc = datetime.now(timezone.utc)
+                self.messages_received += 1
+            except Exception as exc:
+                try:
+                    import websocket
+                    is_timeout = isinstance(exc, websocket.WebSocketTimeoutException)
+                except ImportError:
+                    is_timeout = False
+                if is_timeout or isinstance(exc, TimeoutError):
+                    return []
+                raise
+            frames = decode_signalr_frames(raw)
         result = []
-        for frame in decode_signalr_frames(raw):
+        for frame in frames:
             message_type = frame.get("type")
             if message_type == 6:
+                now_mono = monotonic()
+                if self._last_server_ping_monotonic is not None:
+                    self.last_server_ping_interval_seconds = round(
+                        now_mono - self._last_server_ping_monotonic, 3
+                    )
+                self._last_server_ping_monotonic = now_mono
                 self.server_ping_count += 1
                 self.last_server_ping_at_utc = self.last_message_at_utc
                 continue

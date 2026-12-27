@@ -438,13 +438,13 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertEqual(candle["price_semantics"], "synthetic_quote_mid")
 
 
-    def test_candle_open_and_close_follow_market_event_time_not_arrival_order(self):
+def test_candle_open_and_close_follow_market_event_time_not_arrival_order(self):
         base = self.t0
         event_quotes = []
         for offset, factor, receipt_offset in (
-            (0, 1.0, 30),
-            (15, 1.001, 5),
-            (30, 1.002, 20),
+            (0, 1.0, 40),
+            (15, 1.001, 45),
+            (30, 1.002, 35),
         ):
             event = base + timedelta(seconds=offset)
             received = base + timedelta(seconds=receipt_offset)
@@ -462,9 +462,9 @@ class SyntheticFXTests(unittest.TestCase):
                 max_component_skew=timedelta(0),
                 max_component_receipt_skew=timedelta(0),
             ))
-        # Deliberately supply observations in local arrival order:
-        # event+15 arrived first, then event+30, then event+0.
-        arrivals = [event_quotes[1], event_quotes[2], event_quotes[0]]
+        # Arrival order is event+30, event+0, event+15. Each observation
+        # still arrives after its source event timestamp.
+        arrivals = [event_quotes[2], event_quotes[0], event_quotes[1]]
         candles = aggregate_synthetic_candles(
             arrivals, timeframe="M15", minimum_observations=2
         )

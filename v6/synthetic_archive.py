@@ -123,8 +123,8 @@ def persist_synthetic_candles(
 ) -> dict[str, Any]:
     route = str(route_name).strip().upper()
     tf = str(timeframe).strip().upper()
-    if route not in {"GBP", "JPY", "CHF"} or tf not in {"M15", "H1", "H4"}:
-        raise ValueError("unsupported synthetic route or timeframe")
+    if route not in {"GBP", "JPY", "CHF", "DIRECT"} or tf not in {"M15", "H1", "H4"}:
+        raise ValueError("unsupported synthetic or direct reference route/timeframe")
     records = [dict(row) for row in candles]
     for row in records:
         if not row.get("time"):
@@ -133,6 +133,11 @@ def persist_synthetic_candles(
             row["model_eligible"] = False
         row.setdefault("complete", False)
         row.setdefault("source_independence_status", "not_verified")
+        if route == "DIRECT":
+            row["price_semantics"] = "direct_biquote_eurusd_bid_ask_tick_mid_ohlc"
+            row["source_independence_status"] = "unknown_biquote_upstream_lineage"
+            row["model_eligible"] = False
+            row["forecast_feature_eligible"] = False
     snapshot = _content_snapshot(
         f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}", provider, records
     )

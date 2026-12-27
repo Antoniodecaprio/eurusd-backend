@@ -71,6 +71,37 @@ class CurrencyForecastRefreshPreservationTests(unittest.TestCase):
     @patch("v6.forecast_api.fetch_timeframe")
     @patch("v6.currency_store.load_currency_forecast")
     @patch("v6.currency_intelligence.fit_currency_derived_forecast")
+
+    @patch.dict(os.environ, {"V6_CURRENCY_REFRESH_SECRET": "test-secret"})
+    @patch("v6.forecast_api.fetch_timeframe")
+    @patch("v6.currency_store.load_currency_forecast")
+    @patch("v6.currency_intelligence.fit_currency_derived_forecast")
+    def test_timezone_naive_latest_candle_timestamp_fails_closed(
+        self, fit, load, fetch
+    ):
+        load.return_value = {
+            "candle_close_at": self.close_at,
+            "issued_at": "2026-12-27T05:00:00Z",
+        }
+        metadata = {
+            "source": "Twelve Data",
+            "quality": {
+                "last_candle_close_utc": "2026-12-27T06:00:00",
+                "candle_count": 900,
+            },
+        }
+        fetch.return_value = (self.frame, metadata)
+
+        result = refresh_currency_derived_forecast("test-secret", "H1", 72)
+
+        self.assertEqual(result["status"], "refresh_failed")
+        self.assertTrue(result["forecast_preserved"])
+        self.assertEqual(
+            result["reason"],
+            "latest_completed_candle_timestamp_invalid",
+        )
+        fit.assert_not_called()
+
     def test_failed_fit_does_not_claim_preservation_when_no_cached_forecast(
         self, fit, load, fetch
     ):

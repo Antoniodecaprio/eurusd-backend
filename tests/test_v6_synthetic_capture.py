@@ -210,7 +210,7 @@ class SyntheticCaptureTests(unittest.TestCase):
     def test_direct_tick_after_finalized_bucket_is_not_reopened(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        old_event = now - timedelta(minutes=20)
+        old_event = now - timedelta(seconds=2)
         old_bucket = _bucket_start(old_event, 900)
         service._finalized.add(("DIRECT", "M15", old_bucket))
         service._accept_live_tick("EURUSD", {

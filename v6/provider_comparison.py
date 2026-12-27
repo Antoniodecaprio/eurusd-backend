@@ -415,14 +415,15 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             })
 
     if tf == "D1":
+        # Alpha Vantage FX_DAILY uses a date label, not a verified common
+        # session-open timestamp. Keep its differences in pairwise diagnostics,
+        # but never use it as the top-level D1 reference anchor.
         preference = [
-            ("Twelve Data", "Alpha Vantage"),
             ("Twelve Data", "BiQuote"),
             ("Twelve Data", "Yahoo Finance"),
             ("Twelve Data", "OANDA"),
-            ("Alpha Vantage", "BiQuote"),
-            ("Alpha Vantage", "Yahoo Finance"),
             ("BiQuote", "Yahoo Finance"),
+            ("BiQuote", "OANDA"),
             ("Yahoo Finance", "OANDA"),
         ]
     else:
@@ -447,16 +448,26 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         if selected_pair and selected_pair["matched_candles"] > 0:
             break
     if selected_pair is None and pairwise:
+        candidates = pairwise
+        if tf == "D1":
+            candidates = [
+                pair for pair in pairwise
+                if "Alpha Vantage" not in pair["providers"]
+            ]
         selected_pair = next(
-            (pair for pair in pairwise if pair["matched_candles"] > 0),
-            pairwise[0],
+            (pair for pair in candidates if pair["matched_candles"] > 0),
+            candidates[0] if candidates else None,
         )
 
     available_count = len(source_names)
     if available_count < 2:
         comparison_status = "insufficient_provider_data"
-    elif selected_pair and selected_pair["matched_candles"] > 0:
+    elif selected_pair is not None and selected_pair["matched_candles"] > 0:
         comparison_status = "compared"
+    elif tf == "D1" and any(
+        pair["matched_candles"] > 0 for pair in pairwise
+    ):
+        comparison_status = "diagnostic_only_unaligned_daily_reference"
     else:
         comparison_status = "no_matching_candles"
 

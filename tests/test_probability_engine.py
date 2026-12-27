@@ -259,7 +259,7 @@ def test_class_support_gate_below_at_and_above_configured_minimum(monkeypatch):
 def test_purged_fold_skips_two_class_training_block_below_minority_support():
     idx = pd.date_range("2026-01-01", periods=240, freq="h", tz="UTC")
     # First eligible training block contains both labels, but only four positives.
-    target = np.array([0] * 196 + [1] * 4 + [0, 1] * 20, dtype=int)
+    target = np.array([0] * 96 + [1] * 4 + [0, 1] * 70, dtype=int)
     frame = pd.DataFrame({
         "target": target,
         "target_end_time": idx,

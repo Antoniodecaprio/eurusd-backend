@@ -198,7 +198,11 @@ def _smoothed_prior_fallback(y, reason, minimum, class_counts=None):
         "l3": None,
         "calibrator": None,
         "calibration_gate": 0.0,
-        "calibration_status": "smoothed_prevalence_fallback",
+        "calibration_status": (
+            "single_class_inner_oof_prevalence_fallback"
+            if reason == "single_class_inner_oof"
+            else "minority_class_support_prevalence_fallback"
+        ),
         "fallback_reason": reason,
         "fallback_sample_count": int(len(values)),
         "fallback_class_counts": counts,

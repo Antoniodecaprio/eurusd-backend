@@ -145,6 +145,10 @@ def certify_candle(
         reasons.append("candle_bucket_open_outside_known_fx_session")
     if not end_in_session:
         reasons.append("candle_bucket_close_outside_known_fx_session")
+    if not (start_in_session and end_in_session):
+        # Preserve the original coarse reason for existing consumers while
+        # exposing the exact boundary violation above.
+        reasons.append("candle_bucket_outside_known_fx_session")
     if start_in_session and not end_in_session:
         reasons.append("candle_bucket_crosses_fx_session_boundary")
 

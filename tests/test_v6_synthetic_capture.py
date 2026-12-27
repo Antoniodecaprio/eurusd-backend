@@ -116,10 +116,44 @@ class SyntheticCaptureTests(unittest.TestCase):
         state = service.status()
         self.assertEqual(state["ticks_received_by_symbol"]["EURUSD"], 1)
         self.assertIn("EURUSD", state["last_tick_by_symbol"])
-        self.assertEqual(state["route_observations"], {"GBP": 0, "JPY": 0, "CHF": 0})
-        self.assertEqual(state["open_bucket_count"], 0)
+        self.assertEqual(
+            state["route_observations"],
+            {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 1},
+        )
+        self.assertEqual(state["live_route_observations"]["DIRECT"], 1)
+        self.assertEqual(state["open_bucket_count"], 3)
+        self.assertEqual(
+            sorted(key[1] for key in service._route_buckets if key[0] == "DIRECT"),
+            ["H1", "H4", "M15"],
+        )
+        direct_quote = next(
+            iter(service._route_buckets[("DIRECT", "M15", next(
+                key[2] for key in service._route_buckets if key[0] == "DIRECT" and key[1] == "M15"
+            ))])
+        )
+        self.assertEqual(direct_quote.route, ("EUR", "USD"))
+        self.assertEqual(direct_quote.component_sources, ("BiQuote:ScoreCM.com",))
         self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
 
+
+
+    def test_direct_tick_after_finalized_bucket_is_not_reopened(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        old_event = now - timedelta(minutes=20)
+        old_bucket = service._bucket_start(old_event, 900)
+        service._finalized.add(("DIRECT", "M15", old_bucket))
+        service._accept_live_tick("EURUSD", {
+            "symbol": "EURUSD", "bid": 1.0800, "ask": 1.0802,
+            "timestamp": old_event.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(state["direct_route_late_observations_rejected"], 1)
+        self.assertNotIn(("DIRECT", "M15", old_bucket), service._route_buckets)
+        # Current H1/H4 buckets may still accept this observation only when
+        # their corresponding event-time buckets have not already finalized.
+        self.assertEqual(state["route_observations"]["DIRECT"], 1)
 
     def test_out_of_order_live_tick_does_not_replace_newer_quote(self):
         service = SyntheticCaptureService(enabled=False)

@@ -606,8 +606,8 @@ def fetch_market_snapshot(
     for tf in requested:
         try:
             if tf == "H4":
-                if h1_base is None:
-                    raise MarketDataError(errors.get("H1", "H1 data unavailable for H4 aggregation"))
+                # H4 resolution owns peer-source arbitration. An unavailable
+                # H1 request must not prevent certified H4 candidates.
                 candles, metadata = fetch_timeframe(
                     "H4", minimum_candles=minimum_candles, base_h1=h1_base
                 )

@@ -2,7 +2,7 @@
 
 ## Purpose and boundaries
 
-This component reconstructs EUR/USD from timestamped component-pair bid/ask quotes. It is a deterministic mathematical core, not a market-data source and not proof of an exchange-wide "true" price. It does not yet fetch pair feeds, persist synthetic candles, or feed the V6 forecast model. Provider integration and forecast adoption remain separate gates.
+This V6 research subsystem receives timestamped BiQuote bid/ask ticks, seeds a bounded recent-history window, reconstructs EUR/USD from three cross-pair paths, constructs a separate DIRECT EUR/USD tick-midpoint candle path, and persists quote-derived candles. It is not proof of an exchange-wide "true" price. The DIRECT path and synthetic routes are reference/research series only; neither is connected to the main V6 forecast features or trading execution. Forecast adoption remains a separate out-of-sample validation gate.
 
 ## Bid/ask cross-rate arithmetic
 
@@ -154,7 +154,9 @@ The stream reports quote timestamps in UTC at whole-second precision. Multiple s
 - collapses same-second REST history records to the last returned record because their sub-second ordering/receipt times are unavailable;
 - rejects out-of-order live events from replacing a newer per-symbol state;
 - reconnects with exponential backoff and re-seeds from the recent history endpoint after reconnect;
-- only appends a live synthetic route observation when the arriving symbol is a component of that route and all route legs have verified local receipt timestamps.
+- appends a cross-route observation only when the arriving symbol belongs to that route and all route legs have verified local receipt timestamps;
+- records direct EURUSD ticks on a separate `DIRECT` path. Direct EURUSD never enters the GBP/JPY/CHF cross equations;
+- sorts candle paths by market-event timestamp, not receipt order. Local receipt time is retained for causal availability and same-event tie-breaking, so network arrival order cannot rewrite candle open/close or the observed return path.
 
 BiQuote's FX tick data reports zero for trade volume/last price. Tick update counts are quote-update counts, not traded volume. The engine does not expose them as volume or use them as a liquidity-volume proxy.
 
@@ -247,7 +249,17 @@ Synthetic candle certification also checks the maximum observed bid/ask spread. 
 
 The capture connection subscribes to seven symbols: the six component pairs used by the GBP/JPY/CHF synthetic routes, plus a separate direct EURUSD symbol. The direct EURUSD tick is archived under its own `BIQUOTE_TICK:EURUSD` series and contributes to source-freshness diagnostics; it is never used as an input to the synthetic route equations.
 
-A second adapter reads BiQuote's direct EURUSD M15/H1 OHLC endpoint for provider comparison. It:
+The SignalR direct EURUSD bid/ask stream now also builds a separate `DIRECT` candle series:
+- for each tick, the midpoint is calculated from that same tick's bid and ask;
+- OHLC is aggregated from the ordered direct quote-event path for M15, H1 and H4;
+- the local receipt timestamp is retained separately from the provider event timestamp;
+- late ticks are not allowed to reopen a finalized bucket;
+- direct candles are coverage-certified but remain `model_eligible=false` and `forecast_feature_eligible=false` until provider lineage and chronological forecast value are demonstrated;
+- the series is archived under `SYNTHETIC_EURUSD:DIRECT:{timeframe}` with provider identity `biquote_direct_eurusd_tick_mid_v1`.
+
+The DIRECT candle path is not a synthetic cross and is not a new independent data vendor. Its comparison with BiQuote's own REST OHLC measures internal consistency between two BiQuote products. Comparing it with Twelve Data or Dukascopy is more informative, but still requires matched event/session conventions and does not itself establish which vendor is correct.
+
+A second adapter reads BiQuote's direct EURUSD M15/H1/D1 OHLC endpoint for provider comparison. It:
 - excludes `isOpen=true` bars;
 - excludes provider-backfilled bars because the documentation warns that their price basis may be bid or last rather than live midpoint;
 - independently verifies that each bucket's full interval has elapsed, even if the provider marks it closed;
@@ -274,6 +286,30 @@ The V6 provider comparison runs Twelve Data, Yahoo, Dukascopy and BiQuote direct
 
 BiQuote direct OHLC is intentionally not a fallback for the public market-candle endpoint: its terms prohibit exposing its raw OHLC/quotes through our public API. Its data is used internally for source comparison, captured inside the app, and represented publicly only by non-raw quality and pairwise-difference diagnostics. Dukascopy and Twelve Data remain separate provider data sources, with their own retrieval status.
 
+
+## Capture, connection and data-arrival timing
+
+The collector has four distinct milestones. They must not be collapsed into a generic `connected` flag:
+
+1. The HTTP SignalR negotiate request returns a connection token.
+2. The WebSocket opens and the SignalR JSON handshake completes.
+3. The client sends the `Subscribe` invocation for the seven symbols. An invocation-completion frame (type 3) is recorded as an acknowledgement when the provider returns one; otherwise state remains `subscribe_request_sent_unconfirmed`.
+4. A `ReceiveTick` event proves that a price message has actually arrived. Only then does the state become `receiving_ticks`.
+
+SignalR JSON messages end with the actual U+001E record-separator character. Application-level type-6 pings are sent every 15 seconds. Incoming server type-6 pings and every received WebSocket message are counted separately. If no server message is received for 60 seconds, the client closes and reconnects with exponential backoff from 5 seconds, doubling to a 120-second ceiling. A type-7 close frame or an explicit Subscribe invocation error is treated as a connection failure, not as a successful subscription.
+
+History seeding runs for the seven symbols with at most three concurrent requests, up to 1,000 recent observations per symbol. The worker measures each source request duration from inside the worker (excluding executor queue wait) and records start/finish timestamps, observation count, first/last event time and source scope. The entire history-seed duration is measured separately from WebSocket negotiate/handshake/subscribe setup duration.
+
+These clocks are different:
+- `request_duration_ms`: time spent making a provider request;
+- `cache_age_seconds`: how old the cached provider response is;
+- `source_data_age_seconds`: how old the newest completed candle is at comparison time;
+- `event_to_receipt_offset_ms`: difference between source event timestamp and local receipt time. This is not a one-way network RTT because provider timestamps have only one-second resolution and provider clock offset is not independently calibrated;
+- ping interval and last server-message age: transport-health diagnostics, not proof that fresh market prices are arriving.
+
+A healthy WebSocket with a stale quote is `connected_but_no_fresh_live_quotes`, not a live price feed. Fresh live status requires both event age and local receipt age to be within the freshness policy. REST-seeded history is explicitly unverified for local availability and is never counted as a live tick.
+
+Render's free web-service suspension is a separate operational constraint. The V6 process can stop after the platform's idle window when there is no qualifying inbound activity; the outbound BiQuote socket must not be assumed to keep the Render service awake. A platform `/health` probe is not a market-data request and must not be counted as a tick or provider fetch. Collector gaps across sleep/restart are recorded, never filled with fabricated prices.
 
 ## Alpha Vantage and D1 comparison
 

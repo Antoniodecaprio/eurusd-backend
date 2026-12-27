@@ -954,7 +954,14 @@ def provider_evidence(
         persistence_ms = _persist_provider_evidence(result)
         redact_biquote_raw_observations(result)
         result.pop("_source_snapshots", None)
-        result["timings_ms"] = {"provider_fetch_ms": round(fetch_ms, 1), "persistence_ms": round(persistence_ms, 1)}
+        result["timings_ms"] = {
+            "provider_fetch_ms": round(fetch_ms, 1),
+            "persistence_ms": round(persistence_ms, 1),
+            "provider_requests": {
+                name: timing.get("request_duration_ms")
+                for name, timing in (result.get("provider_fetch_timings") or {}).items()
+            },
+        }
         total_ms = (time.perf_counter() - request_started) * 1000.0 if "request_started" in locals() else fetch_ms + persistence_ms
         logger.info(
             "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f persistence_ms=%.1f "
@@ -962,7 +969,8 @@ def provider_evidence(
             "twelve_error=%s biquote_status=%s biquote_count=%s biquote_error=%s "
             "dukascopy_status=%s dukascopy_count=%s dukascopy_error=%s "
             "alpha_status=%s alpha_count=%s alpha_error=%s "
-            "yahoo_status=%s yahoo_count=%s yahoo_error=%s memory_status=%s",
+            "yahoo_status=%s yahoo_count=%s yahoo_error=%s "
+            "provider_request_ms=%s memory_status=%s",
             requested, total_ms, fetch_ms, persistence_ms, result.get("retrieval_state"),
             result.get("comparison", {}).get("status"),
             result.get("comparison", {}).get("matched_candles"),
@@ -981,6 +989,10 @@ def provider_evidence(
             result.get("providers", {}).get("Yahoo Finance", {}).get("status"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("observations_returned"),
             result.get("providers", {}).get("Yahoo Finance", {}).get("error"),
+            {
+                name: timing.get("request_duration_ms")
+                for name, timing in (result.get("provider_fetch_timings") or {}).items()
+            },
             result.get("intelligence_memory_status"),
         )
         return result

@@ -152,6 +152,12 @@ class ProviderComparisonTests(unittest.TestCase):
         )
         self.assertEqual(pair["matched_candles"], 5)
         self.assertAlmostEqual(pair["latest_close_difference_pips"], 1.0)
+        self.assertEqual(
+            result["comparison"]["status"],
+            "diagnostic_only_unaligned_daily_reference",
+        )
+        self.assertEqual(result["comparison"]["reference_pair"], [])
+        self.assertEqual(result["comparison"]["matched_candles"], 0)
         row = result["providers"]["Alpha Vantage"]["observations"][-1]
         self.assertIsNone(row["candle_close_utc"])
         self.assertEqual(

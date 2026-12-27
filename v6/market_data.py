@@ -18,11 +18,10 @@ from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
 from . import oanda
 from . import dukascopy_data
-from . import alpha_vantage
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary for intraday; Dukascopy historical M15/H1 fallback; Alpha Vantage FX_DAILY optional D1 fallback; Yahoo Finance secondary fallback"
+SOURCE = "Twelve Data primary; optional OANDA; Dukascopy historical M15/H1 fallback; Yahoo Finance best-effort fallback; Alpha Vantage D1 comparison-only"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -158,20 +157,12 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             if frame is None:
                 frame = twelve_fallback
 
-    # Alpha Vantage FX_DAILY is a daily reference only. Its FX_INTRADAY
-    # endpoint is premium, so never route this source into M15/H1 forecasts.
-    if interval == "1d" and (
-        frame is None or (frame.attrs.get("stale_cache_fallback") if frame is not None else False)
-    ) and alpha_vantage.is_configured():
-        previous_frame = frame
-        try:
-            frame = alpha_vantage.fetch_daily_candles()
-        except Exception as exc:
-            provider_error = provider_error or (
-                f"Alpha Vantage daily request failed: {type(exc).__name__}"
-            )
-            if frame is None:
-                frame = previous_frame
+    # Alpha Vantage FX_DAILY is a date-labelled daily reference. Its
+    # session boundary is not verified against Twelve Data/MT5 D1. It is
+    # intentionally excluded from the model-input D1 fallback; compare it
+    # through /v6/provider-evidence?timeframe=D1 instead.
+    if interval == "1d":
+        pass
 
     if frame is None:
         try:

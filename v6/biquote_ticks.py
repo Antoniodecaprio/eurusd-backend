@@ -7,7 +7,7 @@ exchange tape or evidence of upstream source independence.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Callable, Iterable
@@ -88,14 +88,36 @@ def _history_rows(payload: Any) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
-def parse_history(symbol: str, payload: Any) -> tuple[list[FXQuote], dict[str, Any]]:
-    """Parse oldest-first rolling history; collapse same-second rows to last source order."""
+def parse_history(
+    symbol: str,
+    payload: Any,
+    *,
+    now: datetime | None = None,
+    maximum_future_skew: timedelta = timedelta(seconds=3),
+) -> tuple[list[FXQuote], dict[str, Any]]:
+    """Parse rolling history, rejecting future timestamps and collapsing same-second rows.
+
+    Old observations remain valid historical context but have no verified local
+    receipt time. Future-dated REST ticks are rejected because they can poison
+    the latest-quote watermark and make later genuine events appear out of order.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None or current.utcoffset() != timedelta(0):
+        raise ValueError("history validation time must be UTC-aware")
+    if maximum_future_skew < timedelta(0):
+        raise ValueError("maximum_future_skew must be non-negative")
     rows = _history_rows(payload)
     parsed: list[tuple[int, FXQuote]] = []
     rejected = 0
+    future_dated = 0
     for index, row in enumerate(rows):
         try:
-            parsed.append((index, parse_tick(symbol, row)))
+            quote = parse_tick(symbol, row)
+            if quote.timestamp > current + maximum_future_skew:
+                future_dated += 1
+                rejected += 1
+                continue
+            parsed.append((index, quote))
         except BiQuoteError:
             rejected += 1
     latest_by_second: dict[datetime, tuple[int, FXQuote]] = {}
@@ -120,6 +142,9 @@ def parse_history(symbol: str, payload: Any) -> tuple[list[FXQuote], dict[str, A
         "observations": len(ordered),
         "same_second_collisions_collapsed": collisions,
         "rejected_rows": rejected,
+        "future_dated_rows_rejected": future_dated,
+        "history_validation_at_utc": current.isoformat(),
+        "maximum_future_skew_seconds": maximum_future_skew.total_seconds(),
         "first_timestamp": ordered[0].timestamp.isoformat(),
         "last_timestamp": ordered[-1].timestamp.isoformat(),
         "source_signatures": sorted({item.source for item in ordered}),

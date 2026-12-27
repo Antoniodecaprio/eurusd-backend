@@ -955,8 +955,8 @@ def provider_evidence(
     """Compare independent EUR/USD research-feed observations; no trading signal."""
     request_started = time.perf_counter()
     requested = timeframe.strip().upper()
-    if requested not in {"M15", "H1", "D1"}:
-        raise HTTPException(status_code=400, detail="Use M15, H1 or D1")
+    if requested not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
         fetch_started = time.perf_counter()
         result = fetch_provider_evidence(requested)

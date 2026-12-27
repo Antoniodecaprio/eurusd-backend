@@ -118,6 +118,9 @@ class ProviderComparisonTests(unittest.TestCase):
         dates = pd.date_range("2026-12-14T00:00:00Z", periods=5, freq="1D")
         twelve = self.frame(dates, [1.10, 1.101, 1.102, 1.103, 1.104])
         alpha = self.frame(dates, [1.1001, 1.1011, 1.1021, 1.1031, 1.1041])
+        alpha.attrs["timestamp_convention"] = (
+            "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+        )
         result = compare_provider_frames(
             twelve, None, "D1",
             now=pd.Timestamp("2026-12-20T12:00:00Z"),

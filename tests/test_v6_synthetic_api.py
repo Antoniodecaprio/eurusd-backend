@@ -28,6 +28,11 @@ class SyntheticApiSecurityTests(unittest.TestCase):
         with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
             _assert_synthetic_research_access("test-secret")
 
+
+    def test_direct_route_is_accepted_as_separate_reference_candle_series(self):
+        from v6.synthetic_api import _validated_route
+        self.assertEqual(_validated_route("direct"), "DIRECT")
+
     def test_public_status_removes_bid_ask_mid_and_spread_values(self):
         state = {
             "last_tick_by_symbol": {

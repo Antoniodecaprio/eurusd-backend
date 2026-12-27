@@ -242,6 +242,15 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             rows, quality = _observations(frame, tf, name, current)
             full_rows[name] = rows
             total_observations = len(rows)
+            quality["provider_data_quality_ready"] = bool(quality.get("ready"))
+            quality["comparison_sample_ready"] = total_observations >= 100
+            quality["evaluation_sample_ready"] = total_observations >= 500
+            quality["sample_sufficiency"] = (
+                "insufficient_for_series_diagnostics" if total_observations < 10 else
+                "short_window_diagnostic_only" if total_observations < 100 else
+                "moderate_agreement_sample_not_accuracy_validation" if total_observations < 500 else
+                "larger_agreement_sample_still_not_forecast_validation"
+            )
             returned_rows = rows[-MAX_RETURNED_OBSERVATIONS:]
             session_status = quality.get("market_session_status", "unknown")
             source_cache_status = frame.attrs.get("cache_status", "unknown")

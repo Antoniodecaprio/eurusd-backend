@@ -438,7 +438,7 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertEqual(candle["price_semantics"], "synthetic_quote_mid")
 
 
-def test_candle_open_and_close_follow_market_event_time_not_arrival_order(self):
+    def test_candle_open_and_close_follow_market_event_time_not_arrival_order(self):
         base = self.t0
         event_quotes = []
         for offset, factor, receipt_offset in (

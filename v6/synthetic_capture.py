@@ -26,6 +26,7 @@ from .synthetic_fx import (
     FXQuote,
     FXQuoteBook,
     SyntheticFXError,
+    SyntheticQuote,
     aggregate_synthetic_candles,
     reconstruct_cross,
 )
@@ -81,7 +82,7 @@ class SyntheticCaptureService:
         self._last_raw_cleanup_monotonic = 0.0
         self._route_buckets: dict[tuple[str, str, datetime], list[Any]] = {}
         self._route_seen: dict[str, set[tuple[datetime, datetime]]] = {
-            name: set() for name in ("GBP", "JPY", "CHF")
+            name: set() for name in ("GBP", "JPY", "CHF", "DIRECT")
         }
         self._finalized: set[tuple[str, str, datetime]] = set()
         self._archive_retry_at: dict[tuple[str, str, datetime], float] = {}
@@ -121,10 +122,12 @@ class SyntheticCaptureService:
             "ticks_received_by_symbol": {symbol: 0 for symbol in DEFAULT_SYMBOLS},
             "ticks_rejected": 0,
             "out_of_order_ticks": 0,
-            "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
-            "historical_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
-            "live_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0},
-            "route_rejection_counts": {"GBP": {}, "JPY": {}, "CHF": {}},
+            "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
+            "historical_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
+            "live_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
+            "route_rejection_counts": {"GBP": {}, "JPY": {}, "CHF": {}, "DIRECT": {}},
+            "direct_route_late_observations_rejected": 0,
+            "direct_route_duplicate_observations_rejected": 0,
             "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
             "synthetic_candle_snapshots_saved_or_confirmed": 0,
@@ -623,29 +626,61 @@ class SyntheticCaptureService:
                 self._state["raw_archive_buffer_dropped_quotes"] += dropped
                 raw_buffer[:] = raw_buffer[-MAX_RAW_BUFFER_PER_SYMBOL:]
             existing = self._latest.get(symbol)
-            if existing and (
+            out_of_order = bool(existing and (
                 quote.timestamp < existing.timestamp
                 or (
                     quote.timestamp == existing.timestamp
                     and quote.knowledge_time <= existing.knowledge_time
                 )
-            ):
+            ))
+            if out_of_order:
                 self._state["out_of_order_ticks"] += 1
-                return
-            self._latest[symbol] = quote
-            self._state["last_tick_by_symbol"][symbol] = {
-                "event_timestamp": quote.timestamp.isoformat(),
-                "available_at": received_at.isoformat(),
-                "source": quote.source,
-                "bid": quote.bid,
-                "ask": quote.ask,
-            }
-            self._history[symbol].append(quote)
-            if len(self._history[symbol]) > MAX_QUOTES_PER_SYMBOL:
-                dropped = len(self._history[symbol]) - MAX_QUOTES_PER_SYMBOL
-                self._state["live_history_evicted_quotes"] += dropped
-                self._history[symbol] = self._history[symbol][-MAX_QUOTES_PER_SYMBOL:]
+            else:
+                self._latest[symbol] = quote
+                self._state["last_tick_by_symbol"][symbol] = {
+                    "event_timestamp": quote.timestamp.isoformat(),
+                    "available_at": received_at.isoformat(),
+                    "source": quote.source,
+                    "bid": quote.bid,
+                    "ask": quote.ask,
+                }
+                self._history[symbol].append(quote)
+                if len(self._history[symbol]) > MAX_QUOTES_PER_SYMBOL:
+                    dropped = len(self._history[symbol]) - MAX_QUOTES_PER_SYMBOL
+                    self._state["live_history_evicted_quotes"] += dropped
+                    self._history[symbol] = self._history[symbol][-MAX_QUOTES_PER_SYMBOL:]
             latest = dict(self._latest)
+
+
+        if symbol == "EURUSD":
+            # Direct BiQuote EUR/USD is its own reference path. It is not a
+            # component of EUR/GBP, EUR/JPY or EUR/CHF reconstruction.
+            event_age_ms = max(
+                0.0, (received_at - quote.timestamp).total_seconds() * 1000.0
+            )
+            direct = SyntheticQuote(
+                base="EUR",
+                quote="USD",
+                bid=quote.bid,
+                ask=quote.ask,
+                timestamp=quote.timestamp,
+                component_timestamps=(quote.timestamp,),
+                component_sources=(quote.source,),
+                route=("EUR", "USD"),
+                component_skew_ms=0.0,
+                component_receipt_skew_ms=0.0,
+                max_component_age_ms=event_age_ms,
+                available_at=received_at,
+                availability_timestamps_verified=True,
+            )
+            self._store_route_observation("DIRECT", direct)
+            return
+
+        # An out-of-order component tick is retained in the raw audit buffer
+        # above, but it must not replace the newest pair state or create a
+        # cross-route observation from stale component state.
+        if out_of_order:
+            return
 
         route_name = next(
             (
@@ -654,8 +689,6 @@ class SyntheticCaptureService:
             ),
             None,
         )
-        # The direct EURUSD tick is a separate reference observation, not a
-        # component in any cross route. Do not run synthetic reconstruction.
         if route_name is None:
             return
 
@@ -696,41 +729,77 @@ class SyntheticCaptureService:
                 }
             return
 
-        identity = (synthetic.timestamp, synthetic.available_at)
+        self._store_route_observation(route_name, synthetic)
+
+
+    def _store_route_observation(
+        self, route_name: str, observation: SyntheticQuote
+    ) -> bool:
+        """Deduplicate a direct or reconstructed quote and add it to open buckets."""
+        identity = (observation.timestamp, observation.available_at)
         with self._lock:
             if identity in self._route_seen[route_name]:
-                return
+                if route_name == "DIRECT":
+                    self._state["direct_route_duplicate_observations_rejected"] += 1
+                return False
             if self._route_seen[route_name]:
-                newest = max(self._route_seen[route_name], key=lambda item: item[1])
-                if synthetic.available_at <= newest[1]:
-                    return
+                newest = max(
+                    self._route_seen[route_name],
+                    key=lambda item: item[1],
+                )
+                if observation.available_at <= newest[1]:
+                    if route_name == "DIRECT":
+                        self._state["direct_route_duplicate_observations_rejected"] += 1
+                    return False
+
+            accepted_timeframes = []
+            late_timeframes = []
+            for timeframe, seconds in TIMEFRAMES.items():
+                start = _bucket_start(observation.timestamp, seconds)
+                key = (route_name, timeframe, start)
+                if key in self._finalized:
+                    late_timeframes.append(timeframe)
+                    continue
+                bucket = self._route_buckets.get(key)
+                if bucket is None:
+                    # Bound active memory per route. Do not silently evict an
+                    # unfinished candle when an event-time clock jumps.
+                    route_open = sum(1 for item in self._route_buckets if item[0] == route_name)
+                    if route_open >= MAX_OPEN_BUCKETS_PER_ROUTE:
+                        late_timeframes.append(timeframe)
+                        continue
+                    bucket = self._route_buckets.setdefault(key, [])
+                bucket.append(observation)
+                accepted_timeframes.append(timeframe)
+
             self._route_seen[route_name].add(identity)
             if len(self._route_seen[route_name]) > 4000:
                 self._route_seen[route_name] = set(sorted(
                     self._route_seen[route_name], key=lambda item: item[1]
                 )[-2000:])
-            self._state["route_observations"][route_name] += 1
-            self._state["live_route_observations"][route_name] += 1
-            for timeframe, seconds in TIMEFRAMES.items():
-                start = _bucket_start(synthetic.timestamp, seconds)
-                key = (route_name, timeframe, start)
-                if key in self._finalized:
-                    continue
-                self._route_buckets.setdefault(key, []).append(synthetic)
+            if accepted_timeframes:
+                self._state["route_observations"][route_name] += 1
+                self._state["live_route_observations"][route_name] += 1
+            if route_name == "DIRECT":
+                if late_timeframes:
+                    self._state["direct_route_late_observations_rejected"] += 1
+                self._state["direct_route_last_accepted_timeframes"] = accepted_timeframes
             self._state["last_route_diagnostics"][route_name] = {
-                "event_timestamp": synthetic.timestamp.isoformat(),
-                "available_at": synthetic.available_at.isoformat(),
-                "bid": synthetic.bid,
-                "ask": synthetic.ask,
-                "mid": synthetic.mid,
-                "spread": synthetic.spread,
-                "component_skew_ms": synthetic.component_skew_ms,
-                "component_receipt_skew_ms": synthetic.component_receipt_skew_ms,
-                "max_component_age_ms": synthetic.max_component_age_ms,
-                "availability_timestamps_verified": synthetic.availability_timestamps_verified,
-                "source_signature": list(synthetic.component_sources),
+                "event_timestamp": observation.timestamp.isoformat(),
+                "available_at": observation.available_at.isoformat(),
+                "bid": observation.bid,
+                "ask": observation.ask,
+                "mid": observation.mid,
+                "spread": observation.spread,
+                "component_skew_ms": observation.component_skew_ms,
+                "component_receipt_skew_ms": observation.component_receipt_skew_ms,
+                "max_component_age_ms": observation.max_component_age_ms,
+                "availability_timestamps_verified": observation.availability_timestamps_verified,
+                "source_signature": list(observation.component_sources),
+                "accepted_timeframes": accepted_timeframes,
+                "late_timeframes_rejected": late_timeframes,
             }
-
+            return bool(accepted_timeframes)
 
     def _finalize_due_buckets(self, now: datetime) -> None:
         grace = max(5.0, min(180.0, float(os.getenv("V6_SYNTHETIC_BUCKET_GRACE_SECONDS", "60"))))
@@ -755,6 +824,22 @@ class SyntheticCaptureService:
                     observations, timeframe=timeframe, minimum_observations=2
                 )
                 certified = certify_candles(raw, timeframe)
+                if route == "DIRECT":
+                    # Coverage certification is not source-independence or
+                    # forecast validation. Keep this direct provider reference
+                    # available for comparison, but outside model inputs.
+                    for candle in certified:
+                        candle["price_semantics"] = "direct_biquote_eurusd_bid_ask_tick_mid_ohlc"
+                        candle["source_independence_status"] = "unknown_biquote_upstream_lineage"
+                        candle["model_eligible"] = False
+                        candle["forecast_feature_eligible"] = False
+                        reasons = list(candle.get("quality_reasons") or [])
+                        reasons.append("direct_provider_reference_not_forecast_promoted")
+                        candle["quality_reasons"] = reasons
+                        candle["quality_status"] = (
+                            "coverage_certified_reference_only"
+                            if candle.get("complete") else "rejected"
+                        )
                 saved = self._archive_candles(route, timeframe, certified)
             except Exception as exc:
                 LOGGER.warning(

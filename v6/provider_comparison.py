@@ -1,4 +1,4 @@
-"""Independent EUR/USD candle evidence from Twelve Data, Yahoo, Dukascopy and optional OANDA.
+"""Independent EUR/USD candle evidence from Twelve Data, Yahoo and Dukascopy.
 
 This module compares provider observations only. It does not select a preferred
 price, create a trading signal, or average prices into a synthetic quote.
@@ -18,7 +18,7 @@ import requests
 
 from .data_quality import normalise_candles, interval_delta
 from .twelvedata import fetch_candles as fetch_twelve_data_candles
-from .oanda import fetch_candles as fetch_oanda_candles, is_configured as oanda_is_configured
+
 from . import dukascopy_data, biquote_data, alpha_vantage
 
 
@@ -422,22 +422,16 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
         preference = [
             ("Twelve Data", "BiQuote"),
             ("Twelve Data", "Yahoo Finance"),
-            ("Twelve Data", "OANDA"),
             ("BiQuote", "Yahoo Finance"),
-            ("BiQuote", "OANDA"),
-            ("Yahoo Finance", "OANDA"),
         ]
     else:
         preference = [
             ("Twelve Data", "Dukascopy"),
             ("Twelve Data", "BiQuote"),
-            ("Twelve Data", "OANDA"),
             ("Twelve Data", "Yahoo Finance"),
             ("BiQuote", "Dukascopy"),
-            ("BiQuote", "OANDA"),
             ("BiQuote", "Yahoo Finance"),
             ("Yahoo Finance", "Dukascopy"),
-            ("Yahoo Finance", "OANDA"),
         ]
     selected_pair = None
     for preferred in preference:
@@ -681,9 +675,6 @@ def _fetch_yahoo(tf: str, interval: str, period: str) -> pd.DataFrame:
         return frame
 
 
-def _fetch_oanda(tf: str) -> pd.DataFrame:
-    return fetch_oanda_candles(tf)
-
 
 def redact_biquote_raw_observations(result: dict[str, Any]) -> dict[str, Any]:
     """Retain BiQuote quality metadata while preventing public raw OHLC redistribution.
@@ -755,7 +746,6 @@ def fetch_provider_evidence(timeframe: str, *,
     if tf not in YAHOO_INTERVALS:
         raise ValueError(f"Unsupported comparison timeframe: {timeframe}")
     interval, period = YAHOO_INTERVALS[tf]
-    oanda_configured = oanda_is_configured()
     fetchers = {
         "Twelve Data": (_fetch_twelve, (tf,)),
         "Yahoo Finance": (_fetch_yahoo, (tf, interval, period)),
@@ -765,8 +755,6 @@ def fetch_provider_evidence(timeframe: str, *,
         fetchers["Dukascopy"] = (dukascopy_data.fetch_candles, (tf,))
     if tf == "D1" and alpha_vantage.is_configured():
         fetchers["Alpha Vantage"] = (alpha_vantage.fetch_daily_candles, ())
-    if oanda_configured:
-        fetchers["OANDA"] = (_fetch_oanda, (tf,))
 
     pool = ThreadPoolExecutor(
         max_workers=len(fetchers),

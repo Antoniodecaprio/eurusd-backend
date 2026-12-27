@@ -1,8 +1,8 @@
 """V6 EUR/USD candle retrieval with documented and labelled provider fallbacks.
 
-Twelve Data is the primary research feed; optional authenticated OANDA candles
-are used before Yahoo's best-effort public endpoint. None of these midpoint
-research feeds is an executable broker bid/ask quote or fill price.
+Twelve Data is the primary research feed. Dukascopy and Yahoo Finance provide
+independent historical fallbacks. None of these midpoint research feeds is an
+executable broker bid/ask quote or fill price.
 """
 from __future__ import annotations
 
@@ -16,12 +16,11 @@ import pandas as pd
 
 from .data_quality import DataQuality, normalise_candles, resample_completed
 from .twelvedata import TwelveDataError, fetch_candles as fetch_twelve_data_candles
-from . import oanda
 from . import dukascopy_data
 
 
 SYMBOL = "EURUSD=X"
-SOURCE = "Twelve Data primary; optional OANDA; Dukascopy historical M15/H1 fallback; Yahoo Finance best-effort fallback; Alpha Vantage D1 comparison-only"
+SOURCE = "Twelve Data primary; Dukascopy historical M15/H1 fallback; Yahoo Finance best-effort fallback; Alpha Vantage D1 comparison-only"
 # Short-lived process cache reduces duplicate provider calls and softens rate limits.
 _CACHE_TTL_SECONDS = {"15m": 60, "60m": 300, "1d": 3600}
 _cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
@@ -161,9 +160,8 @@ def _download(interval: str, period: str) -> pd.DataFrame:
             return frame
     frame = None
     provider_error = None
-    # Prefer Twelve Data when configured. If it is unavailable or rate-limited,
-    # use OANDA's documented authenticated candle feed when configured, then
-    # Yahoo only as a best-effort, non-SLA research fallback.
+    # Prefer Twelve Data when configured. If unavailable or rate-limited,
+    # try Dukascopy historical data, then Yahoo as a best-effort fallback.
     if os.getenv("TWELVE_DATA_KEY", "").strip():
         tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
         try:
@@ -172,22 +170,9 @@ def _download(interval: str, period: str) -> pd.DataFrame:
         except (TwelveDataError, ValueError) as exc:
             provider_error = str(exc)
             # Provider adapters own their cooldowns. Do not place a market-wide
-            # cooldown here: it would block OANDA/Yahoo even while Twelve Data
-            # alone is rate-limited.
+            # cooldown here: it would block independent fallbacks even while
+            # Twelve Data alone is rate-limited.
 
-    # OANDA is an optional broker-authenticated independent source. It is
-    # preferred over Yahoo because its completed-candle endpoint is documented.
-    # If Twelve Data returned only a stale-if-error cache, try OANDA for a
-    # genuinely newer frame before accepting the cached primary data.
-    if (frame is None or _is_stale_cache_fallback(frame)) and oanda.is_configured():
-        try:
-            oanda_frame = oanda.fetch_candles(
-                {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
-            )
-            oanda_frame.attrs["source"] = oanda_frame.attrs.get("source", "OANDA v20")
-            frame = _prefer_fresher_frame(frame, oanda_frame)
-        except Exception as exc:
-            provider_error = provider_error or f"OANDA request failed: {type(exc).__name__}"
 
     # Dukascopy is an independent historical research feed. It is not
     # represented as a streaming/live quote source. Prefer it to Yahoo when

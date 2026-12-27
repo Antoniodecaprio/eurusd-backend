@@ -105,6 +105,34 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertIn("insufficient_unique_quote_event_seconds", result["quality_reasons"])
         self.assertIn("inter_observation_gap_exceeds_limit", result["quality_reasons"])
 
+
+    def test_h4_bucket_that_crosses_friday_fx_close_is_rejected(self):
+        candle = self.candle()
+        candle.update({
+            "time": "2026-12-18T20:00:00Z",  # Friday 15:00 New York
+            "first_quote_event_at": "2026-12-18T20:00:30Z",
+            "last_quote_event_at": "2026-12-18T23:59:00Z",  # after 17:00 New York close
+        })
+        result = certify_candle(candle, "H4")
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["model_eligible"])
+        self.assertFalse(result["coverage"]["entire_bucket_within_known_fx_session"])
+        self.assertIn(
+            "candle_bucket_crosses_fx_session_boundary",
+            result["quality_reasons"],
+        )
+
+    def test_h4_bucket_fully_inside_fx_session_remains_certifiable(self):
+        candle = self.candle()
+        candle.update({
+            "time": "2026-12-21T08:00:00Z",  # Monday 03:00 New York
+            "first_quote_event_at": "2026-12-21T08:00:30Z",
+            "last_quote_event_at": "2026-12-21T11:59:00Z",
+        })
+        result = certify_candle(candle, "H4")
+        self.assertTrue(result["complete"], result["quality_reasons"])
+        self.assertTrue(result["coverage"]["entire_bucket_within_known_fx_session"])
+
     def test_source_changes_and_weekend_buckets_are_rejected(self):
         candle = self.candle()
         candle["source_mix_changed"] = True

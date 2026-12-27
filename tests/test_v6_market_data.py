@@ -133,6 +133,8 @@ class MarketDataAdapterTests(unittest.TestCase):
             downloaded = market_data._download("1d", "max")
         self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
         yahoo.assert_called_once_with("D1", "1d", "5y")
+
+    @patch("v6.intelligence.store.IntelligenceStore")
     def test_persisted_snapshot_loader_keeps_real_source_timestamp(self, store_class):
         store_class.return_value.latest_market_snapshot.return_value = {
             "snapshot_id": "snap-123",

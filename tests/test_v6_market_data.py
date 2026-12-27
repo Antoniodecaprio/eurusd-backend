@@ -168,32 +168,16 @@ class MarketDataAdapterTests(unittest.TestCase):
         yahoo_fetch.assert_called_once_with("H1", "60m", "60d")
 
 
-    def test_d1_uses_certified_synthetic_source_when_direct_provider_is_unready(self):
-        dates = pd.to_datetime([
-            "2026-12-11T00:00:00Z",
-            "2026-12-14T00:00:00Z",
-            "2026-12-15T00:00:00Z",
-        ], utc=True)
-        frame = pd.DataFrame({
-            "open": [1.08, 1.081, 1.082],
-            "high": [1.081, 1.082, 1.083],
-            "low": [1.079, 1.080, 1.081],
-            "close": [1.0805, 1.0815, 1.0825],
-        }, index=dates)
-        frame.attrs.update({
-            "source": "BiQuote synthetic EUR/USD GBP cross",
-            "synthetic_route": "GBP",
-            "source_independence_status": "not_verified_by_route_diversity",
-        })
-        now = pd.Timestamp("2026-12-16T12:00:00Z")
+    def test_d1_synthetic_utc_reference_is_not_selected_into_forecast_input(self):
         with patch("v6.market_data._download", side_effect=MarketDataError("direct feeds unavailable")), \
-             patch("v6.synthetic_provider.fetch_candles", return_value=frame):
-            candles, metadata = fetch_timeframe("D1", now=now, minimum_candles=2)
-        self.assertEqual(metadata["source"], "BiQuote synthetic EUR/USD GBP cross")
-        self.assertTrue(metadata["quality"]["ready"])
-        self.assertFalse(metadata["quality"]["broker_alignment_verified"])
-        self.assertIn("UTC calendar day", metadata["quality"]["session_boundary"])
-        self.assertEqual(len(candles), 3)
+             patch("v6.synthetic_provider.fetch_candles") as synthetic:
+            with self.assertRaises(MarketDataError):
+                fetch_timeframe(
+                    "D1", now=pd.Timestamp("2026-12-16T12:00:00Z"),
+                    minimum_candles=2,
+                )
+        synthetic.assert_not_called()
+
 
     def test_h4_keeps_primary_derived_candles_when_primary_is_ready(self):
         index = pd.date_range("2026-12-16T04:00:00Z", periods=8, freq="1h")

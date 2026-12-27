@@ -273,7 +273,7 @@ def test_purged_fold_skips_two_class_training_block_below_minority_support():
     assert folds == []
     assert any(
         item.get("reason") == "class_support_below_minimum"
-        and item.get("train_class_counts") == {"0": 196, "1": 4}
+        and item.get("train_class_counts") == {"0": 96, "1": 4}
         for item in diagnostics
     )
 
@@ -301,7 +301,7 @@ def test_meta_crossfit_skips_nested_training_block_below_minority_support():
     idx = pd.date_range("2026-01-01", periods=720, freq="h", tz="UTC")
     # Aggregate OOF has ample observations of both classes, but the early
     # nested training block has only two positives after purging.
-    target = np.array([0] * 100 + [1] * 2 + [0, 1] * 309, dtype=int)
+    target = np.array([0] * 320 + [1] * 2 + [0, 1] * 199, dtype=int)
     frame = pd.DataFrame({
         "xgb": np.linspace(0.25, 0.75, len(idx)),
         "rf": np.linspace(0.30, 0.70, len(idx)),

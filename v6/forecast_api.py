@@ -252,12 +252,36 @@ def refresh_currency_derived_forecast(
         from .currency_store import load_currency_forecast, save_currency_forecast
         cached = load_currency_forecast(timeframe=tf, horizon_bars=horizon_bars)
         latest_close = metadata.get("quality", {}).get("last_candle_close_utc")
+        if not latest_close:
+            return {
+                "status": "refresh_failed",
+                "forecast_preserved": bool(cached),
+                "reason": "latest_completed_candle_timestamp_missing",
+                "issued_at": cached.get("issued_at") if cached else None,
+                "candle_close_at": None,
+                "refresh_stage_timings_ms": {
+                    "market_data_fetch_ms": market_fetch_ms,
+                    "model_fit_and_validation_ms": None,
+                    "total_refresh_ms": round(
+                        (__import__("time").perf_counter() - refresh_started) * 1000, 2
+                    ),
+                },
+                "trading_enabled": False,
+            }
         if cached and cached.get("candle_close_at") == latest_close:
             return {
                 "status": "unchanged",
+                "forecast_preserved": True,
                 "reason": "latest_completed_candle_already_forecast",
                 "issued_at": cached.get("issued_at"),
                 "candle_close_at": latest_close,
+                "refresh_stage_timings_ms": {
+                    "market_data_fetch_ms": market_fetch_ms,
+                    "model_fit_and_validation_ms": 0.0,
+                    "total_refresh_ms": round(
+                        (__import__("time").perf_counter() - refresh_started) * 1000, 2
+                    ),
+                },
                 "trading_enabled": False,
             }
         from .currency_intelligence import fit_currency_derived_forecast
@@ -282,7 +306,7 @@ def refresh_currency_derived_forecast(
             }
             return {
                 "status": "refresh_failed",
-                "forecast_preserved": True,
+                "forecast_preserved": bool(cached),
                 "reason": result.get("reason", "currency_forecast_unavailable"),
                 "diagnostics": result.get("diagnostics", {}),
                 "refresh_stage_timings_ms": failed_timings,
@@ -305,6 +329,7 @@ def refresh_currency_derived_forecast(
         result.setdefault("diagnostics", {})["refresh_stage_timings_ms"] = refresh_timings
         return {
             "status": "refreshed" if saved.get("status") == "persisted" else "computed_not_persisted",
+            "forecast_preserved": saved.get("status") != "persisted" and bool(cached),
             "persistence": saved,
             "issued_at": datetime.now(timezone.utc).isoformat(),
             "diagnostics": result.get("diagnostics", {}),

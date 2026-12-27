@@ -37,6 +37,62 @@ class MarketDataError(RuntimeError):
     """Raised when the upstream provider cannot supply usable candle data."""
 
 
+def _is_stale_cache_fallback(frame: pd.DataFrame | None) -> bool:
+    """Identify cached fallback data that must not block fresher providers."""
+    if frame is None or frame.empty:
+        return False
+    attrs = getattr(frame, "attrs", {}) or {}
+    return bool(
+        attrs.get("stale_cache_fallback")
+        or attrs.get("cache_status") in {"stale_if_error", "stale_persisted"}
+        or attrs.get("market_data_cache_status") == "stale_if_error"
+    )
+
+
+def _latest_candle_open(frame: pd.DataFrame | None) -> pd.Timestamp | None:
+    """Return the latest candle-open timestamp without changing its value."""
+    if frame is None or frame.empty:
+        return None
+    try:
+        stamp = pd.Timestamp(frame.index[-1])
+        return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _prefer_fresher_frame(
+    current: pd.DataFrame | None,
+    candidate: pd.DataFrame | None,
+) -> pd.DataFrame | None:
+    """Keep the source with the newest completed-candle timestamp.
+
+    On equal timestamps, prefer a freshly retrieved provider response over a
+    stale-if-error cache. If the candidate is unusable, retain the current
+    frame so an explicitly flagged stale fallback remains available for
+    diagnostics when every live source fails.
+    """
+    if candidate is None or candidate.empty:
+        return current
+    if current is None or current.empty:
+        return candidate
+
+    current_stamp = _latest_candle_open(current)
+    candidate_stamp = _latest_candle_open(candidate)
+    if current_stamp is not None and candidate_stamp is not None:
+        if candidate_stamp > current_stamp:
+            return candidate
+        if candidate_stamp < current_stamp:
+            return current
+    elif candidate_stamp is not None:
+        return candidate
+    elif current_stamp is not None:
+        return current
+
+    if _is_stale_cache_fallback(current) and not _is_stale_cache_fallback(candidate):
+        return candidate
+    return current
+
+
 def _load_persisted_candles(timeframe: str) -> pd.DataFrame | None:
     """Return last-known provider candles from Supabase, explicitly as stale fallback."""
     try:
@@ -123,41 +179,31 @@ def _download(interval: str, period: str) -> pd.DataFrame:
     # preferred over Yahoo because its completed-candle endpoint is documented.
     # If Twelve Data returned only a stale-if-error cache, try OANDA for a
     # genuinely newer frame before accepting the cached primary data.
-    stale_twelve_data = bool(frame is not None and frame.attrs.get("stale_cache_fallback"))
-    if (frame is None or stale_twelve_data) and oanda.is_configured():
-        twelve_fallback = frame
+    if (frame is None or _is_stale_cache_fallback(frame)) and oanda.is_configured():
         try:
             oanda_frame = oanda.fetch_candles(
                 {"15m": "M15", "60m": "H1", "1d": "D1"}[interval]
             )
-            if not oanda_frame.attrs.get("stale_cache_fallback"):
-                frame = oanda_frame
-                frame.attrs["source"] = frame.attrs.get("source", "OANDA v20")
-            elif frame is None:
-                frame = oanda_frame
+            oanda_frame.attrs["source"] = oanda_frame.attrs.get("source", "OANDA v20")
+            frame = _prefer_fresher_frame(frame, oanda_frame)
         except Exception as exc:
             provider_error = provider_error or f"OANDA request failed: {type(exc).__name__}"
-        if frame is None:
-            frame = twelve_fallback
 
     # Dukascopy is an independent historical research feed. It is not
     # represented as a streaming/live quote source. Prefer it to Yahoo when
     # the primary feed is unavailable or only has stale-if-error data.
     if interval in {"15m", "60m"} and (
-        frame is None or (stale_twelve_data and frame.attrs.get("stale_cache_fallback"))
+        frame is None or _is_stale_cache_fallback(frame)
     ):
-        twelve_fallback = frame
         try:
             duka_frame = dukascopy_data.fetch_candles({"15m": "M15", "60m": "H1"}[interval])
-            frame = duka_frame
+            frame = _prefer_fresher_frame(frame, duka_frame)
         except Exception as exc:
             provider_error = provider_error or (
                 f"Dukascopy request failed: {type(exc).__name__}"
             )
-            if frame is None:
-                frame = twelve_fallback
 
-    if frame is None:
+    if frame is None or _is_stale_cache_fallback(frame):
         try:
             # Reuse the exact same Yahoo adapter/cache/circuit-breaker as
             # provider comparison. Separate yfinance and chart-API callers used
@@ -166,22 +212,24 @@ def _download(interval: str, period: str) -> pd.DataFrame:
 
             tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
             if tf in {"M15", "H1"}:
-                frame = _fetch_yahoo(tf, interval, period)
+                yahoo_frame = _fetch_yahoo(tf, interval, period)
             elif tf == "D1":
-                frame = _fetch_yahoo(tf, interval, "5y")
+                yahoo_frame = _fetch_yahoo(tf, interval, "5y")
             else:
                 raise MarketDataError(f"Yahoo fallback does not support {tf}")
+            frame = _prefer_fresher_frame(frame, yahoo_frame)
         except Exception as exc:
             provider_error = provider_error or (
                 f"Yahoo request failed: {type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
             )
 
-    if frame is None or frame.empty:
+    if frame is None or frame.empty or _is_stale_cache_fallback(frame):
         tf = {"15m": "M15", "60m": "H1", "1d": "D1"}.get(interval)
         if tf:
-            frame = _load_persisted_candles(tf)
-            if frame is not None:
-                frame.attrs["last_fetch_error"] = provider_error or "all live providers unavailable"
+            persisted_frame = _load_persisted_candles(tf)
+            frame = _prefer_fresher_frame(frame, persisted_frame)
+            if frame is not None and _is_stale_cache_fallback(frame) and provider_error:
+                frame.attrs.setdefault("last_fetch_error", provider_error)
 
     if frame is None or frame.empty:
         raise MarketDataError(provider_error or f"{SOURCE} returned no {interval} candles")

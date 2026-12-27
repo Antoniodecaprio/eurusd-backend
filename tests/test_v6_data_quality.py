@@ -210,6 +210,39 @@ class CandleQualityTests(unittest.TestCase):
         self.assertTrue(default_quality.stale)
         self.assertFalse(extended_quality.stale)
 
+    def test_partial_provider_history_is_not_forecast_ready(self):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=8, freq="1h")
+        frame = self.make_frame(starts)
+        frame.attrs["history_completeness"] = "partial"
+        cleaned, quality = normalise_candles(
+            frame, "H1", "Dukascopy historical bid/ask ticks",
+            now=pd.Timestamp("2026-11-27T17:00:00Z"),
+            minimum_candles=1,
+        )
+        self.assertEqual(len(cleaned), 8)
+        self.assertFalse(quality.ready)
+        self.assertFalse(quality.history_window_complete)
+        self.assertIn(
+            "provider_history_window_partially_retrieved",
+            quality.reasons,
+        )
+
+    def test_complete_provider_history_is_reported_without_changing_readiness(self):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=8, freq="1h")
+        frame = self.make_frame(starts)
+        frame.attrs["history_completeness"] = "complete_for_requested_lookback"
+        _, quality = normalise_candles(
+            frame, "H1", "Dukascopy historical bid/ask ticks",
+            now=pd.Timestamp("2026-11-27T17:00:00Z"),
+            minimum_candles=1,
+        )
+        self.assertTrue(quality.ready)
+        self.assertTrue(quality.history_window_complete)
+        self.assertNotIn(
+            "provider_history_window_partially_retrieved",
+            quality.reasons,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

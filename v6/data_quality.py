@@ -49,6 +49,7 @@ class DataQuality:
     market_session_status: str = "unknown"
     session_closed_candle_count: int = 0
     source_cache_fallback: bool = False
+    history_window_complete: Optional[bool] = None
 
     def as_dict(self) -> dict:
         return {
@@ -68,6 +69,7 @@ class DataQuality:
             "market_session_status": self.market_session_status,
             "session_closed_candle_count": self.session_closed_candle_count,
             "source_cache_fallback": self.source_cache_fallback,
+            "history_window_complete": self.history_window_complete,
             "ready": self.ready,
             "reasons": list(self.reasons),
         }
@@ -192,6 +194,12 @@ def normalise_candles(
         original_attrs.get("stale_cache_fallback")
         or original_attrs.get("cache_status") in {"stale_if_error", "stale_persisted"}
     )
+    history_completeness = original_attrs.get("history_completeness")
+    history_window_complete = (
+        False if history_completeness == "partial"
+        else True if history_completeness == "complete_for_requested_lookback"
+        else None
+    )
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = [str(col[-1]).strip().lower() for col in data.columns]
     else:
@@ -230,6 +238,8 @@ def normalise_candles(
     data = data.loc[session_mask].copy()
     if session_closed_count:
         reasons.append("candles_outside_fx_session_removed")
+    if history_window_complete is False:
+        reasons.append("provider_history_window_partially_retrieved")
 
     # Keep only bars whose full interval has elapsed.
     data = data.loc[(data.index + delta) <= current].copy()
@@ -267,6 +277,7 @@ def normalise_candles(
         and not stale
         and session_status == "open"
         and not source_cache_fallback
+        and history_window_complete is not False
         and duplicate_count == 0
         and invalid_count == 0
     )
@@ -291,6 +302,7 @@ def normalise_candles(
         market_session_status=session_status,
         session_closed_candle_count=session_closed_count,
         source_cache_fallback=source_cache_fallback,
+        history_window_complete=history_window_complete,
     )
     return data, quality
 

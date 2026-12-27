@@ -135,9 +135,10 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
     if window_completeness == "partial":
         quality_report["ready"] = False
         quality_report["history_window_complete"] = False
-        quality_report["reasons"] = list(quality_report.get("reasons") or []) + [
-            "provider_history_window_partially_retrieved"
-        ]
+        reasons = list(quality_report.get("reasons") or [])
+        if "provider_history_window_partially_retrieved" not in reasons:
+            reasons.append("provider_history_window_partially_retrieved")
+        quality_report["reasons"] = reasons
     elif window_completeness == "complete_for_requested_lookback":
         quality_report["history_window_complete"] = True
     if date_label_only:

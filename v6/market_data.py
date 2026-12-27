@@ -273,15 +273,16 @@ def _resolve_h4_candidates(
     """
     candidates: list[tuple[pd.DataFrame, dict[str, Any]]] = []
 
-    def add_h1(label: str, raw: pd.DataFrame | None) -> None:
+    def add_h1(label: str, raw: pd.DataFrame | None, known_quality: DataQuality | None = None) -> None:
         if raw is None or raw.empty:
             return
         try:
             source = str(raw.attrs.get("source") or label)
-            clean, base_q = normalise_candles(
+            clean, calculated_q = normalise_candles(
                 raw, "H1", source, now=now,
                 minimum_candles=minimum_candles * 4,
             )
+            base_q = known_quality or calculated_q
             h4 = resample_completed(clean, "H1", "H4", now=now)
             last_close = h4.index[-1] + pd.Timedelta(hours=4) if not h4.empty else None
             age = max(0.0, (now - last_close).total_seconds()) if last_close is not None else None
@@ -321,7 +322,7 @@ def _resolve_h4_candidates(
             }))
 
     if base_h1 is not None:
-        add_h1(str(base_h1[0].attrs.get("source") or "provided H1 source"), base_h1[0])
+        add_h1(str(base_h1[0].attrs.get("source") or "provided H1 source"), base_h1[0], base_h1[1])
     else:
         try:
             if os.getenv("TWELVE_DATA_KEY", "").strip():

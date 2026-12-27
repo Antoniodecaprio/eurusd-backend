@@ -28,6 +28,26 @@ class AlphaVantageDailyTests(unittest.TestCase):
         self.assertNotIn('Volume', frame.columns)
         self.assertEqual(get.call_args.kwargs['params']['function'], 'FX_DAILY')
         self.assertEqual(get.call_args.kwargs['params']['outputsize'], 'compact')
+        self.assertGreaterEqual(frame.attrs['request_duration_ms'], 0)
+        self.assertNotIn('apikey', frame.attrs)
+        self.assertEqual(frame.attrs['api_daily_request_budget'], 20)
+    @patch('v6.alpha_vantage.requests.get')
+    def test_local_daily_budget_stops_before_provider_free_limit(self, get):
+        response = Mock()
+        response.json.return_value = {'Time Series FX (Daily)': {
+            '2026-12-24': {'1. open': '1.17', '2. high': '1.18', '3. low': '1.16', '4. close': '1.175'}
+        }}
+        get.return_value = response
+        with patch.dict('os.environ', {'ALPHA_VANTAGE_API_KEY': 'test-key'}):
+            for _ in range(20):
+                alpha.fetch_daily_candles(force_refresh=True)
+            with self.assertRaisesRegex(alpha.AlphaVantageError, 'daily request budget'):
+                alpha.fetch_daily_candles(force_refresh=True)
+        self.assertEqual(get.call_count, 20)
+        usage = alpha.usage_status()
+        self.assertEqual(usage['daily_requests_today'], 20)
+        self.assertEqual(usage['local_daily_request_budget'], 20)
+
     @patch('v6.alpha_vantage.requests.get')
     def test_api_limit_note_is_not_mistaken_for_empty_valid_data(self, get):
         response = Mock()

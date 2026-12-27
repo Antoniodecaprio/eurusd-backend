@@ -37,6 +37,7 @@ TIMEFRAMES = {"M15": 900, "H1": 3600, "H4": 14400}
 MAX_QUOTES_PER_SYMBOL = 1500
 MAX_RAW_BUFFER_PER_SYMBOL = 250
 MAX_OPEN_BUCKETS_PER_ROUTE = 16
+DIRECT_TICK_MAX_EVENT_AGE_SECONDS = 10.0
 RAW_ARCHIVE_SERIES = tuple(
     [f"BIQUOTE_TICK:{symbol}" for symbol in DEFAULT_SYMBOLS]
     + ["BIQUOTE_TICK:ALL"]
@@ -154,6 +155,8 @@ class SyntheticCaptureService:
             "route_rejection_counts": {"GBP": {}, "JPY": {}, "CHF": {}, "DIRECT": {}},
             "direct_route_late_observations_rejected": 0,
             "direct_route_duplicate_observations_rejected": 0,
+            "direct_route_stale_observations_rejected": 0,
+            "last_direct_route_stale_event_at_utc": None,
             "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
             "synthetic_candle_snapshots_saved_or_confirmed": 0,
@@ -696,10 +699,20 @@ class SyntheticCaptureService:
 
         if symbol == "EURUSD":
             # Direct BiQuote EUR/USD is its own reference path. It is not a
-            # component of EUR/GBP, EUR/JPY or EUR/CHF reconstruction.
-            event_age_ms = max(
-                0.0, (received_at - quote.timestamp).total_seconds() * 1000.0
+            # component of EUR/GBP, EUR/JPY or EUR/CHF reconstruction. A
+            # stale replay remains in the raw audit buffer but is not allowed
+            # to create a new live candle for an old event-time bucket.
+            event_age_seconds = max(
+                0.0, (received_at - quote.timestamp).total_seconds()
             )
+            if event_age_seconds > DIRECT_TICK_MAX_EVENT_AGE_SECONDS:
+                with self._lock:
+                    self._state["direct_route_stale_observations_rejected"] += 1
+                    self._state["last_direct_route_stale_event_at_utc"] = (
+                        quote.timestamp.isoformat()
+                    )
+                return
+            event_age_ms = event_age_seconds * 1000.0
             direct = SyntheticQuote(
                 base="EUR",
                 quote="USD",

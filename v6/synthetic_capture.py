@@ -109,6 +109,7 @@ class SyntheticCaptureService:
             name: set() for name in ("GBP", "JPY", "CHF", "DIRECT")
         }
         self._finalized: set[tuple[str, str, datetime]] = set()
+        self._finalizing: set[tuple[str, str, datetime]] = set()
         self._archive_retry_at: dict[tuple[str, str, datetime], float] = {}
         self._last_flush_monotonic = monotonic()
         self._last_metrics_log_monotonic = 0.0
@@ -157,6 +158,12 @@ class SyntheticCaptureService:
             "direct_route_duplicate_observations_rejected": 0,
             "direct_route_stale_observations_rejected": 0,
             "last_direct_route_stale_event_at_utc": None,
+            "late_route_observations_rejected": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
+            "candle_buckets_finalized_count": 0,
+            "candle_buckets_without_candidate_count": 0,
+            "candle_buckets_coverage_rejected_count": 0,
+            "candle_buckets_archive_failure_count": 0,
+            "last_candle_finalization": {},
             "last_route_rejections": {},
             "raw_tick_snapshots_saved_or_confirmed": 0,
             "synthetic_candle_snapshots_saved_or_confirmed": 0,
@@ -812,8 +819,9 @@ class SyntheticCaptureService:
             for timeframe, seconds in TIMEFRAMES.items():
                 start = _bucket_start(observation.timestamp, seconds)
                 key = (route_name, timeframe, start)
-                if key in self._finalized:
+                if key in self._finalized or key in self._finalizing:
                     late_timeframes.append(timeframe)
+                    self._state["late_route_observations_rejected"][route_name] += 1
                     continue
                 bucket = self._route_buckets.get(key)
                 if bucket is None:
@@ -865,20 +873,38 @@ class SyntheticCaptureService:
                 route, timeframe, start = key
                 end = start + timedelta(seconds=TIMEFRAMES[timeframe])
                 retry_at = self._archive_retry_at.get(key, 0.0)
-                if now >= end + timedelta(seconds=grace) and now_mono >= retry_at:
+                if (
+                    now >= end + timedelta(seconds=grace)
+                    and now_mono >= retry_at
+                    and key not in self._finalized
+                    and key not in self._finalizing
+                ):
                     due.append((key, observations))
                     self._route_buckets.pop(key, None)
+                    self._finalizing.add(key)
             if len(self._finalized) > 2000:
                 self._finalized = set(sorted(
                     self._finalized, key=lambda key: key[2]
                 )[-1000:])
         for key, observations in due:
             route, timeframe, _start = key
+            candidate_count = 0
+            certified_count = 0
+            rejected_count = 0
+            no_candidate = False
             try:
                 raw = aggregate_synthetic_candles(
                     observations, timeframe=timeframe, minimum_observations=2
                 )
-                certified = certify_candles(raw, timeframe)
+                candidate_count = len(raw)
+                if not raw:
+                    no_candidate = True
+                    certified = []
+                    saved = True  # finalise the empty bucket, but record why no candle exists
+                else:
+                    certified = certify_candles(raw, timeframe)
+                    certified_count = sum(row.get("complete") is True for row in certified)
+                    rejected_count = len(certified) - certified_count
                 if route == "DIRECT":
                     # Coverage certification is not source-independence or
                     # forecast validation. Keep this direct provider reference
@@ -895,7 +921,8 @@ class SyntheticCaptureService:
                             "coverage_certified_reference_only"
                             if candle.get("complete") else "rejected"
                         )
-                saved = self._archive_candles(route, timeframe, certified)
+                if not no_candidate:
+                    saved = self._archive_candles(route, timeframe, certified)
             except Exception as exc:
                 LOGGER.warning(
                     "Synthetic candle finalization failed route=%s timeframe=%s error=%s",
@@ -904,10 +931,25 @@ class SyntheticCaptureService:
                 saved = False
 
             with self._lock:
+                self._finalizing.discard(key)
                 if saved:
                     self._finalized.add(key)
                     self._archive_retry_at.pop(key, None)
+                    self._state["candle_buckets_finalized_count"] += 1
+                    if no_candidate:
+                        self._state["candle_buckets_without_candidate_count"] += 1
+                    self._state["candle_buckets_coverage_rejected_count"] += rejected_count
+                    self._state["last_candle_finalization"][f"{route}:{timeframe}"] = {
+                        "time": _start.isoformat(),
+                        "input_observations": len(observations),
+                        "candidate_candles": candidate_count,
+                        "coverage_certified_candles": certified_count,
+                        "coverage_rejected_candles": rejected_count,
+                        "no_candidate": no_candidate,
+                        "archive_status": "not_required_no_candidate" if no_candidate else "saved_or_existing",
+                    }
                 else:
+                    self._state["candle_buckets_archive_failure_count"] += 1
                     # Do not discard a completed candle on transient storage
                     # failure. Retain observations and retry after a bounded delay.
                     self._route_buckets.setdefault(key, []).extend(observations)
@@ -915,6 +957,15 @@ class SyntheticCaptureService:
                     self._state["last_candle_archive_retry_at"] = datetime.now(
                         timezone.utc
                     ).isoformat()
+                    self._state["last_candle_finalization"][f"{route}:{timeframe}"] = {
+                        "time": _start.isoformat(),
+                        "input_observations": len(observations),
+                        "candidate_candles": candidate_count,
+                        "coverage_certified_candles": certified_count,
+                        "coverage_rejected_candles": rejected_count,
+                        "no_candidate": no_candidate,
+                        "archive_status": "retry_pending",
+                    }
     def _flush_raw_buffers(self, force: bool = False) -> None:
         now_mono = monotonic()
         with self._lock:

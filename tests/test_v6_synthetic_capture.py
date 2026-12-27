@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from v6.synthetic_capture import SyntheticCaptureService, _bucket_start, _fetch_history_timed
 from v6.synthetic_fx import FXQuote

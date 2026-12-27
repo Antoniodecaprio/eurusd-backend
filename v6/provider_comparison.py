@@ -130,7 +130,21 @@ def _observations(frame: pd.DataFrame, timeframe: str, provider: str,
             "quality": "valid_completed",
             "error": None,
         })
-    return rows, quality.as_dict()
+    quality_report = quality.as_dict()
+    if date_label_only:
+        # Alpha Vantage supplies a calendar-date label, not a proven D1
+        # session-open timestamp. The generic normaliser's date+24h test is
+        # only a conservative row filter; it must not be reported as observed
+        # candle close time or source freshness.
+        quality_report["age_seconds"] = None
+        quality_report["stale"] = None
+        quality_report["ready"] = False
+        quality_report["daily_session_boundary_verified"] = False
+        quality_report["freshness_assessment"] = "not_verifiable_from_provider_date_label"
+        reasons = list(quality_report.get("reasons") or [])
+        reasons.append("daily_session_boundary_unverified")
+        quality_report["reasons"] = reasons
+    return rows, quality_report
 
 
 def _pairwise_series_metrics(
@@ -254,12 +268,25 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
             returned_rows = rows[-MAX_RETURNED_OBSERVATIONS:]
             session_status = quality.get("market_session_status", "unknown")
             source_cache_status = frame.attrs.get("cache_status", "unknown")
+            date_label_only = (
+                tf == "D1"
+                and frame.attrs.get("timestamp_convention")
+                == "provider_calendar_date_label_utc_midnight_not_verified_session_open"
+            )
+            window_completeness = frame.attrs.get("history_completeness")
             freshness_status = (
                 "unavailable" if not rows else
+                "daily_session_boundary_unverified" if date_label_only else
                 "market_closed" if session_status != "open" else
                 "stale" if quality.get("stale") else
                 "stale_cache" if source_cache_status == "stale_if_error" else
                 "fresh"
+            )
+            data_completeness_status = (
+                "partial" if window_completeness == "partial" else
+                "complete_for_requested_lookback" if window_completeness == "complete_for_requested_lookback" else
+                "rolling_window" if frame.attrs.get("rolling_window") else
+                "observed_window"
             )
             providers[name] = {
                 "status": "available" if rows else "unavailable",
@@ -269,6 +296,7 @@ def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                 "observations_truncated": total_observations > len(returned_rows),
                 "quality": quality,
                 "freshness_status": freshness_status,
+                "data_completeness_status": data_completeness_status,
                 "source_fetched_at_utc": (
                     frame.attrs.get("source_fetched_at_utc")
                     or frame.attrs.get("retrieved_at_utc")

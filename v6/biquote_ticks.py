@@ -93,7 +93,7 @@ def parse_history(
     payload: Any,
     *,
     now: datetime | None = None,
-    maximum_future_skew: timedelta = timedelta(seconds=3),
+    maximum_future_skew: timedelta = timedelta(0),
 ) -> tuple[list[FXQuote], dict[str, Any]]:
     """Parse rolling history, rejecting future timestamps and collapsing same-second rows.
 

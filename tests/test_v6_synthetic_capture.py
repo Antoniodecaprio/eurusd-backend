@@ -222,7 +222,17 @@ class SyntheticCaptureTests(unittest.TestCase):
             availability_timestamps_verified=True,
         )
         key = ("DIRECT", "M15", start)
-        service._route_buckets[key] = [observation]
+        second_observation = SyntheticQuote(
+            base="EUR", quote="USD", bid=1.0801, ask=1.0803,
+            timestamp=start + timedelta(seconds=20),
+            component_timestamps=(start + timedelta(seconds=20),),
+            component_sources=("BiQuote:ScoreCM.com",),
+            route=("EUR", "USD"), component_skew_ms=0.0,
+            component_receipt_skew_ms=0.0, max_component_age_ms=50.0,
+            available_at=start + timedelta(seconds=20, milliseconds=50),
+            availability_timestamps_verified=True,
+        )
+        service._route_buckets[key] = [observation, second_observation]
 
         def archive_during_write(route, timeframe, _candles):
             late = SyntheticQuote(

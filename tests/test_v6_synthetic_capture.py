@@ -58,6 +58,22 @@ class SyntheticCaptureTests(unittest.TestCase):
         # The raw audit buffer is sampled; live route aggregation still receives
         # every distinct quote update when the other leg is available.
 
+
+    def test_one_second_future_live_tick_is_rejected_before_latest_or_direct_candle(self):
+        service = SyntheticCaptureService(enabled=False)
+        future = datetime.now(timezone.utc) + timedelta(seconds=1)
+        service._accept_live_tick("EURUSD", {
+            "symbol": "EURUSD", "bid": 1.0800, "ask": 1.0802,
+            "timestamp": future.isoformat().replace("+00:00", "Z"),
+            "source": "ScoreCM.com",
+        })
+        state = service.status()
+        self.assertEqual(state["ticks_rejected"], 1)
+        self.assertEqual(state["future_dated_ticks_rejected"], 1)
+        self.assertNotIn("EURUSD", service._latest)
+        self.assertEqual(len(service._raw_buffer["EURUSD"]), 0)
+        self.assertEqual(state["route_observations"]["DIRECT"], 0)
+
     def test_future_dated_live_quote_is_rejected_before_latest_state(self):
         service = SyntheticCaptureService(enabled=False)
         future = datetime.now(timezone.utc) + timedelta(seconds=20)

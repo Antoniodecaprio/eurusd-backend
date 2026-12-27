@@ -795,10 +795,14 @@ def fetch_provider_evidence(timeframe: str, *,
         "H1": ["Twelve Data", "BiQuote", "Dukascopy historical", "Yahoo Finance"],
         "D1": ["Twelve Data", "Alpha Vantage FX_DAILY", "BiQuote", "Yahoo Finance"],
     }
-    if tf == "D1" and not alpha_vantage.is_configured():
-        result["optional_source_status"] = {
-            "Alpha Vantage": "not_configured"
+    if tf == "D1":
+        result["source_usage"] = {
+            "Alpha Vantage": alpha_vantage.usage_status()
         }
+        if not alpha_vantage.is_configured():
+            result["optional_source_status"] = {
+                "Alpha Vantage": "not_configured"
+            }
     matched = int(result["comparison"].get("matched_candles") or 0)
     result["comparison"]["sample_sufficiency"] = _comparison_sample_sufficiency(matched)
     result["comparison"]["accuracy_interpretation"] = (

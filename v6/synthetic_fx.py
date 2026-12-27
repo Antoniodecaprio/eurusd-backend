@@ -403,9 +403,13 @@ def aggregate_synthetic_candles(
     """
     if minimum_observations < 2:
         raise SyntheticFXError("minimum_observations must be at least two")
+    # Market OHLC must follow source event-time order. Local receipt time is
+    # retained for causal availability checks and as a tie-breaker only; sorting
+    # primarily by receipt would turn delayed/out-of-order delivery into a
+    # different candle path and distort open, close and realised variance.
     ordered = sorted(
         observations,
-        key=lambda q: (q.available_at or q.timestamp, q.timestamp),
+        key=lambda q: (q.timestamp, q.available_at or q.timestamp),
     )
     buckets: dict[datetime, list[SyntheticQuote]] = {}
     seen: set[tuple[datetime, datetime | None]] = set()

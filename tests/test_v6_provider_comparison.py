@@ -140,6 +140,8 @@ class ProviderComparisonTests(unittest.TestCase):
             alpha_provider["freshness_status"],
             "daily_session_boundary_unverified",
         )
+        self.assertFalse(alpha_provider["quality"]["comparison_sample_ready"])
+        self.assertFalse(alpha_provider["quality"]["evaluation_sample_ready"])
         self.assertIsNone(alpha_provider["quality"]["age_seconds"])
         self.assertIsNone(alpha_provider["quality"]["stale"])
         self.assertFalse(alpha_provider["quality"]["ready"])
@@ -210,6 +212,10 @@ class ProviderComparisonTests(unittest.TestCase):
             result["providers"]["Dukascopy"]["data_completeness_status"],
             "partial",
         )
+        self.assertFalse(result["providers"]["Dukascopy"]["quality"]["ready"])
+        self.assertFalse(result["providers"]["Dukascopy"]["quality"]["history_window_complete"])
+        self.assertFalse(result["providers"]["Dukascopy"]["quality"]["comparison_sample_ready"])
+        self.assertFalse(result["providers"]["Dukascopy"]["quality"]["evaluation_sample_ready"])
 
     def test_pairwise_metrics_use_all_exact_timestamp_matches(self):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="15min")

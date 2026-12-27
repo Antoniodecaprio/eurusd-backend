@@ -207,6 +207,8 @@ class BiQuoteSignalRConnection:
     messages_received: int = field(default=0, init=False)
     client_ping_count: int = field(default=0, init=False)
     server_ping_count: int = field(default=0, init=False)
+    socket_open_duration_ms: float = field(default=0.0, init=False)
+    subscription_request_sent_at_utc: datetime | None = field(default=None, init=False)
 
     @classmethod
     def open(
@@ -217,6 +219,7 @@ class BiQuoteSignalRConnection:
         session: requests.Session | None = None,
         websocket_factory: Callable[..., Any] | None = None,
     ) -> "BiQuoteSignalRConnection":
+        open_started = monotonic()
         pairs = tuple(dict.fromkeys(str(item).strip().upper() for item in symbols))
         if not pairs or any(pair not in DEFAULT_SYMBOLS for pair in pairs):
             raise ValueError("SignalR subscription contains unsupported component pairs")
@@ -254,7 +257,12 @@ class BiQuoteSignalRConnection:
                 "arguments": [list(pairs)],
                 "invocationId": "synthetic-fx-v1",
             }) + "\x1e")
-            return cls(websocket=ws, symbols=pairs)
+            connection = cls(websocket=ws, symbols=pairs)
+            connection.socket_open_duration_ms = round(
+                (monotonic() - open_started) * 1000.0, 2
+            )
+            connection.subscription_request_sent_at_utc = datetime.now(timezone.utc)
+            return connection
         except Exception:
             try:
                 ws.close()

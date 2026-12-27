@@ -41,6 +41,18 @@ class ProviderEvidenceApiTests(unittest.TestCase):
         self.assertEqual(response.json()["timeframe"], "D1")
         fetch.assert_called_once_with("D1")
 
+    @patch("v6_app.fetch_provider_evidence")
+    def test_endpoint_accepts_h4_synthetic_route_comparison(self, fetch):
+        fetch.return_value = {
+            "symbol": "EUR/USD", "timeframe": "H4",
+            "providers": {"BiQuote synthetic GBP route": {"status": "available"}},
+            "comparison": {"status": "compared"},
+        }
+        response = self.client.get("/v6/provider-evidence?timeframe=h4")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["timeframe"], "H4")
+        fetch.assert_called_once_with("H4")
+
     def test_endpoint_rejects_unsupported_timeframe(self):
         response = self.client.get("/v6/provider-evidence?timeframe=M5")
         self.assertEqual(response.status_code, 400)

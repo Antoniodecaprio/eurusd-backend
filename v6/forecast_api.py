@@ -251,8 +251,8 @@ def refresh_currency_derived_forecast(
         market_fetch_ms = round((__import__("time").perf_counter() - refresh_started) * 1000, 2)
         from .currency_store import load_currency_forecast, save_currency_forecast
         cached = load_currency_forecast(timeframe=tf, horizon_bars=horizon_bars)
-        latest_close = metadata.get("quality", {}).get("last_candle_close_utc")
-        if not latest_close:
+        latest_close_raw = metadata.get("quality", {}).get("last_candle_close_utc")
+        if not latest_close_raw:
             return {
                 "status": "refresh_failed",
                 "forecast_preserved": bool(cached),
@@ -268,7 +268,38 @@ def refresh_currency_derived_forecast(
                 },
                 "trading_enabled": False,
             }
-        if cached and cached.get("candle_close_at") == latest_close:
+        try:
+            latest_close_ts = pd.Timestamp(latest_close_raw)
+            if latest_close_ts.tzinfo is None:
+                raise ValueError("latest_completed_candle_timestamp_is_timezone_naive")
+            latest_close = latest_close_ts.tz_convert("UTC").isoformat().replace("+00:00", "Z")
+        except (TypeError, ValueError, OverflowError):
+            return {
+                "status": "refresh_failed",
+                "forecast_preserved": bool(cached),
+                "reason": "latest_completed_candle_timestamp_invalid",
+                "issued_at": cached.get("issued_at") if cached else None,
+                "candle_close_at": None,
+                "refresh_stage_timings_ms": {
+                    "market_data_fetch_ms": market_fetch_ms,
+                    "model_fit_and_validation_ms": None,
+                    "total_refresh_ms": round(
+                        (__import__("time").perf_counter() - refresh_started) * 1000, 2
+                    ),
+                },
+                "trading_enabled": False,
+            }
+        cached_close = None
+        if cached and cached.get("candle_close_at"):
+            try:
+                cached_close_ts = pd.Timestamp(cached["candle_close_at"])
+                if cached_close_ts.tzinfo is not None:
+                    cached_close = (
+                        cached_close_ts.tz_convert("UTC").isoformat().replace("+00:00", "Z")
+                    )
+            except (TypeError, ValueError, OverflowError):
+                cached_close = None
+        if cached and cached_close == latest_close:
             return {
                 "status": "unchanged",
                 "forecast_preserved": True,

@@ -127,6 +127,8 @@ def persist_synthetic_candles(
     if route not in {"GBP", "JPY", "CHF", "DIRECT"} or tf not in {"M15", "H1", "H4"}:
         raise ValueError("unsupported synthetic or direct reference route/timeframe")
     records = [dict(row) for row in candles]
+    bucket_seconds = {"M15": 900, "H1": 3600, "H4": 14400}[tf]
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     for row in records:
         raw_time = str(row.get("time") or "").strip()
         if not raw_time:
@@ -137,37 +139,53 @@ def persist_synthetic_candles(
                 raise ValueError("naive timestamp")
         except ValueError as exc:
             raise ValueError("synthetic candle timestamp must be ISO-8601 with timezone") from exc
+        parsed_time = parsed_time.astimezone(timezone.utc)
+        offset_seconds = (parsed_time - epoch).total_seconds()
+        if abs(offset_seconds % bucket_seconds) > 1e-6:
+            raise ValueError(
+                f"synthetic candle time is not aligned to its {tf} UTC bucket"
+            )
         row["time"] = _utc_iso(parsed_time)
-        row.setdefault("complete", False)
+
+        complete = row.get("complete", False)
+        model_eligible = row.get("model_eligible", False)
+        if not isinstance(complete, bool):
+            raise ValueError("synthetic candle complete flag must be boolean")
+        if not isinstance(model_eligible, bool):
+            raise ValueError("synthetic candle model_eligible flag must be boolean")
+        row["complete"] = complete
+        row["model_eligible"] = model_eligible
         row.setdefault("source_independence_status", "not_verified")
-        has_ohlc = any(field in row for field in ("open", "high", "low", "close"))
-        if has_ohlc:
-            if not all(field in row for field in ("open", "high", "low", "close")):
-                if row["complete"] is True or row.get("model_eligible") is True:
-                    raise ValueError("complete or model-eligible candle requires full OHLC")
-            else:
-                values = {}
-                for field in ("open", "high", "low", "close"):
-                    try:
-                        values[field] = float(row[field])
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError(f"synthetic candle {field} must be numeric") from exc
-                    if not isfinite(values[field]) or values[field] <= 0:
-                        raise ValueError(f"synthetic candle {field} must be finite and positive")
-                if values["high"] < max(values["open"], values["close"], values["low"]):
-                    raise ValueError("synthetic candle high violates OHLC bounds")
-                if values["low"] > min(values["open"], values["close"], values["high"]):
-                    raise ValueError("synthetic candle low violates OHLC bounds")
-                for field, value in values.items():
-                    row[field] = value
-        elif row["complete"] is True or row.get("model_eligible") is True:
+
+        present_ohlc = [
+            field for field in ("open", "high", "low", "close")
+            if field in row
+        ]
+        values: dict[str, float] = {}
+        for field in present_ohlc:
+            try:
+                value = float(row[field])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"synthetic candle {field} must be numeric") from exc
+            if not isfinite(value) or value <= 0:
+                raise ValueError(
+                    f"synthetic candle {field} must be finite and positive"
+                )
+            values[field] = value
+        if len(present_ohlc) == 4:
+            if values["high"] < max(values["open"], values["close"], values["low"]):
+                raise ValueError("synthetic candle high violates OHLC bounds")
+            if values["low"] > min(values["open"], values["close"], values["high"]):
+                raise ValueError("synthetic candle low violates OHLC bounds")
+            for field, value in values.items():
+                row[field] = value
+        elif complete or model_eligible:
             raise ValueError("complete or model-eligible candle requires full OHLC")
-        if row.get("model_eligible") is True and row.get("complete") is not True:
+
+        if model_eligible and not complete:
             raise ValueError("incomplete synthetic candle cannot be model-eligible")
-        if row.get("model_eligible") is True and row.get("forecast_feature_eligible") is False:
+        if model_eligible and row.get("forecast_feature_eligible") is False:
             raise ValueError("forecast-ineligible candle cannot be model-eligible")
-        if row.get("model_eligible") is not True:
-            row["model_eligible"] = False
         if route == "DIRECT":
             row["price_semantics"] = "direct_biquote_eurusd_bid_ask_tick_mid_ohlc"
             row["source_independence_status"] = "unknown_biquote_upstream_lineage"

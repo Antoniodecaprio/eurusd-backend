@@ -159,6 +159,9 @@ def fetch_daily_candles(*, force_refresh: bool = False) -> pd.DataFrame:
                 f"Alpha Vantage FX_DAILY request failed: {type(exc).__name__}"
             ) from exc
 
+        if not isinstance(payload, dict):
+            raise AlphaVantageError("Alpha Vantage response was not a JSON object")
+
         for error_key in ("Error Message", "Note", "Information"):
             if error_key in payload:
                 detail = " ".join(str(payload[error_key]).split())[:180]
@@ -170,6 +173,17 @@ def fetch_daily_candles(*, force_refresh: bool = False) -> pd.DataFrame:
                         )
                         _COOLDOWN_REASON = "provider_usage_limit_or_throttle"
                 raise AlphaVantageError(f"Alpha Vantage response: {detail}")
+
+        metadata = payload.get("Meta Data")
+        if isinstance(metadata, dict):
+            from_symbol = str(
+                metadata.get("2. From Symbol") or metadata.get("1. From Symbol") or "EUR"
+            ).upper()
+            to_symbol = str(
+                metadata.get("3. To Symbol") or metadata.get("2. To Symbol") or "USD"
+            ).upper()
+            if from_symbol != "EUR" or to_symbol != "USD":
+                raise AlphaVantageError("Alpha Vantage returned a currency-pair mismatch")
 
         series_key = next(
             (name for name in payload if name.startswith("Time Series FX (Daily)")),

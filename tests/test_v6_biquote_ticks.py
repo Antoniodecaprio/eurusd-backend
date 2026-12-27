@@ -111,7 +111,7 @@ class BiQuoteTickTests(unittest.TestCase):
             def settimeout(self, _timeout):
                 return None
             def recv(self):
-                return '{"type":3,"invocationId":"synthetic-fx-v1"}\\x1e'
+                return '{"type":3,"invocationId":"synthetic-fx-v1"}\x1e'
 
         connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
         events = connection.receive(timeout=0.1)
@@ -125,7 +125,7 @@ class BiQuoteTickTests(unittest.TestCase):
             def settimeout(self, _timeout):
                 return None
             def recv(self):
-                return '{"type":3,"invocationId":"synthetic-fx-v1","error":"subscribe denied"}\\x1e'
+                return '{"type":3,"invocationId":"synthetic-fx-v1"}\x1e'
 
         connection = BiQuoteSignalRConnection(FakeWebSocket(), ("EURGBP",))
         with self.assertRaisesRegex(BiQuoteError, "subscription_rejected:subscribe denied"):

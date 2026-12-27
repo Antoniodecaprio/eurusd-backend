@@ -116,9 +116,9 @@ def certify_candle(
 
     if observation_count < 2 or unique_count < int(limits["minimum_unique_event_seconds"]):
         reasons.append("insufficient_unique_quote_event_seconds")
-    if availability_flag not in (True, False):
+    if type(availability_flag) is not bool:
         reasons.append("availability_verification_flag_invalid")
-    if source_mix_flag not in (True, False):
+    if type(source_mix_flag) is not bool:
         reasons.append("source_mix_flag_invalid")
     if not availability_verified:
         reasons.append("component_receipt_timestamps_unverified")

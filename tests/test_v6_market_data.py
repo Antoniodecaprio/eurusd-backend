@@ -204,6 +204,7 @@ class MarketDataAdapterTests(unittest.TestCase):
             "low": [v - 0.0002 for v in close],
             "close": close,
         }, index=index)
+        h1.attrs["source"] = "Twelve Data"
         from v6.data_quality import DataQuality
         base_quality = DataQuality(
             timeframe="H1", source="Twelve Data", candle_count=8,

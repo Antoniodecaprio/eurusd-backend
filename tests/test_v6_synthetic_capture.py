@@ -138,10 +138,10 @@ class SyntheticCaptureTests(unittest.TestCase):
             {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 1},
         )
         self.assertEqual(state["live_route_observations"]["DIRECT"], 1)
-        self.assertEqual(state["open_bucket_count"], 3)
+        self.assertEqual(state["open_bucket_count"], 4)
         self.assertEqual(
             sorted(key[1] for key in service._route_buckets if key[0] == "DIRECT"),
-            ["H1", "H4", "M15"],
+            ["D1", "H1", "H4", "M15"],
         )
         direct_quote = next(
             iter(service._route_buckets[("DIRECT", "M15", next(

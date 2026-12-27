@@ -591,7 +591,8 @@ def status():
                 },
                 "price_semantics": "midpoint of causally reconstructed bid/ask cross quotes aggregated into OHLC",
                 "d1_session_boundary": "UTC calendar day; not verified against every broker New York-close D1 candle",
-                "source_independence_status": "not_verified_by_route_diversity; all routes share BiQuote upstream",
+                "source_independence_status": "not_verified_by_route_diversity",
+                "route_independence_note": "All three reconstructed routes share the same BiQuote upstream feed; they are not independent provider confirmations.",
                 "direct_eurusd_reference_used": False,
             },
             "yahoo_finance": {

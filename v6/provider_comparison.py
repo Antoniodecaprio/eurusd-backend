@@ -915,16 +915,30 @@ def fetch_provider_evidence(timeframe: str, *,
                 result["providers"][name]["status"] = "timeout"
 
     configured_names = list(fetchers)
+    optional_names = [
+        name for name in configured_names
+        if name.startswith("BiQuote synthetic ")
+    ]
+    required_names = [
+        name for name in configured_names
+        if name not in optional_names
+    ]
     available_names = [
         name for name in configured_names
         if result["providers"][name]["status"] == "available"
     ]
+    available_required_names = [
+        name for name in required_names
+        if result["providers"][name]["status"] == "available"
+    ]
     result["configured_providers"] = configured_names
+    result["required_providers"] = required_names
+    result["optional_providers"] = optional_names
     result["provider_fetch_timeout_seconds"] = PROVIDER_FETCH_TIMEOUT_SECONDS
     result["provider_fetch_timings"] = timings
     result["retrieval_state"] = (
-        "complete" if len(available_names) == len(configured_names)
-        else "partial" if available_names
+        "complete" if len(available_required_names) == len(required_names)
+        else "partial" if available_required_names
         else "unavailable"
     )
     result["source_role_policy"] = {
@@ -947,6 +961,6 @@ def fetch_provider_evidence(timeframe: str, *,
         "Pairwise candle differences measure agreement only. They do not identify true market price or forecast accuracy. "
         "Forecast accuracy requires later realised targets and chronological out-of-sample evaluation."
     )
-    if not available_names:
+    if not available_required_names:
         result["comparison"]["status"] = "unavailable"
     return result

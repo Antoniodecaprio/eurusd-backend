@@ -50,6 +50,7 @@ class V6ApiTests(unittest.TestCase):
         synthetic = data["market_data_sources"]["biquote_synthetic_cross"]
         self.assertEqual(synthetic["supported_timeframes"], ["H4", "D1"])
         self.assertEqual(synthetic["source_independence_status"], "not_verified_by_route_diversity")
+        self.assertIn("same BiQuote upstream", synthetic["route_independence_note"])
         self.assertFalse(synthetic["direct_eurusd_reference_used"])
         self.assertIn("stale_persisted", data["market_data_sources"]["persisted_provider_snapshot"]["freshness"])
 

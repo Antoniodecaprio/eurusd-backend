@@ -437,6 +437,49 @@ class SyntheticFXTests(unittest.TestCase):
         self.assertEqual(candle["quality_status"], "coverage_not_certified")
         self.assertEqual(candle["price_semantics"], "synthetic_quote_mid")
 
+
+    def test_candle_open_and_close_follow_market_event_time_not_arrival_order(self):
+        base = self.t0
+        event_quotes = []
+        for offset, factor, receipt_offset in (
+            (0, 1.0, 30),
+            (15, 1.001, 5),
+            (30, 1.002, 20),
+        ):
+            event = base + timedelta(seconds=offset)
+            received = base + timedelta(seconds=receipt_offset)
+            legs = [
+                FXQuote("EUR", "GBP", .8550 * factor, .8552 * factor,
+                        event, "feed-a", received),
+                FXQuote("GBP", "USD", 1.2700, 1.2702,
+                        event, "feed-a", received),
+            ]
+            event_quotes.append(reconstruct_cross(
+                ("EUR", "GBP", "USD"),
+                legs,
+                as_of=received,
+                max_component_age=timedelta(seconds=60),
+                max_component_skew=timedelta(0),
+                max_component_receipt_skew=timedelta(0),
+            ))
+        # Deliberately supply observations in local arrival order:
+        # event+15 arrived first, then event+30, then event+0.
+        arrivals = [event_quotes[1], event_quotes[2], event_quotes[0]]
+        candles = aggregate_synthetic_candles(
+            arrivals, timeframe="M15", minimum_observations=2
+        )
+        self.assertEqual(len(candles), 1)
+        self.assertAlmostEqual(candles[0]["open"], event_quotes[0].mid)
+        self.assertAlmostEqual(candles[0]["close"], event_quotes[2].mid)
+        self.assertEqual(
+            candles[0]["first_quote_event_at"],
+            base.isoformat().replace("+00:00", "Z"),
+        )
+        self.assertEqual(
+            candles[0]["last_quote_event_at"],
+            (base + timedelta(seconds=30)).isoformat().replace("+00:00", "Z"),
+        )
+
     def test_single_observation_does_not_create_candle(self):
         quote = reconstruct_cross(
             ("EUR", "GBP", "USD"),

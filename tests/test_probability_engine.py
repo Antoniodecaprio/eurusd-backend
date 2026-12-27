@@ -239,3 +239,93 @@ def test_base_factory_class_weight_can_be_disabled_for_probability_research():
     assert natural["rf"]().class_weight is None
     assert natural["extra_trees"]().class_weight is None
     assert natural["logistic"]().named_steps["logisticregression"].class_weight is None
+
+
+
+def test_class_support_gate_below_at_and_above_configured_minimum(monkeypatch):
+    monkeypatch.setenv("PROBABILITY_MIN_CLASS_SUPPORT", "5")
+    below, below_ok = pe._class_support([0] * 20 + [1] * 4)
+    at, at_ok = pe._class_support([0] * 20 + [1] * 5)
+    above, above_ok = pe._class_support([0] * 20 + [1] * 6)
+
+    assert below == {"0": 20, "1": 4}
+    assert below_ok is False
+    assert at == {"0": 20, "1": 5}
+    assert at_ok is True
+    assert above == {"0": 20, "1": 6}
+    assert above_ok is True
+
+
+def test_purged_fold_skips_two_class_training_block_below_minority_support():
+    idx = pd.date_range("2026-01-01", periods=240, freq="h", tz="UTC")
+    # First eligible training block contains both labels, but only four positives.
+    target = np.array([0] * 196 + [1] * 4 + [0, 1] * 20, dtype=int)
+    frame = pd.DataFrame({
+        "target": target,
+        "target_end_time": idx,
+    }, index=idx)
+    diagnostics = []
+    folds = pe._expanding_purged_folds(
+        frame, n_folds=1, min_train=100, min_test=25,
+        diagnostics=diagnostics, min_class_support=5,
+    )
+
+    assert folds == []
+    assert any(
+        item.get("reason") == "class_support_below_minimum"
+        and item.get("train_class_counts") == {"0": 196, "1": 4}
+        for item in diagnostics
+    )
+
+
+def test_single_layer_fallback_requires_minimum_support_in_both_classes(monkeypatch):
+    monkeypatch.setenv("PROBABILITY_MIN_CLASS_SUPPORT", "5")
+    idx = pd.date_range("2026-01-01", periods=60, freq="h", tz="UTC")
+    frame = pd.DataFrame({
+        "xgb": np.linspace(0.45, 0.55, 60),
+        "rf": np.linspace(0.40, 0.60, 60),
+        "target": np.array([0] * 56 + [1] * 4, dtype=int),
+        "target_end_time": idx + pd.Timedelta(hours=72),
+    }, index=idx)
+
+    stack = pe._fit_stack_and_calibrator(frame, ["xgb", "rf"])
+
+    assert stack["mode"] == "constant_prior_fallback"
+    assert stack["fallback_reason"] == "inner_oof_class_support_below_minimum"
+    assert stack["fallback_class_counts"] == {"0": 56, "1": 4}
+    assert stack["minimum_class_support"] == 5
+    assert stack["calibration_gate"] == 0.0
+
+
+def test_meta_crossfit_skips_nested_training_block_below_minority_support():
+    idx = pd.date_range("2026-01-01", periods=720, freq="h", tz="UTC")
+    # Aggregate OOF has ample observations of both classes, but the early
+    # nested training block has only two positives after purging.
+    target = np.array([0] * 100 + [1] * 2 + [0, 1] * 309, dtype=int)
+    frame = pd.DataFrame({
+        "xgb": np.linspace(0.25, 0.75, len(idx)),
+        "rf": np.linspace(0.30, 0.70, len(idx)),
+        "target": target,
+        "target_end_time": idx + pd.Timedelta(hours=1),
+    }, index=idx)
+    diagnostics = []
+    result = pe._crossfit_meta(
+        frame, ["xgb", "rf"], min_class_support=5,
+        diagnostics=diagnostics,
+    )
+
+    assert result[0] is not None
+    assert any(
+        item.get("reason") == "meta_class_support_below_minimum"
+        and item.get("train_class_counts", {}).get("1", 0) < 5
+        for item in diagnostics
+    )
+
+
+def test_minimum_class_support_configuration_rejects_invalid_values(monkeypatch):
+    monkeypatch.setenv("PROBABILITY_MIN_CLASS_SUPPORT", "0")
+    with pytest.raises(ValueError, match="positive integer"):
+        pe._minimum_class_support()
+    monkeypatch.setenv("PROBABILITY_MIN_CLASS_SUPPORT", "five")
+    with pytest.raises(ValueError, match="positive integer"):
+        pe._minimum_class_support()

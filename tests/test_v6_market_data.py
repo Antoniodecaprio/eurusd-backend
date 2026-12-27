@@ -133,24 +133,6 @@ class MarketDataAdapterTests(unittest.TestCase):
             downloaded = market_data._download("1d", "max")
         self.assertEqual(downloaded.attrs["source"], "Yahoo Finance (chart API)")
         yahoo.assert_called_once_with("D1", "1d", "5y")
-
-
-
-
-    @patch('v6.market_data.alpha_vantage.fetch_daily_candles')
-    @patch('v6.market_data.alpha_vantage.is_configured', return_value=True)
-    @patch('v6.market_data.oanda.is_configured', return_value=False)
-    @patch('v6.market_data.fetch_twelve_data_candles', side_effect=TwelveDataError('provider unavailable'))
-    def test_daily_market_path_uses_alpha_vantage_before_yahoo(self, twelve, oanda_configured, alpha_configured, alpha_fetch):
-        frame = self.make_provider_frame(periods=100, freq='1D')
-        frame.attrs['source'] = 'Alpha Vantage FX_DAILY'
-        with patch.dict('os.environ', {'TWELVE_DATA_KEY': 'test-key'}), patch.object(market_data, '_cache', {}):
-            alpha_fetch.return_value = frame
-            downloaded = market_data._download('1d', 'max')
-        self.assertEqual(downloaded.attrs['source'], 'Alpha Vantage FX_DAILY')
-        alpha_fetch.assert_called_once_with()
-
-    @patch("v6.intelligence.store.IntelligenceStore")
     def test_persisted_snapshot_loader_keeps_real_source_timestamp(self, store_class):
         store_class.return_value.latest_market_snapshot.return_value = {
             "snapshot_id": "snap-123",

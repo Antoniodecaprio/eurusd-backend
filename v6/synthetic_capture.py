@@ -93,7 +93,7 @@ class SyntheticCaptureService:
             "enabled": self.enabled,
             "provider": "BiQuote public SignalR and recent-history REST",
         "direct_reference_symbol": "EURUSD",
-        "direct_reference_role": "separate indicative direct quote; never used to construct synthetic routes",
+        "direct_reference_role": "separate direct bid/ask tick candle path; never used to construct synthetic cross routes",
             "symbols": list(DEFAULT_SYMBOLS),
             "connected": False,
             "socket_connected": False,
@@ -338,7 +338,13 @@ class SyntheticCaptureService:
             return True
         try:
             from .synthetic_archive import persist_synthetic_candles
-            result = persist_synthetic_candles(route, timeframe, candles)
+            provider = (
+                "biquote_direct_eurusd_tick_mid_v1"
+                if route == "DIRECT" else "biquote_component_cross_mid_v1"
+            )
+            result = persist_synthetic_candles(
+                route, timeframe, candles, provider=provider
+            )
             saved = result.get("status") == "saved_or_existing"
             with self._lock:
                 if saved:

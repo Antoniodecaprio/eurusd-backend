@@ -139,6 +139,28 @@ class SyntheticQualityTests(unittest.TestCase):
         self.assertTrue(result["complete"], result["quality_reasons"])
         self.assertTrue(result["coverage"]["entire_bucket_within_known_fx_session"])
 
+
+    def test_first_or_last_quote_outside_bucket_is_rejected(self):
+        for field, value, reason in (
+            ("first_quote_event_at", "2026-12-21T09:59:59Z", "first_quote_before_bucket_open"),
+            ("last_quote_event_at", "2026-12-21T10:15:00Z", "last_quote_at_or_after_bucket_close"),
+        ):
+            candle = self.candle()
+            candle[field] = value
+            result = certify_candle(candle, "M15")
+            self.assertFalse(result["complete"])
+            self.assertIn(reason, result["quality_reasons"])
+
+    def test_truthy_strings_are_not_accepted_as_boolean_provenance_flags(self):
+        candle = self.candle()
+        candle["availability_timestamps_verified"] = "false"
+        candle["source_mix_changed"] = "false"
+        result = certify_candle(candle, "M15")
+        self.assertFalse(result["complete"])
+        self.assertIn("availability_verification_flag_invalid", result["quality_reasons"])
+        self.assertIn("component_receipt_timestamps_unverified", result["quality_reasons"])
+        self.assertIn("source_mix_flag_invalid", result["quality_reasons"])
+
     def test_source_changes_and_weekend_buckets_are_rejected(self):
         candle = self.candle()
         candle["source_mix_changed"] = True

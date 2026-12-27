@@ -88,12 +88,17 @@ class BiQuoteTickTests(unittest.TestCase):
             "EURGBP",
             [
                 {"bid": .855, "ask": .8552,
+                 "timestamp": "2026-12-27T09:59:59Z", "source": "A"},
+                {"bid": .856, "ask": .8562,
                  "timestamp": "2026-12-27T10:00:01Z", "source": "A"},
             ],
             now=now,
         )
-        self.assertEqual(quotes, [])
-\n    def test_boolean_bid_ask_values_are_rejected(self):
+        self.assertEqual(len(quotes), 1)
+        self.assertEqual(metadata["future_dated_rows_rejected"], 1)
+        self.assertAlmostEqual(quotes[0].bid, .855)
+
+    def test_boolean_bid_ask_values_are_rejected(self):
         with self.assertRaisesRegex(BiQuoteError, "boolean_invalid"):
             parse_tick("EURGBP", {
                 "bid": True, "ask": .856,

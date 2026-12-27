@@ -95,6 +95,25 @@ class SyntheticCaptureService:
         "direct_reference_role": "separate indicative direct quote; never used to construct synthetic routes",
             "symbols": list(DEFAULT_SYMBOLS),
             "connected": False,
+            "socket_connected": False,
+            "subscription_state": "not_connected",
+            "connection_attempts": 0,
+            "successful_socket_connections": 0,
+            "reconnect_count": 0,
+            "last_connection_open_duration_ms": None,
+            "last_connection_opened_at_utc": None,
+            "last_subscription_request_at_utc": None,
+            "last_history_seed_started_at_utc": None,
+            "last_history_seed_completed_at_utc": None,
+            "last_history_seed_duration_ms": None,
+            "last_socket_message_at_utc": None,
+            "last_client_ping_at_utc": None,
+            "last_server_ping_at_utc": None,
+            "client_ping_count": 0,
+            "server_ping_count": 0,
+            "socket_messages_received": 0,
+            "last_tick_event_to_receipt_offset_ms_by_symbol": {},
+            "last_tick_event_to_receipt_offset_note": "Source timestamps may have one-second resolution and provider clock offset; this is not a measured one-way network RTT.",
             "last_connected_at": None,
             "last_tick_received_at": None,
             "last_tick_by_symbol": {},
@@ -189,24 +208,76 @@ class SyntheticCaptureService:
                 )
                 for symbol in DEFAULT_SYMBOLS
             }
-            event_ages = list(result["last_tick_age_seconds_by_symbol"].values())
-            observed_ages = [age for age in event_ages if age is not None]
-            fresh_count = sum(age <= 120.0 for age in observed_ages)
-            stale_count = len(observed_ages) - fresh_count
-            missing_count = len(DEFAULT_SYMBOLS) - len(observed_ages)
-            result["fresh_quote_symbols_count"] = fresh_count
-            result["stale_quote_symbols_count"] = stale_count
+            event_ages = result["last_tick_age_seconds_by_symbol"]
+            receipt_ages = result["last_tick_receipt_age_seconds_by_symbol"]
+            observed_symbols = [symbol for symbol, age in event_ages.items() if age is not None]
+            # A recent REST history timestamp is not a live receipt. A live
+            # symbol is fresh only when BOTH its source event and local receipt
+            # are recent; this avoids labelling replayed weekend ticks "live".
+            fresh_live_symbols = [
+                symbol for symbol in observed_symbols
+                if last_ticks[symbol].get("observation_origin") == "live_receipt"
+                and event_ages[symbol] is not None and event_ages[symbol] <= 120.0
+                and receipt_ages[symbol] is not None and receipt_ages[symbol] <= 120.0
+            ]
+            stale_symbols = [
+                symbol for symbol in observed_symbols
+                if event_ages[symbol] is not None and event_ages[symbol] > 120.0
+            ]
+            unverified_recent_history_symbols = [
+                symbol for symbol in observed_symbols
+                if last_ticks[symbol].get("observation_origin") == "recent_history_seed"
+                and event_ages[symbol] is not None and event_ages[symbol] <= 120.0
+            ]
+            missing_count = len(DEFAULT_SYMBOLS) - len(observed_symbols)
+            result["fresh_quote_symbols_count"] = len(fresh_live_symbols)
+            result["fresh_live_quote_symbols"] = fresh_live_symbols
+            result["stale_quote_symbols_count"] = len(stale_symbols)
+            result["stale_quote_symbols"] = stale_symbols
+            result["unverified_recent_history_symbols"] = unverified_recent_history_symbols
+            result["unverified_recent_history_symbols_count"] = len(unverified_recent_history_symbols)
             result["missing_quote_symbols_count"] = missing_count
-            if not self._state["connected"]:
+            result["socket_connected"] = bool(
+                self._state["connected"] and self._connection is not None
+            )
+            result["connected_semantics"] = (
+                "WebSocket handshake completed; this alone does not prove that the subscription is delivering fresh ticks."
+            )
+            connection = self._connection
+            if connection is not None:
+                result["last_socket_message_at_utc"] = connection.last_message_at_utc.isoformat()
+                result["last_server_message_age_seconds"] = max(
+                    0.0, (now - connection.last_message_at_utc).total_seconds()
+                )
+                result["last_client_ping_at_utc"] = (
+                    connection.last_client_ping_at_utc.isoformat()
+                    if connection.last_client_ping_at_utc else None
+                )
+                result["last_server_ping_at_utc"] = (
+                    connection.last_server_ping_at_utc.isoformat()
+                    if connection.last_server_ping_at_utc else None
+                )
+                result["client_ping_count"] = connection.client_ping_count
+                result["server_ping_count"] = connection.server_ping_count
+                result["socket_messages_received"] = connection.messages_received
+                result["last_connection_open_duration_ms"] = connection.socket_open_duration_ms
+                result["last_subscription_request_at_utc"] = (
+                    connection.subscription_request_sent_at_utc.isoformat()
+                    if connection.subscription_request_sent_at_utc else None
+                )
+            if not result["socket_connected"]:
                 result["live_data_status"] = "disconnected"
-            elif not observed_ages:
-                result["live_data_status"] = "connected_no_quotes_seen"
-            elif fresh_count == 0:
-                result["live_data_status"] = "connected_with_stale_quote_events"
-            elif fresh_count < len(DEFAULT_SYMBOLS):
-                result["live_data_status"] = "mixed_quote_freshness"
+            elif len(fresh_live_symbols) == 0:
+                if stale_symbols:
+                    result["live_data_status"] = "connected_but_no_fresh_live_quotes"
+                elif unverified_recent_history_symbols:
+                    result["live_data_status"] = "connected_with_unverified_history_only"
+                else:
+                    result["live_data_status"] = "connected_no_quotes_seen"
+            elif len(fresh_live_symbols) < len(DEFAULT_SYMBOLS):
+                result["live_data_status"] = "receiving_partial_fresh_live_quotes"
             else:
-                result["live_data_status"] = "receiving_recent_market_quotes"
+                result["live_data_status"] = "receiving_fresh_live_quotes_all_symbols"
             result["route_observations"] = dict(self._state["route_observations"])
             result["historical_route_observations"] = dict(
                 self._state["historical_route_observations"]
@@ -525,6 +596,13 @@ class SyntheticCaptureService:
             self._state["ticks_received"] += 1
             self._state["ticks_received_by_symbol"][symbol] += 1
             self._state["last_tick_received_at"] = received_at.isoformat()
+            event_to_receipt_offset_ms = (
+                received_at - quote.timestamp
+            ).total_seconds() * 1000.0
+            self._state.setdefault(
+                "last_tick_event_to_receipt_offset_ms_by_symbol", {}
+            )[symbol] = round(event_to_receipt_offset_ms, 3)
+            self._state["subscription_state"] = "receiving_ticks"
             raw_buffer = self._raw_buffer[symbol]
             same_second_index = next(
                 (index for index in range(len(raw_buffer) - 1, -1, -1)
@@ -759,9 +837,29 @@ class SyntheticCaptureService:
         while not self._stop.is_set():
             connection = None
             try:
-                self._update_state(status="seeding_recent_history", connected=False, last_error=None)
+                seed_started_at = datetime.now(timezone.utc)
+                seed_started_mono = monotonic()
+                with self._lock:
+                    self._state["connection_attempts"] += 1
+                    if self._state["connection_attempts"] > 1:
+                        self._state["reconnect_count"] += 1
+                self._update_state(
+                    status="seeding_recent_history",
+                    connected=False,
+                    socket_connected=False,
+                    subscription_state="not_connected",
+                    last_error=None,
+                    last_history_seed_started_at_utc=seed_started_at.isoformat(),
+                )
                 self._cleanup_raw_archive()
                 self._seed_history()
+                seed_completed_at = datetime.now(timezone.utc)
+                self._update_state(
+                    last_history_seed_completed_at_utc=seed_completed_at.isoformat(),
+                    last_history_seed_duration_ms=round(
+                        (monotonic() - seed_started_mono) * 1000.0, 2
+                    ),
+                )
                 if self._stop.is_set():
                     break
                 connection = BiQuoteSignalRConnection.open(DEFAULT_SYMBOLS, timeout=15.0)
@@ -769,7 +867,16 @@ class SyntheticCaptureService:
                     self._connection = connection
                     self._state["status"] = "streaming"
                     self._state["connected"] = True
+                    self._state["socket_connected"] = True
+                    self._state["subscription_state"] = "subscribe_request_sent_unconfirmed"
+                    self._state["successful_socket_connections"] += 1
                     self._state["last_connected_at"] = datetime.now(timezone.utc).isoformat()
+                    self._state["last_connection_open_duration_ms"] = connection.socket_open_duration_ms
+                    self._state["last_connection_opened_at_utc"] = self._state["last_connected_at"]
+                    self._state["last_subscription_request_at_utc"] = (
+                        connection.subscription_request_sent_at_utc.isoformat()
+                        if connection.subscription_request_sent_at_utc else None
+                    )
                     self._state["last_error"] = None
                 LOGGER.info(
                     "BiQuote synthetic FX stream connected symbols=%s",
@@ -780,6 +887,20 @@ class SyntheticCaptureService:
                     events = connection.receive(timeout=2.0)
                     if monotonic() - connection.last_client_ping_monotonic >= 15.0:
                         connection.ping()
+                    self._update_state(
+                        last_socket_message_at_utc=connection.last_message_at_utc.isoformat(),
+                        last_client_ping_at_utc=(
+                            connection.last_client_ping_at_utc.isoformat()
+                            if connection.last_client_ping_at_utc else None
+                        ),
+                        last_server_ping_at_utc=(
+                            connection.last_server_ping_at_utc.isoformat()
+                            if connection.last_server_ping_at_utc else None
+                        ),
+                        client_ping_count=connection.client_ping_count,
+                        server_ping_count=connection.server_ping_count,
+                        socket_messages_received=connection.messages_received,
+                    )
                     if monotonic() - connection.last_message_monotonic > 60.0:
                         raise BiQuoteError("biquote_signalr_heartbeat_missing")
                     for symbol, payload in events:
@@ -839,6 +960,9 @@ class SyntheticCaptureService:
                     if self._connection is connection:
                         self._connection = None
                     self._state["connected"] = False
+                    self._state["socket_connected"] = False
+                    if self._state.get("subscription_state") == "subscribe_request_sent_unconfirmed":
+                        self._state["subscription_state"] = "socket_disconnected_before_tick_confirmation"
             self._flush_raw_buffers(force=True)
             if not self._stop.is_set():
                 self._stop.wait(backoff)

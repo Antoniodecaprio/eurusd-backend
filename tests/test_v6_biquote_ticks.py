@@ -125,7 +125,7 @@ class BiQuoteTickTests(unittest.TestCase):
             def send(self, value):
                 self.sent.append(value)
             def recv(self):
-                return "{}\\x1e"
+                return "{}\x1e"
             def settimeout(self, _timeout):
                 return None
             def close(self):
@@ -138,7 +138,7 @@ class BiQuoteTickTests(unittest.TestCase):
             session=FakeSession(),
             websocket_factory=lambda *_args, **_kwargs: socket,
         )
-        self.assertEqual(socket.sent[0], '{"protocol": "json", "version": 1}\\x1e')
+        self.assertEqual(socket.sent[0], '{"protocol": "json", "version": 1}\x1e')
         self.assertIn('"target": "Subscribe"', socket.sent[1])
         for field in (
             "negotiate_duration_ms",
@@ -167,7 +167,7 @@ class BiQuoteTickTests(unittest.TestCase):
             def send(self, _value):
                 return None
             def recv(self):
-                return '{"type":6}\\x1e'
+                return '{"type":6}\x1e'
             def close(self):
                 self.closed = True
 

@@ -1224,6 +1224,8 @@ class SyntheticCaptureService:
                             "event_age_seconds=%s receipt_age_seconds=%s "
                             "live_data_status=%s fresh_symbols=%d stale_symbols=%d "
                             "missing_symbols=%d "
+                            "history_fetch_ms_by_symbol=%s "
+                            "history_seed_state_by_symbol=%s "
                             "live_routes=%s historical_routes=%s "
                             "route_rejections=%s raw_snapshots=%d candle_snapshots=%d "
                             "archive_dropped=%d open_buckets=%d "
@@ -1246,6 +1248,18 @@ class SyntheticCaptureService:
                             state["fresh_quote_symbols_count"],
                             state["stale_quote_symbols_count"],
                             state["missing_quote_symbols_count"],
+                            {
+                                symbol: detail.get("request_duration_ms")
+                                for symbol, detail in state.get("history_seed", {}).items()
+                            },
+                            {
+                                symbol: {
+                                    "status": detail.get("status"),
+                                    "observations": detail.get("observations"),
+                                    "error": detail.get("error"),
+                                }
+                                for symbol, detail in state.get("history_seed", {}).items()
+                            },
                             state["live_route_observations"],
                             state["historical_route_observations"],
                             state["route_rejection_counts"],
@@ -1275,7 +1289,16 @@ class SyntheticCaptureService:
                     last_disconnect_at=datetime.now(timezone.utc).isoformat(),
                     retry_in_seconds=backoff,
                 )
-                LOGGER.warning("BiQuote synthetic stream disconnected: %s", type(exc).__name__)
+                LOGGER.warning(
+                    "BiQuote synthetic stream disconnected type=%s reason=%s "
+                    "subscription_state=%s ack=%s socket_messages=%s retry_seconds=%.1f",
+                    type(exc).__name__,
+                    " ".join(str(exc).split())[:140],
+                    self._state.get("subscription_state"),
+                    self._state.get("subscription_ack_received"),
+                    self._state.get("socket_messages_received"),
+                    backoff,
+                )
             finally:
                 if connection:
                     connection.close()

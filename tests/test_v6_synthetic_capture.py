@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from v6.synthetic_capture import SyntheticCaptureService
+from v6.synthetic_capture import SyntheticCaptureService, _fetch_history_timed
 from v6.synthetic_fx import FXQuote
 
 
@@ -497,6 +497,21 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(state["socket_messages_received"], 2)
         self.assertEqual(state["last_connection_open_duration_ms"], 150.0)
         self.assertEqual(state["subscription_state"], "not_connected")
+
+
+    def test_history_fetch_timing_is_measured_inside_worker(self):
+        stamp = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+        quote = FXQuote("EUR", "GBP", .855, .8552, stamp, "BiQuote:ScoreCM.com")
+        with patch("v6.synthetic_capture.fetch_history", return_value=(
+            [quote], {"history_scope": "recent_1000", "first_timestamp": stamp.isoformat()}
+        )):
+            quotes, meta, timing, error = _fetch_history_timed("EURGBP")
+        self.assertIsNone(error)
+        self.assertEqual(quotes, [quote])
+        self.assertEqual(meta["history_scope"], "recent_1000")
+        self.assertGreaterEqual(timing["request_duration_ms"], 0)
+        self.assertIn("request_started_at_utc", timing)
+        self.assertIn("request_completed_at_utc", timing)
 
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)

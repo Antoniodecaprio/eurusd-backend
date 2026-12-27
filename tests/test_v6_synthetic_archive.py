@@ -159,7 +159,9 @@ class SyntheticArchiveTests(unittest.TestCase):
     def test_latest_revision_replaces_partial_same_bucket(self):
         partial = {"time": "2026-12-21T10:00:00Z", "close": 1.08,
                    "model_eligible": False, "complete": False}
-        complete = {"time": "2026-12-21T10:00:00Z", "close": 1.0802,
+        complete = {"time": "2026-12-21T10:00:00Z",
+                    "open": 1.0800, "high": 1.0810,
+                    "low": 1.0790, "close": 1.0802,
                     "model_eligible": True, "complete": True}
         persist_synthetic_candles("JPY", "H1", [partial], store=self.store)
         persist_synthetic_candles("JPY", "H1", [complete], store=self.store)

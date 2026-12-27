@@ -158,6 +158,7 @@ class SyntheticCaptureService:
             "ticks_received": 0,
             "ticks_received_by_symbol": {symbol: 0 for symbol in DEFAULT_SYMBOLS},
             "ticks_rejected": 0,
+            "future_dated_ticks_rejected": 0,
             "out_of_order_ticks": 0,
             "route_observations": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
             "historical_route_observations": {"GBP": 0, "JPY": 0, "CHF": 0, "DIRECT": 0},
@@ -665,14 +666,17 @@ class SyntheticCaptureService:
         received_at = datetime.now(timezone.utc)
         try:
             quote = parse_tick(symbol, payload, available_at=received_at)
-            # BiQuote event timestamps are whole-second UTC timestamps. A
-            # materially future-dated quote indicates clock skew or corruption;
-            # reject it before it can poison the latest-symbol state.
-            if quote.timestamp > received_at + timedelta(seconds=3):
-                raise BiQuoteError("biquote_tick_timestamp_too_far_in_future")
+            # Provider timestamps have one-second resolution. Even a small
+            # positive lead over local receipt time can create a future candle
+            # or poison the latest-event watermark. Preserve only the failure
+            # diagnostic; do not admit the quote to raw, latest or candle state.
+            if quote.timestamp > received_at:
+                raise BiQuoteError("biquote_tick_timestamp_in_future_of_local_receipt")
         except Exception as exc:
             with self._lock:
                 self._state["ticks_rejected"] += 1
+                if "timestamp_in_future" in str(exc):
+                    self._state["future_dated_ticks_rejected"] += 1
                 self._state["last_error"] = f"tick_parse:{type(exc).__name__}"
             return
         with self._lock:

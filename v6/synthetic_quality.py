@@ -138,8 +138,15 @@ def certify_candle(
     # The shared V6 session helper accepts pandas.Timestamp. Normalize here
     # instead of changing its public/internal caller contract.
     import pandas as pd
-    if not _candle_in_fx_session(pd.Timestamp(start), tf):
-        reasons.append("candle_bucket_outside_known_fx_session")
+    start_in_session = _candle_in_fx_session(pd.Timestamp(start), tf)
+    final_in_bucket = end - timedelta(microseconds=1)
+    end_in_session = _candle_in_fx_session(pd.Timestamp(final_in_bucket), tf)
+    if not start_in_session:
+        reasons.append("candle_bucket_open_outside_known_fx_session")
+    if not end_in_session:
+        reasons.append("candle_bucket_close_outside_known_fx_session")
+    if start_in_session and not end_in_session:
+        reasons.append("candle_bucket_crosses_fx_session_boundary")
 
     # A candle can be internally complete while its upstream market-data
     # source independence remains unknown. Keep that distinction explicit.
@@ -168,6 +175,9 @@ def certify_candle(
             "maximum_observed_spread_pips": (
                 max_observed_spread_pips if isfinite(max_observed_spread_pips) else None
             ),
+            "bucket_start_in_fx_session": start_in_session,
+            "bucket_end_in_fx_session": end_in_session,
+            "entire_bucket_within_known_fx_session": start_in_session and end_in_session,
         },
         "source_independence_status": "not_verified_by_route_diversity",
         "volume_semantics": "quote_update_count_not_traded_volume",

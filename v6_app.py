@@ -690,10 +690,15 @@ def aire_architecture():
 
 
 @app.get("/v6/market-snapshot")
-def market_snapshot():
-    """Fetch independent timeframe snapshots and return quality metadata."""
+def market_snapshot(
+    timeframe: str | None = Query(None, description="Optional single timeframe: M15, H1, H4 or D1"),
+):
+    """Fetch one requested timeframe, or all timeframes when omitted."""
+    requested = ("M15", "H1", "H4", "D1") if timeframe is None else (timeframe.strip().upper(),)
+    if any(value not in {"M15", "H1", "H4", "D1"} for value in requested):
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
-        result = fetch_market_snapshot(("M15", "H1", "H4", "D1"))
+        result = fetch_market_snapshot(requested)
     except Exception as exc:
         logger.exception("Unexpected market snapshot failure")
         raise HTTPException(

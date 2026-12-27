@@ -128,7 +128,10 @@ class SyntheticArchiveTests(unittest.TestCase):
     def test_archive_paginates_beyond_one_hundred_snapshots(self):
         for index in range(125):
             candle = {
-                "time": f"2026-12-21T{index // 60:02d}:{index % 60:02d}:00Z",
+                "time": (
+                    datetime(2026, 12, 21, tzinfo=timezone.utc)
+                    + timedelta(minutes=index * 15)
+                ).isoformat().replace("+00:00", "Z"),
                 "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
                 "model_eligible": False, "complete": False,
             }
@@ -145,7 +148,10 @@ class SyntheticArchiveTests(unittest.TestCase):
             minute = index % 60
             hour = index // 60
             candle = {
-                "time": f"2026-12-21T{hour:02d}:{minute:02d}:00Z",
+                "time": (
+                    datetime(2026, 12, 21, tzinfo=timezone.utc)
+                    + timedelta(minutes=index * 15)
+                ).isoformat().replace("+00:00", "Z"),
                 "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
                 "model_eligible": False, "complete": False,
             }

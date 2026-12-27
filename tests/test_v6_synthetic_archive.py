@@ -85,6 +85,28 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(watermarks["EURGBP"], stamp)
         self.assertEqual(watermarks["GBPUSD"], stamp + timedelta(seconds=2))
 
+
+    def test_direct_biquote_candle_archive_is_reference_only(self):
+        store = FakeStore()
+        rows = [{
+            "time": "2026-12-21T10:00:00Z",
+            "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+            "model_eligible": False,
+            "complete": True,
+            "price_semantics": "direct_biquote_eurusd_bid_ask_tick_mid_ohlc",
+            "source_independence_status": "unknown_biquote_upstream_lineage",
+        }]
+        result = persist_synthetic_candles("DIRECT", "M15", rows, store=store)
+        self.assertEqual(result["status"], "saved_or_existing")
+        self.assertEqual(result["model_eligible_rows"], 0)
+        self.assertEqual(store.saved["series_id"], "SYNTHETIC_EURUSD:DIRECT:M15")
+        archived = store.saved["observations"][0]
+        self.assertFalse(archived["model_eligible"])
+        self.assertEqual(
+            archived["price_semantics"],
+            "direct_biquote_eurusd_bid_ask_tick_mid_ohlc",
+        )
+
     def test_candle_archive_is_content_addressed_and_keeps_ineligible_rows(self):
         candle = {"time": "2026-12-26T12:00:00Z", "open": 1.08, "high": 1.081,
                   "low": 1.079, "close": 1.0805, "model_eligible": False, "complete": False}

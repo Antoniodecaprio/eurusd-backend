@@ -594,6 +594,7 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertEqual(state["socket_messages_received"], 2)
         self.assertEqual(state["last_connection_open_duration_ms"], 150.0)
         self.assertEqual(state["subscription_state"], "not_connected")
+        self.assertIsNone(state["time_to_first_tick_after_subscribe_ms"])
 
 
     def test_history_fetch_timing_is_measured_inside_worker(self):

@@ -137,6 +137,57 @@ class SyntheticCaptureTests(unittest.TestCase):
 
 
 
+
+    def test_direct_midpoint_tick_candle_is_coverage_certified_but_not_forecast_eligible(self):
+        from v6.synthetic_fx import SyntheticQuote
+
+        service = SyntheticCaptureService(enabled=False)
+        start = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        observations = []
+        for index in range(12):
+            offset = 30 + round(index * 840 / 11)
+            event = start + timedelta(seconds=offset)
+            available = event + timedelta(milliseconds=50)
+            bid = 1.0800 + index * 0.00001
+            observations.append(SyntheticQuote(
+                base="EUR",
+                quote="USD",
+                bid=bid,
+                ask=bid + 0.0002,
+                timestamp=event,
+                component_timestamps=(event,),
+                component_sources=("BiQuote:ScoreCM.com",),
+                route=("EUR", "USD"),
+                component_skew_ms=0.0,
+                component_receipt_skew_ms=0.0,
+                max_component_age_ms=50.0,
+                available_at=available,
+                availability_timestamps_verified=True,
+            ))
+        key = ("DIRECT", "M15", start)
+        service._route_buckets[key] = observations
+        archived = {}
+        service._archive_candles = lambda route, tf, rows: archived.setdefault(
+            (route, tf), []
+        ).extend(rows) is None or True
+        service._finalize_due_buckets(start + timedelta(seconds=900 + 61))
+        self.assertIn(("DIRECT", "M15"), archived)
+        candle = archived[("DIRECT", "M15")][0]
+        self.assertTrue(candle["complete"], candle["quality_reasons"])
+        self.assertFalse(candle["model_eligible"])
+        self.assertFalse(candle["forecast_feature_eligible"])
+        self.assertEqual(candle["quality_status"], "coverage_certified_reference_only")
+        self.assertIn(
+            "direct_provider_reference_not_forecast_promoted",
+            candle["quality_reasons"],
+        )
+        self.assertEqual(
+            candle["price_semantics"],
+            "direct_biquote_eurusd_bid_ask_tick_mid_ohlc",
+        )
+        self.assertAlmostEqual(candle["open"], observations[0].mid)
+        self.assertAlmostEqual(candle["close"], observations[-1].mid)
+
     def test_direct_tick_after_finalized_bucket_is_not_reopened(self):
         service = SyntheticCaptureService(enabled=False)
         now = datetime.now(timezone.utc).replace(microsecond=0)

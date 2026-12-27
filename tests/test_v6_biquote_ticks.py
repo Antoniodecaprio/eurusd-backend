@@ -83,7 +83,7 @@ class BiQuoteTickTests(unittest.TestCase):
         socket = FakeWebSocket()
         connection = BiQuoteSignalRConnection(socket, ("EURGBP",))
         connection.ping()
-        self.assertEqual(socket.sent, [\'{"type": 6}\\x1e\'])
+        self.assertEqual(socket.sent, ['{"type": 6}\\x1e'])
         self.assertEqual(connection.client_ping_count, 1)
         self.assertIsNotNone(connection.last_client_ping_at_utc)
         self.assertGreater(connection.last_client_ping_monotonic, 0)

@@ -77,11 +77,15 @@ def certify_candle(
     observation_count = int(candle.get("observation_count") or 0)
     first_at = _parse_stamp(candle.get("first_quote_event_at")) if candle.get("first_quote_event_at") else None
     last_at = _parse_stamp(candle.get("last_quote_event_at")) if candle.get("last_quote_event_at") else None
+    first_before_open = bool(first_at and first_at < start)
+    last_at_or_after_close = bool(last_at and last_at >= end)
     first_gap = (
-        max(0.0, (first_at - start).total_seconds()) if first_at else float("inf")
+        (first_at - start).total_seconds()
+        if first_at and not first_before_open else float("inf")
     )
     last_gap = (
-        max(0.0, (end - last_at).total_seconds()) if last_at else float("inf")
+        (end - last_at).total_seconds()
+        if last_at and not last_at_or_after_close else float("inf")
     )
     def metric_or_inf(name: str) -> float:
         value = candle.get(name)
@@ -103,15 +107,25 @@ def certify_candle(
     if not isfinite(pip_size) or pip_size <= 0:
         pip_size = float("inf")
     max_observed_spread_pips = max(spread_high, spread_close) / pip_size
-    availability_verified = bool(candle.get("availability_timestamps_verified"))
-    source_mix_changed = bool(candle.get("source_mix_changed"))
+    availability_flag = candle.get("availability_timestamps_verified")
+    source_mix_flag = candle.get("source_mix_changed", False)
+    availability_verified = availability_flag is True
+    source_mix_changed = source_mix_flag is True
     source_signatures = list(candle.get("source_signatures") or [])
     reasons: list[str] = []
 
     if observation_count < 2 or unique_count < int(limits["minimum_unique_event_seconds"]):
         reasons.append("insufficient_unique_quote_event_seconds")
+    if availability_flag not in (True, False):
+        reasons.append("availability_verification_flag_invalid")
+    if source_mix_flag not in (True, False):
+        reasons.append("source_mix_flag_invalid")
     if not availability_verified:
         reasons.append("component_receipt_timestamps_unverified")
+    if first_before_open:
+        reasons.append("first_quote_before_bucket_open")
+    if last_at_or_after_close:
+        reasons.append("last_quote_at_or_after_bucket_close")
     if first_gap > float(limits["maximum_boundary_gap_seconds"]):
         reasons.append("first_quote_too_far_after_bucket_open")
     if last_gap > float(limits["maximum_boundary_gap_seconds"]):

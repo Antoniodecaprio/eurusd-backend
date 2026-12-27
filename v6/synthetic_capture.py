@@ -136,6 +136,10 @@ class SyntheticCaptureService:
             "last_subscription_ack_wait_ms": None,
             "time_to_first_tick_after_subscribe_ms": None,
             "first_tick_after_subscribe_at_utc": None,
+            "first_tick_event_age_at_receipt_seconds": None,
+            "first_tick_was_fresh_at_receipt": None,
+            "time_to_first_fresh_tick_after_subscribe_ms": None,
+            "first_fresh_tick_after_subscribe_at_utc": None,
             "last_client_ping_send_duration_ms": None,
             "last_server_ping_interval_seconds": None,
             "subscription_ack_received": False,
@@ -690,6 +694,9 @@ class SyntheticCaptureService:
                 "last_tick_event_to_receipt_offset_ms_by_symbol", {}
             )[symbol] = round(event_to_receipt_offset_ms, 3)
             self._state["subscription_state"] = "receiving_ticks"
+            event_age_seconds = max(
+                0.0, (received_at - quote.timestamp).total_seconds()
+            )
             if self._state.get("time_to_first_tick_after_subscribe_ms") is None:
                 sent_at = self._state.get("last_subscription_request_at_utc")
                 if sent_at:
@@ -700,6 +707,27 @@ class SyntheticCaptureService:
                             2,
                         )
                         self._state["first_tick_after_subscribe_at_utc"] = received_at.isoformat()
+                        self._state["first_tick_event_age_at_receipt_seconds"] = round(
+                            event_age_seconds, 3
+                        )
+                        self._state["first_tick_was_fresh_at_receipt"] = (
+                            event_age_seconds <= 120.0
+                        )
+                    except ValueError:
+                        pass
+            if (
+                event_age_seconds <= 120.0
+                and self._state.get("time_to_first_fresh_tick_after_subscribe_ms") is None
+            ):
+                sent_at = self._state.get("last_subscription_request_at_utc")
+                if sent_at:
+                    try:
+                        sent_at_dt = datetime.fromisoformat(sent_at.replace("Z", "+00:00"))
+                        self._state["time_to_first_fresh_tick_after_subscribe_ms"] = round(
+                            max(0.0, (received_at - sent_at_dt).total_seconds()) * 1000.0,
+                            2,
+                        )
+                        self._state["first_fresh_tick_after_subscribe_at_utc"] = received_at.isoformat()
                     except ValueError:
                         pass
             raw_buffer = self._raw_buffer[symbol]
@@ -1120,6 +1148,10 @@ class SyntheticCaptureService:
                     self._state["last_subscription_ack_wait_ms"] = None
                     self._state["time_to_first_tick_after_subscribe_ms"] = None
                     self._state["first_tick_after_subscribe_at_utc"] = None
+                    self._state["first_tick_event_age_at_receipt_seconds"] = None
+                    self._state["first_tick_was_fresh_at_receipt"] = None
+                    self._state["time_to_first_fresh_tick_after_subscribe_ms"] = None
+                    self._state["first_fresh_tick_after_subscribe_at_utc"] = None
                     self._state["last_connection_opened_at_utc"] = self._state["last_connected_at"]
                     self._state["last_subscription_request_at_utc"] = (
                         connection.subscription_request_sent_at_utc.isoformat()

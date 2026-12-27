@@ -207,6 +207,9 @@ class BiQuoteSignalRConnection:
     messages_received: int = field(default=0, init=False)
     client_ping_count: int = field(default=0, init=False)
     server_ping_count: int = field(default=0, init=False)
+    subscription_ack_received: bool = field(default=False, init=False)
+    subscription_ack_at_utc: datetime | None = field(default=None, init=False)
+    subscription_ack_error: str | None = field(default=None, init=False)
     socket_open_duration_ms: float = field(default=0.0, init=False)
     subscription_request_sent_at_utc: datetime | None = field(default=None, init=False)
 
@@ -301,6 +304,18 @@ class BiQuoteSignalRConnection:
             if message_type == 6:
                 self.server_ping_count += 1
                 self.last_server_ping_at_utc = self.last_message_at_utc
+                continue
+            if message_type == 3:
+                if str(frame.get("invocationId") or "") == "synthetic-fx-v1":
+                    self.subscription_ack_received = not bool(frame.get("error"))
+                    self.subscription_ack_at_utc = self.last_message_at_utc
+                    if frame.get("error"):
+                        self.subscription_ack_error = (
+                            " ".join(str(frame.get("error")).split())[:160]
+                        )
+                        raise BiQuoteError(
+                            f"biquote_signalr_subscription_rejected:{self.subscription_ack_error}"
+                        )
                 continue
             if message_type == 7:
                 detail = " ".join(str(frame.get("error") or "server closed SignalR connection").split())[:160]

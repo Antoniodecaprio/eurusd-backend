@@ -133,6 +133,7 @@ def synthetic_fx_status():
             "DIRECT": "BiQuote EUR/USD direct bid/ask tick midpoint path; reference-only",
             },
             "timeframes": ["M15", "H1", "H4"],
+            "direct_reference_candles": "DIRECT route; direct EURUSD ticks; reference-only until independently validated",
             "source": "BiQuote public SignalR bid/ask stream plus recent tick-history seed",
             "source_independence": "not verified by route diversity",
             "forecast_integration": "isolated research challenger only",
@@ -225,6 +226,11 @@ def synthetic_fx_compare(
         "direct_provider": direct_metadata.get("source") or direct_metadata.get("provider") or "direct_market_data_adapter",
         "synthetic_observations": len(synthetic_rows),
         "direct_observations": len(direct_rows),
+        "synthetic_price_semantics": (
+            "direct_biquote_eurusd_bid_ask_tick_mid_ohlc"
+            if selected_route == "DIRECT"
+            else "synthetic_cross_rate_mid_ohlc"
+        ),
         "synthetic_model_eligible_observations": eligible,
         "comparison": comparison,
         "interpretation": (

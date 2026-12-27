@@ -176,6 +176,12 @@ class BiQuoteSignalRConnection:
     symbols: tuple[str, ...]
     last_message_monotonic: float = field(default_factory=monotonic, init=False)
     last_client_ping_monotonic: float = field(default_factory=monotonic, init=False)
+    last_message_at_utc: datetime = field(default_factory=lambda: datetime.now(timezone.utc), init=False)
+    last_client_ping_at_utc: datetime | None = field(default=None, init=False)
+    last_server_ping_at_utc: datetime | None = field(default=None, init=False)
+    messages_received: int = field(default=0, init=False)
+    client_ping_count: int = field(default=0, init=False)
+    server_ping_count: int = field(default=0, init=False)
 
     @classmethod
     def open(
@@ -233,8 +239,11 @@ class BiQuoteSignalRConnection:
 
     def ping(self) -> None:
         """Send a SignalR JSON-protocol client keep-alive (message type 6)."""
-        self.websocket.send(json.dumps({"type": 6}) + "\\x1e")
+        # SignalR JSON messages require the actual U+001E record separator.
+        self.websocket.send(json.dumps({"type": 6}) + "\x1e")
         self.last_client_ping_monotonic = monotonic()
+        self.last_client_ping_at_utc = datetime.now(timezone.utc)
+        self.client_ping_count += 1
 
     def receive(self, timeout: float = 2.0) -> list[tuple[str, dict[str, Any]]]:
         """Read one message; normal socket idle timeouts return an empty list."""
@@ -242,6 +251,8 @@ class BiQuoteSignalRConnection:
             self.websocket.settimeout(timeout)
             raw = self.websocket.recv()
             self.last_message_monotonic = monotonic()
+            self.last_message_at_utc = datetime.now(timezone.utc)
+            self.messages_received += 1
         except Exception as exc:
             try:
                 import websocket
@@ -253,7 +264,15 @@ class BiQuoteSignalRConnection:
             raise
         result = []
         for frame in decode_signalr_frames(raw):
-            if frame.get("type") != 1 or frame.get("target") != "ReceiveTick":
+            message_type = frame.get("type")
+            if message_type == 6:
+                self.server_ping_count += 1
+                self.last_server_ping_at_utc = self.last_message_at_utc
+                continue
+            if message_type == 7:
+                detail = " ".join(str(frame.get("error") or "server closed SignalR connection").split())[:160]
+                raise BiQuoteError(f"biquote_signalr_server_closed:{detail}")
+            if message_type != 1 or frame.get("target") != "ReceiveTick":
                 continue
             args = frame.get("arguments")
             if isinstance(args, list) and args and isinstance(args[0], dict):

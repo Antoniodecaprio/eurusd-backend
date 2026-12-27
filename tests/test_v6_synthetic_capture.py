@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from v6.synthetic_capture import SyntheticCaptureService, _bucket_start, _fetch_history_timed
-from v6.synthetic_fx import FXQuote
+from v6.synthetic_fx import FXQuote, SyntheticQuote
 
 
 class SyntheticCaptureTests(unittest.TestCase):
@@ -206,6 +206,74 @@ class SyntheticCaptureTests(unittest.TestCase):
             [key for key in service._route_buckets if key[0] == "DIRECT"], []
         )
         self.assertEqual(len(service._raw_buffer["EURUSD"]), 1)
+
+
+    def test_finalizing_bucket_cannot_be_reopened_during_archive_write(self):
+        service = SyntheticCaptureService(enabled=False)
+        start = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        observation = SyntheticQuote(
+            base="EUR", quote="USD", bid=1.0800, ask=1.0802,
+            timestamp=start + timedelta(seconds=10),
+            component_timestamps=(start + timedelta(seconds=10),),
+            component_sources=("BiQuote:ScoreCM.com",),
+            route=("EUR", "USD"), component_skew_ms=0.0,
+            component_receipt_skew_ms=0.0, max_component_age_ms=50.0,
+            available_at=start + timedelta(seconds=10, milliseconds=50),
+            availability_timestamps_verified=True,
+        )
+        key = ("DIRECT", "M15", start)
+        service._route_buckets[key] = [observation]
+
+        def archive_during_write(route, timeframe, _candles):
+            late = SyntheticQuote(
+                base="EUR", quote="USD", bid=1.0801, ask=1.0803,
+                timestamp=start + timedelta(seconds=30),
+                component_timestamps=(start + timedelta(seconds=30),),
+                component_sources=("BiQuote:ScoreCM.com",),
+                route=("EUR", "USD"), component_skew_ms=0.0,
+                component_receipt_skew_ms=0.0, max_component_age_ms=50.0,
+                available_at=start + timedelta(minutes=16, seconds=1),
+                availability_timestamps_verified=True,
+            )
+            service._store_route_observation("DIRECT", late)
+            self.assertEqual((route, timeframe), ("DIRECT", "M15"))
+            return True
+
+        service._archive_candles = archive_during_write
+        service._finalize_due_buckets(start + timedelta(minutes=16, seconds=1))
+        self.assertIn(key, service._finalized)
+        self.assertNotIn(key, service._route_buckets)
+        self.assertEqual(service._state["late_route_observations_rejected"]["DIRECT"], 1)
+        self.assertEqual(
+            service._state["last_candle_finalization"]["DIRECT:M15"]["archive_status"],
+            "saved_or_existing",
+        )
+
+    def test_sparse_finalized_bucket_is_counted_without_creating_fake_candle(self):
+        service = SyntheticCaptureService(enabled=False)
+        start = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+        observation = SyntheticQuote(
+            base="EUR", quote="USD", bid=1.0800, ask=1.0802,
+            timestamp=start + timedelta(seconds=10),
+            component_timestamps=(start + timedelta(seconds=10),),
+            component_sources=("BiQuote:ScoreCM.com",),
+            route=("EUR", "USD"), component_skew_ms=0.0,
+            component_receipt_skew_ms=0.0, max_component_age_ms=50.0,
+            available_at=start + timedelta(seconds=10, milliseconds=50),
+            availability_timestamps_verified=True,
+        )
+        key = ("DIRECT", "M15", start)
+        service._route_buckets[key] = [observation]
+        service._archive_candles = lambda *_args: self.fail(
+            "a bucket with fewer than two observations must not be archived as OHLC"
+        )
+        service._finalize_due_buckets(start + timedelta(minutes=16, seconds=1))
+        self.assertIn(key, service._finalized)
+        self.assertEqual(service._state["candle_buckets_without_candidate_count"], 1)
+        self.assertEqual(
+            service._state["last_candle_finalization"]["DIRECT:M15"]["candidate_candles"],
+            0,
+        )
 
     def test_direct_tick_after_finalized_bucket_is_not_reopened(self):
         service = SyntheticCaptureService(enabled=False)

@@ -127,8 +127,17 @@ class SyntheticCaptureService:
             "successful_socket_connections": 0,
             "reconnect_count": 0,
             "last_connection_open_duration_ms": None,
+            "last_negotiate_duration_ms": None,
+            "last_websocket_transport_open_duration_ms": None,
+            "last_signalr_handshake_duration_ms": None,
+            "last_subscription_send_duration_ms": None,
             "last_connection_opened_at_utc": None,
             "last_subscription_request_at_utc": None,
+            "last_subscription_ack_wait_ms": None,
+            "time_to_first_tick_after_subscribe_ms": None,
+            "first_tick_after_subscribe_at_utc": None,
+            "last_client_ping_send_duration_ms": None,
+            "last_server_ping_interval_seconds": None,
             "subscription_ack_received": False,
             "subscription_ack_at_utc": None,
             "subscription_ack_error": None,
@@ -300,7 +309,25 @@ class SyntheticCaptureService:
                 result["client_ping_count"] = connection.client_ping_count
                 result["server_ping_count"] = connection.server_ping_count
                 result["socket_messages_received"] = connection.messages_received
+                result["last_client_ping_send_duration_ms"] = getattr(
+                    connection, "last_client_ping_send_duration_ms", None
+                )
+                result["last_server_ping_interval_seconds"] = getattr(
+                    connection, "last_server_ping_interval_seconds", None
+                )
                 result["last_connection_open_duration_ms"] = connection.socket_open_duration_ms
+                result["last_negotiate_duration_ms"] = getattr(
+                    connection, "negotiate_duration_ms", None
+                )
+                result["last_websocket_transport_open_duration_ms"] = getattr(
+                    connection, "websocket_transport_open_duration_ms", None
+                )
+                result["last_signalr_handshake_duration_ms"] = getattr(
+                    connection, "signalr_handshake_duration_ms", None
+                )
+                result["last_subscription_send_duration_ms"] = getattr(
+                    connection, "subscription_send_duration_ms", None
+                )
                 result["last_subscription_request_at_utc"] = (
                     connection.subscription_request_sent_at_utc.isoformat()
                     if connection.subscription_request_sent_at_utc else None
@@ -659,6 +686,18 @@ class SyntheticCaptureService:
                 "last_tick_event_to_receipt_offset_ms_by_symbol", {}
             )[symbol] = round(event_to_receipt_offset_ms, 3)
             self._state["subscription_state"] = "receiving_ticks"
+            if self._state.get("time_to_first_tick_after_subscribe_ms") is None:
+                sent_at = self._state.get("last_subscription_request_at_utc")
+                if sent_at:
+                    try:
+                        sent_at_dt = datetime.fromisoformat(sent_at.replace("Z", "+00:00"))
+                        self._state["time_to_first_tick_after_subscribe_ms"] = round(
+                            max(0.0, (received_at - sent_at_dt).total_seconds()) * 1000.0,
+                            2,
+                        )
+                        self._state["first_tick_after_subscribe_at_utc"] = received_at.isoformat()
+                    except ValueError:
+                        pass
             raw_buffer = self._raw_buffer[symbol]
             same_second_index = next(
                 (index for index in range(len(raw_buffer) - 1, -1, -1)
@@ -1064,6 +1103,19 @@ class SyntheticCaptureService:
                     self._state["successful_socket_connections"] += 1
                     self._state["last_connected_at"] = datetime.now(timezone.utc).isoformat()
                     self._state["last_connection_open_duration_ms"] = connection.socket_open_duration_ms
+                    self._state["last_negotiate_duration_ms"] = connection.negotiate_duration_ms
+                    self._state["last_websocket_transport_open_duration_ms"] = (
+                        connection.websocket_transport_open_duration_ms
+                    )
+                    self._state["last_signalr_handshake_duration_ms"] = (
+                        connection.signalr_handshake_duration_ms
+                    )
+                    self._state["last_subscription_send_duration_ms"] = (
+                        connection.subscription_send_duration_ms
+                    )
+                    self._state["last_subscription_ack_wait_ms"] = None
+                    self._state["time_to_first_tick_after_subscribe_ms"] = None
+                    self._state["first_tick_after_subscribe_at_utc"] = None
                     self._state["last_connection_opened_at_utc"] = self._state["last_connected_at"]
                     self._state["last_subscription_request_at_utc"] = (
                         connection.subscription_request_sent_at_utc.isoformat()
@@ -1092,6 +1144,12 @@ class SyntheticCaptureService:
                         client_ping_count=connection.client_ping_count,
                         server_ping_count=connection.server_ping_count,
                         socket_messages_received=connection.messages_received,
+                        last_client_ping_send_duration_ms=getattr(
+                            connection, "last_client_ping_send_duration_ms", None
+                        ),
+                        last_server_ping_interval_seconds=getattr(
+                            connection, "last_server_ping_interval_seconds", None
+                        ),
                         subscription_ack_received=connection.subscription_ack_received,
                         subscription_ack_at_utc=(
                             connection.subscription_ack_at_utc.isoformat()
@@ -1103,6 +1161,17 @@ class SyntheticCaptureService:
                         with self._lock:
                             if self._state["subscription_state"] == "subscribe_request_sent_unconfirmed":
                                 self._state["subscription_state"] = "subscription_acknowledged_waiting_for_ticks"
+                            sent_at = connection.subscription_request_sent_at_utc
+                            if sent_at and connection.subscription_ack_at_utc:
+                                self._state["last_subscription_ack_wait_ms"] = round(
+                                    max(
+                                        0.0,
+                                        (
+                                            connection.subscription_ack_at_utc - sent_at
+                                        ).total_seconds(),
+                                    ) * 1000.0,
+                                    2,
+                                )
                     if monotonic() - connection.last_message_monotonic > 60.0:
                         raise BiQuoteError("biquote_signalr_heartbeat_missing")
                     for symbol, payload in events:

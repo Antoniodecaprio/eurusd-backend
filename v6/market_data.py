@@ -531,6 +531,7 @@ def fetch_timeframe(
         "synthetic_route": quality.get("synthetic_route", candles.attrs.get("synthetic_route")),
         "source_role": quality.get("source_role", "provider_selected_market_data"),
         "alternatives_considered": quality.get("alternatives_considered", []),
+        "pairwise_discrepancies": quality.get("pairwise_discrepancies", []),
         "last_completed_candle_close_utc": quality.get("last_candle_close_utc"),
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_fetched_at_utc": quality.get("source_fetched_at_utc", candles.attrs.get("source_fetched_at_utc")),

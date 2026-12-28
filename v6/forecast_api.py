@@ -43,7 +43,7 @@ def chart_candles(provider: str = Query("twelve_data"), timeframe: str = Query("
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Twelve Data chart supports M15, H1, H4 and D1")
     try:
-        frame, metadata = fetch_timeframe(tf, minimum_candles=min(limit, 100))
+        frame, metadata = fetch_timeframe(tf, minimum_candles=limit)
         rows = [{"time": stamp.isoformat(), "open": float(row["open"]), "high": float(row["high"]),
                  "low": float(row["low"]), "close": float(row["close"]),
                  "is_forming": False, "is_complete": True}

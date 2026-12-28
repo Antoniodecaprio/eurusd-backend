@@ -26,33 +26,10 @@ logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
 
 
-@router.get("/v6/chart-analysis")
-def chart_analysis(
-    provider: str = Query("twelve_data", description="twelve_data or bybit"),
-    timeframe: str = Query("H1"),
-    limit: int = Query(300, ge=1, le=1000),
-):
-    """Return causal indicators, confirmed structure and non-executable ATR study levels."""
-    try:
-        candles = chart_candles(provider=provider, timeframe=timeframe, limit=limit)
-        from .chart_analysis import analyse_chart_candles
-        return analyse_chart_candles(candles)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Chart analysis failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail=f"Chart analysis unavailable: {type(exc).__name__}") from exc
-
-
 @router.get("/v6/chart-candles")
-def chart_candles(
-    provider: str = Query("twelve_data", description="twelve_data or bybit"),
-    timeframe: str = Query("H1", description="M15, H1, H4 or D1 for Twelve Data; Bybit also supports M1/M5"),
-    limit: int = Query(300, ge=1, le=1000),
-):
+def chart_candles(provider: str = Query("twelve_data"), timeframe: str = Query("H1"), limit: int = Query(300, ge=1, le=1000)):
     """Return isolated provider candles for the selectable V6 market chart."""
-    selected_provider = provider.strip().lower()
-    tf = timeframe.strip().upper()
+    selected_provider, tf = provider.strip().lower(), timeframe.strip().upper()
     if selected_provider not in {"twelve_data", "bybit"}:
         raise HTTPException(status_code=400, detail="Use provider=twelve_data or provider=bybit")
     if selected_provider == "bybit":
@@ -67,43 +44,43 @@ def chart_candles(
         raise HTTPException(status_code=400, detail="Twelve Data chart supports M15, H1, H4 and D1")
     try:
         frame, metadata = fetch_timeframe(tf, minimum_candles=min(limit, 100))
-        rows = []
-        for stamp, row in frame.tail(limit).iterrows():
-            rows.append({
-                "time": stamp.isoformat(),
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "is_forming": False,
-                "is_complete": True,
-            })
+        rows = [{"time": stamp.isoformat(), "open": float(row["open"]), "high": float(row["high"]),
+                 "low": float(row["low"]), "close": float(row["close"]),
+                 "is_forming": False, "is_complete": True}
+                for stamp, row in frame.tail(limit).iterrows()]
         return {
-            "status": "available" if rows else "unavailable",
-            "symbol": "EUR/USD",
+            "status": "available" if rows else "unavailable", "symbol": "EUR/USD",
             "provider": metadata.get("source", "Twelve Data selected market source"),
             "provider_family": metadata.get("provider_family", "twelve_data"),
-            "provider_instrument": "EUR/USD",
-            "instrument_type": "OTC FX research price series",
-            "timeframe": tf,
-            "candles": rows,
-            "candle_count": len(rows),
-            "latest_candle": rows[-1] if rows else None,
-            "forming_candle": None,
-            "latest_candle_is_forming": False,
-            "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
+            "provider_instrument": "EUR/USD", "instrument_type": "OTC FX research price series",
+            "timeframe": tf, "candles": rows, "candle_count": len(rows),
+            "latest_candle": rows[-1] if rows else None, "forming_candle": None,
+            "latest_candle_is_forming": False, "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
             "source_semantics": {
                 "price": "Twelve Data or selected validated direct EUR/USD research candle source",
                 "not_executable_broker_quote": True,
                 "volume": "OTC FX volume unavailable or provider-specific; do not infer centralized traded volume",
                 "forming_candle": "This REST path returns completed candles only; live quote aggregation is a separate streaming capability.",
             },
-            "quality": metadata.get("quality"),
-            "cache": metadata.get("cache"),
+            "quality": metadata.get("quality"), "cache": metadata.get("cache"),
         }
     except Exception as exc:
         logger.warning("Twelve Data chart candle request failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail=f"Twelve Data chart data unavailable: {type(exc).__name__}") from exc
+
+
+@router.get("/v6/chart-analysis")
+def chart_analysis(provider: str = Query("twelve_data"), timeframe: str = Query("H1"), limit: int = Query(300, ge=1, le=1000)):
+    """Return causal indicators, confirmed structure and non-executable ATR study levels."""
+    try:
+        candles = chart_candles(provider=provider, timeframe=timeframe, limit=limit)
+        from .chart_analysis import analyse_chart_candles
+        return analyse_chart_candles(candles)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Chart analysis failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"Chart analysis unavailable: {type(exc).__name__}") from exc
 
 
 def _build_aire_model_run_rows(forecast_payload: dict) -> list[dict]:
@@ -678,8 +655,7 @@ def forecast_validation(
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
         candles, metadata = fetch_timeframe(tf, minimum_candles=400)
-        result = walk_forward_validation(
-            candles, tf, horizons=_parse_horizons(horizons), min_train=300,
+        result = walk_forward_validation(            candles, tf, horizons=_parse_horizons(horizons), min_train=300,
             max_origins=max_origins,
         )
         result["data"] = {
@@ -1016,3 +992,144 @@ def aire_health():
         latest_arena = None
         latest_issued = None
         history_error = None
+        try:
+            history = arena_history(days=_ARENA_LOOKBACK_DAYS, limit=50)
+            records = history.get("records") or []
+            dated = [
+                (stamp, record)
+                for record in records
+                if (stamp := _aire_record_issued_at(record)) is not None
+            ]
+            if dated:
+                latest_issued, latest_arena = max(dated, key=lambda item: item[0])
+            elif records:
+                latest_arena = records[0]
+        except Exception as exc:
+            history_error = type(exc).__name__
+
+        now = datetime.now(timezone.utc)
+        open_hours = (
+            None if latest_issued is None
+            else round(_aire_fx_open_hours(latest_issued, now), 1)
+        )
+        latest_payload = (latest_arena or {}).get("payload") or (latest_arena or {}).get("forecast") or {}
+        latest_cycle_id = (
+            (latest_arena or {}).get("cycle_id")
+            or (latest_payload.get("cycle_id") if isinstance(latest_payload, dict) else None)
+            or (latest_arena or {}).get("id")
+        )
+        telemetry_complete = bool(latest_cycle_id) and all(
+            ((item.get("latest") or {}).get("cycle_id") == latest_cycle_id)
+            for item in model_rows
+        )
+        if history_error:
+            scheduler_status = "degraded"
+            scheduler_reason = f"latest_arena_cycle_lookup_failed:{history_error}"
+        elif not latest_arena:
+            scheduler_status = "stalled"
+            scheduler_reason = (
+                f"no_arena_vintage_in_last_{_ARENA_LOOKBACK_DAYS}_days: "
+                "the Arena trigger has not produced a forecast or has not run"
+            )
+        elif open_hours is not None and open_hours > _ARENA_STALL_OPEN_HOURS:
+            scheduler_status = "stalled"
+            scheduler_reason = (
+                f"latest_arena_vintage_is_{open_hours}_fx_open_hours_old "
+                f"(threshold {_ARENA_STALL_OPEN_HOURS:g}; weekend closure excluded)"
+            )
+        elif not telemetry_complete:
+            scheduler_status = "degraded"
+            scheduler_reason = "The latest Arena forecast does not yet have telemetry for every registered model."
+        else:
+            scheduler_status = "operational"
+            scheduler_reason = None
+
+        health_values = [item.get("health") for item in model_rows]
+        degraded_count = sum(value in {"degraded", "failed"} for value in health_values)
+        awaiting_count = sum(value == "awaiting_data" for value in health_values)
+        if degraded_count:
+            model_health_status = "degraded"
+        elif awaiting_count:
+            model_health_status = "awaiting_data"
+        else:
+            model_health_status = "available"
+
+        next_actions = {
+            "stalled": (
+                "Check the Arena GitHub Actions workflow run history, then restore its trigger; "
+                "re-check this endpoint after a new vintage is stored."
+            ),
+            "degraded": "Complete missing model telemetry for the latest Arena cycle, then run AIRE reflection.",
+        }
+        issued_at = latest_issued.isoformat() if latest_issued else (latest_arena or {}).get("issued_at")
+        reflection_state = scheduler_state.snapshot("aire_reflection") or {"status": "not_started_in_this_process"}
+        currency_state = scheduler_state.snapshot("currency_forecast") or {"status": "not_started_in_this_process"}
+        return {
+            "service": "EUR/USD AIRE",
+            "status": "available",
+            "model_health": {
+                "status": model_health_status, "model_count": len(model_rows),
+                "degraded_count": degraded_count, "awaiting_data_count": awaiting_count,
+                "models": model_rows,
+            },
+            "latest_reflection": latest_reflection,
+            "autonomous_scheduler_enabled": scheduler_status == "operational",
+            "autonomous_scheduler_evidence": "newest_stored_arena_vintage_and_model_telemetry",
+            "scheduler_status": scheduler_status,
+            "scheduler_control_plane": (
+                "GitHub Actions for Arena cycles; Render V6 process threads for AIRE reflection "
+                "and the hourly currency refit"
+            ),
+            "scheduler_control_plane_note": (
+                "GitHub Actions run history is not queried by this service; Arena status is inferred "
+                "from immutable stored vintages and model telemetry."
+            ),
+            "scheduler_workflow": ".github/workflows/forecast-arena.yml",
+            "scheduler_last_arena_cycle_issued_at": issued_at,
+            "scheduler_last_reflection_generated_at": (latest_reflection or {}).get("generated_at"),
+            "scheduler_reason": scheduler_reason,
+            "scheduler_next_action": next_actions.get(
+                scheduler_status, "Continue scheduled Arena cycles and the daily AIRE reflection."
+            ),
+            "arena_cycle_trigger": {
+                "status": scheduler_status, "reason": scheduler_reason,
+                "latest_vintage_issued_at": issued_at,
+                "fx_open_hours_since_latest_vintage": open_hours,
+                "stall_threshold_fx_open_hours": _ARENA_STALL_OPEN_HOURS,
+                "lookback_days": _ARENA_LOOKBACK_DAYS, "cadence_hours": 6,
+            },
+            "reflection_scheduler": reflection_state,
+            "currency_forecast_scheduler": currency_state,
+            "process": {
+                "started_at_utc": PROCESS_STARTED_AT.isoformat(),
+                "uptime_seconds": round(uptime_seconds(), 1),
+                "note": "In-process scheduler state is lost when this process restarts or a free instance spins down.",
+            },
+            "automatic_model_promotion": False,
+            "trading_enabled": False,
+        }
+    except Exception as exc:
+        logger.exception("AIRE health read failed")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "aire_health_unavailable", "reason": type(exc).__name__,
+                "trading_enabled": False,
+            },
+        ) from exc
+
+
+
+
+@router.post("/v6/aire/reflect")
+def aire_reflect(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Generate and persist a read-only reflection over matured Arena evidence."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    try:
+        from .forecast_arena import arena_history
+        from .aire.service import run_daily_reflection
+        history = arena_history(days=28, limit=2000)
+        return run_daily_reflection(history["records"])
+    except Exception as exc:
+        logger.exception("AIRE daily reflection failed")
+        raise HTTPException(status_code=502, detail=f"AIRE reflection failed: {type(exc).__name__}") from exc

@@ -212,7 +212,9 @@ class MarketDataAdapterTests(unittest.TestCase):
 
     def test_market_snapshot_still_resolves_h4_when_h1_provider_is_unavailable(self):
         from v6.data_quality import DataQuality
-        h4 = self.make_provider_frame(periods=3, freq="4h")
+        # fetch_timeframe returns normalized lowercase OHLC columns; keep the
+        # mocked resolver result aligned with that production contract.
+        h4 = self.make_provider_frame(periods=3, freq="4h").rename(columns=str.lower)
         quality = DataQuality(
             timeframe="H4", source="BiQuote synthetic EUR/USD JPY cross",
             candle_count=3, last_candle_close_utc="2026-12-16T12:00:00+00:00",

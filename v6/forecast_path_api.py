@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query
 from .market_cache import fetch_timeframe
 from .probabilistic_forecast import BAR_MINUTES, ForecastModelError, fit_adaptive
 from .forecast_products import (
+    DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
     derive_trade_plan,
     simulate_ohlc_excursions,
     summarise_simulated_paths,
@@ -407,7 +408,7 @@ def timestamped_forecast_path(
                         direction=direction, entry_price=reference,
                         stop_pips=stop_pips, target_pips=target_pips,
                         round_trip_cost_pips=round_trip_cost_pips,
-                        minimum_tp_before_sl_probability=0.60,
+                        minimum_tp_before_sl_probability=DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
                         minimum_net_reward_risk=1.25,
                         high_paths=high_paths, low_paths=low_paths,
                     )

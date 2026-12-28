@@ -36,7 +36,7 @@ class BybitMarketDataTests(unittest.TestCase):
         self.assertTrue(result["candles"][0]["is_complete"])
         self.assertTrue(result["source_semantics"]["not_spot"])
         self.assertTrue(result["source_semantics"]["not_executable_broker_quote"])
-        self.assertIn("not OTC spot", result["source_semantics"]["volume"])
+        self.assertIn("OTC FX volume", result["source_semantics"]["volume"])
 
     def test_rejects_unsupported_timeframe(self):
         with self.assertRaises(ValueError):

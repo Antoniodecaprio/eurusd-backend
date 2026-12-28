@@ -1,0 +1,59 @@
+import unittest
+
+from v6.chart_analysis import analyse_chart_candles
+
+
+class ChartAnalysisTests(unittest.TestCase):
+    def _payload(self, count=240):
+        candles = []
+        price = 1.10
+        for index in range(count):
+            # A deterministic, gently declining series with valid OHLC structure.
+            close = price - index * 0.00003
+            candles.append({
+                "time": f"2026-12-01T{index:02d}:00:00+00:00",
+                "open": close + 0.00002,
+                "high": close + 0.00008,
+                "low": close - 0.00008,
+                "close": close,
+                "is_complete": True,
+                "is_forming": False,
+            })
+        candles.append({
+            "time": "2026-12-28T12:00:00+00:00",
+            "open": 1.09, "high": 1.091, "low": 1.089, "close": 1.0905,
+            "is_complete": False, "is_forming": True,
+        })
+        return {
+            "provider": "Bybit",
+            "provider_family": "bybit_linear",
+            "timeframe": "M5",
+            "candles": candles,
+            "forming_candle": candles[-1],
+        }
+
+    def test_forming_candle_is_excluded_from_indicators_and_levels(self):
+        result = analyse_chart_candles(self._payload())
+        self.assertEqual(result["status"], "available")
+        self.assertTrue(result["forming_candle_excluded"])
+        self.assertEqual(result["completed_candle_count"], 240)
+        self.assertNotEqual(result["as_of_candle"], "2026-12-28T12:00:00+00:00")
+        self.assertFalse(result["trading_enabled"])
+
+    def test_atr_levels_are_research_only_and_not_executable(self):
+        result = analyse_chart_candles(self._payload())
+        levels = result["atr_levels"]
+        if levels is not None:
+            self.assertEqual(levels["status"], "research_only_not_executable")
+            self.assertEqual(levels["reward_risk_before_costs"], 1.5)
+            self.assertTrue(any("broker bid/ask" in item for item in levels["limitations"]))
+
+    def test_warming_when_completed_history_is_too_short(self):
+        payload = self._payload(count=12)
+        result = analyse_chart_candles(payload)
+        self.assertEqual(result["status"], "warming")
+        self.assertEqual(result["reason"], "at_least_30_completed_candles_required")
+
+
+if __name__ == "__main__":
+    unittest.main()

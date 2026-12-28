@@ -327,7 +327,7 @@ def _resolve_h4_candidates(
         add_h1(provided_source or "provided H1 source", base_h1[0], base_h1[1])
     # The fallback cascade may have returned Yahoo or Dukascopy. Fetch Twelve
     # Data independently when configured so it still enters the peer set.
-    if provided_source.lower() != "twelve data":
+    if (provided_source or "").strip().lower() != "twelve data":
         try:
             if os.getenv("TWELVE_DATA_KEY", "").strip():
                 raw = fetch_twelve_data_candles("H1")

@@ -234,6 +234,39 @@ class MarketDataAdapterTests(unittest.TestCase):
         self.assertEqual(len(result["timeframes"]["H4"]["candles"]), 3)
         self.assertEqual(result["timeframes"]["H1"]["status"], "unavailable")
 
+    def test_h4_resolves_synthetic_when_h1_base_is_absent(self):
+        synthetic_index = pd.date_range("2026-12-16T00:00:00Z", periods=3, freq="4h")
+        synthetic = pd.DataFrame({
+            "open": [1.08, 1.081, 1.082],
+            "high": [1.081, 1.082, 1.083],
+            "low": [1.079, 1.080, 1.081],
+            "close": [1.0805, 1.0815, 1.0825],
+        }, index=synthetic_index)
+        synthetic.attrs.update({
+            "source": "BiQuote synthetic EUR/USD JPY cross",
+            "synthetic_route": "JPY",
+            "provider_family": "biquote_currency_cross",
+        })
+        synthetic_quality = {
+            "ready": True,
+            "source": "BiQuote synthetic EUR/USD JPY cross",
+            "synthetic_route": "JPY",
+            "provider_family": "biquote_currency_cross",
+            "reasons": [],
+        }
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": ""}), \\
+             patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("offline")), \\
+             patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("offline")), \\
+             patch("v6.market_data._fetch_synthetic_timeframe", return_value=(synthetic, synthetic_quality)):
+            candles, metadata = fetch_timeframe(
+                "H4", now=pd.Timestamp("2026-12-16T13:00:00Z"),
+                minimum_candles=2, base_h1=None,
+            )
+        self.assertEqual(metadata["source"], "BiQuote synthetic EUR/USD JPY cross")
+        self.assertEqual(metadata["synthetic_route"], "JPY")
+        self.assertEqual(len(candles), 3)
+        self.assertTrue(metadata["quality"]["ready"])
+
     def test_h4_uses_certified_synthetic_source_only_after_primary_not_ready(self):
         index = pd.date_range("2026-12-16T04:00:00Z", periods=8, freq="1h")
         close = [1.08 + i * 0.0001 for i in range(8)]

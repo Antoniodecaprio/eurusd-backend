@@ -12,6 +12,9 @@ import numpy as np
 import pandas as pd
 
 
+DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY = 0.55
+
+
 class ForecastProductError(ValueError):
     """Invalid forecast product input."""
 
@@ -175,7 +178,7 @@ def derive_trade_plan(
     target_pips: float,
     pip_size: float = 0.0001,
     round_trip_cost_pips: float = 1.2,
-    minimum_tp_before_sl_probability: float = 0.60,
+    minimum_tp_before_sl_probability: float = DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
     minimum_net_reward_risk: float = 1.25,
     high_paths: np.ndarray | None = None,
     low_paths: np.ndarray | None = None,

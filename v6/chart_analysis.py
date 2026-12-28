@@ -1,0 +1,147 @@
+"""Causal technical overlays and chart-study levels for the V6 chart.
+
+Calculations use completed candles only. The latest forming candle remains a
+visual object and is not allowed to confirm a signal or alter ATR levels.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+
+def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return indicators, pivots and ATR-based research levels from chart candles."""
+    rows = payload.get("candles") or []
+    completed = [row for row in rows if row.get("is_complete", not row.get("is_forming", False))]
+    if len(completed) < 30:
+        return {
+            "status": "warming",
+            "reason": "at_least_30_completed_candles_required",
+            "completed_candle_count": len(completed),
+            "forming_candle_excluded": True,
+            "trading_enabled": False,
+        }
+    frame = pd.DataFrame(completed)
+    for column in ("open", "high", "low", "close"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.dropna(subset=["open", "high", "low", "close"])
+    frame = frame[(frame[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    frame = frame.sort_values("time").drop_duplicates("time", keep="last")
+    if len(frame) < 30:
+        return {"status": "warming", "reason": "insufficient_valid_completed_candles", "trading_enabled": False}
+
+    close, high, low = frame["close"], frame["high"], frame["low"]
+    ema20 = close.ewm(span=20, adjust=False, min_periods=20).mean()
+    ema50 = close.ewm(span=50, adjust=False, min_periods=50).mean()
+    ema200 = close.ewm(span=200, adjust=False, min_periods=200).mean()
+    previous_close = close.shift(1)
+    true_range = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    atr14 = true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    rsi14 = _rsi(close)
+    macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+    macd_hist = macd_line - macd_signal
+    bb_mid = close.rolling(20, min_periods=20).mean()
+    bb_std = close.rolling(20, min_periods=20).std(ddof=0)
+    latest = float(close.iloc[-1])
+    last = lambda series: float(series.iloc[-1]) if pd.notna(series.iloc[-1]) else None
+    atr = last(atr14)
+    e20, e50, e200 = last(ema20), last(ema50), last(ema200)
+    rsi = last(rsi14)
+    hist = last(macd_hist)
+    trend_bear = e20 is not None and e50 is not None and latest < e20 < e50
+    trend_bull = e20 is not None and e50 is not None and latest > e20 > e50
+    momentum_bear = rsi is not None and hist is not None and rsi < 50 and hist < 0
+    momentum_bull = rsi is not None and hist is not None and rsi > 50 and hist > 0
+    if trend_bear and momentum_bear:
+        bias = "bearish"
+    elif trend_bull and momentum_bull:
+        bias = "bullish"
+    else:
+        bias = "mixed"
+
+    # Confirmed swing levels: a pivot is included only after two right-hand
+    # candles have closed, avoiding use of a still-forming local extreme.
+    swings = []
+    h_values, l_values = high.to_numpy(), low.to_numpy()
+    for i in range(2, len(frame) - 2):
+        if h_values[i] >= max(h_values[i-2:i+3]) and h_values[i] > max(h_values[i-2:i]) and h_values[i] > max(h_values[i+1:i+3]):
+            swings.append({"type": "resistance", "price": float(h_values[i]), "time": str(frame.iloc[i]["time"])})
+        if l_values[i] <= min(l_values[i-2:i+3]) and l_values[i] < min(l_values[i-2:i]) and l_values[i] < min(l_values[i+1:i+3]):
+            swings.append({"type": "support", "price": float(l_values[i]), "time": str(frame.iloc[i]["time"])})
+    supports = sorted((x for x in swings if x["type"] == "support" and x["price"] < latest), key=lambda x: latest - x["price"])
+    resistances = sorted((x for x in swings if x["type"] == "resistance" and x["price"] > latest), key=lambda x: x["price"] - latest)
+    levels = None
+    if atr is not None and atr > 0 and bias in {"bullish", "bearish"}:
+        direction = 1 if bias == "bullish" else -1
+        entry_reference = latest
+        stop = entry_reference - direction * atr
+        target = entry_reference + direction * 1.5 * atr
+        levels = {
+            "status": "research_only_not_executable",
+            "direction": bias,
+            "reference_close": entry_reference,
+            "atr14": atr,
+            "stop_loss_reference": stop,
+            "take_profit_reference": target,
+            "risk_distance_pips": atr / 0.0001,
+            "reward_distance_pips": 1.5 * atr / 0.0001,
+            "reward_risk_before_costs": 1.5,
+            "method": "1.0x ATR stop / 1.5x ATR target from last completed close",
+            "limitations": [
+                "not a broker bid/ask quote",
+                "spread, commission, slippage and execution rules not included",
+                "not an entry instruction; structure and live broker quote confirmation required",
+            ],
+        }
+    forming = payload.get("forming_candle")
+    return {
+        "status": "available",
+        "provider": payload.get("provider"),
+        "provider_family": payload.get("provider_family"),
+        "timeframe": payload.get("timeframe"),
+        "as_of_candle": frame.iloc[-1]["time"],
+        "completed_candle_count": int(len(frame)),
+        "forming_candle_excluded": True,
+        "forming_candle_time": forming.get("time") if isinstance(forming, dict) else None,
+        "last_completed_close": latest,
+        "directional_bias": bias,
+        "trend": {
+            "ema20": e20, "ema50": e50, "ema200": e200,
+            "price_vs_ema20": "above" if e20 is not None and latest > e20 else "below" if e20 is not None else "unavailable",
+            "ema_alignment": "bearish" if e20 is not None and e50 is not None and e20 < e50 else "bullish" if e20 is not None and e50 is not None and e20 > e50 else "mixed_or_unavailable",
+        },
+        "momentum": {
+            "rsi14": rsi,
+            "macd": last(macd_line),
+            "macd_signal": last(macd_signal),
+            "macd_histogram": hist,
+        },
+        "volatility": {
+            "atr14": atr,
+            "bollinger_middle": last(bb_mid),
+            "bollinger_upper": float(bb_mid.iloc[-1] + 2 * bb_std.iloc[-1]) if pd.notna(bb_mid.iloc[-1]) and pd.notna(bb_std.iloc[-1]) else None,
+            "bollinger_lower": float(bb_mid.iloc[-1] - 2 * bb_std.iloc[-1]) if pd.notna(bb_mid.iloc[-1]) and pd.notna(bb_std.iloc[-1]) else None,
+        },
+        "structure": {
+            "nearest_supports": supports[:3],
+            "nearest_resistances": resistances[:3],
+            "confirmed_swings_only": True,
+        },
+        "atr_levels": levels,
+        "trading_enabled": False,
+    }

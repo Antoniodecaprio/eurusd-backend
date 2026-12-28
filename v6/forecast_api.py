@@ -26,6 +26,24 @@ logger = logging.getLogger("eurusd_v6.forecast")
 router = APIRouter()
 
 
+@router.get("/v6/chart-analysis")
+def chart_analysis(
+    provider: str = Query("twelve_data", description="twelve_data or bybit"),
+    timeframe: str = Query("H1"),
+    limit: int = Query(300, ge=1, le=1000),
+):
+    """Return causal indicators, confirmed structure and non-executable ATR study levels."""
+    try:
+        candles = chart_candles(provider=provider, timeframe=timeframe, limit=limit)
+        from .chart_analysis import analyse_chart_candles
+        return analyse_chart_candles(candles)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Chart analysis failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"Chart analysis unavailable: {type(exc).__name__}") from exc
+
+
 @router.get("/v6/chart-candles")
 def chart_candles(
     provider: str = Query("twelve_data", description="twelve_data or bybit"),
@@ -998,66 +1016,3 @@ def aire_health():
         latest_arena = None
         latest_issued = None
         history_error = None
-        try:
-            history = arena_history(days=_ARENA_LOOKBACK_DAYS, limit=50)
-            records = history.get("records") or []
-            dated = [
-                (stamp, record)
-                for record in records
-                if (stamp := _aire_record_issued_at(record)) is not None
-            ]
-            if dated:
-                latest_issued, latest_arena = max(dated, key=lambda item: item[0])
-            elif records:
-                latest_arena = records[0]
-        except Exception as exc:
-            history_error = type(exc).__name__
-
-        now = datetime.now(timezone.utc)
-        open_hours = (
-            None if latest_issued is None
-            else round(_aire_fx_open_hours(latest_issued, now), 1)
-        )
-        latest_payload = (latest_arena or {}).get("payload") or (latest_arena or {}).get("forecast") or {}
-        latest_cycle_id = (
-            (latest_arena or {}).get("cycle_id")
-            or (latest_payload.get("cycle_id") if isinstance(latest_payload, dict) else None)
-            or (latest_arena or {}).get("id")
-        )
-        telemetry_complete = bool(latest_cycle_id) and all(
-            ((item.get("latest") or {}).get("cycle_id") == latest_cycle_id)
-            for item in model_rows
-        )
-        if history_error:
-            scheduler_status = "degraded"
-            scheduler_reason = f"latest_arena_cycle_lookup_failed:{history_error}"
-        elif not latest_arena:
-            scheduler_status = "stalled"
-            scheduler_reason = (
-                f"no_arena_vintage_in_last_{_ARENA_LOOKBACK_DAYS}_days: "
-                "the Arena trigger has not produced a forecast or has not run"
-            )
-        elif open_hours is not None and open_hours > _ARENA_STALL_OPEN_HOURS:
-            scheduler_status = "stalled"
-            scheduler_reason = (
-                f"latest_arena_vintage_is_{open_hours}_fx_open_hours_old "
-                f"(threshold {_ARENA_STALL_OPEN_HOURS:g}; weekend closure excluded)"
-            )
-        elif not telemetry_complete:
-            scheduler_status = "degraded"
-            scheduler_reason = "The latest Arena forecast does not yet have telemetry for every registered model."
-        else:
-            scheduler_status = "operational"
-            scheduler_reason = None
-
-        health_values = [item.get("health") for item in model_rows]
-        degraded_count = sum(value in {"degraded", "failed"} for value in health_values)
-        awaiting_count = sum(value == "awaiting_data" for value in health_values)
-        if degraded_count:
-            model_health_status = "degraded"
-        elif awaiting_count:
-            model_health_status = "awaiting_data"
-        else:
-            model_health_status = "available"
-
-        next_actions = {

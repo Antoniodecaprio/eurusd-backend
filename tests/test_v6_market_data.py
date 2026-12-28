@@ -254,9 +254,9 @@ class MarketDataAdapterTests(unittest.TestCase):
             "provider_family": "biquote_currency_cross",
             "reasons": [],
         }
-        with patch.dict("os.environ", {"TWELVE_DATA_KEY": ""}), \\
-             patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("offline")), \\
-             patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("offline")), \\
+        with patch.dict("os.environ", {"TWELVE_DATA_KEY": ""}), \
+             patch("v6.market_data.dukascopy_data.fetch_candles", side_effect=RuntimeError("offline")), \
+             patch("v6.provider_comparison._fetch_yahoo", side_effect=RuntimeError("offline")), \
              patch("v6.market_data._fetch_synthetic_timeframe", return_value=(synthetic, synthetic_quality)):
             candles, metadata = fetch_timeframe(
                 "H4", now=pd.Timestamp("2026-12-16T13:00:00Z"),

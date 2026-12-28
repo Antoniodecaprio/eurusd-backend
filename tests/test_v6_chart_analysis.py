@@ -1,6 +1,7 @@
 import unittest
 
-from v6.chart_analysis import analyse_chart_candles
+from v6.chart_analysis import _rsi, analyse_chart_candles
+import pandas as pd
 
 
 class ChartAnalysisTests(unittest.TestCase):
@@ -47,6 +48,19 @@ class ChartAnalysisTests(unittest.TestCase):
             self.assertEqual(levels["status"], "research_only_not_executable")
             self.assertEqual(levels["reward_risk_before_costs"], 1.5)
             self.assertTrue(any("broker bid/ask" in item for item in levels["limitations"]))
+
+    def test_rsi_handles_zero_loss_and_flat_market_edges(self):
+        rising = pd.Series([1.0 + i * 0.001 for i in range(30)])
+        flat = pd.Series([1.0 for _ in range(30)])
+        self.assertEqual(float(_rsi(rising).iloc[-1]), 100.0)
+        self.assertEqual(float(_rsi(flat).iloc[-1]), 50.0)
+
+    def test_invalid_ohlc_rows_are_excluded(self):
+        payload = self._payload()
+        payload["candles"][100]["high"] = payload["candles"][100]["low"] - 0.01
+        result = analyse_chart_candles(payload)
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["completed_candle_count"], 239)
 
     def test_warming_when_completed_history_is_too_short(self):
         payload = self._payload(count=12)

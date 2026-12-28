@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from v6.forecast_products import (
+    DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
     ForecastProductError,
     derive_trade_plan,
     evaluate_walk_forward_archive,
@@ -75,6 +76,35 @@ class ForecastProductsTests(unittest.TestCase):
             + result["probability_ambiguous"] + result["probability_unresolved"], 1.0
         )
         self.assertAlmostEqual(result["net_reward_risk"], 11/9)
+
+    def test_default_trade_threshold_is_55_percent_and_boundary_is_inclusive(self):
+        self.assertEqual(DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY, 0.55)
+        paths = np.full((100, 1), 1.0805)
+        highs = np.full((100, 1), 1.0808)
+        lows = np.full((100, 1), 1.0790)
+        highs[:55] = 1.0816
+        lows[:55] = 1.0800
+        arguments = dict(
+            paths=paths,
+            timestamps=["2026-12-04T11:00:00Z"],
+            reference_price=1.08,
+            direction="BUY",
+            entry_price=1.08,
+            stop_pips=8,
+            target_pips=15,
+            round_trip_cost_pips=1.0,
+            high_paths=highs,
+            low_paths=lows,
+        )
+        result = derive_trade_plan(**arguments)
+        self.assertAlmostEqual(result["probability_tp_before_sl"], 0.55)
+        self.assertEqual(result["decision_rule"]["minimum_tp_before_sl_probability"], 0.55)
+        self.assertEqual(result["status"], "candidate")
+
+        stricter = derive_trade_plan(
+            **arguments, minimum_tp_before_sl_probability=0.56,
+        )
+        self.assertEqual(stricter["status"], "no_trade")
 
     def test_ohlc_excursion_simulation_produces_ordered_ranges(self):
         rng = np.random.default_rng(19)

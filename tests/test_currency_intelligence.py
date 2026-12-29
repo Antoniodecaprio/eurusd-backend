@@ -39,9 +39,16 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         index = pd.date_range("2026-01-01T00:00:00Z", periods=12, freq="h").delete(5)
         close = pd.Series(np.exp(np.arange(len(index)) * 0.001), index=index)
         targets, endpoints = _exact_horizon_log_return_targets(close, 3, "H1")
-        self.assertAlmostEqual(targets.loc[pd.Timestamp("2026-01-01T02:00:00Z")], 0.003)
-        self.assertTrue(pd.isna(targets.loc[pd.Timestamp("2026-01-01T03:00:00Z")]))
-        self.assertEqual(endpoints.loc[pd.Timestamp("2026-01-01T03:00:00Z")], pd.Timestamp("2026-01-01T06:00:00Z"))
+        self.assertAlmostEqual(
+            targets.loc[pd.Timestamp("2026-01-01T01:00:00Z")],
+            0.003,
+        )
+        # The exact 3-hour endpoint for 02:00 is 05:00, which is absent.
+        self.assertTrue(pd.isna(targets.loc[pd.Timestamp("2026-01-01T02:00:00Z")]))
+        self.assertEqual(
+            endpoints.loc[pd.Timestamp("2026-01-01T02:00:00Z")],
+            pd.Timestamp("2026-01-01T05:00:00Z"),
+        )
 
     def test_exact_horizon_targets_do_not_use_next_available_timestamp(self):
         index = pd.DatetimeIndex(["2026-01-01T00:00:00Z","2026-01-01T01:00:00Z","2026-01-01T03:00:00Z","2026-01-01T04:00:00Z"])

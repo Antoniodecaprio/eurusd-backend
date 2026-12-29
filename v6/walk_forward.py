@@ -393,7 +393,10 @@ def walk_forward_validation(
                 # baseline forecast comparison.
                 pass
             # Point-in-time prevalence baseline: training-only h-step returns.
-            training_horizon_returns = logs[horizon:origin] - logs[:origin-horizon]
+            training_horizon_returns = (
+                logs[horizon:origin] - logs[:origin-horizon]
+                if origin > horizon else np.asarray([], dtype=float)
+            )
             baseline_probability = (
                 float(np.mean(training_horizon_returns > 0))
                 if len(training_horizon_returns) >= 20 else 0.5

@@ -27,7 +27,10 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     """Return indicators, pivots and ATR-based research levels from chart candles."""
     rows = payload.get("candles") or []
-    completed = [row for row in rows if row.get("is_complete", not row.get("is_forming", False))]
+    completed = [
+        row for row in rows
+        if row.get("is_forming") is not True and row.get("is_complete", True) is not False
+    ]
     if len(completed) < 30:
         return {
             "status": "warming",
@@ -37,16 +40,21 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
             "trading_enabled": False,
         }
     frame = pd.DataFrame(completed)
+    raw_completed_count = len(frame)
     for column in ("open", "high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame["time"] = pd.to_datetime(frame["time"], utc=True, errors="coerce")
+    invalid_timestamp_count = int(frame["time"].isna().sum())
+    invalid_numeric_count = int(frame[["open", "high", "low", "close"]].isna().any(axis=1).sum())
     frame = frame.dropna(subset=["time", "open", "high", "low", "close"])
-    frame = frame[(frame[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    nonpositive = (frame[["open", "high", "low", "close"]] <= 0).any(axis=1)
     valid_ohlc = (
         (frame["high"] >= frame[["open", "close", "low"]].max(axis=1))
         & (frame["low"] <= frame[["open", "close", "high"]].min(axis=1))
     )
-    frame = frame[valid_ohlc]
+    invalid_ohlc_count = int((nonpositive | ~valid_ohlc).sum())
+    frame = frame[~nonpositive & valid_ohlc]
+    duplicate_timestamp_count = int(frame["time"].duplicated(keep="last").sum())
     frame = frame.sort_values("time").drop_duplicates("time", keep="last")
     if len(frame) < 30:
         return {"status": "warming", "reason": "insufficient_valid_completed_candles", "trading_enabled": False}
@@ -62,6 +70,20 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         (low - previous_close).abs(),
     ], axis=1).max(axis=1)
     atr14 = true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+
+    # Wilder directional movement and ADX; these are descriptive trend-strength
+    # measures, not calibrated trade probabilities.
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0.0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0.0), 0.0)
+    smoothed_plus_dm = plus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    smoothed_minus_dm = minus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    plus_di = 100.0 * smoothed_plus_dm / atr14.replace(0.0, np.nan)
+    minus_di = 100.0 * smoothed_minus_dm / atr14.replace(0.0, np.nan)
+    directional_sum = (plus_di + minus_di).replace(0.0, np.nan)
+    dx = 100.0 * (plus_di - minus_di).abs() / directional_sum
+    adx14 = dx.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     rsi14 = _rsi(close)
     macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_signal = macd_line.ewm(span=9, adjust=False).mean()
@@ -93,7 +115,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         if h_values[i] >= max(h_values[i-2:i+3]) and h_values[i] > max(h_values[i-2:i]) and h_values[i] > max(h_values[i+1:i+3]):
             swings.append({"type": "resistance", "price": float(h_values[i]), "time": pd.Timestamp(frame.iloc[i]["time"]).isoformat()})
         if l_values[i] <= min(l_values[i-2:i+3]) and l_values[i] < min(l_values[i-2:i]) and l_values[i] < min(l_values[i+1:i+3]):
-            swings.append({"type": "support", "price": float(l_values[i]), "time": str(frame.iloc[i]["time"])})
+            swings.append({"type": "support", "price": float(l_values[i]), "time": pd.Timestamp(frame.iloc[i]["time"]).isoformat()})
     supports = sorted((x for x in swings if x["type"] == "support" and x["price"] < latest), key=lambda x: latest - x["price"])
     resistances = sorted((x for x in swings if x["type"] == "resistance" and x["price"] > latest), key=lambda x: x["price"] - latest)
     levels = None
@@ -155,6 +177,25 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
             "macd": last(macd_line),
             "macd_signal": last(macd_signal),
             "macd_histogram": hist,
+        },
+        "trend_strength": {
+            "adx14": last(adx14),
+            "plus_di14": last(plus_di),
+            "minus_di14": last(minus_di),
+            "classification": (
+                "strong_trend" if last(adx14) is not None and last(adx14) >= 25.0
+                else "weak_or_range_bound" if last(adx14) is not None
+                else "warming"
+            ),
+            "convention": "ADX >= 25 is a conventional descriptive threshold; not a trade trigger",
+        },
+        "data_quality": {
+            "raw_completed_rows": int(raw_completed_count),
+            "valid_completed_rows": int(len(frame)),
+            "invalid_timestamp_rows_removed": int(invalid_timestamp_count),
+            "invalid_numeric_rows_removed": int(invalid_numeric_count),
+            "invalid_ohlc_rows_removed": int(invalid_ohlc_count),
+            "duplicate_timestamp_rows_removed": int(duplicate_timestamp_count),
         },
         "volatility": {
             "atr14": atr,

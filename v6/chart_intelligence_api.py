@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from v6.chart_analysis import analyse_chart_candles
 from v6.market_data import MarketDataError, fetch_timeframe
+from v6.data_quality import interval_delta
 
 router = APIRouter()
 
@@ -143,10 +144,34 @@ def build_chart_intelligence_payload(
         market_status = "ready"
     else:
         market_status = "not_ready"
-    latest_close = (
+    reported_close = (
         quality.get("last_candle_close_utc")
         or metadata.get("last_completed_candle_close_utc")
     )
+    expected_close = selected.index[-1] + interval_delta(timeframe)
+    expected_close = pd.Timestamp(expected_close).tz_convert("UTC")
+    reported_close_stamp = None
+    alignment_difference_seconds = None
+    if reported_close:
+        try:
+            reported_close_stamp = pd.Timestamp(reported_close)
+            reported_close_stamp = (
+                reported_close_stamp.tz_localize("UTC")
+                if reported_close_stamp.tzinfo is None
+                else reported_close_stamp.tz_convert("UTC")
+            )
+            alignment_difference_seconds = float(
+                (expected_close - reported_close_stamp).total_seconds()
+            )
+        except (TypeError, ValueError):
+            reported_close_stamp = None
+    if reported_close_stamp is None:
+        alignment_status = "unverified"
+    elif abs(alignment_difference_seconds) < 1.0:
+        alignment_status = "aligned"
+    else:
+        alignment_status = "mismatch"
+    latest_close = expected_close.isoformat()
     return {
         "schema_version": "1.0",
         "service": "eurusd-v6-chart-intelligence",
@@ -163,6 +188,12 @@ def build_chart_intelligence_payload(
             "reference_price": candles[-1]["close"],
             "alignment_key": latest_close,
             "alignment_semantics": "join_forecast_origin_to_last_completed_candle_close_utc_not_candle_open",
+            "forecast_origin_alignment": {
+                "status": alignment_status,
+                "expected_forecast_origin_utc": latest_close,
+                "provider_reported_candle_close_utc": reported_close,
+                "difference_seconds": alignment_difference_seconds,
+            },
             "price_semantics": "last_completed_research_candle_close_not_executable_bid_ask",
         },
         "provenance": {

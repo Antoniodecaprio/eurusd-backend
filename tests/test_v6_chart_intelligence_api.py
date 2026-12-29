@@ -83,6 +83,18 @@ class ChartIntelligenceContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "positive_and_finite"):
             build_chart_intelligence_payload(broken, self.metadata, timeframe="H1")
 
+    def test_short_visible_window_keeps_ema200_warmup_and_aligned_series(self):
+        result = build_chart_intelligence_payload(self.frame, self.metadata, timeframe="H1", limit=60)
+        self.assertEqual(result["market"]["returned_candle_count"], 60)
+        self.assertEqual(len(result["studies"]["indicator_series"]), 60)
+        self.assertEqual(result["studies"]["indicator_warmup_candle_count"], 360)
+        self.assertIsNotNone(result["studies"]["trend"]["ema200"])
+        self.assertIsNotNone(result["studies"]["indicator_series"][-1]["ema200"])
+        self.assertEqual(
+            result["studies"]["indicator_series"][-1]["time"],
+            result["market"]["candles"][-1]["time"],
+        )
+
     def test_chart_limit_is_bounded_in_contract_builder(self):
         for limit in (0, 29, 501):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "limit_must_be_between"):

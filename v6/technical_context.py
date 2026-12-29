@@ -328,10 +328,38 @@ def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]
                 ],
                 "warning":"Levels are descriptive projections from confirmed swings, not calibrated support, resistance or price targets.",
             }
+    # Cluster only confirmed swing prices. The tolerance scales with current
+    # ATR, while every constituent pivot remains available for audit.
+    prev_close=frame.close.shift()
+    tr=pd.concat([frame.high-frame.low,(frame.high-prev_close).abs(),(frame.low-prev_close).abs()],axis=1).max(axis=1)
+    atr=float(tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1])
+    tolerance=max(0.15*atr, 1.0*_PIP_SIZE) if np.isfinite(atr) else 1.0*_PIP_SIZE
+    clusters=[]
+    for swing in swings[-80:]:
+        price=float(swing["price"])
+        match=next((cluster for cluster in clusters if abs(cluster["mean_price"]-price)<=tolerance),None)
+        if match is None:
+            clusters.append({"prices":[price],"types":[swing["type"]],"confirmed_at":[swing["confirmed_at"]]})
+        else:
+            match["prices"].append(price)
+            match["types"].append(swing["type"])
+            match["confirmed_at"].append(swing["confirmed_at"])
+    levels=[]
+    for cluster in clusters:
+        level=float(np.mean(cluster["prices"]))
+        levels.append({
+            "price":level,"touch_count":len(cluster["prices"]),
+            "kind":"mixed" if len(set(cluster["types"]))>1 else cluster["types"][0],
+            "position":"resistance" if level>close else "support" if level<close else "at_market",
+            "tolerance_pips":float(tolerance/_PIP_SIZE),
+            "latest_confirmation":max(cluster["confirmed_at"]),
+        })
+    levels.sort(key=lambda x:abs(x["price"]-close))
     return {
         "market_structure":state,"latest_confirmed_swing_high":high,"latest_confirmed_swing_low":low,
-        "confirmed_swings":swings[-100:],"fibonacci":fib,
+        "confirmed_swings":swings[-100:],"support_resistance_levels":levels[:20],"fibonacci":fib,
         "confirmation_policy":"A pivot is available only after three subsequent completed candles; pivot_time differs from confirmed_at.",
+        "support_resistance_method":"confirmed fractal pivots clustered within max(0.15*ATR14, 1 pip); descriptive only, not a probability.",
     }
 
 

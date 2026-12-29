@@ -162,8 +162,13 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
         baseline_log_loss = float(-np.mean(
             outcomes*np.log(baseline_values)+(1-outcomes)*np.log(1-baseline_values)
         ))
+        fallback_count=sum(
+            r.get("baseline_probability_method")=="fixed_50_50_insufficient_training_history"
+            for r in records
+        )
         result["baseline"] = {
             "method":"origin_specific_training_prevalence_same_horizon",
+            "fallback_50_50_count":int(fallback_count),
             "brier_score":baseline_brier,
             "log_loss":baseline_log_loss,
         }
@@ -397,9 +402,13 @@ def walk_forward_validation(
                 logs[horizon:origin] - logs[:origin-horizon]
                 if origin > horizon else np.asarray([], dtype=float)
             )
+            baseline_has_history=len(training_horizon_returns)>=20
             baseline_probability = (
-                float(np.mean(training_horizon_returns > 0))
-                if len(training_horizon_returns) >= 20 else 0.5
+                float(np.mean(training_horizon_returns > 0)) if baseline_has_history else 0.5
+            )
+            baseline_probability_method=(
+                "origin_specific_training_prevalence_same_horizon"
+                if baseline_has_history else "fixed_50_50_insufficient_training_history"
             )
             for model in records:
                 try:
@@ -410,7 +419,8 @@ def walk_forward_validation(
                            "mean_price": exp(mean + 0.5 * variance),
                            "event": float(actual > train[-1]),
                            "probability_above": probability,
-                           "baseline_probability_above_origin": baseline_probability}
+                           "baseline_probability_above_origin": baseline_probability,
+                           "baseline_probability_method": baseline_probability_method}
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                         lo, hi = mean - z * sd, mean + z * sd
                         row[f"covered_{level}"] = float(lo <= actual <= hi)

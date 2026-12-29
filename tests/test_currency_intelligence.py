@@ -9,7 +9,7 @@ from v6.currency_intelligence import (
     CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
     _latest_aligned_pair_source_observations,
     _fractional_difference_weights, _fractional_difference_fixed_width,
-    fetch_pair_history,
+    fetch_pair_history, _fetch_twelve_data_pair,
 )
 
 
@@ -124,6 +124,59 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertEqual(len(selected), 900)
         self.assertEqual(metadata["provider"], "Twelve Data")
         self.assertIn("biquote:short_history:167", metadata["fallback_reason"])
+
+    def test_biquote_parser_excludes_timeframe_still_forming_even_without_open_flag(self):
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        payload = {"bars": [
+            {"openTime": int(stamp.timestamp() * 1000), "close": "1.0800"}
+            for stamp in index
+        ]}
+        parsed = _parse_biquote("EURGBP", payload, "H1", now=now)
+        self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
+        self.assertNotIn(pd.Timestamp("2026-12-29T06:00:00Z"), parsed.index)
+
+    @patch("v6.currency_intelligence.requests.get")
+    def test_twelve_data_pair_parser_excludes_current_unfinished_bar(self, get):
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "meta": {"symbol": "EUR/GBP"},
+            "values": [
+                {"datetime": stamp.strftime("%Y-%m-%d %H:%M:%S"), "close": "0.8550"}
+                for stamp in reversed(index)
+            ],
+        }
+        get.return_value = response
+        with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}):
+            parsed, metadata = _fetch_twelve_data_pair("EURGBP", "H1", now=now)
+        self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
+        self.assertNotIn(pd.Timestamp("2026-12-29T06:00:00Z"), parsed.index)
+        self.assertEqual(metadata["incomplete_bars_excluded"], 1)
+        self.assertTrue(metadata["open_bars_excluded"])
+
+    def test_fetch_pair_uses_twelve_data_when_long_biquote_history_misses_exact_origin(self):
+        index = pd.date_range("2026-12-01T00:00:00Z", periods=500, freq="h")
+        biquote = pd.Series(np.linspace(0.85, 0.86, 500), index=index)
+        td_index = pd.date_range("2026-12-22T00:00:00Z", periods=170, freq="h")
+        td = pd.Series(np.linspace(0.85, 0.855, 170), index=td_index)
+        expected = td_index[-1]
+        with patch(
+            "v6.currency_intelligence._fetch_biquote_pair",
+            return_value=(biquote, {"provider": "BiQuote", "provider_family": "biquote", "observations": 500}),
+        ), patch(
+            "v6.currency_intelligence._fetch_twelve_data_pair",
+            return_value=(td, {"provider": "Twelve Data", "provider_family": "twelve_data", "observations": 170}),
+        ):
+            selected, metadata = fetch_pair_history(
+                "EURGBP", "H1", expected_latest_timestamp=expected,
+            )
+        self.assertEqual(metadata["provider"], "Twelve Data")
+        self.assertEqual(selected.index[-1], expected)
+        self.assertEqual(metadata["primary_origin_alignment"], "exact")
+        self.assertNotIn("BiQuote", metadata.get("history_sources", []))
 
     def test_biquote_epoch_milliseconds_are_parsed(self):
         start = 1735689600000

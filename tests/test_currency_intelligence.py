@@ -307,6 +307,47 @@ class CurrencyIntelligenceTests(unittest.TestCase):
 
     @patch("v6.currency_intelligence.requests.get")
     @patch("v6.currency_intelligence._reserve_twelve_data_pair_request_slot")
+    def test_twelve_data_pair_cache_reuses_only_when_exact_primary_origin_is_present(self, reserve, get):
+        from v6 import currency_intelligence as currency_module
+        with currency_module._PAIR_HISTORY_CACHE_LOCK:
+            currency_module._PAIR_HISTORY_CACHE.clear()
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "meta": {"symbol": "EUR/GBP"},
+            "values": [
+                {"datetime": stamp.strftime("%Y-%m-%d %H:%M:%S"), "close": "0.8550"}
+                for stamp in reversed(index)
+            ],
+        }
+        get.return_value = response
+        expected = pd.Timestamp("2026-12-29T05:00:00Z")
+        with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}):
+            first, first_meta = _fetch_twelve_data_pair(
+                "EURGBP", "H1", now=now, expected_latest_timestamp=expected,
+            )
+            second, second_meta = _fetch_twelve_data_pair(
+                "EURGBP", "H1", now=now, expected_latest_timestamp=expected,
+            )
+        self.assertEqual(len(first), len(second))
+        self.assertEqual(first_meta["cache"]["status"], "miss")
+        self.assertEqual(second_meta["cache"]["status"], "hit")
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(reserve.call_count, 1)
+        # A different, unavailable primary origin must bypass this cache.
+        older_expected = pd.Timestamp("2026-12-29T04:00:00Z")
+        third, third_meta = _fetch_twelve_data_pair(
+            "EURGBP", "H1", now=now, expected_latest_timestamp=older_expected,
+        )
+        self.assertEqual(third_meta["cache"]["status"], "hit")
+        self.assertEqual(get.call_count, 1)
+        with currency_module._PAIR_HISTORY_CACHE_LOCK:
+            currency_module._PAIR_HISTORY_CACHE.clear()
+
+    @patch("v6.currency_intelligence.requests.get")
+    @patch("v6.currency_intelligence._reserve_twelve_data_pair_request_slot")
     @patch("v6.twelvedata._start_cooldown")
     def test_currency_pair_429_enters_shared_provider_cooldown(self, cooldown, reserve, get):
         from v6.twelvedata import TwelveDataRateLimitError

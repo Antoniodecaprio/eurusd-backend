@@ -54,6 +54,15 @@ REFERENCE_CONTEXT_CACHE_TTL_SECONDS = 3600
 _REFERENCE_CONTEXT_CACHE_LOCK = Lock()
 _REFERENCE_CONTEXT_CACHE: tuple[float, pd.DataFrame, dict[str, Any]] | None = None
 
+# A small shared cross-pair cache prevents duplicate 5,000-bar history requests
+# during repeated/manual refreshes. It is keyed by exact provider pair/timeframe
+# and only reused when it contains the exact current primary-candle origin.
+PAIR_HISTORY_CACHE_TTL_SECONDS = {"M15": 60.0, "H1": 180.0, "H4": 300.0, "D1": 900.0}
+_PAIR_HISTORY_CACHE_LOCK = Lock()
+_PAIR_HISTORY_CACHE: dict[
+    tuple[str, str], tuple[float, pd.Series, dict[str, Any]]
+] = {}
+
 
 class CurrencyIntelligenceError(RuntimeError):
     """Raised when the currency feature set cannot be constructed safely."""
@@ -242,13 +251,41 @@ def _reserve_twelve_data_pair_request_slot() -> None:
     _reserve_request_slot()
 
 
-def _fetch_twelve_data_pair(pair: str, timeframe: str, *, now: pd.Timestamp | datetime | None = None) -> tuple[pd.Series, dict[str, Any]]:
+def _fetch_twelve_data_pair(
+    pair: str,
+    timeframe: str,
+    *,
+    now: pd.Timestamp | datetime | None = None,
+    expected_latest_timestamp: Any | None = None,
+) -> tuple[pd.Series, dict[str, Any]]:
     api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
     if not api_key:
         raise CurrencyIntelligenceError("twelve_data_key_not_configured")
     tf = str(timeframe).strip().upper()
     if tf not in INTERVAL_SECONDS:
         raise CurrencyIntelligenceError("twelve_data_timeframe_unsupported")
+    expected = None
+    if expected_latest_timestamp is not None:
+        expected = pd.Timestamp(expected_latest_timestamp)
+        expected = expected.tz_localize("UTC") if expected.tzinfo is None else expected.tz_convert("UTC")
+    cache_key = (str(pair).upper(), tf)
+    now_mono = time.monotonic()
+    ttl = PAIR_HISTORY_CACHE_TTL_SECONDS[tf]
+    with _PAIR_HISTORY_CACHE_LOCK:
+        cached = _PAIR_HISTORY_CACHE.get(cache_key)
+        if cached is not None:
+            cached_at, cached_series, cached_metadata = cached
+            cache_age = max(0.0, now_mono - cached_at)
+            origin_aligned = expected is None or expected in cached_series.index
+            if cache_age <= ttl and origin_aligned:
+                metadata = dict(cached_metadata)
+                metadata["cache"] = {
+                    "status": "hit",
+                    "age_seconds": round(cache_age, 3),
+                    "ttl_seconds": ttl,
+                    "primary_origin_alignment": "exact" if expected is not None else "not_requested",
+                }
+                return cached_series.copy(deep=True), metadata
     # All EURUSD and currency-cross Twelve Data calls share one process
     # request budget. Pair-level requests must not bypass the primary market
     # adapter's Basic-plan protection.
@@ -340,7 +377,7 @@ def _fetch_twelve_data_pair(pair: str, timeframe: str, *, now: pd.Timestamp | da
     series = pd.Series(frame["close"].to_numpy(dtype=float), index=pd.DatetimeIndex(frame["timestamp"]), name=pair, dtype=float)
     if len(series) < 120:
         raise CurrencyIntelligenceError("twelve_data_insufficient_closed_bars")
-    return series, {
+    metadata = {
         "provider": "Twelve Data",
         "provider_source": "Twelve Data time_series",
         "provider_family": "twelve_data",
@@ -351,7 +388,27 @@ def _fetch_twelve_data_pair(pair: str, timeframe: str, *, now: pd.Timestamp | da
         "last_timestamp": series.index[-1].isoformat(),
         "open_bars_excluded": True,
         "completion_policy": "datetime plus timeframe duration must be no later than validation clock",
+        "cache": {
+            "status": "miss",
+            "age_seconds": 0.0,
+            "ttl_seconds": PAIR_HISTORY_CACHE_TTL_SECONDS[tf],
+            "primary_origin_alignment": "exact" if expected is not None and expected in series.index else "not_requested" if expected is None else "missing_exact_primary_origin",
+        },
     }
+    if expected is not None and expected not in series.index:
+        # Do not cache a successful provider history that cannot supply the
+        # exact current origin requested by the forecasting model.
+        return series, metadata
+    with _PAIR_HISTORY_CACHE_LOCK:
+        _PAIR_HISTORY_CACHE[cache_key] = (
+            time.monotonic(),
+            series.copy(deep=True),
+            dict(metadata),
+        )
+        while len(_PAIR_HISTORY_CACHE) > 18:
+            oldest_key = min(_PAIR_HISTORY_CACHE, key=lambda key: _PAIR_HISTORY_CACHE[key][0])
+            _PAIR_HISTORY_CACHE.pop(oldest_key, None)
+    return series, metadata
 
 
 def fetch_pair_history(pair: str, timeframe: str, *, expected_latest_timestamp: Any | None = None) -> tuple[pd.Series, dict[str, Any]]:
@@ -379,7 +436,11 @@ def fetch_pair_history(pair: str, timeframe: str, *, expected_latest_timestamp: 
     except Exception as exc:
         errors.append(f"biquote:{type(exc).__name__}")
     try:
-        series, metadata = _fetch_twelve_data_pair(pair, timeframe)
+        series, metadata = _fetch_twelve_data_pair(
+            pair,
+            timeframe,
+            expected_latest_timestamp=expected,
+        )
         aligned = expected is None or expected in series.index
         metadata["primary_origin_alignment"] = (
             "exact" if expected is not None and aligned else

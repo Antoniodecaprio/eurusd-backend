@@ -123,12 +123,33 @@ def build_chart_intelligence_payload(
         }
         for timestamp, row in selected.iterrows()
     ]
+    # Keep sufficient historical warm-up for long-lookback studies (notably
+    # EMA200), even when the visible chart requests fewer than 200 bars.
+    analysis_frame = ordered.tail(max(limit, 500))
+    analysis_candles = [
+        {
+            "time": pd.Timestamp(timestamp).isoformat(),
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "is_complete": True,
+            "is_forming": False,
+        }
+        for timestamp, row in analysis_frame.iterrows()
+    ]
     analysis = analyse_chart_candles({
         "provider": metadata.get("source"),
         "provider_family": metadata.get("provider_family"),
         "timeframe": timeframe,
-        "candles": candles,
+        "candles": analysis_candles,
     })
+    visible_times = {row["time"] for row in candles}
+    analysis["indicator_series"] = [
+        row for row in analysis.get("indicator_series", [])
+        if row.get("time") in visible_times
+    ]
+    analysis["indicator_warmup_candle_count"] = len(analysis_candles)
     quality = metadata.get("quality") or {}
     stale_fallback = bool(
         metadata.get("stale_cache_fallback")

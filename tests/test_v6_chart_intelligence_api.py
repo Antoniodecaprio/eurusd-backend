@@ -95,6 +95,28 @@ class ChartIntelligenceContractTests(unittest.TestCase):
             result["market"]["candles"][-1]["time"],
         )
 
+    def test_fibonacci_uses_swing_context_beyond_short_visible_window(self):
+        result = build_chart_intelligence_payload(self.frame, self.metadata, timeframe="H1", limit=60)
+        self.assertEqual(result["market"]["returned_candle_count"], 60)
+        self.assertEqual(result["overlays"]["fibonacci"]["status"], "available")
+
+    def test_fibonacci_downswing_retracements_and_extensions_follow_direction(self):
+        count = 360
+        index = pd.date_range("2026-01-01T00:00:00Z", periods=count, freq="1h")
+        x = np.arange(count, dtype=float)
+        close = 1.10 - 0.000002 * x + 0.0008 * np.sin(x / 9.0)
+        open_ = np.r_[close[0], close[:-1]]
+        down = pd.DataFrame({
+            "open": open_, "high": np.maximum(open_, close) + 0.00012,
+            "low": np.minimum(open_, close) - 0.00012, "close": close,
+        }, index=index)
+        result = build_fibonacci_overlay(down)
+        self.assertEqual(result["direction"], "downswing")
+        retracements = [item["price"] for item in result["levels"] if item["kind"] == "retracement"]
+        extensions = [item["price"] for item in result["levels"] if item["kind"] == "extension"]
+        self.assertTrue(all(price > result["anchors"]["low"]["price"] for price in retracements))
+        self.assertTrue(all(price <= result["anchors"]["low"]["price"] for price in extensions))
+
     def test_chart_limit_is_bounded_in_contract_builder(self):
         for limit in (0, 29, 501):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "limit_must_be_between"):

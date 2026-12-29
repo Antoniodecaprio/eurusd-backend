@@ -85,7 +85,7 @@ class SeasonalGarchTests(unittest.TestCase):
 
 
 class ForecastPathSwitchTests(unittest.TestCase):
-    def run_endpoint(self, env, timeframe="H1"):
+    def run_endpoint(self, env, timeframe="H1", include_simulation_sample=False):
         metadata = {"source": "test", "quality": {"ready": True, "stale": False}}
         with patch.dict(os.environ, env), patch(
             "v6.forecast_path_api.fetch_timeframe", return_value=(candles(), metadata)
@@ -115,6 +115,20 @@ class ForecastPathSwitchTests(unittest.TestCase):
         self.assertFalse(response["execution_enabled"])
         self.assertIn(response["trade_plan"]["signal"], {"BUY", "SELL", "HOLD"})
         self.assertEqual(response["execution_mode"], "manual_only")
+
+    def test_optional_simulation_path_sample_is_bounded_and_timestamped(self):
+        response=self.run_endpoint({"V6_VOL_MODEL":""},include_simulation_sample=True)
+        sample=response["simulation_path_sample"]
+        self.assertEqual(len(sample),7)
+        self.assertEqual(len(sample[0]["path"]),12)
+        self.assertTrue(response["simulation_path_sample_metadata"]["included"])
+
+    def test_scenario_disagreement_is_reported_as_unvalidated_range(self):
+        response=self.run_endpoint({"V6_VOL_MODEL":""})
+        disagreement=response["factor_scenarios"].get("scenario_disagreement")
+        self.assertIsNotNone(disagreement)
+        self.assertIn(disagreement["status"],{"available","insufficient_scenario_paths"})
+        self.assertIn("not a calibrated confidence interval",disagreement["interpretation"])
 
     def test_opt_in_leaves_other_timeframes_alone(self):
         response = self.run_endpoint({"V6_VOL_MODEL": "seasonal_garch"}, timeframe="H4")

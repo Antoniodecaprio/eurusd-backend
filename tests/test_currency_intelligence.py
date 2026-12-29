@@ -257,12 +257,33 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             ],
         }
         get.return_value = response
-        with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}):
+        with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}), patch(
+            "v6.currency_intelligence._reserve_twelve_data_pair_request_slot"
+        ) as reserve:
             parsed, metadata = _fetch_twelve_data_pair("EURGBP", "H1", now=now)
+        reserve.assert_called_once_with()
         self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
         self.assertNotIn(pd.Timestamp("2026-12-29T06:00:00Z"), parsed.index)
         self.assertEqual(metadata["excluded_observations"], 1)
         self.assertTrue(metadata["open_bars_excluded"])
+
+    @patch("v6.currency_intelligence.requests.get")
+    @patch("v6.currency_intelligence._reserve_twelve_data_pair_request_slot")
+    @patch("v6.twelvedata._start_cooldown")
+    def test_currency_pair_429_enters_shared_provider_cooldown(self, cooldown, reserve, get):
+        from v6.twelvedata import TwelveDataRateLimitError
+        response = Mock()
+        response.status_code = 429
+        response.headers = {"Retry-After": "120"}
+        response.text = "rate limit exceeded"
+        response.json.return_value = {"message": "rate limit exceeded"}
+        get.return_value = response
+        with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}):
+            with self.assertRaises(TwelveDataRateLimitError):
+                _fetch_twelve_data_pair("EURGBP", "H1")
+        reserve.assert_called_once_with()
+        cooldown.assert_called_once()
+        get.assert_called_once()
 
     def test_fetch_pair_uses_twelve_data_when_long_biquote_history_misses_exact_origin(self):
         index = pd.date_range("2026-12-01T00:00:00Z", periods=500, freq="h")

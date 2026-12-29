@@ -212,6 +212,12 @@ def _fetch_biquote_pair(pair: str, timeframe: str, *, now: pd.Timestamp | dateti
     }
 
 
+def _reserve_twelve_data_pair_request_slot() -> None:
+    """Share the main Twelve Data rolling-minute and daily request budget."""
+    from .twelvedata import _reserve_request_slot
+    _reserve_request_slot()
+
+
 def _fetch_twelve_data_pair(pair: str, timeframe: str, *, now: pd.Timestamp | datetime | None = None) -> tuple[pd.Series, dict[str, Any]]:
     api_key = os.getenv("TWELVE_DATA_KEY", "").strip()
     if not api_key:
@@ -219,23 +225,78 @@ def _fetch_twelve_data_pair(pair: str, timeframe: str, *, now: pd.Timestamp | da
     tf = str(timeframe).strip().upper()
     if tf not in INTERVAL_SECONDS:
         raise CurrencyIntelligenceError("twelve_data_timeframe_unsupported")
-    response = requests.get(
-        TWELVE_DATA_URL,
-        params={
-            "symbol": f"{pair[:3]}/{pair[3:]}",
-            "interval": TWELVE_INTERVALS[tf],
-            "outputsize": 5000,
-            "timezone": "UTC",
-            "format": "JSON",
-            "apikey": api_key,
-        },
-        timeout=(4, 12),
-    )
+    # All EURUSD and currency-cross Twelve Data calls share one process
+    # request budget. Pair-level requests must not bypass the primary market
+    # adapter's Basic-plan protection.
+    _reserve_twelve_data_pair_request_slot()
+    try:
+        response = requests.get(
+            TWELVE_DATA_URL,
+            params={
+                "symbol": f"{pair[:3]}/{pair[3:]}",
+                "interval": TWELVE_INTERVALS[tf],
+                "outputsize": 5000,
+                "timezone": "UTC",
+                "format": "JSON",
+                "apikey": api_key,
+            },
+            timeout=(4, 12),
+        )
+    except requests.RequestException as exc:
+        from .twelvedata import _start_cooldown
+        _start_cooldown(
+            reason="transient_failure",
+            detail=f"currency_pair_transport:{type(exc).__name__}",
+        )
+        raise CurrencyIntelligenceError(
+            f"twelve_data_pair_transport:{type(exc).__name__}"
+        ) from exc
+
+    status_code = getattr(response, "status_code", 200)
+    if isinstance(status_code, int) and status_code == 429:
+        from .twelvedata import (
+            TwelveDataRateLimitError,
+            _response_message,
+            _retry_after_seconds,
+            _start_cooldown,
+        )
+        detail = _response_message(response) or "currency pair request rate-limited"
+        cooldown = _start_cooldown(
+            _retry_after_seconds(response),
+            reason="rate_limit",
+            detail=detail,
+        )
+        raise TwelveDataRateLimitError(
+            f"currency_pair_rate_limited; cooldown_seconds={int(cooldown)}"
+        )
+    if isinstance(status_code, int) and status_code >= 500:
+        from .twelvedata import _start_cooldown
+        _start_cooldown(
+            reason="transient_failure",
+            detail=f"currency_pair_http_{status_code}",
+        )
+        raise CurrencyIntelligenceError(
+            f"twelve_data_pair_upstream_http_{status_code}"
+        )
     response.raise_for_status()
     payload = response.json()
     if payload.get("status") == "error" or not isinstance(payload.get("values"), list):
+        message = str(payload.get("message", "no_values"))[:160]
+        lower_message = message.lower()
+        if str(payload.get("code", "")) == "429" or any(
+            token in lower_message for token in (
+                "rate limit", "too many requests", "api credits",
+                "run out of api credits", "daily limit",
+            )
+        ):
+            from .twelvedata import _start_cooldown
+            _start_cooldown(
+                reason="rate_limit",
+                detail=f"currency pair provider quota: {message}",
+            )
+            raise CurrencyIntelligenceError("twelve_data_pair_quota_exhausted")
         raise CurrencyIntelligenceError(
-            f"twelve_data_rejected_pair:{str(payload.get('message', 'no_values'))[:100]}"
+            f"twelve_data_rejected_pair:{message}"
         )
     frame = pd.DataFrame(payload["values"])
     if not {"datetime", "close"}.issubset(frame.columns):

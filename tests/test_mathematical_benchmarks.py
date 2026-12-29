@@ -143,6 +143,15 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             self.assertIn("q05", result["quantiles"])
             self.assertIn("q95", result["quantiles"])
             self.assertTrue(np.isfinite(result["probability_up"]))
+            residual_diagnostics = result["residual_diagnostics"]
+            self.assertGreater(residual_diagnostics["initial_arch_lm_pvalue"], -1.0)
+            self.assertLessEqual(residual_diagnostics["initial_arch_lm_pvalue"], 1.0)
+            self.assertGreater(residual_diagnostics["standardized_residual_ljung_box_pvalue"], -1.0)
+            self.assertLessEqual(residual_diagnostics["standardized_residual_ljung_box_pvalue"], 1.0)
+            self.assertIn(
+                residual_diagnostics["adequacy_status"],
+                {"residual_diagnostics_flagged", "no_5pct_residual_diagnostic_rejection"},
+            )
 
     def test_garch_family_is_opt_in_and_origin_limited_by_default(self):
         import inspect

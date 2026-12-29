@@ -260,6 +260,10 @@ def _garch_t_forecast(
         raise ValueError("garch_variant_must_be_exclusive")
     volatility_model = "EGARCH" if egarch else "GARCH"
     asymmetric_order = 1 if (gjr or egarch) else 0
+    from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+    initial_arch_lm_stat, initial_arch_lm_pvalue, _, _ = het_arch(
+        scaled, nlags=min(10, max(2, len(scaled) // 20))
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         model = arch_model(
@@ -278,6 +282,36 @@ def _garch_t_forecast(
             options={"maxiter": 160},
         )
     convergence = int(getattr(fitted, "convergence_flag", 1))
+    standardized_residuals = np.asarray(fitted.std_resid, dtype=float)
+    standardized_residuals = standardized_residuals[np.isfinite(standardized_residuals)]
+    if len(standardized_residuals) < 100:
+        raise ValueError("garch_too_few_standardized_residuals")
+    residual_lags = min(10, max(2, len(standardized_residuals) // 20))
+    residual_ljung = acorr_ljungbox(
+        standardized_residuals, lags=[residual_lags], return_df=True
+    )
+    residual_arch_stat, residual_arch_pvalue, _, _ = het_arch(
+        standardized_residuals, nlags=residual_lags
+    )
+    residual_ljung_pvalue = float(residual_ljung["lb_pvalue"].iloc[-1])
+    residual_diagnostics = {
+        "initial_arch_lm_statistic": float(initial_arch_lm_stat),
+        "initial_arch_lm_pvalue": float(initial_arch_lm_pvalue),
+        "standardized_residual_ljung_box_statistic": float(residual_ljung["lb_stat"].iloc[-1]),
+        "standardized_residual_ljung_box_pvalue": residual_ljung_pvalue,
+        "standardized_residual_arch_lm_statistic": float(residual_arch_stat),
+        "standardized_residual_arch_lm_pvalue": float(residual_arch_pvalue),
+        "lags": int(residual_lags),
+        "pre_fit_arch_effect_detected_at_5pct": bool(initial_arch_lm_pvalue < 0.05),
+        "residual_mean_autocorrelation_detected_at_5pct": bool(residual_ljung_pvalue < 0.05),
+        "residual_arch_effect_detected_at_5pct": bool(residual_arch_pvalue < 0.05),
+        "adequacy_status": (
+            "residual_diagnostics_flagged"
+            if residual_ljung_pvalue < 0.05 or residual_arch_pvalue < 0.05
+            else "no_5pct_residual_diagnostic_rejection"
+        ),
+        "interpretation": "Diagnostics are specification checks, not proof of correct conditional distribution or out-of-sample forecast value.",
+    }
     params = fitted.params
     omega = float(params.get("omega", np.nan))
     alpha = float(params.get("alpha[1]", np.nan))
@@ -383,6 +417,7 @@ def _garch_t_forecast(
         "stationarity_measure_definition": "abs(beta)" if egarch else "alpha + beta + 0.5*gamma",
         "degrees_of_freedom": degrees,
         "convergence_flag": convergence,
+        "residual_diagnostics": residual_diagnostics,
         "stationarity_gate": (
             "abs(beta) < 0.999" if egarch else
             "omega>0; alpha>=0; beta>=0; alpha+gamma>=0; alpha+beta+0.5*gamma<0.999"

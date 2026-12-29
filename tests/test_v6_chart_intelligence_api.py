@@ -45,6 +45,9 @@ class ChartIntelligenceContractTests(unittest.TestCase):
         self.assertEqual(result["provenance"]["source"], "Twelve Data")
         self.assertFalse(result["trading_enabled"])
         self.assertIn("/v6/forecast-path", result["linked_analytics"]["forecast_path"])
+        self.assertEqual(result["linked_analytics"]["forecast_validation"], "/v6/forecast-validation")
+        self.assertEqual(result["linked_analytics"]["outcome_validation"], "/v6/outcome-validation")
+        self.assertEqual(result["linked_analytics"]["outcome_probabilities"], "/v6/outcome-probabilities")
 
     def test_fibonacci_levels_are_ordered_and_anchored_to_confirmed_swings(self):
         result = build_fibonacci_overlay(self.frame)

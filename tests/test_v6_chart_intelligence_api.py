@@ -1,9 +1,14 @@
 import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException
 
 import numpy as np
 import pandas as pd
 
-from v6.chart_intelligence_api import build_chart_intelligence_payload, build_fibonacci_overlay
+from v6.chart_intelligence_api import (
+    build_chart_intelligence_payload, build_fibonacci_overlay, chart_intelligence,
+)
 
 
 class ChartIntelligenceContractTests(unittest.TestCase):
@@ -23,7 +28,11 @@ class ChartIntelligenceContractTests(unittest.TestCase):
             "source_role": "selected_provider",
             "selected_source": "Twelve Data",
             "retrieved_at_utc": "2026-12-29T12:00:00+00:00",
-            "quality": {"ready": True, "stale": False, "broker_alignment_verified": False},
+            "quality": {
+                "ready": True, "stale": False, "broker_alignment_verified": False,
+                "market_session_status": "open",
+                "last_candle_close_utc": (index[-1] + pd.Timedelta(hours=1)).isoformat(),
+            },
             "limitations": ["research feed only"],
         }
 
@@ -55,6 +64,56 @@ class ChartIntelligenceContractTests(unittest.TestCase):
         broken = pd.concat([self.frame, self.frame.iloc[[-1]]])
         with self.assertRaises(ValueError):
             build_chart_intelligence_payload(broken, self.metadata, timeframe="H1")
+
+    def test_unordered_timestamps_are_rejected_not_silently_sorted(self):
+        broken = self.frame.iloc[::-1]
+        with self.assertRaisesRegex(ValueError, "unique_and_chronological"):
+            build_chart_intelligence_payload(broken, self.metadata, timeframe="H1")
+
+    def test_invalid_ohlc_and_nonfinite_values_are_rejected(self):
+        broken = self.frame.copy()
+        broken.iloc[10, broken.columns.get_loc("high")] = broken.iloc[10]["low"] - 0.01
+        with self.assertRaisesRegex(ValueError, "ohlc_relationships_invalid"):
+            build_chart_intelligence_payload(broken, self.metadata, timeframe="H1")
+        broken = self.frame.copy()
+        broken.iloc[10, broken.columns.get_loc("close")] = np.nan
+        with self.assertRaisesRegex(ValueError, "positive_and_finite"):
+            build_chart_intelligence_payload(broken, self.metadata, timeframe="H1")
+
+    def test_chart_limit_is_bounded_in_contract_builder(self):
+        for limit in (0, 29, 501):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "limit_must_be_between"):
+                build_chart_intelligence_payload(self.frame, self.metadata, timeframe="H1", limit=limit)
+
+    def test_alignment_key_is_completed_candle_close_not_open(self):
+        result = build_chart_intelligence_payload(self.frame, self.metadata, timeframe="H1")
+        expected = (self.frame.index[-1] + pd.Timedelta(hours=1)).isoformat()
+        self.assertEqual(result["market"]["alignment_key"], expected)
+        self.assertNotEqual(result["market"]["alignment_key"], result["market"]["latest_completed_candle_open_utc"])
+
+    def test_unknown_session_status_does_not_become_market_closed(self):
+        metadata = {**self.metadata, "quality": {**self.metadata["quality"], "market_session_status": "unknown"}}
+        result = build_chart_intelligence_payload(self.frame, metadata, timeframe="H1")
+        self.assertEqual(result["market"]["status"], "ready")
+
+    def test_closed_session_and_stale_fallback_are_distinguished(self):
+        closed = {**self.metadata, "quality": {**self.metadata["quality"], "market_session_status": "closed"}}
+        stale = {**self.metadata, "stale_cache_fallback": True}
+        self.assertEqual(build_chart_intelligence_payload(self.frame, closed, timeframe="H1")["market"]["status"], "market_closed")
+        self.assertEqual(build_chart_intelligence_payload(self.frame, stale, timeframe="H1")["market"]["status"], "stale")
+
+    @patch("v6.chart_intelligence_api.fetch_timeframe")
+    def test_endpoint_uses_existing_market_adapter_and_preserves_timeframe(self, fetch):
+        fetch.return_value = (self.frame, self.metadata)
+        result = chart_intelligence(timeframe="h1", limit=120)
+        fetch.assert_called_once_with("H1", minimum_candles=300)
+        self.assertEqual(result["timeframe"], "H1")
+        self.assertEqual(result["market"]["returned_candle_count"], 120)
+
+    def test_endpoint_rejects_unsupported_timeframe(self):
+        with self.assertRaises(HTTPException) as raised:
+            chart_intelligence(timeframe="M5", limit=120)
+        self.assertEqual(raised.exception.status_code, 400)
 
     def test_unready_source_is_not_presented_as_market_ready(self):
         metadata = {**self.metadata, "quality": {"ready": False, "stale": True}}

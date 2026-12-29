@@ -521,6 +521,8 @@ def evaluate_walk_forward_archive(
             if not np.isfinite(median) or median <= 0:
                 raise ForecastProductError("archive_median_price_must_be_positive_and_finite")
             row = {
+                "forecast_origin":origin.isoformat(),
+                "timestamp":stamp.isoformat(),
                 "actual": observed,
                 "median": median,
                 "reference": reference,
@@ -579,6 +581,58 @@ def evaluate_walk_forward_archive(
             item["brier_score"] = float(np.mean((probabilities - labels) ** 2))
             item["log_loss"] = float(-np.mean(labels * np.log(clipped) + (1.0 - labels) * np.log(1.0 - clipped)))
             item["probability_sample_count"] = int(len(probability_rows))
+
+        # Chronological split-conformal calibration: fit only on the earlier
+        # half of origins, then score the later untouched half for each lead.
+        conformal_results={}
+        ordered_rows=sorted(rows,key=lambda row:row["forecast_origin"])
+        split=len(ordered_rows)//2
+        calibration_rows=ordered_rows[:split]
+        evaluation_rows=ordered_rows[split:]
+        for level in (50,90):
+            key_lower,key_upper=f"lower_{level}",f"upper_{level}"
+            calibration_partition=[
+                {"actual":row["actual"],"lower":row[key_lower],"upper":row[key_upper]}
+                for row in calibration_rows if key_lower in row and key_upper in row
+            ]
+            evaluation_partition=[
+                row for row in evaluation_rows if key_lower in row and key_upper in row
+            ]
+            fitted=fit_split_conformal_interval_adjustment(
+                calibration_partition,nominal_coverage=level/100.0,minimum_samples=30,
+            )
+            if fitted.get("adjustment") is None or not evaluation_partition:
+                conformal_results[str(level)]={
+                    "status":fitted["status"],"calibration_sample_count":len(calibration_partition),
+                    "evaluation_sample_count":len(evaluation_partition),
+                    "nominal_coverage":level/100.0,
+                }
+                continue
+            adjustment=float(fitted["adjustment"])
+            raw_covered=[]; adjusted_covered=[]; raw_width=[]; adjusted_width=[]
+            for row in evaluation_partition:
+                lower,upper=float(row[key_lower]),float(row[key_upper])
+                adjusted_lower,adjusted_upper=apply_split_conformal_interval_adjustment(lower,upper,adjustment)
+                actual_value=float(row["actual"])
+                raw_covered.append(lower<=actual_value<=upper)
+                adjusted_covered.append(adjusted_lower<=actual_value<=adjusted_upper)
+                raw_width.append(upper-lower)
+                adjusted_width.append(adjusted_upper-adjusted_lower)
+            conformal_results[str(level)]={
+                "status":"chronological_holdout_evaluated",
+                "method":"split_conformal_symmetric_interval_adjustment",
+                "nominal_coverage":level/100.0,
+                "calibration_sample_count":len(calibration_partition),
+                "evaluation_sample_count":len(evaluation_partition),
+                "adjustment_price":adjustment,
+                "adjustment_pips":adjustment*10000.0,
+                "raw_holdout_coverage":float(np.mean(raw_covered)),
+                "conformal_holdout_coverage":float(np.mean(adjusted_covered)),
+                "raw_mean_interval_width_pips":float(np.mean(raw_width)*10000.0),
+                "conformal_mean_interval_width_pips":float(np.mean(adjusted_width)*10000.0),
+                "warning":"Calibration and evaluation are chronological partitions of this historical archive; this is still research-feed evidence, not a live calibration guarantee.",
+            }
+        item["split_conformal_calibration"]=conformal_results
         metrics[str(lead)] = item
 
     return {

@@ -1590,13 +1590,15 @@ def generate_timestamped_path_archive(
         "configured_cost_performance": _net_performance(float(round_trip_cost_pips)),
         "cost_sensitivity": [_net_performance(cost) for cost in sensitivity_costs],
         "cost_sensitivity_note": (
-            "Sensitivity re-scores the same selected trades at alternative costs; "
-            "it does not re-run candidate selection at each cost. Barrier-price fills "
-            "are assumed and gap-through slippage is not modelled."
+            "Sensitivity re-scores the same selected trades at alternative round-trip costs; "
+            "it does not re-run candidate selection at each cost. Opening gaps use the observed "
+            "OHLC open; intrabar touches use the barrier price. Broker spread, commission and "
+            "slippage beyond the observed candle gap remain assumptions."
         ),
         "interpretation": (
-            "Ambiguous same-candle double touches are treated as stop losses; "
-            "unresolved outcomes are excluded from resolved-trade P&L and reported separately."
+            "Opening gaps are scored at the candle open; same-candle double touches with an "
+            "open between barriers are treated conservatively as stop losses. Unresolved outcomes "
+            "are excluded from resolved-trade P&L and reported separately."
         ),
     }
     return {

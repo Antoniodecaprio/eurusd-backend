@@ -849,11 +849,14 @@ def build_currency_features(
         usd_intraday, usd_dispersion, usd_intraday_breadth = _robust_cross_section(
             pair_returns[usd_available], 3
         )
-    eur_official = features.get("ecb_eur_strength_return", pd.Series(np.nan, index=index))
-    usd_official = features.get("ecb_usd_strength_return", pd.Series(np.nan, index=index))
-    eur_return = eur_intraday.combine_first(eur_official)
-    usd_return = usd_intraday.combine_first(usd_official)
-    relative_return = eur_return - usd_return
+    # Intraday currency strength must remain frequency-consistent. Do not
+    # substitute slow official daily returns into a missing intraday leg: that
+    # can manufacture a mixed-frequency relative return and make missing pair
+    # coverage look like a valid short-horizon signal. Official series remain
+    # separate, explicitly named slow-context features in the feature frame.
+    eur_return = eur_intraday
+    usd_return = usd_intraday
+    relative_return = eur_intraday - usd_intraday
     aligned_count = int(relative_return.notna().sum())
     if aligned_count < 400:
         pair_overlap = {
@@ -883,12 +886,11 @@ def build_currency_features(
             "insufficient_aligned_currency_strength_history:"
             + str(diagnostics)
         )
-    eur_breadth_official = features.get("ecb_eur_breadth", pd.Series(np.nan, index=index))
-    usd_breadth_official = features.get("ecb_usd_breadth", pd.Series(np.nan, index=index))
-    eur_breadth = eur_intraday_breadth.combine_first(eur_breadth_official)
-    usd_breadth = usd_intraday_breadth.combine_first(usd_breadth_official)
-    eur_dispersion = eur_dispersion.fillna(0.0)
-    usd_dispersion = usd_dispersion.fillna(0.0)
+    # Breadth and dispersion are intraday basket statistics. Missing basket
+    # coverage remains NaN here so the downstream missingness flags can preserve
+    # the distinction between "no data" and "zero dispersion".
+    eur_breadth = eur_intraday_breadth
+    usd_breadth = usd_intraday_breadth
     features["eur_pair_coverage"] = pair_returns[eur_available].notna().sum(axis=1) if eur_available else 0
     features["usd_pair_coverage"] = pair_returns[usd_available].notna().sum(axis=1) if usd_available else 0
     features["eur_strength_return"] = eur_return
@@ -1064,7 +1066,9 @@ def build_currency_features(
     metadata = {
         "eur_pairs_used": eur_available,
         "usd_pairs_used": usd_available,
-        "official_daily_context_fallback": bool(reference_context is not None and not reference_context.empty),
+        "official_daily_context_fallback": False,
+        "slow_reference_context_available": bool(reference_context is not None and not reference_context.empty),
+        "slow_reference_used_as_intraday_strength_fallback": False,
         "pair_count": len(eur_available) + len(usd_available),
         "latest": latest_summary,
         "features": list(features.columns),

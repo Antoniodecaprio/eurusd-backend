@@ -587,6 +587,104 @@ def _moving_block_bootstrap_improvement(
     }
 
 
+def _probability_skill_comparison(
+    candidate_rows: list[dict[str, Any]],
+    reference_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare Brier/log loss against another probability baseline on exact origins."""
+    reference_by_origin = {row["origin"]: row for row in reference_rows}
+    common = [row for row in candidate_rows if row["origin"] in reference_by_origin]
+    reference = [reference_by_origin[row["origin"]] for row in common]
+    if not common:
+        return {"status": "no_common_origins", "n_common_origins": 0}
+    candidate_p = np.clip(
+        np.asarray([row["probability_up"] for row in common], dtype=float),
+        1e-8, 1.0 - 1e-8,
+    )
+    reference_p = np.clip(
+        np.asarray([row["probability_up"] for row in reference], dtype=float),
+        1e-8, 1.0 - 1e-8,
+    )
+    y = np.asarray([row["actual_up"] for row in common], dtype=float)
+    candidate_brier = (candidate_p - y) ** 2
+    reference_brier = (reference_p - y) ** 2
+    candidate_log = -(
+        y * np.log(candidate_p) + (1.0 - y) * np.log(1.0 - candidate_p)
+    )
+    reference_log = -(
+        y * np.log(reference_p) + (1.0 - y) * np.log(1.0 - reference_p)
+    )
+    bootstrap = {
+        str(length): _moving_block_bootstrap_improvement(
+            reference_brier,
+            candidate_brier,
+            block_length=length,
+            seed=20261400 + length,
+        )
+        for length in (1, 3, 5)
+    }
+    fold_boundary = len(common) // 2
+    folds = []
+    for name, selection in (
+        ("early", slice(0, fold_boundary)),
+        ("late", slice(fold_boundary, len(common))),
+    ):
+        cp, rp, outcomes = candidate_p[selection], reference_p[selection], y[selection]
+        if len(outcomes) == 0:
+            folds.append({"fold": name, "n": 0, "brier_skill": None})
+            continue
+        cb, rb = (cp - outcomes) ** 2, (rp - outcomes) ** 2
+        folds.append({
+            "fold": name,
+            "n": int(len(outcomes)),
+            "candidate_brier": float(np.mean(cb)),
+            "reference_brier": float(np.mean(rb)),
+            "brier_skill": float(1.0 - np.mean(cb) / np.mean(rb)) if np.mean(rb) > 0 else None,
+            "candidate_log_loss": float(np.mean(
+                -(outcomes * np.log(cp) + (1.0 - outcomes) * np.log(1.0 - cp))
+            )),
+            "reference_log_loss": float(np.mean(
+                -(outcomes * np.log(rp) + (1.0 - outcomes) * np.log(1.0 - rp))
+            )),
+        })
+    positive_both = bool(
+        len(folds) == 2 and all(fold["n"] > 0 for fold in folds)
+        and all(fold.get("brier_skill") is not None and fold["brier_skill"] > 0 for fold in folds)
+    )
+    robust_bootstrap = bool(all(
+        value.get("status") == "estimated"
+        and value.get("lower_95") is not None
+        and value["lower_95"] > 0
+        for value in bootstrap.values()
+    ))
+    return {
+        "status": "provisional" if len(common) < 30 else "evaluated",
+        "n_common_origins": int(len(common)),
+        "candidate_brier": float(np.mean(candidate_brier)),
+        "historical_prevalence_brier": float(np.mean(reference_brier)),
+        "brier_skill": (
+            float(1.0 - np.mean(candidate_brier) / np.mean(reference_brier))
+            if np.mean(reference_brier) > 0 else None
+        ),
+        "candidate_log_loss": float(np.mean(candidate_log)),
+        "historical_prevalence_log_loss": float(np.mean(reference_log)),
+        "log_loss_skill": (
+            float(1.0 - np.mean(candidate_log) / np.mean(reference_log))
+            if np.mean(reference_log) > 0 else None
+        ),
+        "chronological_folds": folds,
+        "paired_brier_bootstrap_by_block_length": bootstrap,
+        "positive_brier_skill_in_both_folds": positive_both,
+        "robust_positive_bootstrap_all_block_lengths": robust_bootstrap,
+        "promotion_gate_passed": bool(
+            len(common) >= 30 and positive_both and robust_bootstrap
+            and np.mean(candidate_log) <= np.mean(reference_log)
+        ),
+        "origin_alignment": "exact timestamp intersection; no candidate-only or reference-only samples",
+        "reference": "rolling training-only up-frequency from the last 30 non-overlapping 72-bar labels",
+    }
+
+
 def _skill_report(
     candidate_rows: list[dict[str, Any]],
     baseline_rows: list[dict[str, Any]],
@@ -970,9 +1068,29 @@ def evaluate_mathematical_benchmarks(
         candidate_rows = rows_by_model[name]
         metrics = _metric_row(candidate_rows)
         comparison = _skill_report(candidate_rows, baseline)
+        prevalence_comparison = _probability_skill_comparison(
+            candidate_rows,
+            rows_by_model["PAST_PREVALENCE"],
+        )
+        if name != "PAST_PREVALENCE":
+            directional_pass = bool(
+                comparison.get("directional_promotion_eligible")
+                and prevalence_comparison.get("promotion_gate_passed")
+            )
+            comparison["directional_promotion_eligible"] = directional_pass
+            comparison["promotion_eligible"] = bool(
+                directional_pass or comparison.get("variance_promotion_eligible")
+            )
+            if not prevalence_comparison.get("promotion_gate_passed"):
+                comparison.setdefault("promotion_failure_reasons", []).append(
+                    "historical_prevalence_benchmark_not_beaten"
+                )
+        else:
+            comparison["historical_prevalence_self_comparison"] = True
         models[name] = {
             "metrics": metrics,
             "versus_zero_return_ewma": comparison,
+            "versus_historical_prevalence": prevalence_comparison,
             "fit_failures": failures[name],
             "paired_origin_policy": "exact origin timestamp intersection",
             "sample_scope": "all origins" if len(candidate_rows) == len(baseline) else "model-specific subset; paired baseline recomputed on same origins",
@@ -985,6 +1103,11 @@ def evaluate_mathematical_benchmarks(
         "horizon_bars": horizon,
         "horizon_definition": "the exact 72nd subsequent completed H1 candle; weekends do not change the bar count",
         "origin_count_available": len(origins),
+        "historical_prevalence_baseline": {
+            "model": "PAST_PREVALENCE",
+            "probability_method": "rolling training-only up-frequency over at most 30 non-overlapping 72-bar labels",
+            "metrics": _metric_row(rows_by_model["PAST_PREVALENCE"]),
+        },
         "zero_return_baseline": {
             "model": "ZERO_RETURN_EWMA",
             "mean_log_return": 0.0,

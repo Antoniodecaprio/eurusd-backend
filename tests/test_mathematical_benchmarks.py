@@ -79,6 +79,34 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertGreater(result["lower_95"], 0.0)
         self.assertEqual(result["n"], 40)
 
+    def test_probability_skill_comparison_beats_rolling_prevalence_on_same_origins(self):
+        reference, candidate = [], []
+        for i in range(40):
+            outcome = int(i % 2 == 1)
+            base = {
+                "origin": str(i),
+                "actual_up": outcome,
+                "probability_up": 0.65 if outcome else 0.35,
+            }
+            reference.append(dict(base))
+            candidate.append({
+                **base,
+                "probability_up": 0.85 if outcome else 0.15,
+            })
+        result = _probability_skill_comparison(candidate, reference)
+        self.assertEqual(result["n_common_origins"], 40)
+        self.assertGreater(result["brier_skill"], 0.0)
+        self.assertTrue(result["positive_brier_skill_in_both_folds"])
+        self.assertTrue(result["robust_positive_bootstrap_all_block_lengths"])
+        self.assertTrue(result["promotion_gate_passed"])
+
+    def test_probability_skill_comparison_refuses_mismatched_origin_samples(self):
+        reference = [{"origin": "a", "actual_up": 1, "probability_up": 0.6}]
+        candidate = [{"origin": "b", "actual_up": 1, "probability_up": 0.9}]
+        result = _probability_skill_comparison(candidate, reference)
+        self.assertEqual(result["status"], "no_common_origins")
+        self.assertEqual(result["n_common_origins"], 0)
+
     def test_skill_report_intersects_identical_origin_timestamps(self):
         base, candidate = [], []
         for i in range(40):
@@ -192,6 +220,8 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertIn("SHRUNK_DRIFT_EWMA", result["models"])
         self.assertIn("HAR_RV_ZERO_DRIFT", result["models"])
         self.assertIn("PAST_PREVALENCE", result["models"])
+        self.assertIn("historical_prevalence_baseline", result)
+        self.assertIn("versus_historical_prevalence", result["models"]["SHRUNK_DRIFT_EWMA"])
         self.assertIn("qlike", result["zero_return_baseline"]["metrics"])
         self.assertFalse(result["automatic_promotion"])
         self.assertFalse(result["trading_enabled"])

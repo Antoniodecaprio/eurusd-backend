@@ -91,6 +91,29 @@ class ChartIntelligenceContractTests(unittest.TestCase):
         self.assertEqual(result["market"]["alignment_key"], expected)
         self.assertNotEqual(result["market"]["alignment_key"], result["market"]["latest_completed_candle_open_utc"])
 
+    def test_forecast_origin_alignment_flags_metadata_disagreement(self):
+        metadata = {
+            **self.metadata,
+            "quality": {
+                **self.metadata["quality"],
+                "last_candle_close_utc": "2026-12-29T00:00:00+00:00",
+            },
+        }
+        result = build_chart_intelligence_payload(self.frame, metadata, timeframe="H1")
+        alignment = result["market"]["forecast_origin_alignment"]
+        self.assertEqual(alignment["status"], "mismatch")
+        self.assertNotEqual(alignment["difference_seconds"], 0.0)
+
+    def test_manual_drawing_catalogue_is_explicitly_not_server_analysis(self):
+        result = build_chart_intelligence_payload(self.frame, self.metadata, timeframe="H1")
+        capabilities = result["capabilities"]
+        self.assertTrue(capabilities["manual_objects_are_client_drawings"])
+        types = {item["type"] for item in capabilities["manual_chart_objects"]}
+        self.assertIn("fibonacci_channel", types)
+        self.assertIn("long_position", types)
+        self.assertIn("elliott_wave_labels", types)
+        self.assertIn("reliable_spot_fx_vwap", capabilities["not_claimed_as_available_without_additional_data"])
+
     def test_unknown_session_status_does_not_become_market_closed(self):
         metadata = {**self.metadata, "quality": {**self.metadata["quality"], "market_session_status": "unknown"}}
         result = build_chart_intelligence_payload(self.frame, metadata, timeframe="H1")

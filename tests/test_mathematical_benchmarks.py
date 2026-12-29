@@ -148,6 +148,8 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             self.assertLessEqual(residual_diagnostics["initial_arch_lm_pvalue"], 1.0)
             self.assertGreater(residual_diagnostics["standardized_residual_ljung_box_pvalue"], -1.0)
             self.assertLessEqual(residual_diagnostics["standardized_residual_ljung_box_pvalue"], 1.0)
+            self.assertGreaterEqual(residual_diagnostics["pre_fit_return_ljung_box_pvalue"], 0.0)
+            self.assertLessEqual(residual_diagnostics["pre_fit_return_ljung_box_pvalue"], 1.0)
             self.assertIn(
                 residual_diagnostics["adequacy_status"],
                 {"residual_diagnostics_flagged", "no_5pct_residual_diagnostic_rejection"},

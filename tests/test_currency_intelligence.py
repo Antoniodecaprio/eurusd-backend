@@ -310,7 +310,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
 
     @patch("v6.currency_intelligence.requests.get")
     @patch("v6.currency_intelligence._reserve_twelve_data_pair_request_slot")
-    def test_twelve_data_pair_cache_reuses_only_when_exact_primary_origin_is_present(self):
+    def test_twelve_data_pair_cache_reuses_only_when_exact_primary_origin_is_present(self, reserve, get):
         from v6 import currency_intelligence as currency_module
         with currency_module._PAIR_HISTORY_CACHE_LOCK:
             currency_module._PAIR_HISTORY_CACHE.clear()

@@ -13,7 +13,7 @@ from v6.forecast_path_api import (
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 from v6.technical_context import build_chart_analysis
-from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike
+from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike, _sequential_probability_shrinkage
 
 
 def candles(n=3000, seed=5, busy_hours=(13, 14, 15)):
@@ -275,3 +275,25 @@ class VolatilityValidationTests(unittest.TestCase):
     def test_qlike_rejects_zero_variance(self):
         with self.assertRaises(ValueError):
             _qlike(0.0,0.0001)
+
+
+class SequentialShrinkageTests(unittest.TestCase):
+    def test_shrinkage_uses_prior_origins_and_can_reject_bad_directional_information(self):
+        records=[]
+        for i in range(60):
+            event=float(i%2)
+            records.append({
+                "event":event,"probability_above":0.9,
+                "baseline_probability_above_origin":0.5,
+            })
+        result=_sequential_probability_shrinkage(records,min_history=20)
+        self.assertEqual(result["status"],"sequential_out_of_sample_diagnostic")
+        self.assertEqual(result["evaluation_count"],40)
+        self.assertEqual(result["mean_selected_lambda"],0.0)
+        self.assertGreater(result["brier_skill_vs_raw_model"],0.0)
+        self.assertIn("prior chronological",result["method"])
+
+    def test_shrinkage_refuses_to_claim_results_without_prior_history(self):
+        result=_sequential_probability_shrinkage([],min_history=20)
+        self.assertEqual(result["status"],"insufficient_prior_oos_history")
+        self.assertEqual(result["evaluation_count"],0)

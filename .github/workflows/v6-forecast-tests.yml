@@ -1,0 +1,27 @@
+name: V6 forecast tests
+
+on:
+  push:
+    branches: [v6-development]
+  pull_request:
+    branches: [v6-development]
+
+jobs:
+  forecast-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-v6.txt
+      - name: Install V6 runtime dependencies
+        run: python -m pip install -r requirements-v6.txt
+      - name: Test seasonal GARCH and demo signal selection
+        run: python -m unittest discover -s tests -p "test_v6_seasonal_garch_and_ou_gate.py" -v
+      - name: Test forecast path API
+        run: python -m unittest discover -s tests -p "test_v6_forecast_path_api.py" -v
+      - name: Test probabilistic forecast and OU selection
+        run: python -m unittest discover -s tests -p "test_v6_probabilistic_forecast.py" -v

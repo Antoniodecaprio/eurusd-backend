@@ -13,7 +13,6 @@ from v6.currency_intelligence import (
     fetch_pair_history, _fetch_twelve_data_pair, _strict_one_bar_log_returns,
     _select_archive_backfill_pairs,
     _build_predictive_distribution,
-
 )
 
 
@@ -242,6 +241,45 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         parsed = _parse_biquote("EURGBP", payload, "H1", now=now)
         self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
         self.assertNotIn(pd.Timestamp("2026-12-29T06:00:00Z"), parsed.index)
+
+    def test_biquote_parser_recognises_nanosecond_epoch_timestamps(self):
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        payload = {"bars": [
+            {"openTime": int(stamp.value), "close": "1.0800"}
+            for stamp in index
+        ]}
+        parsed = _parse_biquote("EURGBP", payload, "H1", now=now)
+        self.assertEqual(parsed.index[0], index[0])
+        self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
+
+    def test_biquote_parser_treats_string_false_as_closed_and_true_as_open(self):
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        payload = {"bars": [
+            {
+                "openTime": int(stamp.timestamp() * 1000),
+                "close": "1.0800",
+                "isOpen": "true" if i == len(index) - 1 else "false",
+            }
+            for i, stamp in enumerate(index)
+        ]}
+        parsed = _parse_biquote("EURGBP", payload, "H1", now=now)
+        self.assertEqual(len(parsed), 126)
+        self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
+
+    def test_biquote_parser_rejects_unrecognised_numeric_timestamp_scale(self):
+        now = pd.Timestamp("2026-12-29T06:30:00Z")
+        index = pd.date_range("2026-12-24T00:00:00Z", periods=127, freq="h")
+        payload = {"bars": [
+            {"openTime": 123456789, "close": "1.0800"}
+            for _ in index
+        ]}
+        with self.assertRaisesRegex(
+            CurrencyIntelligenceError,
+            "biquote_numeric_timestamp_unit_unrecognised",
+        ):
+            _parse_biquote("EURGBP", payload, "H1", now=now)
 
     @patch("v6.currency_intelligence.requests.get")
     def test_twelve_data_pair_parser_excludes_current_unfinished_bar(self, get):

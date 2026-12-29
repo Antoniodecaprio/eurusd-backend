@@ -163,13 +163,37 @@ def _parse_biquote(pair: str, payload: dict[str, Any], timeframe: str = "H1", *,
     if pd.api.types.is_numeric_dtype(raw_time):
         numeric_time = pd.to_numeric(raw_time, errors="coerce")
         median_time = float(numeric_time.dropna().median()) if numeric_time.notna().any() else 0.0
-        unit = "ms" if median_time > 1e12 else "s" if median_time > 1e9 else "ns"
+        if median_time >= 1e17:
+            unit = "ns"
+        elif median_time >= 1e12:
+            unit = "ms"
+        elif median_time >= 1e9:
+            unit = "s"
+        else:
+            raise CurrencyIntelligenceError("biquote_numeric_timestamp_unit_unrecognised")
         frame["timestamp"] = pd.to_datetime(numeric_time, unit=unit, utc=True, errors="coerce")
     else:
         frame["timestamp"] = pd.to_datetime(raw_time, utc=True, errors="coerce")
     frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
     if "isOpen" in frame.columns:
-        frame = frame[~frame["isOpen"].fillna(False).astype(bool)]
+        def parse_open_flag(value: Any) -> bool | None:
+            if isinstance(value, (bool, np.bool_)):
+                return bool(value)
+            if isinstance(value, (int, float, np.integer, np.floating)):
+                numeric = float(value)
+                return bool(numeric != 0.0) if np.isfinite(numeric) else None
+            if isinstance(value, str):
+                token = value.strip().casefold()
+                if token in {"true", "1", "yes", "open", "active"}:
+                    return True
+                if token in {"false", "0", "no", "closed", "complete", "completed"}:
+                    return False
+            return None
+
+        parsed_open = frame["isOpen"].map(parse_open_flag)
+        # Only an explicitly open provider bar is removed here. Missing or
+        # unfamiliar flags are decided independently by timestamp + interval.
+        frame = frame.loc[parsed_open.ne(True)]
     frame = frame.dropna(subset=["timestamp", "close"])
     frame = frame[frame["close"] > 0].sort_values("timestamp")
     frame = frame.drop_duplicates("timestamp", keep="last")

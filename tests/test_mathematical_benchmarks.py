@@ -4,6 +4,7 @@ import pandas as pd
 
 from v6.mathematical_benchmarks import (
     _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
+    _past_only_volatility_regime,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
     _moving_block_bootstrap_improvement, _skill_report,
     evaluate_mathematical_benchmarks,
@@ -25,6 +26,16 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             daily_half_life,
             places=10,
         )
+
+    def test_volatility_regime_uses_only_past_training_returns(self):
+        rng = np.random.default_rng(101)
+        returns = rng.normal(0.0, 0.0005, 500)
+        result = _past_only_volatility_regime(returns)
+        changed_after_origin = np.r_[returns, rng.normal(0.0, 0.02, 100)]
+        same_at_origin = _past_only_volatility_regime(changed_after_origin[:len(returns)])
+        self.assertEqual(result["label"], same_at_origin["label"])
+        self.assertEqual(result["current_trailing_realized_variance"], same_at_origin["current_trailing_realized_variance"])
+        self.assertFalse(result["uses_future_observations"])
 
     def test_ewma_variance_is_causal_and_positive(self):
         rng = np.random.default_rng(10)

@@ -125,6 +125,37 @@ def _probability_reliability(rows: list[dict[str, Any]], bins: int = 10) -> dict
     }
 
 
+def _past_only_volatility_regime(
+    training_returns: np.ndarray,
+    *,
+    lookback_bars: int = 24,
+    high_quantile: float = 0.75,
+) -> dict[str, Any]:
+    """Classify only from completed returns before the forecast origin."""
+    values = np.asarray(training_returns, dtype=float).reshape(-1)
+    width = int(lookback_bars)
+    if width < 2 or len(values) < width * 3 or not np.isfinite(values).all():
+        raise ValueError("volatility_regime_insufficient_training_returns")
+    rolling_rv = np.asarray([
+        float(np.sum(values[i-width+1:i+1] ** 2))
+        for i in range(width - 1, len(values))
+    ], dtype=float)
+    if len(rolling_rv) < 3 or not np.isfinite(rolling_rv).all():
+        raise ValueError("volatility_regime_invalid_rolling_variance")
+    threshold = float(np.quantile(rolling_rv, float(high_quantile)))
+    current = float(rolling_rv[-1])
+    return {
+        "label": "high_volatility" if current >= threshold else "normal_volatility",
+        "lookback_bars": width,
+        "high_quantile": float(high_quantile),
+        "current_trailing_realized_variance": current,
+        "training_high_volatility_threshold": threshold,
+        "training_windows": int(len(rolling_rv)),
+        "classification_timestamp_policy": "uses only returns ending at forecast origin",
+        "uses_future_observations": False,
+    }
+
+
 def _ewma_one_bar_variance(returns: np.ndarray, decay: float = EWMA_LAMBDA) -> float:
     """RiskMetrics-style zero-mean EWMA conditional variance."""
     values = np.asarray(returns, dtype=float).reshape(-1)
@@ -533,6 +564,30 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
             base_qlike, candidate_qlike, block_length=3, seed=20261231,
         ),
     }
+    regime_breakdown = {}
+    for regime in ("normal_volatility", "high_volatility"):
+        regime_candidate = [row for row in common if row.get("volatility_regime") == regime]
+        regime_base = [base_by_origin[row["origin"]] for row in regime_candidate]
+        if regime_candidate:
+            candidate_regime_metrics = _metric_row(regime_candidate)
+            baseline_regime_metrics = _metric_row(regime_base)
+            regime_breakdown[regime] = {
+                "n_common_origins": len(regime_candidate),
+                "candidate": candidate_regime_metrics,
+                "zero_return_ewma_baseline": baseline_regime_metrics,
+                "brier_skill": (
+                    1.0 - candidate_regime_metrics["brier_score"] / baseline_regime_metrics["brier_score"]
+                    if baseline_regime_metrics["brier_score"] > 0 else None
+                ),
+                "qlike_skill": (
+                    1.0 - candidate_regime_metrics["qlike"] / baseline_regime_metrics["qlike"]
+                    if baseline_regime_metrics["qlike"] > 0 else None
+                ),
+                "interpretation": "descriptive only; regime labels are computed from data available at the origin",
+            }
+        else:
+            regime_breakdown[regime] = {"status": "no_common_origins", "n_common_origins": 0}
+
     n = len(common)
     fold_boundary = n // 2
     folds = []
@@ -567,6 +622,7 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
         "skill_vs_zero_return": skill,
         "paired_block_bootstrap": bootstrap,
         "chronological_folds": folds,
+        "volatility_regime_breakdown": regime_breakdown,
         "positive_brier_skill_in_both_folds": positive_both,
         "promotion_eligible": promotion_eligible,
         "promotion_policy": (
@@ -634,12 +690,15 @@ def evaluate_mathematical_benchmarks(
         realized_variance = float(np.sum(future_returns ** 2))
         if not np.isfinite(actual) or not np.isfinite(realized_variance) or realized_variance <= 0:
             continue
+        regime = _past_only_volatility_regime(train_returns)
         common = {
             "origin": str(frame.index[origin].isoformat()),
             "target_timestamp": str(frame.index[origin + horizon].isoformat()),
             "actual_return": actual,
             "actual_up": int(actual > 0.0),
             "realized_variance": realized_variance,
+            "volatility_regime": regime["label"],
+            "volatility_regime_diagnostics": regime,
         }
         try:
             one_bar_variance = _ewma_one_bar_variance(train_returns)

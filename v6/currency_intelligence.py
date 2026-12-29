@@ -634,7 +634,8 @@ def _robust_cross_section(matrix: pd.DataFrame, minimum: int) -> tuple[pd.Series
     breadth = np.full(len(matrix), np.nan, dtype=float)
     for row_index in np.flatnonzero(valid):
         row = values[row_index, finite[row_index]]
-        median = float(np.median(row))        mad = float(np.median(np.abs(row - median)))
+        median = float(np.median(row))
+        mad = float(np.median(np.abs(row - median)))
         clipped = np.clip(row, median - 3.0 * max(mad, 1e-12),
                           median + 3.0 * max(mad, 1e-12))
         means[row_index] = float(np.mean(clipped))
@@ -1233,7 +1234,8 @@ def fit_currency_derived_forecast(
         # unlabelled rows, silently wasting one of the four origin slots.
         first_validation_row = max(220, int(n_rows * 0.50))
         eligible_validation_rows = np.flatnonzero(
-            matured & (np.arange(n_rows, dtype=int) >= first_validation_row)        )
+            matured & (np.arange(n_rows, dtype=int) >= first_validation_row)
+        )
         candidate_rows = eligible_validation_rows
         if len(candidate_rows) > CURRENCY_VALIDATION_ORIGIN_BUDGET:
             offsets = np.linspace(

@@ -142,6 +142,63 @@ class CurrencyStoreTests(unittest.TestCase):
             "validation_pending_or_no_skill_vs_random_walk",
         )
 
+    @patch("v6.currency_store.requests.get")
+    @patch("v6.currency_store.requests.post")
+    def test_incremental_archive_writes_only_two_bar_revision_overlap_and_new_rows(self, post, get):
+        stamp = pd.Timestamp("2026-01-01T00:00:00Z")
+        series = pd.Series(
+            [0.85, 0.851, 0.852, 0.853, 0.854, 0.855],
+            index=[stamp + pd.Timedelta(hours=i) for i in range(6)],
+        )
+        get_response = Mock()
+        get_response.raise_for_status.return_value = None
+        get_response.json.return_value = [{"observed_at": (stamp + pd.Timedelta(hours=4)).isoformat()}]
+        get.return_value = get_response
+        post_response = Mock()
+        post_response.raise_for_status.return_value = None
+        post.return_value = post_response
+        metadata = {
+            "EURGBP": {
+                "provider": "Twelve Data", "provider_source": "time_series",
+                "provider_family": "twelve_data",
+            }
+        }
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            result = persist_currency_histories({"EURGBP": series}, metadata, "H1")
+        self.assertEqual(result["attempted_rows"], 3)
+        self.assertEqual(result["persisted_rows"], 3)
+        self.assertEqual(result["skipped_pre_watermark_rows"], 3)
+        written = post.call_args.kwargs["json"]
+        self.assertEqual(
+            [row["observed_at"] for row in written],
+            [
+                (stamp + pd.Timedelta(hours=3)).isoformat(),
+                (stamp + pd.Timedelta(hours=4)).isoformat(),
+                (stamp + pd.Timedelta(hours=5)).isoformat(),
+            ],
+        )
+        self.assertEqual(get.call_args.kwargs["params"]["provider_family"], "eq.twelve_data")
+
+    @patch("v6.currency_store.requests.get", side_effect=RuntimeError("archive_read_down"))
+    @patch("v6.currency_store.requests.post")
+    def test_watermark_failure_skips_bulk_rewrite(self, post, get):
+        stamp = pd.Timestamp("2026-01-01T00:00:00Z")
+        histories = {"EURGBP": pd.Series([0.85, 0.851], index=[
+            stamp, stamp + pd.Timedelta(hours=1),
+        ])}
+        metadata = {"EURGBP": {"provider": "BiQuote", "provider_family": "biquote"}}
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            result = persist_currency_histories(histories, metadata, "H1")
+        self.assertEqual(post.call_count, 0)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["pair_write_errors"]["EURGBP"], "watermark:RuntimeError")
+
     def test_archive_rejects_inverted_time_window(self):
         with patch.dict(os.environ, {
             "SUPABASE_URL": "https://example.supabase.co",
@@ -154,8 +211,9 @@ class CurrencyStoreTests(unittest.TestCase):
                     end_at="2026-01-01T00:00:00Z",
                 )
 
+    @patch("v6.currency_store.requests.get")
     @patch("v6.currency_store.requests.post")
-    def test_archive_writes_are_bounded_and_concurrent(self, post):
+    def test_archive_writes_are_bounded_and_concurrent(self, post, get):
         import threading
         import time
         active = 0
@@ -175,6 +233,10 @@ class CurrencyStoreTests(unittest.TestCase):
             return response
 
         post.side_effect = delayed_post
+        watermark_response = Mock()
+        watermark_response.raise_for_status.return_value = None
+        watermark_response.json.return_value = []
+        get.return_value = watermark_response
         stamp = pd.Timestamp("2026-01-01T00:00:00Z")
         histories = {
             pair: pd.Series([0.85], index=[stamp])
@@ -193,11 +255,16 @@ class CurrencyStoreTests(unittest.TestCase):
         self.assertLessEqual(peak, 4)
         self.assertEqual(result["persisted_rows"], 5)
 
+    @patch("v6.currency_store.requests.get")
     @patch("v6.currency_store.requests.post")
-    def test_archive_upserts_observations_with_provenance(self, post):
+    def test_archive_upserts_observations_with_provenance(self, post, get):
         response = Mock()
         response.raise_for_status.return_value = None
         post.return_value = response
+        watermark_response = Mock()
+        watermark_response.raise_for_status.return_value = None
+        watermark_response.json.return_value = []
+        get.return_value = watermark_response
         stamp = pd.Timestamp("2026-01-01T00:00:00Z")
         series = pd.Series([0.85, 0.851], index=[stamp, stamp + pd.Timedelta(hours=1)])
         metadata = {"EURGBP": {"provider": "BiQuote", "provider_source": "OHLC", "provider_family": "biquote"}}

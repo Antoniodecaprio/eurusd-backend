@@ -274,7 +274,7 @@ def _trade_barrier_distances(
         raise ForecastModelError("invalid_atr_or_round_trip_cost")
     stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
     minimum_net_rr = 1.25
-    target_for_net_rr = minimum_net_rr * (stop_pips + round_trip_cost_pips) + round_trip_cost_pips
+    target_for_net_rr = minimum_net_rr * (stop_pips + round_trip_cost_pips) + round_trip_cost_pips + 1e-9
     target_pips = float(np.clip(
         max(1.5 * stop_pips, 1.2 * atr_pips, target_for_net_rr), 7.5, 180.0,
     ))

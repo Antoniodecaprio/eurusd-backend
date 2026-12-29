@@ -4,7 +4,7 @@ import pandas as pd
 
 from v6.mathematical_benchmarks import (
     _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
-    _past_only_volatility_regime,
+    _past_only_volatility_regime, _laplace_smoothed_prevalence,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
     _moving_block_bootstrap_improvement, _skill_report, _wilson_lower_bound,
     _probability_skill_comparison,
@@ -37,6 +37,19 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["label"], same_at_origin["label"])
         self.assertEqual(result["current_trailing_realized_variance"], same_at_origin["current_trailing_realized_variance"])
         self.assertFalse(result["uses_future_observations"])
+
+    def test_laplace_prevalence_smoothing_prevents_extreme_small_sample_probabilities(self):
+        too_short = _laplace_smoothed_prevalence([1, 1, 1, 1])
+        all_up = _laplace_smoothed_prevalence([1, 1, 1, 1, 1])
+        all_down = _laplace_smoothed_prevalence([0, 0, 0, 0, 0])
+        balanced = _laplace_smoothed_prevalence([1, 0] * 15)
+        self.assertEqual(too_short["probability_up"], 0.5)
+        self.assertEqual(too_short["status"], "insufficient_history_fallback")
+        self.assertAlmostEqual(all_up["probability_up"], 6.0 / 7.0)
+        self.assertAlmostEqual(all_down["probability_up"], 1.0 / 7.0)
+        self.assertAlmostEqual(balanced["probability_up"], 0.5)
+        self.assertLess(all_up["probability_up"], 1.0)
+        self.assertGreater(all_down["probability_up"], 0.0)
 
     def test_ewma_variance_is_causal_and_positive(self):
         rng = np.random.default_rng(10)

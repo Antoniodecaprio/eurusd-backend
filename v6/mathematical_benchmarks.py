@@ -125,6 +125,42 @@ def _probability_reliability(rows: list[dict[str, Any]], bins: int = 10) -> dict
     }
 
 
+def _laplace_smoothed_prevalence(
+    labels: list[int] | np.ndarray,
+    *,
+    minimum_observations: int = 5,
+    alpha: float = 1.0,
+    beta: float = 1.0,
+) -> dict[str, Any]:
+    """Beta-prior smoothed training-only up-frequency for binary H-bar labels."""
+    values = np.asarray(labels, dtype=float).reshape(-1)
+    if not np.isfinite(values).all() or np.any((values != 0.0) & (values != 1.0)):
+        raise ValueError("historical_prevalence_labels_must_be_binary")
+    a, b = float(alpha), float(beta)
+    if not np.isfinite([a, b]).all() or a <= 0.0 or b <= 0.0:
+        raise ValueError("historical_prevalence_beta_prior_invalid")
+    n = int(len(values))
+    if n < int(minimum_observations):
+        return {
+            "probability_up": 0.5,
+            "status": "insufficient_history_fallback",
+            "observations": n,
+            "up_count": int(values.sum()) if n else 0,
+            "prior_alpha": a,
+            "prior_beta": b,
+        }
+    up = int(values.sum())
+    probability = (up + a) / (n + a + b)
+    return {
+        "probability_up": float(np.clip(probability, 0.001, 0.999)),
+        "status": "laplace_smoothed_training_prevalence",
+        "observations": n,
+        "up_count": up,
+        "prior_alpha": a,
+        "prior_beta": b,
+    }
+
+
 def _past_only_volatility_regime(
     training_returns: np.ndarray,
     *,
@@ -681,7 +717,7 @@ def _probability_skill_comparison(
             and np.mean(candidate_log) <= np.mean(reference_log)
         ),
         "origin_alignment": "exact timestamp intersection; no candidate-only or reference-only samples",
-        "reference": "rolling training-only up-frequency from the last 30 non-overlapping 72-bar labels",
+        "reference": "rolling training-only Laplace-smoothed up-frequency with Beta(1,1) prior from the last 30 non-overlapping 72-bar labels",
     }
 
 
@@ -1014,10 +1050,16 @@ def evaluate_mathematical_benchmarks(
                 int(logs[start + horizon] - logs[start] > 0.0)
                 for start in range(0, origin - horizon + 1, horizon)
             ][-30:]
-            past_rate = float(np.mean(past_labels)) if len(past_labels) >= 5 else 0.5
+            prevalence_estimate = _laplace_smoothed_prevalence(
+                past_labels,
+                minimum_observations=5,
+                alpha=1.0,
+                beta=1.0,
+            )
             prevalence = dict(zero)
-            prevalence["probability_up"] = float(np.clip(past_rate, 0.001, 0.999))
-            prevalence["method"] = "past_only_non_overlapping_horizon_prevalence"
+            prevalence["probability_up"] = prevalence_estimate["probability_up"]
+            prevalence["method"] = "past_only_laplace_smoothed_non_overlapping_horizon_prevalence"
+            prevalence["prevalence_diagnostics"] = prevalence_estimate
             rows_by_model["PAST_PREVALENCE"].append({**common, **prevalence})
         except Exception as exc:
             for name in ("ZERO_RETURN_EWMA", "SHRUNK_DRIFT_EWMA", "PAST_PREVALENCE"):
@@ -1105,7 +1147,7 @@ def evaluate_mathematical_benchmarks(
         "origin_count_available": len(origins),
         "historical_prevalence_baseline": {
             "model": "PAST_PREVALENCE",
-            "probability_method": "rolling training-only up-frequency over at most 30 non-overlapping 72-bar labels",
+            "probability_method": "rolling training-only Laplace-smoothed up-frequency with Beta(1,1) prior over at most 30 non-overlapping 72-bar labels",
             "metrics": _metric_row(rows_by_model["PAST_PREVALENCE"]),
         },
         "zero_return_baseline": {

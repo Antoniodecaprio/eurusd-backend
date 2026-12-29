@@ -160,6 +160,8 @@ class BybitKlineStreamService:
             "last_connect_at_utc": None,
             "last_message_at_utc": None,
             "last_candle_event_at_utc": None,
+            "first_kline_event_at_utc_by_timeframe": {},
+            "last_kline_event_at_utc_by_timeframe": {},
             "last_error": None,
             "subscribed_topics": [
                 f"kline.{interval}.{SYMBOL}" for interval, _seconds in INTERVALS.values()
@@ -202,6 +204,7 @@ class BybitKlineStreamService:
         accepted = 0
         for timeframe, candle in updates:
             start_ms = int(candle["start_ms"])
+            first_event = False
             with self._lock:
                 history = self._candles[timeframe]
                 previous = history.get(start_ms)
@@ -217,6 +220,19 @@ class BybitKlineStreamService:
                     history.popitem(last=False)
                 self._state["candles_received"] += 1
                 self._state["last_candle_event_at_utc"] = candle["received_at_utc"]
+                first_by_tf = self._state["first_kline_event_at_utc_by_timeframe"]
+                last_by_tf = self._state["last_kline_event_at_utc_by_timeframe"]
+                if timeframe not in first_by_tf:
+                    first_by_tf[timeframe] = candle["received_at_utc"]
+                    first_event = True
+                last_by_tf[timeframe] = candle["received_at_utc"]
+            if first_event:
+                LOGGER.info(
+                    "Bybit Kline first candle event received timeframe=%s confirmed=%s event_age_s=%s",
+                    timeframe,
+                    candle["is_complete"],
+                    candle.get("source_event_age_seconds_at_receipt"),
+                )
             accepted += 1
         if updates and not accepted:
             self._update(invalid_candles_rejected=self._state.get("invalid_candles_rejected", 0) + len(updates))

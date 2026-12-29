@@ -88,6 +88,17 @@ class BybitKlineStreamTests(unittest.TestCase):
         snapshot = service.snapshot("M1")
         self.assertEqual(snapshot["latest_candle"]["close"], 1.0672)
 
+    def test_first_kline_event_is_recorded_once_per_timeframe(self):
+        service = BybitKlineStreamService(enabled=False)
+        event = self.message(confirm=False)
+        self.assertEqual(service.ingest(event, received_at=self.now), 1)
+        first = service.status()["first_kline_event_at_utc_by_timeframe"]["M1"]
+        second_event = self.message(confirm=False, timestamp_offset=25_000, close="1.0673")
+        self.assertEqual(service.ingest(second_event, received_at=self.now), 1)
+        status = service.status()
+        self.assertEqual(status["first_kline_event_at_utc_by_timeframe"]["M1"], first)
+        self.assertEqual(status["last_kline_event_at_utc_by_timeframe"]["M1"], self.now.isoformat())
+
     def test_retained_history_is_bounded_per_timeframe(self):
         service = BybitKlineStreamService(enabled=False)
         for index in range(5):

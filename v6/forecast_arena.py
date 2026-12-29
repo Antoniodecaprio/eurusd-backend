@@ -118,13 +118,17 @@ def _non_overlapping_forecast_records(records: list[dict[str, Any]]) -> list[dic
                 continue
             selected.append(record)
             last_target, last_legacy_issue = target, issued
-        elif last_legacy_issue is None or issued - last_legacy_issue >= timedelta(hours=HORIZON_HOURS):
-            selected.append(record)
-            last_legacy_issue = issued
+        else:
+            # Legacy issue-time forecasts have no exact origin bar. Use their
+            # recorded settlement eligibility as a conservative endpoint.
             try:
-                last_target = pd_timestamp(record["target_at"])
+                legacy_target = pd_timestamp(record["target_at"])
             except Exception:
-                last_target = issued + timedelta(hours=HORIZON_HOURS)
+                legacy_target = issued + timedelta(hours=HORIZON_HOURS)
+            if last_target is None or issued >= last_target:
+                selected.append(record)
+                last_target = legacy_target
+                last_legacy_issue = issued
     return selected
 
 
@@ -408,7 +412,6 @@ def _regime_aware_weights(
         (pd_timestamp(record["issued_at"]), record)
         for record in _non_overlapping_forecast_records(matured_records)
     ]
-            last_issued = issued
 
     rows = []
     for issued, record in independent:

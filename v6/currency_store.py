@@ -302,7 +302,7 @@ def load_currency_histories(
             ).sort_index()
             return pair, series[~series.index.duplicated(keep="last")], pages, selected_family, None
         except Exception as exc:
-            return pair, None, pages, None, f"{type(exc).__name__}:{str(exc)[:120]}
+            return pair, None, pages, None, f"{type(exc).__name__}:{str(exc)[:120]}"
 
     histories: dict[str, pd.Series] = {}
     errors: dict[str, str] = {}

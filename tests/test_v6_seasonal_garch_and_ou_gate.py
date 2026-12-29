@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from v6.forecast_path_api import future_bar_close_times, timestamped_forecast_path, _select_demo_signal
+from v6.forecast_path_api import (future_bar_close_times, timestamped_forecast_path,\n                                  _select_demo_signal, _trade_barrier_distances)
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 
@@ -113,6 +113,16 @@ class ForecastPathSwitchTests(unittest.TestCase):
                          "seasonal_garch_supports_h1_only")
 
 
+
+
+class CostAwareBarrierTests(unittest.TestCase):
+    def test_target_distance_covers_required_net_reward_risk(self):
+        for atr, cost in ((3.0, 1.2), (12.0, 1.2), (80.0, 2.0), (140.0, 5.0)):
+            stop, target, buffer = _trade_barrier_distances(atr, cost)
+            net_rr = (target - cost) / (stop + cost)
+            self.assertGreaterEqual(net_rr, 1.25)
+            self.assertGreater(stop, 0.0)
+            self.assertGreater(buffer, 0.0)
 
 class DemoSignalSelectionTests(unittest.TestCase):
     def candidate(self, direction):

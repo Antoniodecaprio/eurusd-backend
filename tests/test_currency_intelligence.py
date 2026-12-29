@@ -10,7 +10,7 @@ from v6.currency_intelligence import (
     CURRENCY_MODEL_FIT_PROFILE, fit_currency_derived_forecast,
     _latest_aligned_pair_source_observations,
     _fractional_difference_weights, _fractional_difference_fixed_width,
-    fetch_pair_history, _fetch_twelve_data_pair,
+    fetch_pair_history, _fetch_twelve_data_pair, _strict_one_bar_log_returns,
 )
 
 
@@ -125,6 +125,24 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertEqual(len(selected), 900)
         self.assertEqual(metadata["provider"], "Twelve Data")
         self.assertIn("biquote:short_history:167", metadata["fallback_reason"])
+
+    def test_one_bar_return_builder_rejects_multi_bar_gaps(self):
+        start = pd.Timestamp("2026-12-29T00:00:00Z")
+        series = pd.Series(
+            [1.0000, 1.0010, 1.0040, 1.0050],
+            index=[
+                start,
+                start + pd.Timedelta(hours=1),
+                start + pd.Timedelta(hours=3),
+                start + pd.Timedelta(hours=4),
+            ],
+            name="EURGBP",
+        )
+        returns = _strict_one_bar_log_returns(series, "H1")
+        self.assertTrue(np.isnan(returns.iloc[0]))
+        self.assertAlmostEqual(returns.iloc[1], np.log(1.0010 / 1.0000))
+        self.assertTrue(np.isnan(returns.iloc[2]))
+        self.assertAlmostEqual(returns.iloc[3], np.log(1.0050 / 1.0040))
 
     def test_biquote_parser_excludes_timeframe_still_forming_even_without_open_flag(self):
         now = pd.Timestamp("2026-12-29T06:30:00Z")

@@ -3,6 +3,8 @@ import unittest
 import numpy as np
 import pandas as pd
 
+from v6.forecast_products import evaluate_walk_forward_archive
+
 from v6.walk_forward import (
     _distribution,
     generate_timestamped_path_archive,
@@ -155,3 +157,34 @@ class WalkForwardValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitConformalArchiveTests(unittest.TestCase):
+    def test_conformal_adjustment_uses_earlier_origins_and_scores_later_holdout(self):
+        start=pd.Timestamp("2026-01-01T00:00:00Z")
+        forecasts=[]
+        actual_index=[]
+        actual_values=[]
+        for i in range(80):
+            origin=start+pd.Timedelta(hours=i)
+            target=origin+pd.Timedelta(hours=1)
+            forecasts.append({
+                "forecast_origin":origin.isoformat(),
+                "reference_price":1.0,
+                "forecast_path":[{
+                    "timestamp":target.isoformat(),"median_price":1.001,
+                    "lower_50":1.0005,"upper_50":1.0015,
+                    "lower_90":1.0000,"upper_90":1.0010,
+                    "probability_up":0.6,
+                }],
+            })
+            actual_index.append(target)
+            actual_values.append(1.002)
+        actual=pd.Series(actual_values,index=pd.DatetimeIndex(actual_index))
+        result=evaluate_walk_forward_archive(forecasts,actual)
+        conformal=result["horizons"]["1"]["split_conformal_calibration"]["90"]
+        self.assertEqual(conformal["status"],"chronological_holdout_evaluated")
+        self.assertEqual(conformal["calibration_sample_count"],40)
+        self.assertEqual(conformal["evaluation_sample_count"],40)
+        self.assertEqual(conformal["raw_holdout_coverage"],0.0)
+        self.assertEqual(conformal["conformal_holdout_coverage"],1.0)

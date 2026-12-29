@@ -555,22 +555,35 @@ def _moving_block_bootstrap_improvement(
     }
 
 
-def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _skill_report(
+    candidate_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare candidates on common origins with role-specific promotion safeguards."""
     base_by_origin = {row["origin"]: row for row in baseline_rows}
     common = [row for row in candidate_rows if row["origin"] in base_by_origin]
     base = [base_by_origin[row["origin"]] for row in common]
     if not common:
         return {"status": "no_common_origins", "n": 0}
+
     candidate_metrics = _metric_row(common)
     baseline_metrics = _metric_row(base)
     skill = {}
-    for metric, key in [
-        ("rmse_skill", "rmse_return_pips"), ("mae_skill", "mae_return_pips"),
-        ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
+    for metric, key in (
+        ("rmse_skill", "rmse_return_pips"),
+        ("mae_skill", "mae_return_pips"),
+        ("brier_skill", "brier_score"),
+        ("log_loss_skill", "log_loss"),
         ("qlike_skill", "qlike"),
-    ]:
-        b, c = baseline_metrics.get(key), candidate_metrics.get(key)
-        skill[metric] = float(1.0 - c / b) if b is not None and c is not None and b > 0 else None
+    ):
+        b_value = baseline_metrics.get(key)
+        c_value = candidate_metrics.get(key)
+        skill[metric] = (
+            float(1.0 - c_value / b_value)
+            if b_value is not None and c_value is not None and b_value > 0
+            else None
+        )
+
     base_brier = np.asarray([
         (float(row["probability_up"]) - float(row["actual_up"])) ** 2
         for row in base
@@ -597,6 +610,26 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
         + float(row["realized_variance"]) / max(float(row["variance"]), 1e-12)
         for row in common
     ])
+
+    block_lengths = (1, 3, 5)
+    brier_bootstrap_by_block = {
+        str(length): _moving_block_bootstrap_improvement(
+            base_brier,
+            candidate_brier,
+            block_length=length,
+            seed=20261229 + length,
+        )
+        for length in block_lengths
+    }
+    qlike_bootstrap_by_block = {
+        str(length): _moving_block_bootstrap_improvement(
+            base_qlike,
+            candidate_qlike,
+            block_length=length,
+            seed=20261329 + length,
+        )
+        for length in block_lengths
+    }
     bootstrap = {
         "brier_score": _moving_block_bootstrap_improvement(
             base_brier, candidate_brier, block_length=3, seed=20261229,
@@ -607,7 +640,94 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
         "qlike": _moving_block_bootstrap_improvement(
             base_qlike, candidate_qlike, block_length=3, seed=20261231,
         ),
+        "block_length_sensitivity": {
+            "tested_origin_block_lengths": list(block_lengths),
+            "brier_score": brier_bootstrap_by_block,
+            "qlike": qlike_bootstrap_by_block,
+            "interpretation": (
+                "Promotion requires a positive paired-bootstrap lower 95% bound "
+                "at all tested block lengths, not only at one selected length."
+            ),
+        },
     }
+
+    n = len(common)
+    fold_boundary = n // 2
+    folds = []
+    for fold_name, chunk in (("early", common[:fold_boundary]), ("late", common[fold_boundary:])):
+        base_chunk = [base_by_origin[row["origin"]] for row in chunk]
+        folds.append({
+            "fold": fold_name,
+            "n": len(chunk),
+            "candidate": _metric_row(chunk),
+            "zero_return_ewma_baseline": _metric_row(base_chunk),
+        })
+
+    positive_brier_both = bool(
+        len(folds) == 2
+        and all(fold["n"] > 0 for fold in folds)
+        and all(
+            fold["candidate"].get("brier_score") is not None
+            and fold["zero_return_ewma_baseline"].get("brier_score") is not None
+            and fold["candidate"]["brier_score"] < fold["zero_return_ewma_baseline"]["brier_score"]
+            for fold in folds
+        )
+    )
+    positive_qlike_both = bool(
+        len(folds) == 2
+        and all(fold["n"] > 0 for fold in folds)
+        and all(
+            fold["candidate"].get("qlike") is not None
+            and fold["zero_return_ewma_baseline"].get("qlike") is not None
+            and fold["candidate"]["qlike"] < fold["zero_return_ewma_baseline"]["qlike"]
+            for fold in folds
+        )
+    )
+
+    def robust_positive(bootstrap_by_block: dict[str, dict[str, Any]]) -> bool:
+        return bool(
+            all(
+                result.get("status") == "estimated"
+                and result.get("lower_95") is not None
+                and result["lower_95"] > 0.0
+                for result in bootstrap_by_block.values()
+            )
+        )
+
+    directional_promotion_eligible = bool(
+        n >= 30
+        and positive_brier_both
+        and robust_positive(brier_bootstrap_by_block)
+        and skill["rmse_skill"] is not None
+        and skill["rmse_skill"] >= 0.0
+        and skill["log_loss_skill"] is not None
+        and skill["log_loss_skill"] >= 0.0
+        and (skill["qlike_skill"] is None or skill["qlike_skill"] >= 0.0)
+    )
+
+    def average_pinball(metric: dict[str, Any]) -> float | None:
+        values = [
+            float(item["mean_loss_pips"])
+            for item in (metric.get("quantile_pinball_loss") or {}).values()
+            if item.get("mean_loss_pips") is not None and np.isfinite(float(item["mean_loss_pips"]))
+        ]
+        return float(np.mean(values)) if values else None
+
+    candidate_pinball = average_pinball(candidate_metrics)
+    baseline_pinball = average_pinball(baseline_metrics)
+    candidate_coverage_90 = candidate_metrics.get("interval_90_coverage")
+    variance_promotion_eligible = bool(
+        n >= 30
+        and positive_qlike_both
+        and robust_positive(qlike_bootstrap_by_block)
+        and candidate_pinball is not None
+        and baseline_pinball is not None
+        and candidate_pinball < baseline_pinball
+        and candidate_coverage_90 is not None
+        and candidate_coverage_90 >= 0.70
+    )
+    promotion_eligible = directional_promotion_eligible or variance_promotion_eligible
+
     regime_breakdown = {}
     for regime in ("normal_volatility", "high_volatility"):
         regime_candidate = [row for row in common if row.get("volatility_regime") == regime]
@@ -627,37 +747,25 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
                     1.0 - candidate_regime_metrics["qlike"] / baseline_regime_metrics["qlike"]
                     if baseline_regime_metrics["qlike"] > 0 else None
                 ),
-                "interpretation": "descriptive only; regime labels are computed from data available at the origin",
+                "interpretation": "descriptive only; regime labels use only returns available before each forecast origin",
             }
         else:
             regime_breakdown[regime] = {"status": "no_common_origins", "n_common_origins": 0}
 
-    n = len(common)
-    fold_boundary = n // 2
-    folds = []
-    for fold_name, chunk in (("early", common[:fold_boundary]), ("late", common[fold_boundary:])):
-        base_chunk = [base_by_origin[row["origin"]] for row in chunk]
-        folds.append({
-            "fold": fold_name, "n": len(chunk),
-            "candidate": _metric_row(chunk),
-            "zero_return_baseline": _metric_row(base_chunk),
-        })
-    positive_both = bool(
-        len(folds) == 2 and all(fold["n"] > 0 for fold in folds)
-        and all(
-            fold["candidate"].get("brier_score") is not None
-            and fold["zero_return_baseline"].get("brier_score") is not None
-            and fold["candidate"]["brier_score"] < fold["zero_return_baseline"]["brier_score"]
-            for fold in folds
-        )
-    )
-    promotion_eligible = bool(
-        n >= 30 and positive_both
-        and bootstrap["brier_score"]["status"] == "estimated"
-        and bootstrap["brier_score"]["lower_95"] is not None
-        and bootstrap["brier_score"]["lower_95"] > 0
-        and (skill["qlike_skill"] is None or skill["qlike_skill"] >= 0.0)
-    )
+    reasons = []
+    if n < 30:
+        reasons.append("fewer_than_30_common_non_overlapping_origins")
+    if not positive_brier_both:
+        reasons.append("directional_brier_skill_not_positive_in_both_chronological_halves")
+    if not robust_positive(brier_bootstrap_by_block):
+        reasons.append("directional_brier_bootstrap_not_robust_to_block_length")
+    if not positive_qlike_both:
+        reasons.append("variance_qlike_skill_not_positive_in_both_chronological_halves")
+    if not robust_positive(qlike_bootstrap_by_block):
+        reasons.append("variance_qlike_bootstrap_not_robust_to_block_length")
+    if not variance_promotion_eligible and candidate_pinball is not None:
+        reasons.append("variance_candidate_did_not_pass_pinball_or_90pct_coverage_check")
+
     return {
         "status": "provisional" if n < 30 else "evaluated",
         "n_common_origins": n,
@@ -667,12 +775,29 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
         "paired_block_bootstrap": bootstrap,
         "chronological_folds": folds,
         "volatility_regime_breakdown": regime_breakdown,
-        "positive_brier_skill_in_both_folds": positive_both,
+        "mean_pinball_loss_pips": {
+            "candidate": candidate_pinball,
+            "zero_return_ewma_baseline": baseline_pinball,
+        },
+        "positive_brier_skill_in_both_folds": positive_brier_both,
+        "positive_qlike_skill_in_both_folds": positive_qlike_both,
+        "directional_promotion_eligible": directional_promotion_eligible,
+        "variance_promotion_eligible": variance_promotion_eligible,
         "promotion_eligible": promotion_eligible,
-        "promotion_policy": (
-            "at least 30 non-overlapping origins; positive Brier skill in both halves; "
-            "paired block-bootstrap Brier improvement lower 95% bound > 0; QLIKE not worse"
-        ),
+        "promotion_failure_reasons": reasons,
+        "promotion_policy": {
+            "directional_model": (
+                ">=30 common non-overlapping origins; Brier improvement in both chronological halves; "
+                "paired Brier bootstrap lower 95% bound >0 at block lengths 1,3,5; "
+                "RMSE and log-loss skill non-negative; QLIKE not worse."
+            ),
+            "variance_distribution_model": (
+                ">=30 common non-overlapping origins; QLIKE improvement in both chronological halves; "
+                "paired QLIKE bootstrap lower 95% bound >0 at block lengths 1,3,5; "
+                "mean quantile pinball loss lower than baseline; 90% interval coverage >=70%."
+            ),
+            "automatic_promotion": False,
+        },
     }
 
 

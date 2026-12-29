@@ -94,6 +94,70 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["n_common_origins"], 37)
         self.assertTrue(result["promotion_eligible"])
 
+    def test_variance_only_candidate_can_pass_variance_gate_without_directional_brier_skill(self):
+        baseline, candidate = [], []
+        rng = np.random.default_rng(81)
+        for i in range(40):
+            actual = 0.001 if i % 2 else -0.001
+            rv = 1.0e-5 * (0.8 + 0.4 * rng.random())
+            base = {
+                "origin": str(i),
+                "actual_return": actual,
+                "actual_up": int(actual > 0.0),
+                "realized_variance": rv,
+                "mean": 0.0,
+                "variance": 2.0 * rv,
+                "probability_up": 0.5,
+                "quantiles": {
+                    "q05": -0.009, "q25": -0.004, "q50": 0.0,
+                    "q75": 0.004, "q95": 0.009,
+                },
+            }
+            better = dict(base)
+            better["variance"] = rv
+            better["quantiles"] = {
+                "q05": -0.003, "q25": -0.0015, "q50": 0.0,
+                "q75": 0.0015, "q95": 0.003,
+            }
+            baseline.append(base)
+            candidate.append(better)
+        result = _skill_report(candidate, baseline)
+        self.assertFalse(result["directional_promotion_eligible"])
+        self.assertTrue(result["variance_promotion_eligible"])
+        self.assertTrue(result["promotion_eligible"])
+        self.assertTrue(result["positive_qlike_skill_in_both_folds"])
+        self.assertTrue(all(
+            item["lower_95"] > 0.0
+            for item in result["paired_block_bootstrap"]["block_length_sensitivity"]["qlike"].values()
+        ))
+
+    def test_directional_promotion_requires_rmse_and_log_loss_non_degradation(self):
+        baseline, candidate = [], []
+        for i in range(40):
+            actual = 0.001 if i % 2 else -0.001
+            row = {
+                "origin": str(i),
+                "actual_return": actual,
+                "actual_up": int(actual > 0.0),
+                "realized_variance": 1e-5,
+                "mean": 0.0,
+                "variance": 1e-5,
+                "probability_up": 0.5,
+                "quantiles": {
+                    "q05": -0.005, "q25": -0.002, "q50": 0.0,
+                    "q75": 0.002, "q95": 0.005,
+                },
+            }
+            baseline.append(dict(row))
+            better_probability_but_bad_mean = dict(row)
+            better_probability_but_bad_mean["probability_up"] = 0.9 if actual > 0 else 0.1
+            better_probability_but_bad_mean["mean"] = -actual
+            candidate.append(better_probability_but_bad_mean)
+        result = _skill_report(candidate, baseline)
+        self.assertFalse(result["directional_promotion_eligible"])
+        self.assertFalse(result["promotion_eligible"])
+        self.assertIn("directional_model", result["promotion_policy"])
+
     def test_full_research_benchmark_scores_candidates_against_zero_return(self):
         rng = np.random.default_rng(72)
         n = 2500

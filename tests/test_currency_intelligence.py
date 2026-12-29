@@ -11,6 +11,7 @@ from v6.currency_intelligence import (
     _latest_aligned_pair_source_observations,
     _fractional_difference_weights, _fractional_difference_fixed_width,
     fetch_pair_history, _fetch_twelve_data_pair, _strict_one_bar_log_returns,
+    _select_archive_backfill_pairs,
 )
 
 
@@ -145,6 +146,39 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         self.assertEqual(len(selected), 900)
         self.assertEqual(metadata["provider"], "Twelve Data")
         self.assertIn("biquote:short_history:167", metadata["fallback_reason"])
+
+    def test_archive_backfill_reads_only_pairs_missing_aligned_live_coverage(self):
+        index = pd.date_range("2026-12-01T00:00:00Z", periods=401, freq="h")
+        histories = {
+            "EURGBP": pd.Series(np.linspace(0.85, 0.86, len(index)), index=index),
+            "EURJPY": pd.Series(np.linspace(160.0, 161.0, len(index) - 1), index=index[:-1]),
+            "USDJPY": pd.Series(
+                np.linspace(147.0, 148.0, len(index) - 1),
+                index=index.delete(100),
+            ),
+        }
+        selected, diagnostics = _select_archive_backfill_pairs(
+            histories,
+            ("EURGBP", "EURJPY", "USDJPY"),
+            "H1",
+            index,
+            minimum_aligned_returns=400,
+        )
+        self.assertEqual(selected, ["EURJPY", "USDJPY"])
+        self.assertEqual(diagnostics["EURGBP"]["aligned_one_bar_returns"], 400)
+        self.assertTrue(diagnostics["EURGBP"]["latest_primary_origin_present"])
+        self.assertIn("latest_primary_origin_missing", diagnostics["EURJPY"]["reason"])
+        self.assertIn("insufficient_aligned_one_bar_returns", diagnostics["USDJPY"]["reason"])
+
+    def test_archive_backfill_reads_all_pairs_when_live_history_is_missing(self):
+        selected, diagnostics = _select_archive_backfill_pairs(
+            {},
+            ("EURGBP", "USDJPY"),
+            "H1",
+            pd.date_range("2026-12-01T00:00:00Z", periods=401, freq="h"),
+        )
+        self.assertEqual(selected, ["EURGBP", "USDJPY"])
+        self.assertEqual(diagnostics["EURGBP"]["reason"], "live_history_unavailable")
 
     def test_one_bar_return_builder_rejects_multi_bar_gaps(self):
         start = pd.Timestamp("2026-12-29T00:00:00Z")

@@ -98,6 +98,8 @@ class ForecastPathSwitchTests(unittest.TestCase):
             return timestamped_forecast_path(
                 timeframe=timeframe, horizon_bars=12, simulations=500, seed=4,
                 round_trip_cost_pips=1.2,
+                include_simulation_sample=include_simulation_sample,
+                simulation_sample_count=7,
             )
 
     def test_default_keeps_existing_simulator(self):

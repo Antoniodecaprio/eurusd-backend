@@ -859,10 +859,16 @@ def _skill_report(
     for metric, key in (
         ("rmse_skill", "rmse_return_pips"), ("mae_skill", "mae_return_pips"),
         ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
-        ("qlike_skill", "qlike"),
     ):
         bv, cv = baseline_metrics.get(key), candidate_metrics.get(key)
         skill[metric] = float(1.0-cv/bv) if bv is not None and cv is not None and bv > 0 else None
+    # QLIKE contains log forecast variance and can be negative; compare its
+    # paired loss difference rather than computing an invalid ratio.
+    qlike_improvement = (
+        float(baseline_metrics["qlike"] - candidate_metrics["qlike"])
+        if baseline_metrics.get("qlike") is not None and candidate_metrics.get("qlike") is not None
+        else None
+    )
 
     base_brier = np.asarray([(r["probability_up"]-r["actual_up"])**2 for r in dev_base], dtype=float)
     cand_brier = np.asarray([(r["probability_up"]-r["actual_up"])**2 for r in dev_candidate], dtype=float)
@@ -950,7 +956,7 @@ def _skill_report(
         development_n >= 100 and positive_brier_folds >= 2 and robust(brier_bootstrap)
         and skill["rmse_skill"] is not None and skill["rmse_skill"] >= 0
         and skill["log_loss_skill"] is not None and skill["log_loss_skill"] >= 0
-        and skill["qlike_skill"] is not None and skill["qlike_skill"] >= 0
+        and qlike_improvement is not None and qlike_improvement >= 0
     )
     variance_dev_gate = bool(
         development_n >= 100 and positive_qlike_folds >= 2 and robust(qlike_bootstrap)
@@ -970,7 +976,7 @@ def _skill_report(
                 "n_development_origins": len(cr),
                 "candidate": cm, "zero_return_ewma_baseline": bm,
                 "brier_skill": 1.0-cm["brier_score"]/bm["brier_score"] if bm["brier_score"] > 0 else None,
-                "qlike_skill": 1.0-cm["qlike"]/bm["qlike"] if bm["qlike"] > 0 else None,
+                "qlike_improvement": float(bm["qlike"] - cm["qlike"]),
                 "interpretation": "development-only; regime labels use only information available before each origin",
             }
         else:
@@ -986,10 +992,15 @@ def _skill_report(
         hold_skills = {}
         for metric, key in (
             ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
-            ("rmse_skill", "rmse_return_pips"), ("qlike_skill", "qlike"),
+            ("rmse_skill", "rmse_return_pips"),
         ):
             bv, cv = bm.get(key), cm.get(key)
             hold_skills[metric] = float(1.0-cv/bv) if bv is not None and cv is not None and bv > 0 else None
+        hold_skills["qlike_improvement"] = (
+            float(bm["qlike"] - cm["qlike"])
+            if bm.get("qlike") is not None and cm.get("qlike") is not None
+            else None
+        )
         final_holdout = {
             "status": "released_confirmatory_only",
             "n": int(len(hold_candidate)),
@@ -1006,8 +1017,8 @@ def _skill_report(
              and final_holdout["skill_vs_zero_return"].get("log_loss_skill") is not None
              and final_holdout["skill_vs_zero_return"]["log_loss_skill"] >= 0)
             or
-            (variance_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("qlike_skill") is not None
-             and final_holdout["skill_vs_zero_return"]["qlike_skill"] > 0)
+            (variance_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("qlike_improvement") is not None
+             and final_holdout["skill_vs_zero_return"]["qlike_improvement"] > 0)
         )
     )
     reasons = []
@@ -1018,7 +1029,7 @@ def _skill_report(
     if not robust(brier_bootstrap):
         reasons.append("brier_bootstrap_not_positive_at_all_horizon_scaled_block_lengths")
     if positive_qlike_folds < 2:
-        reasons.append("qlike_skill_not_positive_in_at_least_two_of_three_development_windows")
+        reasons.append("qlike_loss_not_lower_in_at_least_two_of_three_development_windows")
     if not robust(qlike_bootstrap):
         reasons.append("qlike_bootstrap_not_positive_at_all_horizon_scaled_block_lengths")
     if final_holdout.get("status") != "released_confirmatory_only":
@@ -1042,7 +1053,7 @@ def _skill_report(
             "zero_return_ewma_baseline": baseline_pinball,
         },
         "positive_brier_skill_development_window_count": int(positive_brier_folds),
-        "positive_qlike_skill_development_window_count": int(positive_qlike_folds),
+        "positive_qlike_improvement_development_window_count": int(positive_qlike_folds),
         "directional_development_gate_passed": directional_dev_gate,
         "variance_distribution_development_gate_passed": variance_dev_gate,
         "gate_components": {
@@ -1053,7 +1064,7 @@ def _skill_report(
             "brier_bootstrap_robust": robust(brier_bootstrap),
             "rmse_skill": skill["rmse_skill"],
             "log_loss_skill": skill["log_loss_skill"],
-            "qlike_skill": skill["qlike_skill"],
+            "qlike_improvement": qlike_improvement,
             "positive_qlike_folds": int(positive_qlike_folds),
             "required_positive_qlike_folds": 2,
             "qlike_bootstrap_robust": robust(qlike_bootstrap),

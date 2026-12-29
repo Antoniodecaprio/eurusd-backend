@@ -112,8 +112,13 @@ def chart_candles(
             if candidate_stamp <= now and candidate_stamp + delta > now:
                 candidate = raw.iloc[-1]
                 values = {}
+                source_columns = {str(column).strip().lower(): column for column in raw.columns}
                 try:
-                    values = {name: float(candidate[name]) for name in ("open", "high", "low", "close")}
+                    values = {
+                        name: float(candidate[source_columns[name]])
+                        for name in ("open", "high", "low", "close")
+                        if name in source_columns
+                    }
                 except (KeyError, TypeError, ValueError, OverflowError):
                     values = {}
                 valid_forming = bool(
@@ -178,35 +183,3 @@ def chart_candles(
         raise HTTPException(
             status_code=502,
             detail=f"Twelve Data chart data unavailable: {type(exc).__name__}",
-        ) from exc
-
-
-@router.get("/v6/chart-analysis")
-def chart_analysis(provider: str = Query("twelve_data"), timeframe: str = Query("H1"), limit: int = Query(300, ge=1, le=1000)):
-    """Return causal indicators, confirmed structure and non-executable ATR study levels."""
-    try:
-        candles = chart_candles(provider=provider, timeframe=timeframe, limit=limit)
-        from .chart_analysis import analyse_chart_candles
-        return analyse_chart_candles(candles)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Chart analysis failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail=f"Chart analysis unavailable: {type(exc).__name__}") from exc
-
-
-def _build_aire_model_run_rows(forecast_payload: dict) -> list[dict]:
-    """Create one truthful telemetry row for every registered Arena model."""
-    from .aire.registry import MODEL_SPECS
-
-    try:
-        issued = datetime.fromisoformat(str(forecast_payload.get("issued_at")).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        issued = datetime.now(timezone.utc)
-    rows = []
-    for spec in MODEL_SPECS:
-        collection = "supplementary_models" if spec.role == "supplementary" else "standalone_models"
-        model = (forecast_payload.get(collection) or {}).get(spec.model_id)
-        diagnostics = (model or {}).get("diagnostics") or {}
-        runtime_ms = max(0.0, float(diagnostics.get("aire_runtime_ms", 0.0) or 0.0))
-        if model is None:

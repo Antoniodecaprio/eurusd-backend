@@ -241,6 +241,15 @@ class ChartAnalysisTests(unittest.TestCase):
         broken.iloc[-1,broken.columns.get_loc("high")]=broken.iloc[-1]["low"]-0.01
         result=build_chart_analysis(broken)
         self.assertEqual(result["candle_count"],len(self.frame)-1)
+    def test_provider_volume_is_preserved_but_labelled_source_dependent(self):
+        frame=self.frame.copy()
+        frame["volume"]=np.arange(1,len(frame)+1,dtype=float)
+        result=build_chart_analysis(frame)
+        self.assertEqual(result["candles"][-1]["volume"],float(len(frame)))
+        self.assertIsNotNone(result["indicators_latest"]["rolling_vwap_24"])
+        self.assertIsNotNone(result["indicators_latest"]["volume_profile_24_bins"])
+        self.assertIn("source-dependent",result["indicators_latest"]["volume_semantics"])
+
 
 
 class CalibrationDiagnosticsTests(unittest.TestCase):

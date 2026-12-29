@@ -120,26 +120,48 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertGreater(result["lower_95"], 0.0)
         self.assertEqual(result["n"], 40)
 
-    def test_probability_skill_comparison_beats_rolling_prevalence_on_same_origins(self):
+    def test_probability_skill_comparison_beats_prevalence_but_keeps_lockbox_unreleased(self):
         reference, candidate = [], []
-        for i in range(40):
+        for i in range(500):
             outcome = int(i % 2 == 1)
             base = {
                 "origin": str(i),
+                "origin_position": i * 6,
                 "actual_up": outcome,
                 "probability_up": 0.65 if outcome else 0.35,
             }
             reference.append(dict(base))
-            candidate.append({
-                **base,
-                "probability_up": 0.85 if outcome else 0.15,
-            })
+            candidate.append({**base, "probability_up": 0.85 if outcome else 0.15})
         result = _probability_skill_comparison(candidate, reference)
-        self.assertEqual(result["n_common_origins"], 40)
-        self.assertGreater(result["brier_skill"], 0.0)
+        self.assertEqual(result["n_common_origins"], 500)
+        self.assertGreater(result["development_brier_skill"], 0.0)
         self.assertGreaterEqual(result["positive_brier_skill_fold_count"], 2)
         self.assertTrue(result["robust_positive_bootstrap_all_block_lengths"])
+        self.assertTrue(result["development_gate_passed"])
+        self.assertEqual(result["final_holdout"]["status"], "not_released")
         self.assertFalse(result["promotion_gate_passed"])
+
+    def test_probability_skill_comparison_can_confirm_after_explicit_holdout_release(self):
+        reference, candidate = [], []
+        for i in range(500):
+            outcome = int(i % 2 == 1)
+            base = {
+                "origin": str(i),
+                "origin_position": i * 6,
+                "actual_up": outcome,
+                "probability_up": 0.65 if outcome else 0.35,
+            }
+            reference.append(dict(base))
+            candidate.append({**base, "probability_up": 0.85 if outcome else 0.15})
+        result = _probability_skill_comparison(
+            candidate, reference, include_final_holdout=True,
+        )
+        self.assertTrue(result["development_gate_passed"])
+        self.assertEqual(result["final_holdout"]["status"], "released_confirmatory_only")
+        self.assertGreater(result["final_holdout"]["brier_skill"], 0.0)
+        self.assertTrue(result["final_holdout"]["log_loss_not_worse"])
+        self.assertTrue(result["promotion_gate_passed"])
+
 
     def test_probability_skill_comparison_refuses_mismatched_origin_samples(self):
         reference = [{"origin": "a", "actual_up": 1, "probability_up": 0.6}]
@@ -148,7 +170,7 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["status"], "no_common_origins")
         self.assertEqual(result["n_common_origins"], 0)
 
-    def test_skill_report_intersects_identical_origin_timestamps(self):
+    def test_skill_report_intersects_identical_origin_timestamps_and_refuses_small_sample_promotion(self):
         base, candidate = [], []
         for i in range(40):
             row = {
@@ -172,9 +194,42 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         ]
         result = _skill_report(candidate, base)
         self.assertEqual(result["n_common_origins"], 37)
+        self.assertLess(result["development_n_origins"], 100)
+        self.assertEqual(result["final_holdout"]["status"], "not_released")
         self.assertFalse(result["promotion_eligible"])
 
-    def test_variance_only_candidate_can_pass_variance_gate_without_directional_brier_skill(self):
+    def test_skill_report_allows_promotion_only_after_large_development_and_holdout_confirmation(self):
+        baseline, candidate = [], []
+        for i in range(500):
+            actual = 0.001 if i % 2 else -0.001
+            row = {
+                "origin": str(i),
+                "origin_position": i * 6,
+                "actual_return": actual,
+                "actual_up": int(actual > 0.0),
+                "realized_variance": 1e-5,
+                "mean": 0.0,
+                "variance": 1e-5,
+                "probability_up": 0.65 if actual > 0 else 0.35,
+                "quantiles": {
+                    "q05": -0.005, "q25": -0.002, "q50": 0.0,
+                    "q75": 0.002, "q95": 0.005,
+                },
+            }
+            better = dict(row)
+            better["probability_up"] = 0.85 if actual > 0 else 0.15
+            better["mean"] = actual * 0.5
+            baseline.append(dict(row))
+            candidate.append(better)
+        result = _skill_report(candidate, baseline, include_final_holdout=True)
+        self.assertEqual(result["development_n_origins"], 400)
+        self.assertTrue(result["directional_development_gate_passed"])
+        self.assertEqual(result["final_holdout"]["status"], "released_confirmatory_only")
+        self.assertGreater(result["final_holdout"]["skill_vs_zero_return"]["brier_skill"], 0.0)
+        self.assertTrue(result["promotion_eligible"])
+
+
+    def test_variance_only_small_sample_does_not_pass_variance_gate(self):
         baseline, candidate = [], []
         rng = np.random.default_rng(81)
         for i in range(40):
@@ -208,12 +263,9 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             result["candidate"]["interval_90_coverage_wilson_lower_95"],
             0.70,
         )
-        self.assertTrue(result["promotion_eligible"])
-        self.assertTrue(result["positive_qlike_skill_in_both_folds"])
-        self.assertTrue(all(
-            item["lower_95"] > 0.0
-            for item in result["paired_block_bootstrap"]["block_length_sensitivity"]["qlike"].values()
-        ))
+        self.assertFalse(result["promotion_eligible"])
+        self.assertEqual(result["final_holdout"]["status"], "not_released")
+        self.assertLess(result["development_n_origins"], 100)
 
     def test_directional_promotion_requires_rmse_and_log_loss_non_degradation(self):
         baseline, candidate = [], []
@@ -238,7 +290,7 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             better_probability_but_bad_mean["mean"] = -actual
             candidate.append(better_probability_but_bad_mean)
         result = _skill_report(candidate, baseline)
-        self.assertFalse(result["directional_promotion_eligible"])
+        self.assertFalse(result["directional_development_gate_passed"])
         self.assertFalse(result["promotion_eligible"])
         self.assertIn("directional_model", result["promotion_policy"])
 

@@ -436,6 +436,43 @@ class MathematicalBenchmarkTests(unittest.TestCase):
                 {"residual_diagnostics_flagged", "no_5pct_residual_diagnostic_rejection"},
             )
 
+    def test_directional_promotion_must_beat_historical_prevalence_separately_from_zero_return(self):
+        baseline, candidate = [], []
+        prevalence, candidate_prevalence = [], []
+        for i in range(500):
+            y = int(i % 2 == 1)
+            base = {
+                "origin": str(i), "origin_position": i * 6,
+                "actual_up": y, "probability_up": 0.5,
+            }
+            baseline.append(dict(base))
+            candidate.append({**base, "probability_up": 0.65 if y else 0.35})
+            # A separate prevalence reference is deliberately better than the candidate.
+            prevalence.append({**base, "probability_up": 0.90 if y else 0.10})
+            candidate_prevalence.append({**base, "probability_up": 0.65 if y else 0.35})
+        zero_check = _skill_report(
+            [
+                {
+                    **row, "actual_return": 0.001 if row["actual_up"] else -0.001,
+                    "mean": 0.0, "variance": 1e-5, "realized_variance": 1e-5,
+                    "quantiles": {"q05":-0.005,"q25":-0.002,"q50":0.0,"q75":0.002,"q95":0.005},
+                } for row in candidate
+            ],
+            [
+                {
+                    **row, "actual_return": 0.001 if row["actual_up"] else -0.001,
+                    "mean": 0.0, "variance": 1e-5, "realized_variance": 1e-5,
+                    "quantiles": {"q05":-0.005,"q25":-0.002,"q50":0.0,"q75":0.002,"q95":0.005},
+                } for row in baseline
+            ],
+            include_final_holdout=True,
+        )
+        self.assertTrue(zero_check["directional_promotion_eligible"])
+        prevalence_comparison = _probability_skill_comparison(
+            candidate_prevalence, prevalence, include_final_holdout=True,
+        )
+        self.assertFalse(prevalence_comparison["promotion_gate_passed"])
+
     def test_garch_family_is_opt_in_and_origin_limited_by_default(self):
         import inspect
         signature = inspect.signature(evaluate_mathematical_benchmarks)

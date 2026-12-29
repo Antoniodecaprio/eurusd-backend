@@ -1035,18 +1035,23 @@ def _skill_report(
             "skill_vs_zero_return": hold_skills,
             "warning": "Do not tune models or features using this released holdout.",
         }
-    holdout_ok = bool(
-        final_holdout.get("status") == "released_confirmatory_only"
-        and (
-            (directional_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("brier_skill") is not None
-             and final_holdout["skill_vs_zero_return"]["brier_skill"] > 0
-             and final_holdout["skill_vs_zero_return"].get("log_loss_skill") is not None
-             and final_holdout["skill_vs_zero_return"]["log_loss_skill"] >= 0)
-            or
-            (variance_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("qlike_improvement") is not None
-             and final_holdout["skill_vs_zero_return"]["qlike_improvement"] > 0)
-        )
+    final_holdout_available = final_holdout.get("status") == "released_confirmatory_only"
+    holdout_skills = final_holdout.get("skill_vs_zero_return", {})
+    directional_holdout_gate = bool(
+        final_holdout_available
+        and directional_dev_gate
+        and holdout_skills.get("brier_skill") is not None
+        and holdout_skills["brier_skill"] > 0
+        and holdout_skills.get("log_loss_skill") is not None
+        and holdout_skills["log_loss_skill"] >= 0
     )
+    variance_holdout_gate = bool(
+        final_holdout_available
+        and variance_dev_gate
+        and holdout_skills.get("qlike_improvement") is not None
+        and holdout_skills["qlike_improvement"] > 0
+    )
+    holdout_ok = bool(directional_holdout_gate or variance_holdout_gate)
     reasons = []
     if development_n < 100:
         reasons.append("fewer_than_100_development_origins")
@@ -1087,6 +1092,8 @@ def _skill_report(
         "forecast_coverage_gate_passed": forecast_coverage_gate,
         "directional_development_gate_passed": directional_dev_gate,
         "variance_distribution_development_gate_passed": variance_dev_gate,
+        "directional_promotion_eligible": directional_holdout_gate,
+        "variance_promotion_eligible": variance_holdout_gate,
         "gate_components": {
             "development_origins": int(development_n),
             "minimum_development_origins": 100,
@@ -1288,14 +1295,12 @@ def evaluate_mathematical_benchmarks(
         )
         if name != "PAST_PREVALENCE":
             directional_pass = bool(
-                comparison.get("directional_development_gate_passed")
+                comparison.get("directional_promotion_eligible")
                 and prevalence_comparison.get("promotion_gate_passed")
             )
             comparison["directional_promotion_eligible"] = directional_pass
-            # _skill_report has already applied both development and
-            # final-holdout requirements to its variance-only promotion path.
             comparison["promotion_eligible"] = bool(
-                directional_pass or comparison.get("promotion_eligible", False)
+                directional_pass or comparison.get("variance_promotion_eligible", False)
             )
             if not prevalence_comparison.get("promotion_gate_passed"):
                 comparison.setdefault("promotion_failure_reasons", []).append(

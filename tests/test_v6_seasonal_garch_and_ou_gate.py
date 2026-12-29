@@ -12,6 +12,8 @@ from v6.forecast_path_api import (
 )
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
+from v6.technical_context import build_chart_analysis
+from v6.walk_forward import _metrics
 
 
 def candles(n=3000, seed=5, busy_hours=(13, 14, 15)):
@@ -178,3 +180,74 @@ class TradeSignalSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChartAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        index = pd.date_range("2026-01-05", periods=360, freq="h", tz="UTC")
+        rng = np.random.default_rng(77)
+        returns = rng.normal(0, 0.0007, len(index))
+        close = 1.08*np.exp(np.cumsum(returns))
+        opening = np.r_[close[0], close[:-1]]
+        wick_up = rng.uniform(0.00005, 0.00035, len(index))
+        wick_dn = rng.uniform(0.00005, 0.00035, len(index))
+        self.frame = pd.DataFrame({
+            "open":opening,"high":np.maximum(opening,close)+wick_up,
+            "low":np.minimum(opening,close)-wick_dn,"close":close,
+        },index=index)
+
+    def test_chart_contract_contains_indicator_families_and_causal_structure(self):
+        result=build_chart_analysis(self.frame,include_indicator_series=True)
+        latest=result["indicators_latest"]
+        for name in ("ema_20","ema_50","ema_200","rsi_14","macd","adx_14",
+                     "stochastic_k_14","cci_20","atr_14","bollinger_upper_20_2",
+                     "keltner_upper_20_2atr","donchian_upper_20","ichimoku_tenkan_9",
+                     "parabolic_sar"):
+            self.assertIn(name,latest)
+        self.assertEqual(len(result["candles"]),len(self.frame))
+        for swing in result["structure"]["confirmed_swings"]:
+            self.assertGreaterEqual(pd.Timestamp(swing["confirmed_at"]),pd.Timestamp(swing["pivot_time"]))
+            self.assertEqual(swing["bars_to_confirmation"],3)
+        self.assertIn("fibonacci",result["structure"])
+        self.assertIn("not calibrated", " ".join(result["limitations"]))
+
+    def test_volume_features_are_not_fabricated(self):
+        result=build_chart_analysis(self.frame)
+        self.assertIsNone(result["indicators_latest"]["volume_profile_24_bins"])
+        self.assertIn("unavailable",result["indicators_latest"]["volume_semantics"])
+
+    def test_invalid_ohlc_is_rejected(self):
+        broken=self.frame.copy()
+        broken.iloc[-1,broken.columns.get_loc("high")]=broken.iloc[-1]["low"]-0.01
+        with self.assertRaises(ValueError):
+            build_chart_analysis(broken)
+
+
+class CalibrationDiagnosticsTests(unittest.TestCase):
+    def test_origin_specific_training_baseline_and_skill_are_reported(self):
+        records=[
+            {"actual":1.0,"median":0.1,"median_price":1.1,"actual_price":1.2,
+             "mean_price":1.1,"event":1.0,"probability_above":0.65,
+             "covered_50":1.0,"covered_90":1.0,"width_50":0.01,"width_90":0.03,
+             "width_50_pips":10.0,"width_90_pips":30.0,"baseline_probability_above_origin":0.5},
+            {"actual":0.0,"median":0.0,"median_price":1.0,"actual_price":0.9,
+             "mean_price":1.0,"event":0.0,"probability_above":0.35,
+             "covered_50":1.0,"covered_90":1.0,"width_50":0.01,"width_90":0.03,
+             "width_50_pips":10.0,"width_90_pips":30.0,"baseline_probability_above_origin":0.5},
+        ]
+        result=_metrics(records)
+        self.assertIn("brier_skill_score_vs_training_prevalence",result)
+        self.assertGreater(result["brier_skill_score_vs_training_prevalence"],0)
+        self.assertEqual(result["baseline"]["method"],"origin_specific_training_prevalence_same_horizon")
+        self.assertIn("expected_calibration_error_10_bins",result["calibration_diagnostics"])
+
+    def test_missing_baseline_is_not_filled_from_test_prevalence(self):
+        records=[
+            {"actual":1.0,"median":0.1,"median_price":1.1,"actual_price":1.2,
+             "mean_price":1.1,"event":1.0,"probability_above":0.6,
+             "covered_50":1.0,"covered_90":1.0,"width_50":0.01,"width_90":0.03,
+             "width_50_pips":10.0,"width_90_pips":30.0},
+        ]
+        result=_metrics(records)
+        self.assertIsNone(result["brier_skill_score_vs_training_prevalence"])
+        self.assertEqual(result["baseline"]["status"],"unavailable")

@@ -574,6 +574,7 @@ def fetch_reference_context() -> tuple[pd.DataFrame, dict[str, Any]]:
 def fetch_currency_inputs(
     timeframe: str, *, cancel_event: Event | None = None,
     candles: pd.DataFrame | None = None,
+    include_slow_reference_context_for_research: bool = False,
 ) -> tuple[dict[str, pd.Series], dict[str, Any], pd.DataFrame, dict[str, Any]]:
     """Fetch cross-pairs with a bounded wait and retain archived observations on provider delays."""
     tf = timeframe.strip().upper()
@@ -707,7 +708,21 @@ def fetch_currency_inputs(
     if cancel_event is not None and cancel_event.is_set():
         raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
     reference_started = time.perf_counter()
-    reference, reference_metadata = fetch_reference_context()
+    if include_slow_reference_context_for_research:
+        reference, reference_metadata = fetch_reference_context()
+    else:
+        # Current-retrieved FRED/ECB series are not historical point-in-time
+        # vintages. They remain visible in Macro Context, but cannot be used as
+        # historical currency-model predictors until ALFRED/ECB release-vintage
+        # snapshots are reconstructed as-of each training origin.
+        reference = pd.DataFrame()
+        reference_metadata = {
+            "status": "excluded_from_default_currency_model",
+            "model_features_enabled": False,
+            "reason": "current_vintage_slow_macro_values_are_not_point_in_time_reconstructed",
+            "required_for_promotion": "historical_release_vintages_with_available_at_for_each_training_origin",
+            "separate_macro_context_remains_available": True,
+        }
     stage_timings_ms["reference_context"] = round((time.perf_counter() - reference_started) * 1000, 2)
     stage_timings_ms["total_collection_and_processing"] = round((time.perf_counter() - pipeline_started) * 1000, 2)
     return histories, {
@@ -718,6 +733,7 @@ def fetch_currency_inputs(
         "live_pairs": sorted(pair_metadata),
         "source_independence_status": "not_assumed",
         "source_independence_note": "Cross-pair prices are correlated market observations, not independent confirmations.",
+        "slow_reference_context_policy": reference_metadata,
         "synthetic_close_reconstruction": synthetic_close_metadata,
         "pair_fetch_timeout_seconds": CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS,
         "pair_fetch_concurrency": min(5, len(pairs)),
@@ -1242,6 +1258,7 @@ def fit_currency_derived_forecast(
     cancel_event: Event | None = None,
     include_fractional_features: bool = False,
     include_rate_spread_ablation: bool = False,
+    include_unverified_slow_context_for_research: bool = False,
 ) -> dict[str, Any]:
     """Fit a bounded, leakage-safe ensemble and validate it against a zero-return baseline."""
     tf = timeframe.strip().upper()
@@ -1255,20 +1272,28 @@ def fit_currency_derived_forecast(
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
         collection_started = time.perf_counter()
         histories, source_meta, reference, reference_meta = fetch_currency_inputs(
-            tf, cancel_event=cancel_event, candles=candles
+            tf,
+            cancel_event=cancel_event,
+            candles=candles,
+            include_slow_reference_context_for_research=include_unverified_slow_context_for_research,
         )
         stage_timings_ms["collection_and_archive"] = round((time.perf_counter() - collection_started) * 1000, 2)
         if cancel_event is not None and cancel_event.is_set():
             raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
+        model_reference = (
+            reference
+            if include_unverified_slow_context_for_research
+            else pd.DataFrame()
+        )
         feature_started = time.perf_counter()
         features, feature_meta = build_currency_features(
-            candles, histories, reference, timeframe=tf,
+            candles, histories, model_reference, timeframe=tf,
             include_fractional_features=include_fractional_features,
         )
         baseline_features = None
         if include_fractional_features:
             baseline_features, _baseline_feature_meta = build_currency_features(
-                candles, histories, reference, timeframe=tf,
+                candles, histories, model_reference, timeframe=tf,
                 include_fractional_features=False,
             )
             if not features.index.equals(baseline_features.index):
@@ -1289,10 +1314,10 @@ def fit_currency_derived_forecast(
         ]
         if include_rate_spread_ablation and available_rate_columns:
             reference_without_rates = (
-                reference.drop(
+                model_reference.drop(
                     columns=available_rate_columns, errors="ignore"
                 )
-                if reference is not None else reference
+                if model_reference is not None else model_reference
             )
             rate_baseline_features, _rate_baseline_meta = build_currency_features(
                 candles, histories, reference_without_rates, timeframe=tf,
@@ -1751,6 +1776,19 @@ def fit_currency_derived_forecast(
                     "merged_live_archive_upstream_lineage_not_assumed"
                 ),
                 "slow_reference_context": reference_meta,
+                "slow_reference_feature_policy": {
+                    "status": (
+                        "experimental_unverified_vintage_enabled"
+                        if include_unverified_slow_context_for_research
+                        else "excluded_until_point_in_time_vintages_verified"
+                    ),
+                    "included_in_default_model": False,
+                    "research_override_enabled": bool(include_unverified_slow_context_for_research),
+                    "reason": (
+                        "Current FRED/ECB retrieved series may contain later historical revisions; "
+                        "historical macro predictors require vintage-specific as-of reconstruction."
+                    ),
+                },
                 "limitations": [
                     "Cross-pair returns are correlated exposures, not independent votes.",
                     "BiQuote and Twelve Data are research feeds; provider lineage is not guaranteed.",

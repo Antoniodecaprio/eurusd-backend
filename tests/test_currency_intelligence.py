@@ -587,6 +587,53 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             macro_live._CACHE.pop("fred:macro_context", None)
 
 
+    def test_default_currency_fit_excludes_current_vintage_macro_predictors(self):
+        class MeanRegressor:
+            def fit(self, x, y):
+                self.mean_ = float(np.mean(y))
+                return self
+            def predict(self, x):
+                return np.full(len(x), self.mean_, dtype=float)
+
+        reference = pd.DataFrame({
+            "fred_us_minus_euro_10y_yield_spread": np.linspace(1.0, 1.5, len(self.index)),
+            "fred_usd_broad_return": np.linspace(0.0, 0.1, len(self.index)),
+        }, index=self.index)
+        mocked_source_meta = {
+            "pair_metadata": {},
+            "successful_pairs": sorted(self.histories),
+            "source_independence_status": "not_assumed",
+        }
+        with patch(
+            "v6.currency_intelligence.fetch_currency_inputs",
+            return_value=(
+                self.histories,
+                mocked_source_meta,
+                reference,
+                {"status": "available_current_vintage_only"},
+            ),
+        ), patch(
+            "v6.currency_intelligence._model_factories",
+            return_value={"mean_model": lambda: MeanRegressor()},
+        ):
+            result = fit_currency_derived_forecast(
+                self.candles,
+                horizon_bars=24,
+                timeframe="H1",
+            )
+        self.assertEqual(result["status"], "available")
+        diagnostics = result["diagnostics"]
+        self.assertFalse(diagnostics["currency_strength"]["slow_reference_context_available"])
+        self.assertEqual(
+            diagnostics["slow_reference_feature_policy"]["status"],
+            "excluded_until_point_in_time_vintages_verified",
+        )
+        self.assertFalse(diagnostics["slow_reference_feature_policy"]["included_in_default_model"])
+        self.assertFalse(any(
+            name.startswith("fred_") or name.startswith("ecb_")
+            for name in diagnostics["currency_strength"]["features"]
+        ))
+
     def test_rate_spread_ablation_uses_identical_origins_and_training_cutoffs(self):
         class MeanRegressor:
             def fit(self, x, y):
@@ -628,6 +675,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
                 horizon_bars=24,
                 timeframe="H1",
                 include_rate_spread_ablation=True,
+                include_unverified_slow_context_for_research=True,
             )
 
         self.assertEqual(result["status"], "available")

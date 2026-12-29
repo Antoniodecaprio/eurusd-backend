@@ -144,7 +144,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     forming = payload.get("forming_candle")
     indicator_series = []
     for index in range(max(0, len(frame) - 500), len(frame)):
-        stamp = str(frame.iloc[index]["time"])
+        stamp = pd.Timestamp(frame.iloc[index]["time"]).isoformat()
         indicator_series.append({
             "time": stamp,
             "ema20": float(ema20.iloc[index]) if pd.notna(ema20.iloc[index]) else None,

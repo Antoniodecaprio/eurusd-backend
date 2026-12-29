@@ -162,7 +162,7 @@ def build_chart_intelligence_payload(
         },
         "linked_analytics": {
             "forecast_path": "/v6/forecast-path",
-            "currency_derived_forecast": "/v6/currency-forecast/latest?timeframe=H1&horizon_bars=72",
+            "currency_derived_forecast": "/v6/research/currency-forecast?timeframe=H1&horizon_bars=72",
             "forecast_validation": "/v6/walk-forward-model-validation",
             "path_backtest": "/v6/walk-forward-path-backtest",
             "market_quality": "/v6/market-quality",
@@ -200,68 +200,3 @@ def chart_intelligence(
             "trading_enabled": False,
         }) from exc
 
-
-@router.get("/v6/currency-forecast/latest")
-def latest_currency_derived_forecast(
-    timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
-    horizon_bars: int = Query(72, ge=2, le=240),
-    fractional_features: bool = Query(False),
-    rate_spread_ablation: bool = Query(False),
-):
-    """Read the persisted currency-derived forecast; never fit models on request."""
-    tf = timeframe.strip().upper()
-    if tf not in {"M15", "H1", "H4", "D1"}:
-        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
-    try:
-        from v6.currency_store import load_currency_forecast
-
-        stored = load_currency_forecast(
-            timeframe=tf,
-            horizon_bars=horizon_bars,
-            fractional_features=fractional_features,
-            rate_spread_ablation=rate_spread_ablation,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail={
-            "status": "unavailable",
-            "reason": f"currency_forecast_store_read_failed:{type(exc).__name__}",
-            "timeframe": tf,
-            "horizon_bars": horizon_bars,
-        }) from exc
-    if not isinstance(stored, dict):
-        return {
-            "status": "unavailable",
-            "reason": "no_persisted_currency_derived_forecast",
-            "timeframe": tf,
-            "horizon_bars": horizon_bars,
-            "forecast": None,
-            "trading_enabled": False,
-        }
-    forecast = stored.get("forecast")
-    if not isinstance(forecast, dict):
-        return {
-            "status": "unavailable",
-            "reason": "persisted_forecast_payload_missing",
-            "timeframe": tf,
-            "horizon_bars": horizon_bars,
-            "issued_at": stored.get("issued_at"),
-            "candle_close_at": stored.get("candle_close_at"),
-            "forecast": None,
-            "trading_enabled": False,
-        }
-    return {
-        "status": "available",
-        "timeframe": tf,
-        "horizon_bars": horizon_bars,
-        "issued_at": stored.get("issued_at"),
-        "candle_close_at": stored.get("candle_close_at"),
-        "validation_summary": stored.get("validation_summary"),
-        "forecast": forecast,
-        "provenance": {
-            "source": "persisted_v6_currency_intelligence_forecast",
-            "training_runs_on_request": False,
-            "fractional_features": fractional_features,
-            "rate_spread_ablation": rate_spread_ablation,
-        },
-        "trading_enabled": False,
-    }

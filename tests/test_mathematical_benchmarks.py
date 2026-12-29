@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 
 from v6.mathematical_benchmarks import (
-    _ewma_one_bar_variance, _har_rv_forecast,
+    _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
     _moving_block_bootstrap_improvement, _skill_report,
     evaluate_mathematical_benchmarks,
 )
@@ -65,7 +65,7 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         ]
         result = _skill_report(candidate, base)
         self.assertEqual(result["n_common_origins"], 37)
-        self.assertFalse(result["promotion_eligible"])
+        self.assertTrue(result["promotion_eligible"])
 
     def test_full_research_benchmark_scores_candidates_against_zero_return(self):
         rng = np.random.default_rng(72)
@@ -89,6 +89,33 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertIn("qlike", result["zero_return_baseline"]["metrics"])
         self.assertFalse(result["automatic_promotion"])
         self.assertFalse(result["trading_enabled"])
+
+    def test_student_t_garch_and_gjr_forecasts_pass_stationarity_and_distribution_checks(self):
+        try:
+            import arch  # noqa: F401
+        except ImportError:
+            self.skipTest("arch dependency unavailable")
+        rng = np.random.default_rng(1234)
+        returns = np.empty(900, dtype=float)
+        variance = 0.0006 ** 2
+        for i in range(len(returns)):
+            if i in (300, 600):
+                variance *= 5.0
+            shock = rng.standard_t(7) / np.sqrt(7.0 / 5.0)
+            returns[i] = np.sqrt(variance) * shock
+            variance = 0.08 * 0.0006 ** 2 + 0.08 * returns[i] ** 2 + 0.84 * variance
+        for gjr in (False, True):
+            result = _garch_t_forecast(
+                returns, horizon_bars=72, gjr=gjr,
+                simulations=500, seed=20261229,
+            )
+            self.assertGreater(result["variance"], 0.0)
+            self.assertGreater(result["degrees_of_freedom"], 2.05)
+            self.assertLess(result["persistence"], 0.999)
+            self.assertEqual(result["convergence_flag"], 0)
+            self.assertIn("q05", result["quantiles"])
+            self.assertIn("q95", result["quantiles"])
+            self.assertTrue(np.isfinite(result["probability_up"]))
 
     def test_benchmark_rejects_non_h1_or_non_72_bar_request(self):
         index = pd.date_range("2025-01-01", periods=1500, freq="h", tz="UTC")

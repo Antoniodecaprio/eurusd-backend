@@ -162,9 +162,9 @@ def build_technical_context(candles: pd.DataFrame) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-/* Chart-analysis extension: causal indicators, confirmed structure and
-   automatically derived Fibonacci levels. This router is independent from
-   the forecast-path calculation so optional chart analysis can fail alone. */
+# Chart-analysis extension: causal indicators, confirmed structure and
+# automatically derived Fibonacci levels. This router is independent from
+# the forecast-path calculation so optional chart analysis can fail alone.
 # ---------------------------------------------------------------------------
 from fastapi import APIRouter, HTTPException, Query
 

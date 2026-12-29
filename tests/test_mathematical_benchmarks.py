@@ -223,7 +223,10 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             candidate.append(better)
         result = _skill_report(candidate, baseline, include_final_holdout=True)
         self.assertEqual(result["development_n_origins"], 400)
-        self.assertTrue(result["directional_development_gate_passed"])
+        self.assertTrue(
+            result["directional_development_gate_passed"],
+            msg=str(result["gate_components"]),
+        )
         self.assertEqual(result["final_holdout"]["status"], "released_confirmatory_only")
         self.assertGreater(result["final_holdout"]["skill_vs_zero_return"]["brier_skill"], 0.0)
         self.assertTrue(result["promotion_eligible"])
@@ -258,7 +261,7 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             candidate.append(better)
         result = _skill_report(candidate, baseline)
         self.assertFalse(result["directional_development_gate_passed"])
-        self.assertFalse(result["variance_development_gate_passed"])
+        self.assertFalse(result["variance_distribution_development_gate_passed"])
         self.assertGreaterEqual(
             result["candidate"]["interval_90_coverage_wilson_lower_95"],
             0.70,

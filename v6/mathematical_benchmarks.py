@@ -1045,6 +1045,24 @@ def _skill_report(
         "positive_qlike_skill_development_window_count": int(positive_qlike_folds),
         "directional_development_gate_passed": directional_dev_gate,
         "variance_distribution_development_gate_passed": variance_dev_gate,
+        "gate_components": {
+            "development_origins": int(development_n),
+            "minimum_development_origins": 100,
+            "positive_brier_folds": int(positive_brier_folds),
+            "required_positive_brier_folds": 2,
+            "brier_bootstrap_robust": robust(brier_bootstrap),
+            "rmse_skill": skill["rmse_skill"],
+            "log_loss_skill": skill["log_loss_skill"],
+            "qlike_skill": skill["qlike_skill"],
+            "positive_qlike_folds": int(positive_qlike_folds),
+            "required_positive_qlike_folds": 2,
+            "qlike_bootstrap_robust": robust(qlike_bootstrap),
+            "candidate_pinball_loss": candidate_pinball,
+            "baseline_pinball_loss": baseline_pinball,
+            "90pct_coverage_windows_in_87_93_range": int(coverage_folds),
+            "final_holdout_status": final_holdout.get("status"),
+            "final_holdout_skill": final_holdout.get("skill_vs_zero_return"),
+        },
         "final_holdout": final_holdout,
         "promotion_eligible": holdout_ok,
         "promotion_failure_reasons": reasons,
@@ -1232,8 +1250,10 @@ def evaluate_mathematical_benchmarks(
                 and prevalence_comparison.get("promotion_gate_passed")
             )
             comparison["directional_promotion_eligible"] = directional_pass
+            # _skill_report has already applied both development and
+            # final-holdout requirements to its variance-only promotion path.
             comparison["promotion_eligible"] = bool(
-                directional_pass or comparison.get("variance_promotion_eligible")
+                directional_pass or comparison.get("promotion_eligible", False)
             )
             if not prevalence_comparison.get("promotion_gate_passed"):
                 comparison.setdefault("promotion_failure_reasons", []).append(

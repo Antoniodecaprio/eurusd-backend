@@ -59,6 +59,75 @@ class BybitMarketDataTests(unittest.TestCase):
         self.assertEqual(response.json()["provider_family"], "bybit_linear")
         fetch.assert_called_once_with("M1", limit=300)
 
+    @patch("v6.bybit_stream.get_bybit_stream_service")
+    @patch("v6.forecast_api.fetch_bybit_candles")
+    def test_chart_endpoint_merges_fresh_confirmed_stream_candle(self, fetch, get_stream):
+        start_ms = int(datetime(2026, 12, 29, 6, 3, tzinfo=timezone.utc).timestamp() * 1000)
+        fetch.return_value = {
+            "status": "available",
+            "provider": "Bybit",
+            "provider_family": "bybit_linear",
+            "timeframe": "M1",
+            "candles": [{
+                "time": "2026-12-29T06:03:00+00:00",
+                "start_ms": start_ms,
+                "open": 1.0670, "high": 1.0673, "low": 1.0668, "close": 1.0671,
+                "is_forming": True, "is_complete": False,
+            }],
+            "candle_count": 0,
+            "source_server_time_ms": start_ms + 20_000,
+        }
+        stream_candle = {
+            "time": "2026-12-29T06:03:00+00:00",
+            "start_ms": start_ms,
+            "open": 1.0670, "high": 1.0675, "low": 1.0668, "close": 1.0674,
+            "is_forming": False, "is_complete": True,
+            "event_timestamp_ms": start_ms + 50_000,
+            "server_timestamp_ms": start_ms + 50_000,
+        }
+        fake_service = Mock()
+        fake_service.snapshot.return_value = {
+            "status": "fresh", "enabled": True, "connected": True,
+            "stream_fresh": True, "latest_event_received_age_seconds": 1.0,
+            "last_message_at_utc": "2026-12-29T06:03:50+00:00",
+            "last_error": None, "candles": [stream_candle],
+        }
+        get_stream.return_value = fake_service
+        response = TestClient(app).get("/v6/chart-candles?provider=bybit&timeframe=M1")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["candles"][-1]["close"], 1.0674)
+        self.assertTrue(data["candles"][-1]["is_complete"])
+        self.assertEqual(data["candle_count"], 1)
+        self.assertTrue(data["stream"]["merged"])
+
+    @patch("v6.forecast_api.fetch_timeframe", side_effect=AssertionError("hidden provider fallback called"))
+    @patch("v6.forecast_api.fetch_twelvedata_candles")
+    def test_twelve_data_chart_does_not_use_general_provider_fallback(self, fetch, fallback):
+        import pandas as pd
+        from datetime import timedelta
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        index = pd.date_range(end=pd.Timestamp(now) - pd.Timedelta(hours=1), periods=40, freq="h", tz="UTC")
+        values = [1.08 + i * 0.00001 for i in range(len(index))]
+        frame = pd.DataFrame({
+            "Open": values,
+            "High": [x + 0.0001 for x in values],
+            "Low": [x - 0.0001 for x in values],
+            "Close": [x + 0.00002 for x in values],
+        }, index=index)
+        frame.attrs.update({
+            "source": "Twelve Data",
+            "source_fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            "cache_status": "miss",
+            "cache_age_seconds": 0.0,
+        })
+        fetch.return_value = frame
+        response = TestClient(app).get("/v6/chart-candles?provider=twelve_data&timeframe=H1&limit=20")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["provider_family"], "twelve_data")
+        self.assertEqual(response.json()["provider"], "Twelve Data")
+        fallback.assert_not_called()
+
     def test_chart_endpoint_rejects_unknown_provider(self):
         response = TestClient(app).get("/v6/chart-candles?provider=unknown")
         self.assertEqual(response.status_code, 400)

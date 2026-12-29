@@ -1,5 +1,6 @@
 import os
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import numpy as np
@@ -88,6 +89,8 @@ class ForecastPathSwitchTests(unittest.TestCase):
         ), patch(
             "v6.forecast_path_api.fit_adaptive",
             return_value={"model": "random_walk", "innovation_variance": 1e-7, "drift_per_bar": 0.0},
+        ), patch(
+            "v6.forecast_path_api.HEAVY.reserve", return_value=nullcontext(),
         ):
             return timestamped_forecast_path(
                 timeframe=timeframe, horizon_bars=12, simulations=500, seed=4,

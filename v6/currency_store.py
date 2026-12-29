@@ -189,6 +189,7 @@ def load_currency_histories(
     pairs: list[str], timeframe: str, *,
     start_at: Any | None = None, end_at: Any | None = None,
     max_rows_per_pair: int = 3000, max_workers: int = 4,
+    preferred_provider_families: dict[str, str] | None = None,
 ) -> tuple[dict[str, pd.Series], dict[str, Any]]:
     """Load a bounded time window concurrently without weakening timestamp rules."""
     config = _config()
@@ -205,7 +206,7 @@ def load_currency_histories(
         raise ValueError("archive_window_start_after_end")
     row_cap = max(1, min(int(max_rows_per_pair), MAX_ARCHIVE_ROWS_PER_PAIR))
 
-    def read_pair(pair: str) -> tuple[str, pd.Series | None, int, str | None]:
+    def read_pair(pair: str) -> tuple[str, pd.Series | None, int, str | None, str | None]:
         rows: list[dict[str, Any]] = []
         pages = 0
         try:
@@ -215,6 +216,11 @@ def load_currency_histories(
                     "select": "observed_at,close,captured_at,provider_family",
                     "pair": f"eq.{pair}",
                     "timeframe": f"eq.{timeframe.upper()}",
+                    **(
+                        {"provider_family": f"eq.{preferred_provider_families[pair]}"}
+                        if preferred_provider_families and preferred_provider_families.get(pair)
+                        else {}
+                    ),
                     **({"and": f"(observed_at.gte.{lower.isoformat()},observed_at.lte.{upper.isoformat()})"} if lower is not None and upper is not None else {}),
                     **({"observed_at": f"gte.{lower.isoformat()}"} if lower is not None and upper is None else {}),
                     **({"observed_at": f"lte.{upper.isoformat()}"} if upper is not None and lower is None else {}),
@@ -235,37 +241,87 @@ def load_currency_histories(
                 if len(page) < PAGE_SIZE:
                     break
             if not rows:
-                return pair, None, pages, None
+                return pair, None, pages, None, None
             frame = pd.DataFrame(rows)
+            if "provider_family" not in frame.columns:
+                frame["provider_family"] = "unknown"
+            frame["provider_family"] = frame["provider_family"].fillna("unknown").astype(str)
             frame["captured_at"] = pd.to_datetime(frame["captured_at"], utc=True, errors="coerce")
-            frame = frame.sort_values(["observed_at", "captured_at"])
-            frame = frame.drop_duplicates("observed_at", keep="last")
-            stamps = pd.to_datetime(frame["observed_at"], utc=True, errors="coerce")
-            closes = pd.to_numeric(frame["close"], errors="coerce")
-            valid = stamps.notna() & closes.notna() & (closes > 0)
+            frame["observed_at_parsed"] = pd.to_datetime(
+                frame["observed_at"], utc=True, errors="coerce"
+            )
+            frame["close_parsed"] = pd.to_numeric(frame["close"], errors="coerce")
+            valid = (
+                frame["observed_at_parsed"].notna()
+                & frame["close_parsed"].notna()
+                & (frame["close_parsed"] > 0)
+            )
+            frame = frame.loc[valid].copy()
+            if frame.empty:
+                return pair, None, pages, None, None
+
+            preferred_family = (
+                str(preferred_provider_families[pair])
+                if preferred_provider_families and preferred_provider_families.get(pair)
+                else None
+            )
+            if preferred_family:
+                selected_family = preferred_family
+                frame = frame.loc[frame["provider_family"] == selected_family].copy()
+            else:
+                # A pair's archived series must remain within one provider
+                # lineage. Prefer a family containing the exact primary EURUSD
+                # forecast origin; otherwise choose the most recent coherent
+                # family and let downstream exact-origin validation fail closed.
+                family_scores = []
+                for family, group in frame.groupby("provider_family", sort=False):
+                    latest_stamp = group["observed_at_parsed"].max()
+                    latest_capture = group["captured_at"].max()
+                    has_exact_origin = bool(
+                        upper is not None and (group["observed_at_parsed"] == upper).any()
+                    )
+                    family_scores.append((
+                        has_exact_origin,
+                        int(len(group)),
+                        latest_stamp.value if pd.notna(latest_stamp) else -1,
+                        latest_capture.value if pd.notna(latest_capture) else -1,
+                        str(family),
+                    ))
+                selected_family = max(family_scores)[-1] if family_scores else "unknown"
+                frame = frame.loc[frame["provider_family"] == selected_family].copy()
+
+            if frame.empty:
+                return pair, None, pages, selected_family, None
+            frame = frame.sort_values(["observed_at_parsed", "captured_at"])
+            frame = frame.drop_duplicates("observed_at_parsed", keep="last")
+            stamps = frame["observed_at_parsed"]
+            closes = frame["close_parsed"]
             series = pd.Series(
-                closes[valid].to_numpy(dtype=float),
-                index=pd.DatetimeIndex(stamps[valid]), name=pair,
+                closes.to_numpy(dtype=float),
+                index=pd.DatetimeIndex(stamps), name=pair,
             ).sort_index()
-            return pair, series[~series.index.duplicated(keep="last")], pages, None
+            return pair, series[~series.index.duplicated(keep="last")], pages, selected_family, None
         except Exception as exc:
-            return pair, None, pages, f"{type(exc).__name__}:{str(exc)[:120]}"
+            return pair, None, pages, None, f"{type(exc).__name__}:{str(exc)[:120]}
 
     histories: dict[str, pd.Series] = {}
     errors: dict[str, str] = {}
     total = 0
     page_count = 0
+    selected_provider_families: dict[str, str] = {}
     workers = max(1, min(int(max_workers), 4, len(pairs) or 1))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="currency-archive") as pool:
         futures = [pool.submit(read_pair, pair) for pair in pairs]
         for future in as_completed(futures):
-            pair, series, pages, error = future.result()
+            pair, series, pages, selected_family, error = future.result()
             page_count += pages
             if error:
                 errors[pair] = error
             elif series is not None:
                 histories[pair] = series
                 total += len(series)
+                if selected_family:
+                    selected_provider_families[pair] = selected_family
     return histories, {
         "status": "partial" if errors else "available",
         "loaded_rows": total,
@@ -276,6 +332,9 @@ def load_currency_histories(
         "requested_start_at": lower.isoformat() if lower is not None else None,
         "requested_end_at": upper.isoformat() if upper is not None else None,
         "table": TABLE,
+        "selected_provider_family_by_pair": selected_provider_families,
+        "preferred_provider_families": dict(preferred_provider_families or {}),
+        "lineage_policy": "one provider family per pair per model run; prefer exact primary origin",
     }
 
 

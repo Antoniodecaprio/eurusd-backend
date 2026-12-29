@@ -544,6 +544,8 @@ def evaluate_walk_forward_archive(
                     lower, upper = float(lower), float(upper)
                     if not np.isfinite([lower, upper]).all() or lower > upper:
                         raise ForecastProductError("archive_interval_bounds_invalid")
+                    row[f"lower_{level}"] = lower
+                    row[f"upper_{level}"] = upper
                     row[f"covered_{level}"] = bool(lower <= observed <= upper)
             by_horizon.setdefault(lead, []).append(row)
             matched_any = True

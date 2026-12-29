@@ -222,18 +222,26 @@ def _garch_t_forecast(
         raise RuntimeError("arch_dependency_not_installed") from exc
 
     scaled = values * PIP_FACTOR
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        if gjr and egarch:
+    if gjr and egarch:
         raise ValueError("garch_variant_must_be_exclusive")
     volatility_model = "EGARCH" if egarch else "GARCH"
     asymmetric_order = 1 if (gjr or egarch) else 0
-    model = arch_model(
-            scaled, mean="Zero", vol=volatility_model, p=1,
-            o=asymmetric_order, q=1, dist="t", rescale=False,
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = arch_model(
+            scaled,
+            mean="Zero",
+            vol=volatility_model,
+            p=1,
+            o=asymmetric_order,
+            q=1,
+            dist="t",
+            rescale=False,
         )
         fitted = model.fit(
-            disp="off", show_warning=False, options={"maxiter": 160}
+            disp="off",
+            show_warning=False,
+            options={"maxiter": 160},
         )
     convergence = int(getattr(fitted, "convergence_flag", 1))
     params = fitted.params

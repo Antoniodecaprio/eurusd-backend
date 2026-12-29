@@ -153,6 +153,14 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
             "bollinger_middle": float(bb_mid.iloc[index]) if pd.notna(bb_mid.iloc[index]) else None,
             "bollinger_upper": float(bb_mid.iloc[index] + 2 * bb_std.iloc[index]) if pd.notna(bb_mid.iloc[index]) and pd.notna(bb_std.iloc[index]) else None,
             "bollinger_lower": float(bb_mid.iloc[index] - 2 * bb_std.iloc[index]) if pd.notna(bb_mid.iloc[index]) and pd.notna(bb_std.iloc[index]) else None,
+            "rsi14": float(rsi14.iloc[index]) if pd.notna(rsi14.iloc[index]) else None,
+            "macd": float(macd_line.iloc[index]) if pd.notna(macd_line.iloc[index]) else None,
+            "macd_signal": float(macd_signal.iloc[index]) if pd.notna(macd_signal.iloc[index]) else None,
+            "macd_histogram": float(macd_hist.iloc[index]) if pd.notna(macd_hist.iloc[index]) else None,
+            "adx14": float(adx14.iloc[index]) if pd.notna(adx14.iloc[index]) else None,
+            "plus_di14": float(plus_di.iloc[index]) if pd.notna(plus_di.iloc[index]) else None,
+            "minus_di14": float(minus_di.iloc[index]) if pd.notna(minus_di.iloc[index]) else None,
+            "atr14": float(atr14.iloc[index]) if pd.notna(atr14.iloc[index]) else None,
         })
     return {
         "status": "available",

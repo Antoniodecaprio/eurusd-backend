@@ -91,7 +91,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     h_values, l_values = high.to_numpy(), low.to_numpy()
     for i in range(2, len(frame) - 2):
         if h_values[i] >= max(h_values[i-2:i+3]) and h_values[i] > max(h_values[i-2:i]) and h_values[i] > max(h_values[i+1:i+3]):
-            swings.append({"type": "resistance", "price": float(h_values[i]), "time": frame.iloc[i]["time"].isoformat()})
+            swings.append({"type": "resistance", "price": float(h_values[i]), "time": pd.Timestamp(frame.iloc[i]["time"]).isoformat()})
         if l_values[i] <= min(l_values[i-2:i+3]) and l_values[i] < min(l_values[i-2:i]) and l_values[i] < min(l_values[i+1:i+3]):
             swings.append({"type": "support", "price": float(l_values[i]), "time": str(frame.iloc[i]["time"])})
     supports = sorted((x for x in swings if x["type"] == "support" and x["price"] < latest), key=lambda x: latest - x["price"])
@@ -124,7 +124,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     for index in range(max(0, len(frame) - 500), len(frame)):
         stamp = str(frame.iloc[index]["time"])
         indicator_series.append({
-            "time": stamp.isoformat(),
+            "time": stamp,
             "ema20": float(ema20.iloc[index]) if pd.notna(ema20.iloc[index]) else None,
             "ema50": float(ema50.iloc[index]) if pd.notna(ema50.iloc[index]) else None,
             "ema200": float(ema200.iloc[index]) if pd.notna(ema200.iloc[index]) else None,
@@ -137,7 +137,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         "provider": payload.get("provider"),
         "provider_family": payload.get("provider_family"),
         "timeframe": payload.get("timeframe"),
-        "as_of_candle": frame.iloc[-1]["time"].isoformat(),
+        "as_of_candle": pd.Timestamp(frame.iloc[-1]["time"]).isoformat(),
         "completed_candle_count": int(len(frame)),
         "forming_candle_excluded": True,
         "forming_candle_time": forming.get("time") if isinstance(forming, dict) else None,

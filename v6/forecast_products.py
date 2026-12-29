@@ -564,3 +564,64 @@ def evaluate_walk_forward_archive(
             "Use point-in-time data and refit only on observations available before each forecast origin.",
         ],
     }
+
+def fit_split_conformal_interval_adjustment(
+    calibration_records: list[dict[str, Any]],
+    *,
+    nominal_coverage: float = 0.90,
+    minimum_samples: int = 30,
+) -> dict[str, Any]:
+    """Fit a symmetric split-conformal interval adjustment on a calibration set.
+
+    Each record requires actual, lower and upper values for the same horizon.
+    The caller MUST supply a chronological calibration partition whose
+    observations were not used to fit the forecast model or select features.
+    This function never evaluates its own calibration set as final test data.
+    """
+    if not 0.0 < nominal_coverage < 1.0 or minimum_samples < 1:
+        raise ForecastProductError("invalid_conformal_coverage_or_minimum_samples")
+    if not isinstance(calibration_records, list):
+        raise ForecastProductError("conformal_calibration_records_must_be_a_list")
+    scores=[]
+    for row in calibration_records:
+        try:
+            actual=float(row["actual"])
+            lower=float(row["lower"])
+            upper=float(row["upper"])
+        except (KeyError,TypeError,ValueError) as exc:
+            raise ForecastProductError("conformal_record_requires_actual_lower_upper") from exc
+        if not np.isfinite([actual,lower,upper]).all() or lower>upper:
+            raise ForecastProductError("conformal_record_values_must_be_finite_and_ordered")
+        # Signed interval nonconformity permits both expansion and shrinkage.
+        scores.append(max(lower-actual,actual-upper))
+    n=len(scores)
+    if n<minimum_samples:
+        return {
+            "status":"insufficient_calibration_sample",
+            "sample_count":n,"minimum_samples":minimum_samples,
+            "nominal_coverage":nominal_coverage,"adjustment":None,
+            "warning":"No interval adjustment is fitted from an undersized calibration set.",
+        }
+    ordered=np.sort(np.asarray(scores,dtype=float))
+    rank=min(n,max(1,int(np.ceil((n+1)*nominal_coverage))))
+    adjustment=float(ordered[rank-1])
+    return {
+        "status":"fitted_on_supplied_calibration_partition",
+        "method":"split_conformal_symmetric_interval_adjustment",
+        "sample_count":n,"nominal_coverage":nominal_coverage,
+        "finite_sample_rank_1_based":rank,"adjustment":adjustment,
+        "calibration_score_mean":float(np.mean(ordered)),
+        "warning":"Apply only to later untouched forecasts at the same horizon/timeframe; do not score on this calibration partition.",
+    }
+
+
+def apply_split_conformal_interval_adjustment(
+    lower: float, upper: float, adjustment: float,
+) -> tuple[float,float]:
+    """Apply a fitted conformal margin while preserving ordered interval bounds."""
+    if not np.isfinite([lower,upper,adjustment]).all() or lower>upper:
+        raise ForecastProductError("conformal_application_requires_finite_ordered_bounds")
+    width=float(upper-lower)
+    # Prevent a negative conformal score from reversing or collapsing bounds.
+    margin=max(float(adjustment),-0.499999*width)
+    return float(lower-margin),float(upper+margin)

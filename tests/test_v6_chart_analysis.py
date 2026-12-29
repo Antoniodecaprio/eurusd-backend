@@ -8,11 +8,12 @@ class ChartAnalysisTests(unittest.TestCase):
     def _payload(self, count=240):
         candles = []
         price = 1.10
-        for index in range(count):
-            # A deterministic, gently declining series with valid OHLC structure.
+        timestamps = pd.date_range("2026-12-01T00:00:00Z", periods=count, freq="5min")
+        for index, timestamp in enumerate(timestamps):
+            # A deterministic, gently declining series with valid chronological UTC timestamps.
             close = price - index * 0.00003
             candles.append({
-                "time": f"2026-12-01T{index:02d}:00:00+00:00",
+                "time": timestamp.isoformat(),
                 "open": close + 0.00002,
                 "high": close + 0.00008,
                 "low": close - 0.00008,
@@ -21,7 +22,7 @@ class ChartAnalysisTests(unittest.TestCase):
                 "is_forming": False,
             })
         candles.append({
-            "time": "2026-12-28T12:00:00+00:00",
+            "time": (timestamps[-1] + pd.Timedelta(minutes=5)).isoformat(),
             "open": 1.09, "high": 1.091, "low": 1.089, "close": 1.0905,
             "is_complete": False, "is_forming": True,
         })
@@ -38,7 +39,7 @@ class ChartAnalysisTests(unittest.TestCase):
         self.assertEqual(result["status"], "available")
         self.assertTrue(result["forming_candle_excluded"])
         self.assertEqual(result["completed_candle_count"], 240)
-        self.assertNotEqual(result["as_of_candle"], "2026-12-28T12:00:00+00:00")
+        self.assertNotEqual(result["as_of_candle"], payload["candles"][-1]["time"])
         self.assertFalse(result["trading_enabled"])
 
     def test_atr_levels_are_research_only_and_not_executable(self):

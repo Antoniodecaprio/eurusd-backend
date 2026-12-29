@@ -153,6 +153,7 @@ def build_chart_intelligence_payload(
         },
         "linked_analytics": {
             "forecast_path": "/v6/forecast-path",
+            "currency_derived_forecast": "/v6/currency-forecast/latest?timeframe=H1&horizon_bars=72",
             "forecast_validation": "/v6/walk-forward-model-validation",
             "path_backtest": "/v6/walk-forward-path-backtest",
             "market_quality": "/v6/market-quality",

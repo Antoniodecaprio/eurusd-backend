@@ -538,6 +538,8 @@ def evaluate_walk_forward_archive(
                     raise ForecastProductError("archive_probability_up_must_be_between_zero_and_one")
                 row["probability_up"] = probability
                 row["actual_up"] = float(observed > reference)
+                row["baseline_probability_up"] = forecast.get("baseline_probability_up")
+                row["baseline_probability_method"] = forecast.get("baseline_probability_method")
             for level in (50, 90):
                 lower, upper = point.get(f"lower_{level}"), point.get(f"upper_{level}")
                 if lower is not None and upper is not None:
@@ -583,6 +585,44 @@ def evaluate_walk_forward_archive(
             item["brier_score"] = float(np.mean((probabilities - labels) ** 2))
             item["log_loss"] = float(-np.mean(labels * np.log(clipped) + (1.0 - labels) * np.log(1.0 - clipped)))
             item["probability_sample_count"] = int(len(probability_rows))
+            baseline_rows=[
+                row for row in probability_rows
+                if row.get("baseline_probability_up") is not None
+                and np.isfinite(float(row["baseline_probability_up"]))
+                and 0.0<=float(row["baseline_probability_up"])<=1.0
+            ]
+            if baseline_rows:
+                baseline_p=np.clip(
+                    np.asarray([float(row["baseline_probability_up"]) for row in baseline_rows]),
+                    1e-6,1.0-1e-6,
+                )
+                baseline_y=np.asarray([row["actual_up"] for row in baseline_rows],dtype=float)
+                model_p=np.clip(
+                    np.asarray([row["probability_up"] for row in baseline_rows]),
+                    1e-6,1.0-1e-6,
+                )
+                baseline_brier=float(np.mean((baseline_p-baseline_y)**2))
+                model_brier=float(np.mean((model_p-baseline_y)**2))
+                baseline_log_loss=float(-np.mean(
+                    baseline_y*np.log(baseline_p)+(1.0-baseline_y)*np.log(1.0-baseline_p)
+                ))
+                model_log_loss=float(-np.mean(
+                    baseline_y*np.log(model_p)+(1.0-baseline_y)*np.log(1.0-model_p)
+                ))
+                item["probability_baseline"]={
+                    "method":"origin_specific_training_prevalence_same_horizon",
+                    "fallback_50_50_count":int(sum(
+                        row.get("baseline_probability_method")=="fixed_50_50_insufficient_training_history"
+                        for row in baseline_rows
+                    )),
+                    "sample_count":len(baseline_rows),
+                    "brier_score":baseline_brier,
+                    "log_loss":baseline_log_loss,
+                    "brier_skill_vs_training_prevalence":float(1.0-model_brier/baseline_brier) if baseline_brier>0 else None,
+                    "log_loss_skill_vs_training_prevalence":float(1.0-model_log_loss/baseline_log_loss) if baseline_log_loss>0 else None,
+                }
+            else:
+                item["probability_baseline"]={"status":"unavailable","reason":"archive_training_baseline_missing"}
 
         # Chronological split-conformal calibration: fit only on the earlier
         # half of origins, then score the later untouched half for each lead.

@@ -3,17 +3,17 @@
 ## Endpoint
 `GET /v6/chart-intelligence?timeframe=H1&limit=300`
 
-Supported timeframes are M15, H1, H4 and D1. Limit is 30–500 completed candles. The endpoint uses the existing V6 market-data adapter and preserves its selected-source, provider-family, cache, quality and session metadata.
+Supported timeframes are M15, H1, H4 and D1. Limit is 30–500 completed candles. The endpoint uses the existing V6 market-data adapter and preserves its selected-source, provider-family, cache, quality and session metadata. Input timestamps must already be unique and chronological; OHLC values must be finite, positive and internally consistent. The contract rejects malformed candles instead of silently sorting, repairing or hiding them.
 
 ## Contract sections
 - `market.candles[]`: completed OHLC bars with UTC timestamp and explicit completion flags.
-- `market.reference_price`: latest completed research-feed close; never an executable Bid/Ask.
+- `market.reference_price`: latest completed research-feed close; never an executable Bid/Ask. `market.alignment_key` is the completed candle close (not candle open), and `market.forecast_origin_alignment` compares the provider-reported close with the same `open + timeframe interval` convention used by `/v6/forecast-path`. The frontend should not overlay forecast paths when this status is `mismatch` or `unverified`.
 - `provenance`: selected source, provider family, source role, arbitration evidence, freshness/cache metadata, quality and broker-alignment status.
 - `studies`: existing causal V6 chart-analysis output: EMA20/50/200, RSI14, MACD, ADX/DI, ATR14, Bollinger Bands, confirmed swing levels and data-quality counts. The bounded `indicator_series[]` includes plot-ready EMA/Bollinger, RSI, MACD line/signal/histogram, ADX/DI and ATR values for chart overlays and oscillator panes.
 - `overlays.fibonacci`: retracement and extension levels from the latest two confirmed opposing fractal pivots. Each pivot includes its confirmation time; a pivot is not available until two right-hand bars have closed.
 - `overlays.support_resistance`: nearest confirmed swing references from the existing chart-analysis module.
 - `overlays.atr_trade_references`: existing 1.0 ATR stop / 1.5 ATR target research reference. It is not an execution order and excludes actual broker costs.
-- `capabilities`: separates server-calculated studies, client-side manual drawing objects, and unavailable data-dependent features.
+- `capabilities`: separates server-calculated studies, structured client-side drawing tools (including Fibonacci, pitchfork, Gann, measurement and risk/reward objects), and unavailable data-dependent features. The manual-object catalogue is not a claim that the backend calculates or validates those drawings.
 - `linked_analytics`: points to the existing forecast-path, adaptive accuracy, outcome validation, path backtest, currency-intelligence, synthetic-FX and market-quality endpoints.
 
 ## Currency-derived factor read path
@@ -23,7 +23,7 @@ The chart contract links to the existing `GET /v6/research/currency-forecast?tim
 The current background scheduler refreshes H1 / 72-bar currency intelligence. Other timeframe/horizon combinations are only available if a matching row has actually been persisted. The chart API links to the existing currency-intelligence contract rather than introducing a second cache reader or a competing schema. Synthetic GBP, JPY and CHF route candles/comparisons remain in the existing protected `/v6/synthetic-fx/*` endpoints; those routes preserve their route formulas, provenance, eligibility and validation diagnostics. The chart API links to them rather than embedding raw cross-provider observations.
 
 ## Forecast and factor separation
-The endpoint deliberately does not refit a forecast or recreate the path simulator. The authoritative distribution, quantile bands, scenario paths, barrier outcomes and trade-plan candidate remain in `/v6/forecast-path` and its validation endpoints. The frontend should request these resources independently and align them using timeframe and forecast-origin timestamps.
+The endpoint deliberately does not refit a forecast or recreate the path simulator. It is a chart-data contract only; the existing forecast-path trade plan remains authoritative for simulated TP/SL barrier probabilities and net reward/risk. The chart's ATR reference is a separate descriptive 1.0x/1.5x ATR overlay, not a replacement trade plan. The authoritative distribution, quantile bands, scenario paths, barrier outcomes and trade-plan candidate remain in `/v6/forecast-path` and its validation endpoints. The frontend should request these resources independently and align them using timeframe and forecast-origin timestamps.
 
 Currency-derived intelligence remains a separate model/data product. Do not infer currency-factor values from the chart indicators or treat the technical indicators as independent predictive votes. Add its actual output only through the existing currency-intelligence contract once that response schema and freshness are confirmed.
 

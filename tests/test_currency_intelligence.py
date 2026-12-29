@@ -12,6 +12,8 @@ from v6.currency_intelligence import (
     _fractional_difference_weights, _fractional_difference_fixed_width,
     fetch_pair_history, _fetch_twelve_data_pair, _strict_one_bar_log_returns,
     _select_archive_backfill_pairs,
+    _build_predictive_distribution,
+
 )
 
 
@@ -179,6 +181,38 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         )
         self.assertEqual(selected, ["EURGBP", "USDJPY"])
         self.assertEqual(diagnostics["EURGBP"]["reason"], "live_history_unavailable")
+
+    def test_predictive_distribution_uses_volatility_fallback_with_tiny_oos_sample(self):
+        residuals = [-0.0002, 0.0001, 0.00015, -0.00005]
+        targets = np.array([
+            -0.0010, -0.0006, -0.0003, -0.0001, 0.0001,
+            0.0002, 0.0004, 0.0007, 0.0010,
+        ])
+        result = _build_predictive_distribution(0.00005, residuals, targets)
+        self.assertEqual(
+            result["method"],
+            "conservative_historical_target_volatility_fallback",
+        )
+        self.assertEqual(result["residual_count"], 4)
+        self.assertEqual(result["minimum_empirical_residuals"], 200)
+        self.assertFalse(result["empirical_residual_distribution_used"])
+        self.assertFalse(result["calibrated"])
+        sigma = np.std(targets, ddof=1)
+        self.assertAlmostEqual(result["variance"], sigma ** 2)
+        self.assertGreater(result["q95"], result["q75"])
+
+    def test_predictive_distribution_requires_two_hundred_oos_residuals_for_empirical_tails(self):
+        residuals = np.linspace(-0.002, 0.002, 200)
+        targets = np.linspace(-0.001, 0.001, 500)
+        result = _build_predictive_distribution(0.0, residuals, targets)
+        self.assertEqual(
+            result["method"],
+            "chronological_out_of_sample_empirical_residual_quantiles",
+        )
+        self.assertEqual(result["residual_count"], 200)
+        self.assertTrue(result["empirical_residual_distribution_used"])
+        self.assertAlmostEqual(result["probability_up"], 0.5)
+        self.assertFalse(result["calibrated"])
 
     def test_one_bar_return_builder_rejects_multi_bar_gaps(self):
         start = pd.Timestamp("2026-12-29T00:00:00Z")

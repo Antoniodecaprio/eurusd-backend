@@ -27,6 +27,7 @@ import requests
 CURRENCY_VALIDATION_ORIGIN_BUDGET = 4
 CURRENCY_PAIR_FETCH_TIMEOUT_SECONDS = 45
 CURRENCY_MIN_PAIR_HISTORY_BARS = 400
+MIN_EMPIRICAL_PREDICTIVE_RESIDUALS = 200
 CURRENCY_MODEL_FIT_PROFILE = "bounded_cpu_four_origin_v2"
 
 logger = logging.getLogger("eurusd_v6.currency_intelligence")
@@ -1251,6 +1252,64 @@ def _latest_aligned_pair_source_observations(
         )
     return observations, providers
 
+def _build_predictive_distribution(
+    expected_log_return: float,
+    residuals: list[float] | np.ndarray,
+    historical_targets: np.ndarray | pd.Series,
+    *,
+    minimum_empirical_residuals: int = MIN_EMPIRICAL_PREDICTIVE_RESIDUALS,
+) -> dict[str, Any]:
+    """Build forecast uncertainty without overfitting tiny OOS residual samples.
+
+    Empirical 5/25/50/75/95% residual quantiles require a substantial number
+    of chronological out-of-sample residuals. With fewer observations, use
+    horizon-matched historical target volatility and disclose that this is a
+    parametric fallback, not calibrated coverage.
+    """
+    residual_array = np.asarray(residuals, dtype=float).reshape(-1)
+    residual_array = residual_array[np.isfinite(residual_array)]
+    targets = np.asarray(historical_targets, dtype=float).reshape(-1)
+    targets = targets[np.isfinite(targets)]
+    minimum = max(30, int(minimum_empirical_residuals))
+
+    if len(residual_array) >= minimum:
+        q05, q25, q50, q75, q95 = np.quantile(
+            residual_array, [0.05, 0.25, 0.50, 0.75, 0.95]
+        )
+        probability_up = float(np.mean(float(expected_log_return) + residual_array > 0.0))
+        variance = float(max(np.var(residual_array, ddof=1), 1e-10))
+        method = "chronological_out_of_sample_empirical_residual_quantiles"
+    else:
+        sigma = max(float(np.std(targets, ddof=1)) if len(targets) > 1 else 0.0, 1e-5)
+        q05, q25, q50, q75, q95 = (
+            -1.6448536 * sigma,
+            -0.6744898 * sigma,
+            0.0,
+            0.6744898 * sigma,
+            1.6448536 * sigma,
+        )
+        probability_up = float(
+            0.5 * (1.0 + erf(float(expected_log_return) / (sigma * sqrt(2.0))))
+        )
+        variance = float(max(sigma ** 2, 1e-10))
+        method = "conservative_historical_target_volatility_fallback"
+
+    return {
+        "q05": float(q05),
+        "q25": float(q25),
+        "q50": float(q50),
+        "q75": float(q75),
+        "q95": float(q95),
+        "probability_up": float(np.clip(probability_up, 0.001, 0.999)),
+        "variance": variance,
+        "method": method,
+        "residual_count": int(len(residual_array)),
+        "minimum_empirical_residuals": minimum,
+        "empirical_residual_distribution_used": method == "chronological_out_of_sample_empirical_residual_quantiles",
+        "calibrated": False,
+    }
+
+
 def fit_currency_derived_forecast(
     candles: pd.DataFrame,
     horizon_bars: int = 72,
@@ -1691,21 +1750,19 @@ def fit_currency_derived_forecast(
             if point and point_total > 0:
                 predicted_value = sum(point) / point_total * shrinkage
                 residuals.append(float(actual_value - predicted_value))
-        if len(residuals) >= 3:
-            residual_array = np.asarray(residuals, dtype=float)
-            q05, q25, q50, q75, q95 = np.quantile(
-                residual_array, [0.05, 0.25, 0.50, 0.75, 0.95]
-            )
-            p_up = float(np.mean(expected_log_return + residual_array > 0.0))
-            interval_method = "chronological_out_of_sample_empirical_residual_quantiles"
-        else:
-            sigma = max(float(np.std(y_train_all, ddof=1)), 1e-5)
-            q05, q25, q50, q75, q95 = (
-                -1.6448536*sigma, -0.6744898*sigma, 0.0,
-                0.6744898*sigma, 1.6448536*sigma,
-            )
-            p_up = float(0.5 * (1.0 + erf(expected_log_return / (sigma * sqrt(2.0)))))
-            interval_method = "conservative_historical_target_volatility_fallback"
+        distribution = _build_predictive_distribution(
+            expected_log_return,
+            residuals,
+            y_train_all,
+        )
+        q05 = distribution["q05"]
+        q25 = distribution["q25"]
+        q50 = distribution["q50"]
+        q75 = distribution["q75"]
+        q95 = distribution["q95"]
+        p_up = distribution["probability_up"]
+        interval_method = distribution["method"]
+        predictive_variance = distribution["variance"]
 
         spot = float(close.dropna().iloc[-1])
         median = float(spot * np.exp(expected_log_return + q50))
@@ -1719,7 +1776,7 @@ def fit_currency_derived_forecast(
             "status": "available",
             "median": median,
             "mean_log_price": float(np.log(spot) + expected_log_return),
-            "variance_log_price": float(max(np.var(residuals, ddof=1) if len(residuals) > 1 else np.var(y_train_all), 1e-10)),
+            "variance_log_price": predictive_variance,
             "interval_50": {
                 "lower": float(spot * np.exp(expected_log_return + q25)),
                 "upper": float(spot * np.exp(expected_log_return + q75)),
@@ -1754,6 +1811,9 @@ def fit_currency_derived_forecast(
                 "promotion_state": promotion_state,
                 "distribution_method": interval_method,
                 "validation_residual_count": int(len(residuals)),
+                "minimum_residuals_for_empirical_distribution": distribution["minimum_empirical_residuals"],
+                "empirical_residual_distribution_used": distribution["empirical_residual_distribution_used"],
+                "probability_calibrated": False,
                 "predictive_residual_samples_log_return": (
                     [float(value) for value in residuals]
                     if interval_method == "chronological_out_of_sample_empirical_residual_quantiles"

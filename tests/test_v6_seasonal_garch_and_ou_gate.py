@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from v6.forecast_path_api import future_bar_close_times, timestamped_forecast_path
+from v6.forecast_path_api import future_bar_close_times, timestamped_forecast_path, _select_demo_signal
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 
@@ -102,13 +102,62 @@ class ForecastPathSwitchTests(unittest.TestCase):
         self.assertEqual(response["simulation"]["method"],
                          "seasonal_garch11_filtered_historical_simulation_zero_drift")
         self.assertEqual(len(response["forecast_path"]), 12)
-        self.assertFalse(response["trading_enabled"])
-        self.assertEqual(response["trade_plan"]["signal"], "HOLD")
+        self.assertTrue(response["trading_enabled"])
+        self.assertFalse(response["execution_enabled"])
+        self.assertIn(response["trade_plan"]["signal"], {"BUY", "SELL", "HOLD"})
+        self.assertEqual(response["execution_mode"], "manual_demo_only")
 
     def test_opt_in_leaves_other_timeframes_alone(self):
         response = self.run_endpoint({"V6_VOL_MODEL": "seasonal_garch"}, timeframe="H4")
         self.assertEqual(response["simulation"]["range_model_note"],
                          "seasonal_garch_supports_h1_only")
+
+
+
+class DemoSignalSelectionTests(unittest.TestCase):
+    def candidate(self, direction):
+        return {
+            "status": "candidate", "direction": direction,
+            "probability_tp_before_sl": 0.62, "net_reward_risk": 1.5,
+            "decision_rule": {
+                "minimum_tp_before_sl_probability": 0.55,
+                "minimum_net_reward_risk": 1.25,
+            },
+        }
+
+    def test_buy_signal_can_be_selected(self):
+        signal, selected, reason = _select_demo_signal(
+            0.61, 0.55, {"BUY": self.candidate("BUY")},
+        )
+        self.assertEqual(signal, "BUY")
+        self.assertIsNotNone(selected)
+        self.assertEqual(reason, "demo_signal_enabled_experimental")
+
+    def test_sell_signal_can_be_selected(self):
+        signal, selected, reason = _select_demo_signal(
+            0.39, 0.44, {"SELL": self.candidate("SELL")},
+        )
+        self.assertEqual(signal, "SELL")
+        self.assertIsNotNone(selected)
+        self.assertEqual(reason, "demo_signal_enabled_experimental")
+
+    def test_hold_when_barrier_candidate_fails(self):
+        rejected = self.candidate("BUY")
+        rejected["status"] = "no_trade"
+        signal, selected, reason = _select_demo_signal(
+            0.61, 0.55, {"BUY": rejected},
+        )
+        self.assertEqual(signal, "HOLD")
+        self.assertIsNone(selected)
+        self.assertIn("below_demo_threshold", reason)
+
+    def test_hold_when_persistence_is_unavailable(self):
+        signal, selected, reason = _select_demo_signal(
+            0.61, None, {"BUY": self.candidate("BUY")},
+        )
+        self.assertEqual(signal, "HOLD")
+        self.assertIsNone(selected)
+        self.assertEqual(reason, "path_persistence_unavailable")
 
 
 if __name__ == "__main__":

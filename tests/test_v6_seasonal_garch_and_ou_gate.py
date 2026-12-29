@@ -8,7 +8,7 @@ import pandas as pd
 
 from v6.forecast_path_api import (
     future_bar_close_times, timestamped_forecast_path,
-    _select_demo_signal, _trade_barrier_distances,
+    _select_trade_signal, _trade_barrier_distances,
 )
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
@@ -103,7 +103,7 @@ class ForecastPathSwitchTests(unittest.TestCase):
                          "conditional_adaptive_model_with_gaussian_innovations")
         self.assertIsNone(response["simulation"]["range_model_note"])
 
-    def test_opt_in_uses_seasonal_garch_without_enabling_trading(self):
+    def test_opt_in_uses_seasonal_garch_and_account_agnostic_signal(self):
         response = self.run_endpoint({"V6_VOL_MODEL": "seasonal_garch"})
         self.assertEqual(response["simulation"]["method"],
                          "seasonal_garch11_filtered_historical_simulation_zero_drift")
@@ -111,7 +111,7 @@ class ForecastPathSwitchTests(unittest.TestCase):
         self.assertTrue(response["trading_enabled"])
         self.assertFalse(response["execution_enabled"])
         self.assertIn(response["trade_plan"]["signal"], {"BUY", "SELL", "HOLD"})
-        self.assertEqual(response["execution_mode"], "manual_demo_only")
+        self.assertEqual(response["execution_mode"], "manual_only")
 
     def test_opt_in_leaves_other_timeframes_alone(self):
         response = self.run_endpoint({"V6_VOL_MODEL": "seasonal_garch"}, timeframe="H4")
@@ -130,7 +130,7 @@ class CostAwareBarrierTests(unittest.TestCase):
             self.assertGreater(stop, 0.0)
             self.assertGreater(buffer, 0.0)
 
-class DemoSignalSelectionTests(unittest.TestCase):
+class TradeSignalSelectionTests(unittest.TestCase):
     def candidate(self, direction):
         return {
             "status": "candidate", "direction": direction,
@@ -142,33 +142,33 @@ class DemoSignalSelectionTests(unittest.TestCase):
         }
 
     def test_buy_signal_can_be_selected(self):
-        signal, selected, reason = _select_demo_signal(
+        signal, selected, reason = _select_trade_signal(
             0.61, 0.55, {"BUY": self.candidate("BUY")},
         )
         self.assertEqual(signal, "BUY")
         self.assertIsNotNone(selected)
-        self.assertEqual(reason, "demo_signal_enabled_experimental")
+        self.assertEqual(reason, "trade_signal_enabled_experimental")
 
     def test_sell_signal_can_be_selected(self):
-        signal, selected, reason = _select_demo_signal(
+        signal, selected, reason = _select_trade_signal(
             0.39, 0.44, {"SELL": self.candidate("SELL")},
         )
         self.assertEqual(signal, "SELL")
         self.assertIsNotNone(selected)
-        self.assertEqual(reason, "demo_signal_enabled_experimental")
+        self.assertEqual(reason, "trade_signal_enabled_experimental")
 
     def test_hold_when_barrier_candidate_fails(self):
         rejected = self.candidate("BUY")
         rejected["status"] = "no_trade"
-        signal, selected, reason = _select_demo_signal(
+        signal, selected, reason = _select_trade_signal(
             0.61, 0.55, {"BUY": rejected},
         )
         self.assertEqual(signal, "HOLD")
         self.assertIsNone(selected)
-        self.assertIn("below_demo_threshold", reason)
+        self.assertIn("below_trade_threshold", reason)
 
     def test_hold_when_persistence_is_unavailable(self):
-        signal, selected, reason = _select_demo_signal(
+        signal, selected, reason = _select_trade_signal(
             0.61, None, {"BUY": self.candidate("BUY")},
         )
         self.assertEqual(signal, "HOLD")

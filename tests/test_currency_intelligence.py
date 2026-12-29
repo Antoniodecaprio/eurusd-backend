@@ -18,6 +18,9 @@ from v6.currency_intelligence import (
 
 class CurrencyIntelligenceTests(unittest.TestCase):
     def setUp(self):
+        from v6 import currency_intelligence as currency_module
+        with currency_module._PAIR_HISTORY_CACHE_LOCK:
+            currency_module._PAIR_HISTORY_CACHE.clear()
         self.index = pd.date_range("2025-01-01", periods=900, freq="h", tz="UTC")
         rng = np.random.default_rng(17)
         self.candles = pd.DataFrame(

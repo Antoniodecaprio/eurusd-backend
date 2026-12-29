@@ -400,6 +400,8 @@ def score_ohlc_barrier_outcome(
     frame.index = pd.to_datetime(frame.index, utc=True, errors="coerce")
     frame["high"] = pd.to_numeric(frame["high"], errors="coerce")
     frame["low"] = pd.to_numeric(frame["low"], errors="coerce")
+    if "open" in frame:
+        frame["open"] = pd.to_numeric(frame["open"], errors="coerce")
     frame = frame.loc[frame.index.notna()].sort_index()
     frame = frame.loc[~frame.index.duplicated(keep="last")]
     time_mask = frame.index >= _utc(entry_timestamp) if include_entry_timestamp_candle else frame.index > _utc(entry_timestamp)
@@ -415,20 +417,43 @@ def score_ohlc_barrier_outcome(
     ambiguous = 0
     outcome = "unresolved"
     observed = 0
+    exit_price = None
+    gap_through_barrier = False
+    gap_slippage_pips = 0.0
     for timestamp, candle in frame.iterrows():
         observed += 1
         high, low = float(candle["high"]), float(candle["low"])
+        # Opening gaps occur before the candle's intrabar range. When open is
+        # available, score a barrier crossed at the open before testing highs/lows.
+        open_price = float(candle["open"]) if "open" in frame and pd.notna(candle["open"]) else None
+        if open_price is not None:
+            if direction == "BUY" and open_price <= stop:
+                outcome, exit_price, gap_through_barrier = "sl_gap", open_price, True
+                gap_slippage_pips = max(0.0, (stop-open_price)/pip_size)
+                break
+            if direction == "BUY" and open_price >= target:
+                outcome, exit_price, gap_through_barrier = "tp_gap", open_price, True
+                gap_slippage_pips = max(0.0, (open_price-target)/pip_size)
+                break
+            if direction == "SELL" and open_price >= stop:
+                outcome, exit_price, gap_through_barrier = "sl_gap", open_price, True
+                gap_slippage_pips = max(0.0, (open_price-stop)/pip_size)
+                break
+            if direction == "SELL" and open_price <= target:
+                outcome, exit_price, gap_through_barrier = "tp_gap", open_price, True
+                gap_slippage_pips = max(0.0, (target-open_price)/pip_size)
+                break
         tp_hit = high >= target if direction == "BUY" else low <= target
         sl_hit = low <= stop if direction == "BUY" else high >= stop
         if tp_hit and sl_hit:
             ambiguous += 1
-            outcome = "sl_first_conservative_ambiguous"
+            outcome, exit_price = "sl_first_conservative_ambiguous", stop
             break
         if tp_hit:
-            outcome = "tp_first"
+            outcome, exit_price = "tp_first", target
             break
         if sl_hit:
-            outcome = "sl_first"
+            outcome, exit_price = "sl_first", stop
             break
     return {
         "status": "scored" if outcome != "unresolved" else "unresolved",
@@ -438,10 +463,13 @@ def score_ohlc_barrier_outcome(
         "stop_loss": stop,
         "take_profit": target,
         "outcome": outcome,
+        "realised_exit_price": float(exit_price) if exit_price is not None else None,
+        "gap_through_barrier": bool(gap_through_barrier),
+        "gap_slippage_pips": float(gap_slippage_pips),
         "ambiguous_candles": int(ambiguous),
         "candles_examined": int(observed),
         "last_examined_timestamp": frame.index[observed - 1].isoformat() if observed else None,
-        "method": "historical_ohlc_barrier_touch_conservative_same_candle_stop_first",
+        "method": "historical_ohlc_barrier_touch_open_gap_first_conservative_same_candle_stop_first",
         "entry_timestamp_candle_included": bool(include_entry_timestamp_candle),
         "probability_interpretation": "single_realised_setup_outcome_not_a_probability",
     }

@@ -264,6 +264,23 @@ def _timestamp_alignment(origin: pd.Timestamp, quality: dict) -> dict:
 
 
 
+
+def _trade_barrier_distances(
+    atr_pips: float, round_trip_cost_pips: float,
+) -> tuple[float, float, float]:
+    """Choose ATR-based barriers while accounting for costs in net reward/risk."""
+    if (not np.isfinite([atr_pips, round_trip_cost_pips]).all()
+            or atr_pips <= 0 or round_trip_cost_pips < 0):
+        raise ForecastModelError("invalid_atr_or_round_trip_cost")
+    stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
+    minimum_net_rr = 1.25
+    target_for_net_rr = minimum_net_rr * (stop_pips + round_trip_cost_pips) + round_trip_cost_pips
+    target_pips = float(np.clip(
+        max(1.5 * stop_pips, 1.2 * atr_pips, target_for_net_rr), 7.5, 180.0,
+    ))
+    entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
+    return stop_pips, target_pips, entry_buffer_pips
+
 def _select_demo_signal(
     terminal_probability_up: float,
     recent_probability_up: Optional[float],
@@ -453,9 +470,9 @@ def timestamped_forecast_path(
                 atr_pips = float(technical["volatility"]["atr_14_pips"])
                 if not math.isfinite(atr_pips) or atr_pips <= 0:
                     raise ForecastModelError("atr_not_estimable")
-                stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
-                target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
-                entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
+                stop_pips, target_pips, entry_buffer_pips = _trade_barrier_distances(
+                    atr_pips, round_trip_cost_pips,
+                )
                 entry_zone = [
                     float(reference - entry_buffer_pips / 10000.0),
                     float(reference + entry_buffer_pips / 10000.0),

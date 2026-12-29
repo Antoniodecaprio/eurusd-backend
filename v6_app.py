@@ -842,7 +842,7 @@ def market_snapshot_lite(
 @app.get("/v6/research/mathematical-benchmarks")
 def mathematical_benchmarks(
     minimum_training_candles: int = Query(1200, ge=800, le=4000),
-    max_origins: int = Query(24, ge=5, le=80),
+    max_origins: int = Query(36, ge=5, le=80),
     max_garch_origins: int = Query(6, ge=1, le=12),
     include_garch: bool = Query(True),
 ):

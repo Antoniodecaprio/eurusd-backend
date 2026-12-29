@@ -32,6 +32,96 @@ def _normal_cdf(value: float) -> float:
     return 0.5 * (1.0 + erf(float(value) / sqrt(2.0)))
 
 
+def _validate_h1_timestamps(index: pd.DatetimeIndex) -> dict[str, Any]:
+    """Reject unexplained intraday holes; allow the normal weekend FX closure."""
+    if index.tz is None:
+        raise ValueError("benchmark_h1_timestamps_must_be_timezone_aware")
+    utc = index.tz_convert("UTC")
+    deltas = np.diff(utc.asi8) / 3.6e12
+    invalid = []
+    weekend_gaps = []
+    for i, hours in enumerate(deltas):
+        if abs(float(hours) - 1.0) <= (1.0 / 60.0):
+            continue
+        start, end = utc[i], utc[i + 1]
+        weekend_closed = (
+            30.0 <= float(hours) <= 96.0
+            and start.weekday() in (4, 5)
+            and end.weekday() in (6, 0, 1)
+        )
+        if weekend_closed:
+            weekend_gaps.append(float(hours))
+        else:
+            invalid.append({
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "gap_hours": round(float(hours), 3),
+            })
+    if invalid:
+        raise ValueError(
+            "benchmark_unexplained_h1_timestamp_gaps:"
+            + str(invalid[:5])
+        )
+    return {
+        "status": "valid",
+        "basis": "UTC hourly bars; Friday/Saturday to Sunday/Monday/Tuesday closure gaps allowed up to 96h",
+        "intraday_gap_count": 0,
+        "weekend_session_gap_count": len(weekend_gaps),
+        "weekend_session_gap_hours": weekend_gaps[:20],
+        "timezone": "UTC",
+    }
+
+
+def _probability_reliability(rows: list[dict[str, Any]], bins: int = 10) -> dict[str, Any]:
+    """Equal-width reliability bins; descriptive only and not a calibrator."""
+    if not rows:
+        return {"status": "not_evaluable", "n": 0, "bins": []}
+    probabilities = np.clip(
+        np.asarray([row["probability_up"] for row in rows], dtype=float),
+        0.0, 1.0,
+    )
+    outcomes = np.asarray([row["actual_up"] for row in rows], dtype=float)
+    edges = np.linspace(0.0, 1.0, int(bins) + 1)
+    summary = []
+    ece = 0.0
+    n = len(probabilities)
+    for i in range(int(bins)):
+        mask = (
+            (probabilities >= edges[i])
+            & (
+                probabilities <= edges[i + 1]
+                if i == int(bins) - 1
+                else probabilities < edges[i + 1]
+            )
+        )
+        count = int(mask.sum())
+        if count:
+            mean_probability = float(np.mean(probabilities[mask]))
+            observed_frequency = float(np.mean(outcomes[mask]))
+            gap = abs(mean_probability - observed_frequency)
+            ece += (count / n) * gap
+        else:
+            mean_probability = observed_frequency = gap = None
+        summary.append({
+            "lower": float(edges[i]),
+            "upper": float(edges[i + 1]),
+            "n": count,
+            "mean_probability_up": mean_probability,
+            "observed_up_frequency": observed_frequency,
+            "absolute_calibration_gap": gap,
+        })
+    return {
+        "status": "descriptive_reliability_check",
+        "n": n,
+        "expected_calibration_error": float(ece),
+        "bins": summary,
+        "interpretation": (
+            "Equal-width bins are descriptive. With few origins, bin estimates are noisy; "
+            "they are not used to recalibrate probabilities or promote models."
+        ),
+    }
+
+
 def _ewma_one_bar_variance(returns: np.ndarray, decay: float = EWMA_LAMBDA) -> float:
     """RiskMetrics-style zero-mean EWMA conditional variance."""
     values = np.asarray(returns, dtype=float).reshape(-1)
@@ -236,7 +326,7 @@ def _garch_t_forecast(
         "alpha": alpha,
         "gamma": gamma,
         "beta": beta,
-        "persistence": float(persistence),
+        "persistence": float(stationarity_measure),
         "stationarity_measure": float(stationarity_measure),
         "stationarity_measure_definition": "abs(beta)" if egarch else "alpha + beta + 0.5*gamma",
         "degrees_of_freedom": degrees,
@@ -297,6 +387,7 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
     q25 = np.asarray([r["quantiles"].get("q25", np.nan) for r in rows])
     q75 = np.asarray([r["quantiles"].get("q75", np.nan) for r in rows])
     q95 = np.asarray([r["quantiles"].get("q95", np.nan) for r in rows])
+    reliability = _probability_reliability(rows)
     return {
         "status": "provisional" if len(rows) < 30 else "evaluated",
         "n": int(len(rows)),
@@ -310,6 +401,7 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "directional_accuracy": float(np.mean((probabilities >= 0.5) == (outcome == 1.0))),
         "mean_predicted_probability_up": float(np.mean(probabilities)),
         "observed_up_frequency": float(np.mean(outcome)),
+        "probability_reliability": reliability,
         "qlike": float(np.mean(np.log(forecast_var) + actual_rv / forecast_var)),
         "interval_50_coverage": float(np.mean((actual >= q25) & (actual <= q75))) if np.isfinite(q25).all() and np.isfinite(q75).all() else None,
         "interval_90_coverage": float(np.mean((actual >= q05) & (actual <= q95))) if np.isfinite(q05).all() and np.isfinite(q95).all() else None,
@@ -476,6 +568,7 @@ def evaluate_mathematical_benchmarks(
     if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
         raise ValueError("benchmark_requires_unique_datetime_index")
     frame = candles.sort_index()
+    timestamp_quality = _validate_h1_timestamps(pd.DatetimeIndex(frame.index))
     close = pd.to_numeric(frame["close"], errors="coerce")
     prices = close.to_numpy(dtype=float)
     if len(prices) < minimum_training_candles + horizon + 2:
@@ -534,7 +627,7 @@ def evaluate_mathematical_benchmarks(
             past_labels = [
                 int(logs[start + horizon] - logs[start] > 0.0)
                 for start in range(0, origin - horizon + 1, horizon)
-            ]
+            ][-30:]
             past_rate = float(np.mean(past_labels)) if len(past_labels) >= 5 else 0.5
             prevalence = dict(zero)
             prevalence["probability_up"] = float(np.clip(past_rate, 0.001, 0.999))
@@ -612,6 +705,7 @@ def evaluate_mathematical_benchmarks(
             "metrics": _metric_row(baseline),
         },
         "models": models,
+        "timestamp_quality": timestamp_quality,
         "origins": {
             "first": str(frame.index[origins[0]].isoformat()),
             "last": str(frame.index[origins[-1]].isoformat()),

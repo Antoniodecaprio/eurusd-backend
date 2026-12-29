@@ -37,6 +37,97 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float = 0.94) -> dict[str, Any]:
+    """Independent zero-mean RiskMetrics EWMA variance benchmark."""
+    from .mathematical_benchmarks import _ewma_one_bar_variance
+    values = np.asarray(prices, dtype=float).reshape(-1)
+    if len(values) < 31 or not np.isfinite(values).all() or np.any(values <= 0):
+        raise ValueError("random_walk_ewma_benchmark_insufficient_prices")
+    returns = np.diff(np.log(values))
+    one_bar = _ewma_one_bar_variance(returns, decay=decay)
+    return {
+        "one_bar_variance": float(one_bar),
+        "horizon_variance": float(int(horizon_bars) * one_bar),
+        "horizon_bars": int(horizon_bars),
+        "decay": float(decay),
+        "training_return_count": int(len(returns)),
+        "method": "independent_RiskMetrics_zero_mean_EWMA",
+        "uses_future_observations": False,
+    }
+
+
+def _resolve_bar_horizon_target(candles: Any, origin_candle_open_utc: str | datetime, horizon_bars: int = H1_HORIZON_BARS) -> dict[str, Any] | None:
+    """Resolve exact Hth subsequent candle; do not use elapsed-clock substitutes."""
+    import pandas as pd
+    frame = candles.sort_index()
+    index = pd.DatetimeIndex(pd.to_datetime(frame.index, utc=True, errors="coerce"))
+    if index.has_duplicates or index.isna().any():
+        return None
+    origin = pd.Timestamp(origin_candle_open_utc)
+    origin = origin.tz_localize("UTC") if origin.tzinfo is None else origin.tz_convert("UTC")
+    position = int(index.get_indexer([origin])[0])
+    horizon = int(horizon_bars)
+    target_position = position + horizon
+    if position < 0 or target_position >= len(frame):
+        return None
+    prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    segment = prices[position:target_position + 1]
+    if len(segment) != horizon + 1 or not np.isfinite(segment).all() or np.any(segment <= 0):
+        return None
+    log_prices = np.log(segment)
+    returns = np.diff(log_prices)
+    rv = float(np.sum(returns ** 2))
+    if not np.isfinite(rv) or rv <= 0:
+        return None
+    return {
+        "origin_position": position,
+        "target_position": target_position,
+        "origin_candle_open_utc": index[position].isoformat(),
+        "target_candle_open_utc": index[target_position].isoformat(),
+        "horizon_bars": horizon,
+        "actual_price": float(segment[-1]),
+        "actual_log_return": float(log_prices[-1] - log_prices[0]),
+        "realized_variance": rv,
+        "realized_variance_return_count": int(len(returns)),
+    }
+
+
+def _non_overlapping_forecast_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """De-overlap matured vintages by actual bar endpoints; legacy uses 72h spacing."""
+    ordered = []
+    for record in records:
+        try:
+            issued = pd_timestamp(record["issued_at"])
+        except Exception:
+            continue
+        if (record.get("outcome") or {}).get("status") == "scored":
+            ordered.append((issued, record))
+    ordered.sort(key=lambda pair: pair[0])
+    selected = []
+    last_target = None
+    last_legacy_issue = None
+    for issued, record in ordered:
+        outcome = record.get("outcome") or {}
+        origin_value, target_value = outcome.get("origin_candle_open_utc"), outcome.get("target_candle_open_utc")
+        if origin_value and target_value:
+            try:
+                origin, target = pd_timestamp(str(origin_value)), pd_timestamp(str(target_value))
+            except Exception:
+                continue
+            if last_target is not None and origin < last_target:
+                continue
+            selected.append(record)
+            last_target, last_legacy_issue = target, issued
+        elif last_legacy_issue is None or issued - last_legacy_issue >= timedelta(hours=HORIZON_HOURS):
+            selected.append(record)
+            last_legacy_issue = issued
+            try:
+                last_target = pd_timestamp(record["target_at"])
+            except Exception:
+                last_target = issued + timedelta(hours=HORIZON_HOURS)
+    return selected
+
+
 
 def _supabase_config() -> tuple[str, str]:
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
@@ -839,44 +930,27 @@ def _build_reference_challengers(
     component_distributions: dict[str, dict[str, Any]],
     incumbent_forecast: dict[str, Any],
     spot: float,
+    *,
+    ewma_horizon_variance: float | None = None,
+    ewma_diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Build explicit neutral and equal-weight challengers without consensus gating.
-
-    RANDOM_WALK is a zero-drift benchmark and is deliberately excluded from
-    the specialist pool. EQUAL_WEIGHT is a transparent mixture of every
-    available standalone specialist distribution; disagreement is retained
-    in the mixture rather than used to suppress a forecast.
-    """
-    challengers: dict[str, dict[str, Any]] = {}
+    """Build zero-return EWMA and equal-weight mixture challengers."""
+    challengers: dict[str, Any] = {}
     try:
-        rows = incumbent_forecast.get("forecasts", [])
-        row = next(
-            (item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS),
-            rows[-1] if rows else None,
-        )
-        if row is None:
-            raise ValueError("reference_volatility_unavailable")
-        sigma = float(row.get("forecast_log_sigma", 0.0))
-        if not np.isfinite(sigma) or sigma <= 0:
-            raise ValueError("reference_volatility_invalid")
+        variance = float(ewma_horizon_variance)
+        if not np.isfinite(variance) or variance <= 1e-12:
+            raise ValueError("independent_ewma_variance_unavailable")
         from math import log
         from statistics import NormalDist
-        centre = log(float(spot))
-        z50 = NormalDist().inv_cdf(0.75)
-        z90 = NormalDist().inv_cdf(0.95)
-        random_walk = {
+        centre, sigma = log(float(spot)), sqrt(variance)
+        z50, z90 = NormalDist().inv_cdf(0.75), NormalDist().inv_cdf(0.95)
+        challengers["RANDOM_WALK"] = {
             "status": "available",
             "median": float(spot),
             "mean_log_price": centre,
-            "variance_log_price": float(sigma ** 2),
-            "interval_50": {
-                "lower": float(np.exp(centre - z50 * sigma)),
-                "upper": float(np.exp(centre + z50 * sigma)),
-            },
-            "interval_90": {
-                "lower": float(np.exp(centre - z90 * sigma)),
-                "upper": float(np.exp(centre + z90 * sigma)),
-            },
+            "variance_log_price": variance,
+            "interval_50": {"lower": float(np.exp(centre-z50*sigma)), "upper": float(np.exp(centre+z50*sigma))},
+            "interval_90": {"lower": float(np.exp(centre-z90*sigma)), "upper": float(np.exp(centre+z90*sigma))},
             "probability_up": 0.5,
             "probability_down": 0.5,
             "reference_price": float(spot),
@@ -885,48 +959,35 @@ def _build_reference_challengers(
                 "role": "benchmark_not_directional_consensus_member",
                 "weight_evidence": "none_required",
                 "drift_log_price": 0.0,
-                "volatility_source": "incumbent_72h_forecast_log_sigma",
+                "volatility_source": "independent_historical_RiskMetrics_EWMA",
+                "volatility_diagnostics": dict(ewma_diagnostics or {}),
+                "incumbent_uncertainty_used": False,
                 "predictive_components": [{
-                    "weight": 1.0,
-                    "mean_log_price": centre,
-                    "variance_log_price": float(sigma ** 2),
-                    "distribution_family": "gaussian",
+                    "weight": 1.0, "mean_log_price": centre,
+                    "variance_log_price": variance, "distribution_family": "gaussian",
                 }],
             },
         }
-        challengers["RANDOM_WALK"] = random_walk
     except Exception as exc:
-        challengers["RANDOM_WALK"] = {
-            "status": "unavailable",
-            "reason": f"random_walk_benchmark_unavailable:{type(exc).__name__}",
-        }
+        challengers["RANDOM_WALK"] = {"status": "unavailable", "reason": f"random_walk_benchmark_unavailable:{type(exc).__name__}"}
 
     usable = {
         name: value for name, value in (component_distributions or {}).items()
-        if isinstance(value, dict)
-        and value.get("status") == "available"
-        and value.get("median") is not None
-        and value.get("variance_log_price") is not None
+        if isinstance(value, dict) and value.get("status") == "available"
+        and value.get("median") is not None and value.get("variance_log_price") is not None
     }
     if not usable:
-        challengers["EQUAL_WEIGHT"] = {
-            "status": "unavailable",
-            "reason": "no_usable_standalone_component_distributions",
-        }
+        challengers["EQUAL_WEIGHT"] = {"status": "unavailable", "reason": "no_usable_standalone_component_distributions"}
         return challengers
-
-    weight = 1.0 / len(usable)
-    equal_weights = {name: weight for name in usable}
-    pooled = _combine_distributions(usable, equal_weights, spot)
+    weights = {name: 1.0 / len(usable) for name in usable}
+    pooled = _combine_distributions(usable, weights, spot)
     pooled["diagnostics"].update({
         "method": "equal_weight_linear_pool",
         "weight_evidence": "fixed_equal_weights_no_fitted_parameters",
-        "weights": equal_weights,
+        "weights": weights,
         "component_count": len(usable),
         "consensus_gate": False,
-        "disagreement_policy": (
-            "all_available_component_distributions_are_retained_in_the_mixture"
-        ),
+        "disagreement_policy": "all_available_component_distributions_are_retained_in_the_mixture",
         "role": "transparent_distribution_combination_benchmark",
     })
     challengers["EQUAL_WEIGHT"] = pooled

@@ -1515,7 +1515,7 @@ def generate_timestamped_path_archive(
         return {
             "round_trip_cost_pips": float(cost_pips),
             "resolved_trade_count": int(values.size),
-            "total_net_pips_at_barrier": float(values.sum()) if values.size else None,
+            "total_net_pips_at_exit": float(values.sum()) if values.size else None,
             "average_net_pips_per_resolved_trade": float(values.mean()) if values.size else None,
             "net_win_rate": float(np.mean(values > 0)) if values.size else None,
             "profit_factor": float(gains / losses) if losses > 0 else None,

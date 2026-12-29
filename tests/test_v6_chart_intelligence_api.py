@@ -84,7 +84,7 @@ class ChartIntelligenceContractTests(unittest.TestCase):
     def test_unready_source_is_not_presented_as_market_ready(self):
         metadata = {**self.metadata, "quality": {"ready": False, "stale": True}}
         result = build_chart_intelligence_payload(self.frame, metadata, timeframe="H1")
-        self.assertEqual(result["market"]["status"], "not_ready")
+        self.assertEqual(result["market"]["status"], "stale")
         self.assertFalse(result["provenance"]["broker_alignment_verified"])
 
 

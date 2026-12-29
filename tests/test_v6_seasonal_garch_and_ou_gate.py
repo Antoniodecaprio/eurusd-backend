@@ -13,7 +13,7 @@ from v6.forecast_path_api import (
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 from v6.technical_context import build_chart_analysis
-from v6.walk_forward import _metrics
+from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike
 
 
 def candles(n=3000, seed=5, busy_hours=(13, 14, 15)):
@@ -252,3 +252,26 @@ class CalibrationDiagnosticsTests(unittest.TestCase):
         result=_metrics(records)
         self.assertIsNone(result["brier_skill_score_vs_training_prevalence"])
         self.assertEqual(result["baseline"]["status"],"unavailable")
+
+
+class VolatilityValidationTests(unittest.TestCase):
+    def test_ewma_and_har_variance_forecasts_are_positive_and_training_only(self):
+        rng=np.random.default_rng(404)
+        returns=rng.normal(0,0.0007,1400)
+        returns[700:900]*=2.0
+        ewma=_ewma_variance(returns)
+        har=_har_rv_forecast_24h(returns)
+        self.assertGreater(ewma,0.0)
+        self.assertGreater(har["forecast_realised_variance_24h"],0.0)
+        self.assertGreaterEqual(har["training_targets"],10)
+        self.assertEqual(len(har["coefficients"]),4)
+
+    def test_qlike_rewards_correct_variance_scale(self):
+        realised=0.0001
+        correct=_qlike(realised,realised)
+        overestimated=_qlike(2*realised,realised)
+        self.assertLess(correct,overestimated)
+
+    def test_qlike_rejects_zero_variance(self):
+        with self.assertRaises(ValueError):
+            _qlike(0.0,0.0001)

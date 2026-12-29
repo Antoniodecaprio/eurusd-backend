@@ -1,10 +1,12 @@
 """Persistent six-hour EUR/USD Forecast Arena.
 
-Each run freezes all standalone model forecasts and separately records
-supplementary BMA/AFC combinations. Records are scored only after their
-72-hour target matures. The 28-day leaderboard uses matured records issued
-within the preceding 28 days. Supabase is the sole storage backend; missing configuration or database
-failures stop the operation.
+Each run freezes standalone model forecasts and separately records
+supplementary BMA/AFC combinations. New records target the exact 72nd
+subsequent completed H1 candle; calendar-time settlement eligibility is only
+a lower-bound scan time. Legacy records retain their original calendar-time
+target. The 28-day leaderboard uses matured records issued within the
+preceding 28 days. Supabase is the sole storage backend; missing configuration
+or database failures stop the operation.
 """
 from __future__ import annotations
 
@@ -94,7 +96,7 @@ def _resolve_bar_horizon_target(candles: Any, origin_candle_open_utc: str | date
 
 
 def _non_overlapping_forecast_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """De-overlap matured vintages by actual bar endpoints; legacy uses 72h spacing."""
+    """De-overlap matured vintages by exact bar endpoints; legacy uses clock-time targets."""
     ordered = []
     for record in records:
         try:
@@ -261,8 +263,8 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
         return {}
     cutoff = as_of or _now()
     evidence = {name: [] for name in model_names}
-    # Overlapping six-hour vintages share the same 72-hour outcome window.
-    # Keep at most one vintage per non-overlapping horizon to avoid pseudo-replication.
+    # Six-hour forecast vintages may share the same 72-bar target window.
+    # Keep only records with non-overlapping target endpoints to avoid pseudo-replication.
     matured_records = []
     for record in records:
         try:
@@ -1001,7 +1003,7 @@ def _build_reference_challengers(
 
 
 def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
-    # De-overlap the 72-hour target windows before reporting effective sample size.
+    # De-overlap the 72-observed-H1-bar target windows before reporting effective sample size.
     raw_matured = sum(
         1 for record in rows
         if (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {}).get("status") == "scored"
@@ -1016,7 +1018,7 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             "status": "insufficient_matured_forecasts",
             "n": 0,
             "raw_matured_n": raw_matured,
-            "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
+            "effective_sample_rule": "one forecast per non-overlapping 72-observed-H1-bar target window; legacy records use their stored clock-time target",
         }
 
     actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
@@ -1530,10 +1532,10 @@ def _persist_source_series_snapshots(
 
 def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                        timeframe: str = "H1") -> dict[str, Any]:
-    """Freeze one complete set of standalone and supplementary 72h forecasts."""
+    """Freeze standalone and supplementary forecasts for the next 72 completed H1 candles."""
     tf = timeframe.upper()
     if tf != "H1":
-        raise ValueError("Forecast Arena 72-hour cycle currently requires H1 candles")
+        raise ValueError("Forecast Arena 72-completed-H1-bar cycle currently requires H1 candles")
     import pandas as pd
     frame = candles.sort_index()
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
@@ -1716,7 +1718,9 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             "vintage_policy": "immutable_content_addressed_source_snapshots",
         },
         "horizon_hours": HORIZON_HOURS,
+        "horizon_hours_semantics": "legacy calendar-time settlement eligibility only; not the statistical forecast horizon",
         "horizon_bars": H1_HORIZON_BARS,
+        "horizon_label": "72 completed H1 candles",
         "refresh_interval_hours": REFRESH_HOURS,
         "timestamp_quality": timestamp_quality,
         "zero_return_volatility_benchmark": ewma_diagnostics,
@@ -1745,6 +1749,8 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         "scoring": {
             "status": "pending_72h",
             "target_definition": "exact 72nd subsequent completed H1 candle after origin_candle_open_utc",
+            "horizon_label": "72 completed H1 candles",
+            "settlement_eligibility_definition": "first settlement scan no earlier than issued_at plus 72 clock hours; actual target remains the exact 72nd completed H1 candle",
             "settlement_eligibility_at": _iso(target),
             "target_at_is_exact_target": False,
         },
@@ -2135,7 +2141,7 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
         "ranking": [{"rank": i + 1, "model": name, **metrics}
                     for i, (name, metrics) in enumerate(ranked)],
         "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",
-        "selection_rule": "Brier score primary; MAE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-hour matured outcomes before declaring a champion.",
+        "selection_rule": "Brier score primary; MAE, QLIKE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-completed-H1-bar matured outcomes before declaring a champion.",
         "records_in_window": len(records),
         "storage_mode": store.storage_mode,
     }

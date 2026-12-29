@@ -9,7 +9,7 @@ Supported timeframes are M15, H1, H4 and D1. Limit is 30–500 completed candles
 - `market.candles[]`: completed OHLC bars with UTC timestamp and explicit completion flags.
 - `market.reference_price`: latest completed research-feed close; never an executable Bid/Ask.
 - `provenance`: selected source, provider family, source role, arbitration evidence, freshness/cache metadata, quality and broker-alignment status.
-- `studies`: existing causal V6 chart-analysis output: EMA20/50/200, RSI14, MACD, ADX/DI, ATR14, Bollinger Bands, confirmed swing levels and data-quality counts.
+- `studies`: existing causal V6 chart-analysis output: EMA20/50/200, RSI14, MACD, ADX/DI, ATR14, Bollinger Bands, confirmed swing levels and data-quality counts. The bounded `indicator_series[]` includes plot-ready EMA/Bollinger, RSI, MACD line/signal/histogram, ADX/DI and ATR values for chart overlays and oscillator panes.
 - `overlays.fibonacci`: retracement and extension levels from the latest two confirmed opposing fractal pivots. Each pivot includes its confirmation time; a pivot is not available until two right-hand bars have closed.
 - `overlays.support_resistance`: nearest confirmed swing references from the existing chart-analysis module.
 - `overlays.atr_trade_references`: existing 1.0 ATR stop / 1.5 ATR target research reference. It is not an execution order and excludes actual broker costs.

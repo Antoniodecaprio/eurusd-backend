@@ -263,10 +263,10 @@ def build_chart_intelligence_payload(
         "linked_analytics": {
             "forecast_path": "/v6/forecast-path",
             "currency_derived_forecast": "/v6/research/currency-forecast?timeframe=H1&horizon_bars=72",
-            "forecast_validation": "/v6/walk-forward-model-validation",
+            "forecast_validation": "/v6/forecast-validation",
             "adaptive_accuracy": "/v6/adaptive-accuracy",
             "outcome_validation": "/v6/outcome-validation",
-            "path_backtest": "/v6/walk-forward-path-backtest",
+            "outcome_probabilities": "/v6/outcome-probabilities",
             "market_quality": "/v6/market-quality",
             "provider_selected_chart_candles": "/v6/chart-candles",
             "provider_selected_chart_analysis": "/v6/chart-analysis",

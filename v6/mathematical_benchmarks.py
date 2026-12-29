@@ -260,7 +260,14 @@ def _garch_t_forecast(
         or degrees <= 2.05
         or not stable
     ):
-        raise ValueError("garch_fit_failed_convergence_or_stationarity_gate")
+        raise ValueError(
+            "garch_fit_failed_convergence_or_stationarity_gate:"
+            f"variant={'EGARCH' if egarch else 'GJR-GARCH' if gjr else 'GARCH'},"
+            f"convergence={convergence},omega={omega:.6g},alpha={alpha:.6g},"
+            f"gamma={gamma:.6g},beta={beta:.6g},"
+            f"stationarity_measure={stationarity_measure:.6g},"
+            f"nu={degrees:.6g}"
+        )
 
     rng = np.random.default_rng(int(seed))
     standardizer = sqrt(degrees / (degrees - 2.0))

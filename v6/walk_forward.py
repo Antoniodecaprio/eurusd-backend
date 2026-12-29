@@ -154,6 +154,86 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     return result
 
 
+def _ewma_variance(returns: np.ndarray, decay: float = 0.94) -> float:
+    """One-step EWMA variance using training returns only."""
+    values=np.asarray(returns,dtype=float)
+    values=values[np.isfinite(values)]
+    if len(values)<20 or not 0<decay<1:
+        raise ForecastModelError("ewma_variance_insufficient_history_or_invalid_decay")
+    centered=values-float(np.mean(values))
+    variance=float(np.var(centered,ddof=1))
+    for value in centered:
+        variance=decay*variance+(1.0-decay)*float(value*value)
+    if not np.isfinite(variance) or variance<=1e-14:
+        raise ForecastModelError("ewma_variance_not_estimable")
+    return variance
+
+
+def _har_rv_forecast_24h(returns: np.ndarray) -> dict[str, Any]:
+    """HAR-RV 24-hour variance challenger; all targets lie inside training history.
+
+    Predicts next 24-hour realised variance from daily, weekly-average and
+    monthly-average realised variance. The regression is fitted in log space
+    on non-overlapping 24-return target blocks to reduce dependence.
+    """
+    values=np.asarray(returns,dtype=float)
+    values=values[np.isfinite(values)]
+    if len(values)<800:
+        raise ForecastModelError("har_rv_requires_at_least_800_training_returns")
+    squared=values*values
+    x_rows=[]; y_rows=[]
+    for target_start in range(528,len(values)-23,24):
+        daily=float(np.sum(squared[target_start-24:target_start]))
+        weekly=float(np.sum(squared[target_start-120:target_start])/5.0)
+        monthly=float(np.sum(squared[target_start-528:target_start])/22.0)
+        target=float(np.sum(squared[target_start:target_start+24]))
+        if min(daily,weekly,monthly,target)>1e-14:
+            x_rows.append([1.0,np.log(daily),np.log(weekly),np.log(monthly)])
+            y_rows.append(np.log(target))
+    if len(y_rows)<10:
+        raise ForecastModelError("har_rv_requires_ten_non_overlapping_training_targets")
+    design=np.asarray(x_rows,dtype=float)
+    target=np.asarray(y_rows,dtype=float)
+    coefficients,_,rank,_=np.linalg.lstsq(design,target,rcond=None)
+    if rank<4 or not np.isfinite(coefficients).all():
+        raise ForecastModelError("har_rv_regression_rank_deficient")
+    daily=float(np.sum(squared[-24:]))
+    weekly=float(np.sum(squared[-120:])/5.0)
+    monthly=float(np.sum(squared[-528:])/22.0)
+    predicted_log=float(np.dot([1.0,np.log(daily),np.log(weekly),np.log(monthly)],coefficients))
+    # Bias correction is intentionally omitted: the forecast remains a
+    # conditional median in log-RV space and is scored with QLIKE.
+    predicted=float(np.exp(np.clip(predicted_log,-40.0,20.0)))
+    if not np.isfinite(predicted) or predicted<=1e-14:
+        raise ForecastModelError("har_rv_forecast_invalid")
+    return {"forecast_realised_variance_24h":predicted,"training_targets":len(y_rows),"coefficients":coefficients.tolist()}
+
+
+def _qlike(forecast_variance: float, realised_variance: float) -> float:
+    """Scale-invariant QLIKE up to an additive constant."""
+    if not np.isfinite([forecast_variance,realised_variance]).all() or min(forecast_variance,realised_variance)<=0:
+        raise ForecastModelError("qlike_requires_positive_finite_variances")
+    ratio=realised_variance/forecast_variance
+    return float(np.log(forecast_variance)+ratio)
+
+
+def _volatility_records_metrics(records: dict[str,list[dict[str,float]]]) -> dict[str,Any]:
+    output={}
+    baseline=records.get("rolling_sample_variance",[])
+    baseline_scores=np.asarray([r["qlike"] for r in baseline],dtype=float)
+    for name,rows in records.items():
+        scores=np.asarray([r["qlike"] for r in rows],dtype=float)
+        item={"status":"evaluated" if len(rows)>=20 else "provisional" if rows else "unavailable",
+              "sample_count":len(rows),"mean_qlike":float(scores.mean()) if len(rows) else None,
+              "median_qlike":float(np.median(scores)) if len(rows) else None,
+              "mean_forecast_to_realised_variance_ratio":float(np.mean([r["forecast_variance"]/r["realised_variance"] for r in rows])) if rows else None}
+        if name!="rolling_sample_variance" and len(rows)==len(baseline) and len(rows)>0:
+            item["qlike_skill_vs_rolling_sample_variance"]=float(1.0-scores.mean()/baseline_scores.mean()) if baseline_scores.mean()!=0 else None
+        output[name]=item
+    return {"models":output,"score":"QLIKE = log(forecast_variance) + realised_variance / forecast_variance; lower is better",
+            "note":"Research-only variance comparison. Forecasts use training-prefix returns; realised variance uses the subsequent held-out horizon."}
+
+
 def _distribution(model: str, train: np.ndarray, horizon: int) -> tuple[float, float, float]:
     """Return log median, log variance and P(future > origin) using training only."""
     returns = np.diff(train)
@@ -223,6 +303,9 @@ def walk_forward_validation(
             stride = int(np.ceil(len(origins) / max_origins))
             origins = origins[::stride]
         records = {name: [] for name in ("random_walk", "drift", "ou")}
+        volatility_records = {name: [] for name in ("rolling_sample_variance","ewma_094")}
+        if tf=="H1" and horizon==24:
+            volatility_records["har_rv_24h"]=[]
         ou_rejections: dict[str, int] = {}
         common_ou_records: list[dict[str, float]] = []
         common_rw_records: list[dict[str, float]] = []
@@ -230,6 +313,33 @@ def walk_forward_validation(
             train = logs[:origin]
             origin_rows: dict[str, dict[str, float]] = {}
             actual = float(logs[origin + horizon - 1])
+            # Volatility challengers: forecast with training prefix, score only
+            # against the next untouched horizon's realised squared returns.
+            train_returns=np.diff(train)
+            future_returns=np.diff(np.r_[train[-1],logs[origin:origin+horizon]])
+            realised_variance=float(np.sum(future_returns**2))
+            try:
+                rolling_var=float(np.var(train_returns,ddof=1))*horizon
+                volatility_records["rolling_sample_variance"].append({
+                    "qlike":_qlike(rolling_var,realised_variance),
+                    "forecast_variance":rolling_var,"realised_variance":realised_variance,
+                })
+                ewma_var=_ewma_variance(train_returns)*horizon
+                volatility_records["ewma_094"].append({
+                    "qlike":_qlike(ewma_var,realised_variance),
+                    "forecast_variance":ewma_var,"realised_variance":realised_variance,
+                })
+                if "har_rv_24h" in volatility_records:
+                    har=_har_rv_forecast_24h(train_returns)
+                    har_var=float(har["forecast_realised_variance_24h"])
+                    volatility_records["har_rv_24h"].append({
+                        "qlike":_qlike(har_var,realised_variance),
+                        "forecast_variance":har_var,"realised_variance":realised_variance,
+                    })
+            except ForecastModelError:
+                # A failed challenger remains absent; it never blocks the
+                # baseline forecast comparison.
+                pass
             # Point-in-time prevalence baseline: training-only h-step returns.
             training_horizon_returns = logs[horizon:origin] - logs[:-horizon]
             baseline_probability = (
@@ -298,6 +408,7 @@ def walk_forward_validation(
             "horizon_bars": horizon,
             "origins_attempted": len(origins),
             "models": model_metrics,
+            "volatility_validation": _volatility_records_metrics(volatility_records),
             "drift_vs_random_walk_common_origins": drift_rw_common,
             "ou_rejections": ou_rejections,
             "ou_operational_availability": {

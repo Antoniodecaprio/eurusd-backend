@@ -1,7 +1,7 @@
-"""Timestamped EUR/USD forecast path and experimental manual-demo signals.
+"""Timestamped EUR/USD forecast path and experimental account-agnostic trade signals.
 
-The endpoint produces conditional price distributions and BUY/SELL/HOLD demo
-signals from path and barrier evidence. It never submits broker orders; prices
+The endpoint produces conditional price distributions and BUY/SELL/HOLD
+trade signals from path and barrier evidence. It never submits broker orders; prices
 are research-feed references and signals remain subject to calibration review.
 """
 from __future__ import annotations
@@ -281,12 +281,12 @@ def _trade_barrier_distances(
     entry_buffer_pips = float(max(1.0, 0.15 * atr_pips))
     return stop_pips, target_pips, entry_buffer_pips
 
-def _select_demo_signal(
+def _select_trade_signal(
     terminal_probability_up: float,
     recent_probability_up: Optional[float],
     plans: dict,
 ) -> tuple[str, Optional[dict], str]:
-    """Select an experimental manual-demo signal from path and barrier evidence.
+    """Select an experimental account-agnostic trade signal from path and barrier evidence.
 
     This enables the forecast decision layer; it does not submit broker orders.
     """
@@ -308,8 +308,8 @@ def _select_demo_signal(
         minimum_probability = float(decision_rule.get("minimum_tp_before_sl_probability", 0.55))
         minimum_rr = float(decision_rule.get("minimum_net_reward_risk", 1.25))
         if probability >= minimum_probability and reward_risk >= minimum_rr:
-            return direction, candidate, "demo_signal_enabled_experimental"
-    return "HOLD", None, "directional_or_barrier_evidence_below_demo_threshold"
+            return direction, candidate, "trade_signal_enabled_experimental"
+    return "HOLD", None, "directional_or_barrier_evidence_below_trade_threshold"
 
 def _validate_factor_path(result: Any, expected_steps: int) -> None:
     combined = result.get("combined_factors_prediction") if isinstance(result, dict) else None
@@ -514,10 +514,10 @@ def timestamped_forecast_path(
 
             terminal = summary["path"][-1]
             plans = trade_data["plans"] if trade_data else {}
-            signal, selected_candidate, signal_reason = _select_demo_signal(
+            signal, selected_candidate, signal_reason = _select_trade_signal(
                 float(terminal["probability_up"]), recent_up, plans,
             )
-            signal_gate_status = "demo_signal_enabled_experimental"
+            signal_gate_status = "trade_signal_enabled_experimental"
             candidate_diagnostics = {}
             for direction, candidate in plans.items():
                 rule = candidate["decision_rule"]
@@ -547,16 +547,16 @@ def timestamped_forecast_path(
                 "candidate_diagnostics": candidate_diagnostics,
                 "selected_direction": signal if signal in {"BUY", "SELL"} else None,
                 "calibration_gate_passed": False,
-                "calibration_gate_required_for_demo_signal": False,
+                "calibration_gate_required_for_trade_signal": False,
                 "signal_gate_status": signal_gate_status,
                 "signal_block_reason": None if signal in {"BUY", "SELL"} else signal_reason,
                 "execution_enabled": False,
-                "execution_mode": "manual_demo_only",
+                "execution_mode": "manual_only",
             }
             if trade_data:
                 trade_plan = {
                     "signal": signal,
-                    "status": "demo_signal" if signal in {"BUY", "SELL"} else (
+                    "status": "trade_signal" if signal in {"BUY", "SELL"} else (
                         "provisional_research_candidate" if any(
                             item["status"] == "candidate" for item in plans.values()
                         ) else "no_trade"
@@ -566,14 +566,14 @@ def timestamped_forecast_path(
                     "selected": selected_candidate, "candidates": plans,
                     "entry_zone_reference": trade_data["entry_zone"],
                     "entry_zone_half_width_pips": trade_data["entry_buffer_pips"],
-                    "entry_note": "Manual demo reference only; verify broker bid/ask, spread and slippage before placing an order.",
+                    "entry_note": "Manual trade reference only; verify your broker bid/ask, spread and slippage before placing an order. The app does not execute orders.",
                     "barrier_basis": "completed_candle_ATR_14",
                     "stop_distance_pips": trade_data["stop_pips"],
                     "target_distance_pips": trade_data["target_pips"],
                     "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
                     "intrabar_sequence": "same_candle_double_touches_are_ambiguous_and_not_counted_as_tp_first",
                     "execution_enabled": False,
-                    "execution_mode": "manual_demo_only",
+                    "execution_mode": "manual_only",
                 }
             else:
                 trade_plan = {
@@ -679,9 +679,9 @@ def timestamped_forecast_path(
                     "limitations": metadata.get("limitations", []), "cache": metadata.get("cache"),
                 },
                 "trading_enabled": True,
-                "signal_mode": "experimental_manual_demo",
+                "signal_mode": "experimental_account_agnostic_manual_decision",
                 "execution_enabled": False,
-                "execution_mode": "manual_demo_only",
+                "execution_mode": "manual_only",
             }
             response = _json_safe(response, counter)
             response["data_integrity"] = {

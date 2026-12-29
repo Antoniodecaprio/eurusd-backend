@@ -18,9 +18,9 @@ Supported timeframes are M15, H1, H4 and D1. Limit is 30–500 completed candles
 
 ## Currency-derived factor read path
 
-`GET /v6/currency-forecast/latest?timeframe=H1&horizon_bars=72` reads the last persisted currency-derived forecast from the existing V6 currency forecast store. It never triggers model fitting on the request path. The response preserves the stored forecast object, issue time, source candle-close time and validation summary. If storage is not configured, the row is missing, or the stored payload is malformed, the endpoint returns an explicit unavailable status; it does not fabricate a factor value.
+The chart contract links to the existing `GET /v6/research/currency-forecast?timeframe=H1&horizon_bars=72` endpoint. That endpoint reads the persisted currency-derived forecast, reports its issue time, candle-close time, age/stale state and validation summary, and does not fit models on the request path. It returns an explicit warming/unavailable state when no persisted result exists.
 
-The current background scheduler refreshes H1 / 72-bar currency intelligence. Other timeframe/horizon combinations are only available if a matching row has actually been persisted. The chart API links to the scheduled H1 / 72 product but does not claim that every chart timeframe has a matching currency-factor forecast.
+The current background scheduler refreshes H1 / 72-bar currency intelligence. Other timeframe/horizon combinations are only available if a matching row has actually been persisted. The chart API links to the existing currency-intelligence contract rather than introducing a second cache reader or a competing schema.
 
 ## Forecast and factor separation
 The endpoint deliberately does not refit a forecast or recreate the path simulator. The authoritative distribution, quantile bands, scenario paths, barrier outcomes and trade-plan candidate remain in `/v6/forecast-path` and its validation endpoints. The frontend should request these resources independently and align them using timeframe and forecast-origin timestamps.

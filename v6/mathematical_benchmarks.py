@@ -684,7 +684,10 @@ def _moving_block_bootstrap_improvement(
     }
 
 
-def _origin_block_lengths(rows: list[dict[str, Any]], horizon_bars: int = HORIZON_BARS) -> tuple[int, ...]:
+def _origin_block_lengths(
+    rows: list[dict[str, Any]],
+    horizon_bars: int = HORIZON_BARS,
+) -> tuple[int, ...]:
     """Choose bootstrap blocks spanning 1x, 1.5x and 2x the bar horizon."""
     positions = sorted({
         int(row["origin_position"])
@@ -698,11 +701,13 @@ def _origin_block_lengths(rows: list[dict[str, Any]], horizon_bars: int = HORIZO
     else:
         step = float(horizon_bars)
     base = max(1, int(np.ceil(float(horizon_bars) / max(step, 1.0))))
-    return tuple(sorted(set((
+    lengths = {
         base,
         max(base + 1, int(np.ceil(base * 1.5))),
         max(base + 2, int(np.ceil(base * 2.0))),
-    )))
+    }
+    return tuple(sorted(lengths))
+
 
 
 def _probability_skill_comparison(

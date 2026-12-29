@@ -60,6 +60,17 @@ class ChartAnalysisTests(unittest.TestCase):
         self.assertGreaterEqual(strength["minus_di14"], 0.0)
         self.assertIn(strength["classification"], {"strong_trend", "weak_or_range_bound", "warming"})
 
+    def test_indicator_series_exposes_plot_ready_oscillator_and_volatility_values(self):
+        result = analyse_chart_candles(self._payload())
+        rows = result["indicator_series"]
+        self.assertGreater(len(rows), 0)
+        for key in ("rsi14", "macd", "macd_signal", "macd_histogram",
+                    "adx14", "plus_di14", "minus_di14", "atr14"):
+            self.assertIn(key, rows[-1])
+        self.assertGreater(rows[-1]["atr14"], 0)
+        self.assertGreaterEqual(rows[-1]["rsi14"], 0)
+        self.assertLessEqual(rows[-1]["rsi14"], 100)
+
     def test_conflicting_forming_flag_overrides_complete_flag(self):
         payload = self._payload()
         payload["candles"][-1]["is_complete"] = True

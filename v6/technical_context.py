@@ -296,15 +296,23 @@ def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]
     low=lows[-1] if lows else None
     close=float(frame.close.iloc[-1])
     state="range_or_unconfirmed"
+    prior_trend="unclassified"
+    if len(highs)>1 and len(lows)>1:
+        prior_high, prior_low=highs[-2], lows[-2]
+        if high and low and high["price"] < prior_high["price"] and low["price"] < prior_low["price"]:
+            prior_trend="bearish"
+            state="lower_high_lower_low"
+        elif high and low and high["price"] > prior_high["price"] and low["price"] > prior_low["price"]:
+            prior_trend="bullish"
+            state="higher_high_higher_low"
+    structure_event="none"
     if high and low:
-        if close > high["price"]: state="bullish_break_of_structure"
-        elif close < low["price"]: state="bearish_break_of_structure"
-        elif len(highs)>1 and len(lows)>1:
-            prior_high, prior_low=highs[-2], lows[-2]
-            if high["price"] < prior_high["price"] and low["price"] < prior_low["price"]:
-                state="lower_high_lower_low"
-            elif high["price"] > prior_high["price"] and low["price"] > prior_low["price"]:
-                state="higher_high_higher_low"
+        if close > high["price"]:
+            structure_event="bullish_change_of_character" if prior_trend=="bearish" else "bullish_break_of_structure"
+            state=structure_event
+        elif close < low["price"]:
+            structure_event="bearish_change_of_character" if prior_trend=="bullish" else "bearish_break_of_structure"
+            state=structure_event
     fib=None
     if high and low and high["pivot_time"] != low["pivot_time"]:
         lo,hi=sorted((low["price"],high["price"]))
@@ -368,7 +376,9 @@ def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]
         "timeframe_semantics":"D1 floor pivots only when timeframe=D1; otherwise prior-bar reference levels.",
     }
     return {
-        "market_structure":state,"latest_confirmed_swing_high":high,"latest_confirmed_swing_low":low,
+        "market_structure":state,"market_structure_event":structure_event,
+        "prior_swing_trend":prior_trend,
+        "latest_confirmed_swing_high":high,"latest_confirmed_swing_low":low,
         "confirmed_swings":swings[-100:],"support_resistance_levels":levels[:20],"fibonacci":fib,
         "previous_bar_pivots":previous_bar_pivots,
         "confirmation_policy":"A pivot is available only after three subsequent completed candles; pivot_time differs from confirmed_at.",

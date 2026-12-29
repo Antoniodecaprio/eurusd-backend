@@ -228,7 +228,7 @@ def _volatility_records_metrics(records: dict[str,list[dict[str,float]]]) -> dic
               "median_qlike":float(np.median(scores)) if len(rows) else None,
               "mean_forecast_to_realised_variance_ratio":float(np.mean([r["forecast_variance"]/r["realised_variance"] for r in rows])) if rows else None}
         if name!="rolling_sample_variance" and len(rows)==len(baseline) and len(rows)>0:
-            item["qlike_skill_vs_rolling_sample_variance"]=float(1.0-scores.mean()/baseline_scores.mean()) if baseline_scores.mean()!=0 else None
+            item["qlike_improvement_vs_rolling_sample_variance"]=float(baseline_scores.mean()-scores.mean())
         output[name]=item
     return {"models":output,"score":"QLIKE = log(forecast_variance) + realised_variance / forecast_variance; lower is better",
             "note":"Research-only variance comparison. Forecasts use training-prefix returns; realised variance uses the subsequent held-out horizon."}

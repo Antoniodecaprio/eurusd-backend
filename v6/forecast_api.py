@@ -41,7 +41,53 @@ def chart_candles(
         raise HTTPException(status_code=400, detail="Use provider=twelve_data or provider=bybit")
     if selected_provider == "bybit":
         try:
-            return fetch_bybit_candles(tf, limit=limit)
+            result = fetch_bybit_candles(tf, limit=limit)
+            from .bybit_stream import get_bybit_stream_service
+            stream = get_bybit_stream_service().snapshot(tf)
+            result["rest_candle_count"] = result.get("candle_count", 0)
+            result["stream"] = {
+                "status": stream.get("status"),
+                "enabled": stream.get("enabled"),
+                "connected": stream.get("connected"),
+                "stream_fresh": stream.get("stream_fresh"),
+                "latest_event_received_age_seconds": stream.get("latest_event_received_age_seconds"),
+                "last_message_at_utc": stream.get("last_message_at_utc"),
+                "last_error": stream.get("last_error"),
+                "merge_policy": "merge only fresh Bybit WebSocket events; REST history remains the historical backfill",
+            }
+            if stream.get("stream_fresh") and stream.get("candles"):
+                merged = {
+                    int(item["start_ms"]): dict(item)
+                    for item in (result.get("candles") or [])
+                    if item.get("start_ms") is not None
+                }
+                rest_server_ms = int(result.get("source_server_time_ms") or 0)
+                for item in stream["candles"]:
+                    start_ms = int(item["start_ms"])
+                    existing = merged.get(start_ms)
+                    stream_server_ms = int(item.get("server_timestamp_ms") or item.get("event_timestamp_ms") or 0)
+                    # A WebSocket confirmation is authoritative for candle
+                    # completion. Otherwise only replace same-bucket REST data
+                    # when the stream event is at least as recent as the REST response.
+                    if existing is None or item.get("is_complete") or stream_server_ms >= rest_server_ms:
+                        merged[start_ms] = dict(item)
+                merged_rows = sorted(merged.values(), key=lambda item: int(item["start_ms"]))[-limit:]
+                result["candles"] = merged_rows
+                result["latest_candle"] = merged_rows[-1] if merged_rows else None
+                result["forming_candle"] = next(
+                    (item for item in reversed(merged_rows) if item.get("is_forming")),
+                    None,
+                )
+                result["latest_candle_is_forming"] = bool(
+                    merged_rows and merged_rows[-1].get("is_forming")
+                )
+                result["candle_count"] = sum(
+                    bool(item.get("is_complete")) for item in merged_rows
+                )
+                result["stream"]["merged"] = True
+            else:
+                result["stream"]["merged"] = False
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -647,8 +693,7 @@ def arima_rolling_backtest(
         }
         result["trading_enabled"] = False
         return result
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)[:240]) from exc
+    except ValueError as exc:        raise HTTPException(status_code=422, detail=str(exc)[:240]) from exc
     except Exception as exc:
         logger.exception("ARIMA rolling-origin research failed")
         raise HTTPException(status_code=502, detail=f"ARIMA research failure: {type(exc).__name__}") from exc

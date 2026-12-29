@@ -37,39 +37,114 @@ def _headers(key: str, write: bool = False) -> dict[str, str]:
     return result
 
 
+def _timeframe_interval(timeframe: str) -> pd.Timedelta:
+    intervals = {
+        "M15": pd.Timedelta(minutes=15),
+        "H1": pd.Timedelta(hours=1),
+        "H4": pd.Timedelta(hours=4),
+        "D1": pd.Timedelta(days=1),
+    }
+    try:
+        return intervals[str(timeframe).upper()]
+    except KeyError as exc:
+        raise ValueError("currency_archive_timeframe_unsupported") from exc
+
+
+def _latest_pair_watermark(
+    url: str,
+    key: str,
+    pair: str,
+    timeframe: str,
+    provider_family: str,
+) -> pd.Timestamp | None:
+    """Read the newest archived bar for one pair and provider lineage."""
+    response = requests.get(
+        f"{url}/rest/v1/{TABLE}",
+        params={
+            "select": "observed_at",
+            "pair": f"eq.{pair}",
+            "timeframe": f"eq.{timeframe.upper()}",
+            "provider_family": f"eq.{provider_family}",
+            "order": "observed_at.desc",
+            "limit": "1",
+        },
+        headers=_headers(key),
+        timeout=(3, 8),
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise ValueError("currency_archive_watermark_response_not_list")
+    if not rows:
+        return None
+    stamp = pd.to_datetime(rows[0].get("observed_at"), utc=True, errors="coerce")
+    if pd.isna(stamp):
+        raise ValueError("currency_archive_watermark_timestamp_invalid")
+    return pd.Timestamp(stamp)
+
+
 def persist_currency_histories(
     histories: dict[str, pd.Series],
     metadata: dict[str, dict[str, Any]],
     timeframe: str,
     *,
     max_workers: int = 4,
+    revision_overlap_bars: int = 2,
 ) -> dict[str, Any]:
-    """Idempotently upsert histories with bounded concurrency; archive remains best-effort."""
+    """Append new completed observations; upsert only a small recent revision overlap.
+
+    A first-time provider lineage receives its available history once. Later
+    runs read one per-pair watermark and persist only the latest small overlap
+    plus genuinely new bars, preventing repeated 5,000-row Supabase upserts.
+    """
     config = _config()
     if not config:
         return {"status": "not_configured", "persisted_rows": 0}
+    tf = str(timeframe).upper()
+    interval = _timeframe_interval(tf)
+    overlap = max(1, min(10, int(revision_overlap_bars)))
     url, key = config
     captured_at = datetime.now(timezone.utc).isoformat()
 
-    def write_pair(item: tuple[str, pd.Series]) -> tuple[str, int, str | None]:
+    def write_pair(item: tuple[str, pd.Series]) -> tuple[str, int, int, int, str | None]:
         pair, series = item
         meta = metadata.get(pair, {})
         provider = str(meta.get("provider", "unknown"))[:80]
         provider_source = str(meta.get("provider_source", "unknown"))[:160]
         family = str(meta.get("provider_family", "unknown"))[:40]
-        rows = []
+        try:
+            watermark = _latest_pair_watermark(url, key, pair, tf, family)
+        except Exception as exc:
+            logger.warning(
+                "Currency archive watermark lookup failed for %s/%s: %s",
+                pair, family, type(exc).__name__,
+            )
+            return pair, 0, 0, 0, f"watermark:{type(exc).__name__}"
+
         clean = pd.to_numeric(series, errors="coerce").dropna().sort_index()
+        rows = []
+        skipped = 0
+        if watermark is not None:
+            threshold = watermark - interval * (overlap - 1)
+        else:
+            threshold = None
+
         for stamp, value in clean.items():
-            if not pd.notna(value) or float(value) <= 0:
+            if not pd.notna(value) or not float(value) > 0:
                 continue
             ts = pd.Timestamp(stamp)
             ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            if threshold is not None and ts < threshold:
+                skipped += 1
+                continue
             rows.append({
-                "pair": pair, "timeframe": timeframe.upper(),
+                "pair": pair, "timeframe": tf,
                 "observed_at": ts.isoformat(), "close": float(value),
                 "provider": provider, "provider_source": provider_source,
                 "provider_family": family, "captured_at": captured_at,
             })
+        if not rows:
+            return pair, 0, 0, skipped, None
         persisted = 0
         try:
             for offset in range(0, len(rows), UPSERT_CHUNK):
@@ -81,28 +156,34 @@ def persist_currency_histories(
                 )
                 response.raise_for_status()
                 persisted += len(chunk)
-            return pair, persisted, None
+            return pair, persisted, len(rows), skipped, None
         except Exception as exc:
             logger.warning("Currency archive write failed for %s: %s", pair, type(exc).__name__)
-            return pair, persisted, type(exc).__name__
+            return pair, persisted, len(rows), skipped, type(exc).__name__
 
     workers = max(1, min(int(max_workers), 4, len(histories) or 1))
-    total = 0
+    total = attempted = skipped_existing = 0
     errors: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="currency-archive-write") as pool:
         futures = [pool.submit(write_pair, item) for item in histories.items()]
         for future in as_completed(futures):
-            pair, persisted, error = future.result()
+            pair, persisted, pair_attempted, skipped, error = future.result()
             total += persisted
+            attempted += pair_attempted
+            skipped_existing += skipped
             if error:
                 errors[pair] = error
     return {
         "status": "partial" if errors else "available",
         "persisted_rows": total,
+        "attempted_rows": attempted,
+        "skipped_pre_watermark_rows": skipped_existing,
+        "revision_overlap_bars": overlap,
         "pair_write_errors": errors,
         "write_concurrency": workers,
         "table": TABLE,
     }
+
 
 def load_currency_histories(
     pairs: list[str], timeframe: str, *,

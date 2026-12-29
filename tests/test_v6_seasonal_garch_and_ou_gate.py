@@ -1,5 +1,6 @@
 import os
 import unittest
+from fastapi import HTTPException
 from contextlib import nullcontext
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from v6.forecast_path_api import (
 )
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
-from v6.technical_context import build_chart_analysis
+from v6.technical_context import build_chart_analysis, get_chart_analysis
 from v6.forecast_products import fit_split_conformal_interval_adjustment, apply_split_conformal_interval_adjustment, score_ohlc_barrier_outcome
 from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike, _sequential_probability_shrinkage
 
@@ -390,3 +391,47 @@ class HistoricalBarrierGapTests(unittest.TestCase):
         )
         self.assertEqual(result["outcome"],"sl_first_conservative_ambiguous")
         self.assertEqual(result["ambiguous_candles"],1)
+
+
+class ChartAnalysisEndpointTests(unittest.TestCase):
+    def setUp(self):
+        index=pd.date_range("2026-01-05",periods=180,freq="h",tz="UTC")
+        rng=np.random.default_rng(120)
+        close=1.08*np.exp(np.cumsum(rng.normal(0,0.0005,len(index))))
+        opening=np.r_[close[0],close[:-1]]
+        self.frame=pd.DataFrame({
+            "open":opening,"high":np.maximum(opening,close)+0.0002,
+            "low":np.minimum(opening,close)-0.0002,"close":close,
+        },index=index)
+
+    def test_chart_endpoint_returns_versioned_candles_and_provenance(self):
+        metadata={"source":"test_feed","quality":{"ready":True,"stale":False},
+                  "retrieved_at_utc":"2026-12-29T15:00:00+00:00"}
+        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+            result=get_chart_analysis("H1",100,None,None,False)
+        self.assertEqual(result["schema_version"],"1.0")
+        self.assertEqual(result["status"],"ready")
+        self.assertEqual(result["candle_count"],100)
+        self.assertNotIn("indicator_series",result)
+        self.assertEqual(result["data"]["source"],"test_feed")
+
+    def test_chart_endpoint_labels_market_closed_history(self):
+        metadata={"source":"test_feed","quality":{
+            "ready":False,"stale":False,"market_session_status":"MARKET_CLOSED",
+        }}
+        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+            result=get_chart_analysis("H1",100,None,None,False)
+        self.assertEqual(result["status"],"market_closed")
+        self.assertEqual(result["data"]["freshness_status"],"market_closed")
+
+    def test_chart_endpoint_labels_stale_history_instead_of_calling_it_live(self):
+        metadata={"source":"test_feed","quality":{"ready":False,"stale":True},
+                  "stale_cache_fallback":True}
+        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+            result=get_chart_analysis("H1",100,None,None,False)
+        self.assertEqual(result["status"],"stale")
+        self.assertEqual(result["data"]["freshness_status"],"stale")
+
+    def test_chart_endpoint_rejects_unsupported_timeframe(self):
+        with self.assertRaises(HTTPException):
+            get_chart_analysis("M1",100,None,None,False)

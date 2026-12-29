@@ -53,6 +53,57 @@ def _reliability_bins(records: list[dict[str, float]], bins: int = 10) -> list[d
     return result
 
 
+def _sequential_probability_shrinkage(
+    records: list[dict[str,float]], *, min_history: int = 20,
+    lambdas: tuple[float,...] = (0.0,0.1,0.25,0.5,0.75,1.0),
+) -> dict[str,Any]:
+    """Evaluate causal shrinkage; each lambda is selected from earlier OOS records only."""
+    if len(records)<=min_history:
+        return {"status":"insufficient_prior_oos_history","minimum_prior_origins":min_history,"evaluation_count":0}
+    probabilities=np.asarray([r["probability_above"] for r in records],dtype=float)
+    outcomes=np.asarray([r["event"] for r in records],dtype=float)
+    baselines=np.asarray([r.get("baseline_probability_above_origin",np.nan) for r in records],dtype=float)
+    if not np.isfinite(probabilities).all() or not np.isfinite(outcomes).all() or not np.isfinite(baselines).all():
+        return {"status":"missing_or_nonfinite_inputs","evaluation_count":0}
+    selected=[]; adjusted=[]; raw=[]; base=[]; chosen=[]
+    grid=tuple(sorted(set(float(x) for x in lambdas)))
+    if not grid or any(x<0 or x>1 for x in grid):
+        raise ValueError("shrinkage_lambdas_must_be_between_zero_and_one")
+    for i in range(min_history,len(records)):
+        prior_p=probabilities[:i]
+        prior_y=outcomes[:i]
+        prior_b=baselines[:i]
+        losses=[]
+        for lam in grid:
+            candidate=prior_b+lam*(prior_p-prior_b)
+            losses.append(float(np.mean((candidate-prior_y)**2)))
+        # Stable tie-breaking favours the more conservative (smaller) lambda.
+        best=grid[int(np.argmin(losses))]
+        current=float(baselines[i]+best*(probabilities[i]-baselines[i]))
+        selected.append(current); adjusted.append(outcomes[i]); raw.append(probabilities[i]); base.append(baselines[i]); chosen.append(best)
+    p=np.clip(np.asarray(selected),1e-9,1-1e-9)
+    y=np.asarray(adjusted)
+    raw_p=np.clip(np.asarray(raw),1e-9,1-1e-9)
+    base_p=np.clip(np.asarray(base),1e-9,1-1e-9)
+    brier=float(np.mean((p-y)**2))
+    raw_brier=float(np.mean((raw_p-y)**2))
+    baseline_brier=float(np.mean((base_p-y)**2))
+    log_loss=float(-np.mean(y*np.log(p)+(1-y)*np.log(1-p)))
+    return {
+        "status":"sequential_out_of_sample_diagnostic","evaluation_count":len(y),
+        "warmup_origins":min_history,"lambda_grid":list(grid),
+        "mean_selected_lambda":float(np.mean(chosen)),
+        "selected_lambda_counts":{str(lam):int(np.count_nonzero(np.asarray(chosen)==lam)) for lam in grid},
+        "brier_score":brier,"raw_model_brier_score_same_origins":raw_brier,
+        "training_prevalence_brier_score_same_origins":baseline_brier,
+        "brier_skill_vs_raw_model":float(1-brier/raw_brier) if raw_brier>0 else None,
+        "brier_skill_vs_training_prevalence":float(1-brier/baseline_brier) if baseline_brier>0 else None,
+        "log_loss":log_loss,
+        "method":"per-origin lambda chosen by prior chronological out-of-sample forecast losses; no current/future outcomes enter lambda selection",
+        "promotion_policy":"diagnostic_only; require positive skill in multiple chronological periods before using this shrinkage in live forecasts",
+    }
+
+
 def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     if not records:
         return {"status": "insufficient_evaluable_forecasts", "n": 0}
@@ -97,6 +148,7 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     result["observed_probability_above_origin"] = float(outcomes.mean())
     result["mean_forecast_probability_above_origin"] = float(probabilities.mean())
     result["probability_above_origin_reliability_bins"] = _reliability_bins(records)
+    result["sequential_probability_shrinkage"] = _sequential_probability_shrinkage(records)
 
     # Each origin's climatology is estimated strictly from its training prefix
     # using the same horizon-specific event definition. This is a fair,

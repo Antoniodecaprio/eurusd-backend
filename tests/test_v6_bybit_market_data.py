@@ -130,6 +130,38 @@ class BybitMarketDataTests(unittest.TestCase):
         self.assertEqual(response.json()["provider"], "Twelve Data")
         fallback.assert_not_called()
 
+    @patch("v6.forecast_api.fetch_timeframe", side_effect=AssertionError("hidden provider fallback called"))
+    @patch("v6.forecast_api.fetch_twelvedata_candles")
+    def test_twelve_data_forming_bar_exposes_snapshot_age_not_tick_age(self, fetch, fallback):
+        import pandas as pd
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        index = pd.date_range(end=pd.Timestamp(now), periods=40, freq="h", tz="UTC")
+        values = [1.08 + i * 0.00001 for i in range(len(index))]
+        frame = pd.DataFrame({
+            "Open": values,
+            "High": [x + 0.0001 for x in values],
+            "Low": [x - 0.0001 for x in values],
+            "Close": [x + 0.00002 for x in values],
+        }, index=index)
+        fetched_at = datetime.now(timezone.utc) - pd.Timedelta(seconds=12)
+        frame.attrs.update({
+            "source": "Twelve Data",
+            "source_fetched_at_utc": fetched_at.isoformat(),
+            "cache_status": "hit",
+            "cache_age_seconds": 12.0,
+        })
+        fetch.return_value = frame
+        response = TestClient(app).get(
+            "/v6/chart-candles?provider=twelve_data&timeframe=H1&limit=20"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertTrue(data["latest_candle_is_forming"])
+        forming = data["forming_candle"]
+        self.assertAlmostEqual(forming["provider_snapshot_age_seconds"], 12.0, delta=1.0)
+        self.assertNotIn("source_observation_age_seconds", forming)
+        fallback.assert_not_called()
+
     def test_chart_endpoint_rejects_unknown_provider(self):
         response = TestClient(app).get("/v6/chart-candles?provider=unknown")
         self.assertEqual(response.status_code, 400)

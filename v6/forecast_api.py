@@ -165,7 +165,7 @@ def chart_candles(
                     forming = {
                         "time": candidate_stamp.isoformat(), **values,
                         "is_forming": True, "is_complete": False,
-                        "source_observation_age_seconds": age_seconds,
+                        "provider_snapshot_age_seconds": age_seconds,
                         "observation_semantics": "provider REST snapshot of an unfinished OHLC interval; not a tick stream",
                     }
         return {
@@ -185,7 +185,7 @@ def chart_candles(
                 "price": "Twelve Data EUR/USD provider OHLC",
                 "not_executable_broker_quote": True,
                 "volume": "OTC FX volume unavailable or provider-specific; do not infer centralized traded volume",
-                "forming_candle": "REST snapshot of the forming bar, not a continuous tick stream; cache age is reported separately",
+                "forming_candle": "REST snapshot of the forming bar, not a continuous tick stream; local provider-snapshot age is reported, not a provider tick timestamp",
                 "h4_method": "Aggregated locally from completed Twelve Data H1 candles only",
             },
             "cache": {"provider_cache_status": source_cache_status, "provider_cache_age_seconds": source_cache_age},

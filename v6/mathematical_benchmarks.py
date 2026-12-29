@@ -16,7 +16,10 @@ import numpy as np
 import pandas as pd
 
 HORIZON_BARS = 72
-EWMA_LAMBDA = 0.94
+DAILY_EWMA_LAMBDA = 0.94
+H1_BARS_PER_ACTIVE_DAY = 24
+# Preserve the daily RiskMetrics decay when moving to 24 observed H1 bars.
+EWMA_LAMBDA = DAILY_EWMA_LAMBDA ** (1.0 / H1_BARS_PER_ACTIVE_DAY)
 PIP_FACTOR = 10000.0
 QUANTILES = (0.05, 0.25, 0.50, 0.75, 0.95)
 NORMAL_Z = {
@@ -724,7 +727,11 @@ def evaluate_mathematical_benchmarks(
             "model": "ZERO_RETURN_EWMA",
             "mean_log_return": 0.0,
             "probability_up": 0.5,
-            "variance_method": "RiskMetrics EWMA lambda=0.94; H-step integrated variance = H times current one-bar variance",
+            "variance_method": (
+                "Zero-mean RiskMetrics EWMA; daily lambda=0.94 converted to "
+                f"H1 observed-bar lambda={EWMA_LAMBDA:.8f} over 24 active bars/day; "
+                "H-step integrated variance = H times current one-bar variance"
+            ),
             "metrics": _metric_row(baseline),
         },
         "models": models,

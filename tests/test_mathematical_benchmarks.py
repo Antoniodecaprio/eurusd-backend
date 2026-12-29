@@ -4,12 +4,28 @@ import pandas as pd
 
 from v6.mathematical_benchmarks import (
     _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
+    EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
     _moving_block_bootstrap_improvement, _skill_report,
     evaluate_mathematical_benchmarks,
 )
 
 
 class MathematicalBenchmarkTests(unittest.TestCase):
+    def test_hourly_ewma_decay_preserves_daily_riskmetrics_half_life(self):
+        self.assertAlmostEqual(
+            EWMA_LAMBDA ** H1_BARS_PER_ACTIVE_DAY,
+            DAILY_EWMA_LAMBDA,
+            places=12,
+        )
+        self.assertGreater(EWMA_LAMBDA, DAILY_EWMA_LAMBDA)
+        half_life = np.log(0.5) / np.log(EWMA_LAMBDA)
+        daily_half_life = np.log(0.5) / np.log(DAILY_EWMA_LAMBDA)
+        self.assertAlmostEqual(
+            half_life / H1_BARS_PER_ACTIVE_DAY,
+            daily_half_life,
+            places=10,
+        )
+
     def test_ewma_variance_is_causal_and_positive(self):
         rng = np.random.default_rng(10)
         returns = rng.normal(0.0, 0.001, 500)

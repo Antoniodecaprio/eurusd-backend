@@ -37,9 +37,10 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float = 0.94) -> dict[str, Any]:
+def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float | None = None) -> dict[str, Any]:
     """Independent zero-mean RiskMetrics EWMA variance benchmark."""
-    from .mathematical_benchmarks import _ewma_one_bar_variance
+    from .mathematical_benchmarks import EWMA_LAMBDA, _ewma_one_bar_variance
+    decay = EWMA_LAMBDA if decay is None else float(decay)
     values = np.asarray(prices, dtype=float).reshape(-1)
     if len(values) < 31 or not np.isfinite(values).all() or np.any(values <= 0):
         raise ValueError("random_walk_ewma_benchmark_insufficient_prices")
@@ -1543,7 +1544,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     from .mathematical_benchmarks import _validate_h1_timestamps
     timestamp_quality = _validate_h1_timestamps(pd.DatetimeIndex(frame.index))
     origin_timestamp = pd.Timestamp(frame.index[-1]).tz_convert("UTC").isoformat()
-    ewma_diagnostics = _independent_ewma_horizon_variance(prices, H1_HORIZON_BARS, decay=0.94)
+    ewma_diagnostics = _independent_ewma_horizon_variance(prices, H1_HORIZON_BARS)
     spot = float(prices[-1])
     calculation_started = _now()
 

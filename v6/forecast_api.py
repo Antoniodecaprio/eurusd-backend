@@ -51,6 +51,7 @@ def chart_candles(
                 "connected": stream.get("connected"),
                 "stream_fresh": stream.get("stream_fresh"),
                 "latest_event_received_age_seconds": stream.get("latest_event_received_age_seconds"),
+                "latest_source_event_age_seconds": stream.get("latest_source_event_age_seconds"),
                 "last_message_at_utc": stream.get("last_message_at_utc"),
                 "last_error": stream.get("last_error"),
                 "merge_policy": "merge only fresh Bybit WebSocket events; REST history remains the historical backfill",

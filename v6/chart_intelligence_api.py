@@ -166,6 +166,8 @@ def build_chart_intelligence_payload(
             "forecast_validation": "/v6/walk-forward-model-validation",
             "path_backtest": "/v6/walk-forward-path-backtest",
             "market_quality": "/v6/market-quality",
+            "provider_selected_chart_candles": "/v6/chart-candles",
+            "provider_selected_chart_analysis": "/v6/chart-analysis",
             "note": "Forecast distributions and trade-plan simulations are served by their existing endpoints; this chart contract does not recompute them.",
         },
         "trading_enabled": False,

@@ -74,6 +74,62 @@ class CurrencyStoreTests(unittest.TestCase):
         self.assertEqual(len(histories["EURGBP"]), 1)
 
     @patch("v6.currency_store.requests.get")
+    def test_archive_selects_one_provider_family_containing_exact_primary_origin(self, get):
+        stamp = pd.Timestamp("2026-01-01T00:00:00Z")
+        rows = [
+            {"observed_at": (stamp + pd.Timedelta(hours=0)).isoformat(), "close": 0.8500,
+             "captured_at": "2026-01-01T02:00:00Z", "provider_family": "biquote"},
+            {"observed_at": (stamp + pd.Timedelta(hours=1)).isoformat(), "close": 0.8501,
+             "captured_at": "2026-01-01T03:00:00Z", "provider_family": "biquote"},
+            {"observed_at": (stamp + pd.Timedelta(hours=1)).isoformat(), "close": 0.8511,
+             "captured_at": "2026-01-01T03:30:00Z", "provider_family": "twelve_data"},
+            {"observed_at": (stamp + pd.Timedelta(hours=2)).isoformat(), "close": 0.8512,
+             "captured_at": "2026-01-01T04:00:00Z", "provider_family": "twelve_data"},
+        ]
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = rows
+        get.return_value = response
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            histories, metadata = load_currency_histories(
+                ["EURGBP"], "H1", start_at=stamp,
+                end_at=stamp + pd.Timedelta(hours=2),
+            )
+        series = histories["EURGBP"]
+        self.assertEqual(len(series), 2)
+        self.assertEqual(float(series.iloc[-1]), 0.8512)
+        self.assertEqual(metadata["selected_provider_family_by_pair"]["EURGBP"], "twelve_data")
+        self.assertIn("one provider family per pair", metadata["lineage_policy"])
+
+    @patch("v6.currency_store.requests.get")
+    def test_archive_read_can_be_pinned_to_live_provider_family(self, get):
+        stamp = pd.Timestamp("2026-01-01T00:00:00Z")
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = [
+            {"observed_at": stamp.isoformat(), "close": 0.8500,
+             "captured_at": "2026-01-01T01:00:00Z", "provider_family": "biquote"},
+        ]
+        get.return_value = response
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-key",
+        }):
+            histories, metadata = load_currency_histories(
+                ["EURGBP"], "H1",
+                preferred_provider_families={"EURGBP": "biquote"},
+            )
+        self.assertIn("EURGBP", histories)
+        self.assertEqual(
+            get.call_args.kwargs["params"]["provider_family"],
+            "eq.biquote",
+        )
+        self.assertEqual(metadata["selected_provider_family_by_pair"]["EURGBP"], "biquote")
+
+    @patch("v6.currency_store.requests.get")
     def test_archive_reads_report_bounded_concurrency(self, get):
         response = Mock()
         response.raise_for_status.return_value = None

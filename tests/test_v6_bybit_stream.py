@@ -37,6 +37,34 @@ class BybitKlineStreamTests(unittest.TestCase):
         self.assertTrue(complete[0][1]["is_complete"])
         self.assertFalse(complete[0][1]["is_forming"])
 
+    def test_rejects_old_kline_event_even_when_received_now(self):
+        delayed = self.message(confirm=True)
+        received_late = self.now + __import__("datetime").timedelta(minutes=5)
+        self.assertEqual(
+            parse_kline_message(delayed, received_at=received_late),
+            [],
+        )
+
+    def test_rejects_future_source_event(self):
+        future = self.message(confirm=False, timestamp_offset=50_000)
+        self.assertEqual(parse_kline_message(future, received_at=self.now), [])
+
+    def test_snapshot_requires_both_fresh_receipt_and_fresh_source_event(self):
+        service = BybitKlineStreamService(enabled=False)
+        self.assertEqual(
+            service.ingest(self.message(confirm=False), received_at=self.now),
+            1,
+        )
+        fresh = service.snapshot("M1", now=self.now)
+        self.assertTrue(fresh["stream_fresh"])
+        self.assertLessEqual(fresh["latest_source_event_age_seconds"], 90.0)
+        stale = service.snapshot(
+            "M1",
+            now=self.now + __import__("datetime").timedelta(seconds=100),
+        )
+        self.assertFalse(stale["stream_fresh"])
+        self.assertGreater(stale["latest_source_event_age_seconds"], 90.0)
+
     def test_rejects_invalid_ohlc_and_wrong_topic(self):
         invalid = self.message()
         invalid["data"][0]["high"] = "1.0600"

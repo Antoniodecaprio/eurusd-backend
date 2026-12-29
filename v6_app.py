@@ -626,7 +626,7 @@ def status():
                 "OHLC candles and provenance",
                 "SMA EMA WMA RSI MACD ADX DI Stochastic CCI ATR",
                 "Bollinger Keltner Donchian Ichimoku Parabolic SAR",
-                "confirmed swing points and ATR-clustered support resistance",
+                "confirmed swing points, BOS/CHoCH and ATR-clustered support resistance",
                 "Fibonacci retracements and extensions",
                 "previous completed candle pivot levels",
                 "conditional VWAP and volume profile only when provider volume exists",

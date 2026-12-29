@@ -209,6 +209,7 @@ class ChartAnalysisTests(unittest.TestCase):
             self.assertGreaterEqual(pd.Timestamp(swing["confirmed_at"]),pd.Timestamp(swing["pivot_time"]))
             self.assertEqual(swing["bars_to_confirmation"],3)
         self.assertIn("fibonacci",result["structure"])
+        self.assertIn("support_resistance_levels",result["structure"])
         self.assertIn("not calibrated", " ".join(result["limitations"]))
 
     def test_volume_features_are_not_fabricated(self):

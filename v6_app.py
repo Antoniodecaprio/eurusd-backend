@@ -26,6 +26,7 @@ from v6.provider_comparison import (
 )
 from v6.forecast_api import router as forecast_router
 from v6.forecast_path_api import router as forecast_path_router
+from v6.chart_intelligence_api import router as chart_intelligence_router
 from v6.adaptive_accuracy import router as adaptive_accuracy_router
 from v6.aire import AIRE_VERSION, MODEL_SPECS
 from v6.intelligence.api import router as intelligence_router
@@ -460,6 +461,7 @@ app = FastAPI(
 
 app.include_router(forecast_router)
 app.include_router(forecast_path_router)
+app.include_router(chart_intelligence_router)
 app.include_router(adaptive_accuracy_router)
 app.include_router(intelligence_router)
 app.include_router(aire_readonly_router)

@@ -211,6 +211,8 @@ class ChartAnalysisTests(unittest.TestCase):
             self.assertEqual(swing["bars_to_confirmation"],3)
         self.assertIn("fibonacci",result["structure"])
         self.assertIn("support_resistance_levels",result["structure"])
+        self.assertIn("previous_bar_pivots",result["structure"])
+        self.assertEqual(result["structure"]["previous_bar_pivots"]["method"],"classic_floor_pivots_from_previous_completed_candle")
         self.assertIn("not calibrated", " ".join(result["limitations"]))
 
     def test_volume_features_are_not_fabricated(self):

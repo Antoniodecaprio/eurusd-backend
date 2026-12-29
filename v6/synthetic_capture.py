@@ -216,6 +216,273 @@ class SyntheticCaptureService:
         if thread and thread.is_alive():
             thread.join(timeout=max(0.1, timeout))
 
+    def live_market_snapshot(
+        self,
+        *,
+        maximum_live_age_seconds: float = 10.0,
+        pip_size: float = 0.0001,
+    ) -> dict[str, Any]:
+        """Build a bounded live EUR/USD and currency-strength snapshot from captured ticks.
+
+        Historical REST seed quotes are never represented as live. Currency
+        strength is a short-window, cross-sectional return proxy from the
+        available subscribed component pairs, not a probability or an
+        independent-provider consensus.
+        """
+        now = datetime.now(timezone.utc)
+        maximum_age = max(1.0, min(30.0, float(maximum_live_age_seconds)))
+        pip = float(pip_size)
+        if not isfinite(pip) or pip <= 0:
+            raise ValueError("pip_size_must_be_finite_and_positive")
+
+        with self._lock:
+            latest = dict(self._latest)
+            histories = {
+                symbol: list(rows)
+                for symbol, rows in self._history.items()
+            }
+
+        def ages(quote: FXQuote) -> tuple[float, float | None]:
+            event_age = max(0.0, (now - quote.timestamp).total_seconds())
+            receipt_age = (
+                max(0.0, (now - quote.available_at).total_seconds())
+                if quote.available_at is not None else None
+            )
+            return event_age, receipt_age
+
+        def quote_record(symbol: str, quote: FXQuote | None) -> dict[str, Any]:
+            if quote is None:
+                return {"status": "unavailable", "reason": "no_observation"}
+            event_age, receipt_age = ages(quote)
+            live_fresh = bool(
+                quote.available_at is not None
+                and event_age <= maximum_age
+                and receipt_age is not None
+                and receipt_age <= maximum_age
+            )
+            return {
+                "status": "fresh" if live_fresh else "stale_or_unverified",
+                "symbol": symbol,
+                "base": quote.base,
+                "quote": quote.quote,
+                "bid": float(quote.bid),
+                "ask": float(quote.ask),
+                "mid": float(quote.mid),
+                "spread": float(quote.spread),
+                "spread_pips": float(quote.spread / pip),
+                "event_timestamp_utc": quote.timestamp.isoformat(),
+                "received_at_utc": quote.available_at.isoformat() if quote.available_at else None,
+                "event_age_seconds": round(event_age, 3),
+                "receipt_age_seconds": round(receipt_age, 3) if receipt_age is not None else None,
+                "fresh_for_live_analysis": live_fresh,
+                "source": quote.source,
+                "provider_family": "biquote",
+            }
+
+        direct = latest.get("EURUSD")
+        direct_record = quote_record("EURUSD", direct)
+        pip_changes: dict[str, Any] = {}
+        for horizon_seconds in (60, 300, 900):
+            label = f"{horizon_seconds // 60}m"
+            if direct is None or not direct_record["fresh_for_live_analysis"]:
+                pip_changes[label] = {
+                    "status": "unavailable",
+                    "reason": "current_direct_eurusd_quote_not_fresh",
+                }
+                continue
+            target = now - timedelta(seconds=horizon_seconds)
+            candidates = [
+                item for item in histories.get("EURUSD", [])
+                if item.timestamp <= target
+                and item.timestamp <= now
+                and (item.available_at is None or item.available_at <= now)
+            ]
+            if not candidates:
+                pip_changes[label] = {
+                    "status": "unavailable",
+                    "reason": "no_historical_direct_quote_before_horizon",
+                }
+                continue
+            reference = max(
+                candidates,
+                key=lambda item: (item.timestamp, item.available_at or item.timestamp),
+            )
+            reference_gap = max(0.0, (target - reference.timestamp).total_seconds())
+            maximum_reference_gap = max(30.0, horizon_seconds * 0.25)
+            if reference_gap > maximum_reference_gap:
+                pip_changes[label] = {
+                    "status": "unavailable",
+                    "reason": "historical_reference_too_far_from_requested_horizon",
+                    "reference_gap_seconds": round(reference_gap, 3),
+                }
+                continue
+            change_pips = (direct.mid - reference.mid) / pip
+            pip_changes[label] = {
+                "status": "available",
+                "change_pips": round(float(change_pips), 2),
+                "reference_mid": float(reference.mid),
+                "current_mid": float(direct.mid),
+                "reference_event_timestamp_utc": reference.timestamp.isoformat(),
+                "current_event_timestamp_utc": direct.timestamp.isoformat(),
+                "horizon_seconds": horizon_seconds,
+                "method": "direct BiQuote EURUSD midpoint difference; not broker executable P/L",
+            }
+
+        # Short-window strength uses only subscribed FX crosses. Each pair must
+        # have both a fresh current tick and a nearby prior tick at the same
+        # lookback boundary. Missing components are left out and counted.
+        strength_horizons: dict[str, Any] = {}
+        strength_pairs = {
+            "EUR": {"EURGBP": 1.0, "EURJPY": 1.0, "EURCHF": 1.0},
+            "USD": {"USDJPY": 1.0, "USDCHF": 1.0, "GBPUSD": -1.0},
+        }
+        for horizon_seconds in (60, 300, 900):
+            label = f"{horizon_seconds // 60}m"
+            component_returns: dict[str, dict[str, float]] = {"EUR": {}, "USD": {}}
+            component_times: dict[str, dict[str, str]] = {"EUR": {}, "USD": {}}
+            target = now - timedelta(seconds=horizon_seconds)
+            maximum_reference_gap = max(30.0, horizon_seconds * 0.25)
+            for currency, pair_signs in strength_pairs.items():
+                for symbol, sign in pair_signs.items():
+                    current_quote = latest.get(symbol)
+                    current_record = quote_record(symbol, current_quote)
+                    if current_quote is None or not current_record["fresh_for_live_analysis"]:
+                        continue
+                    prior = [
+                        item for item in histories.get(symbol, [])
+                        if item.timestamp <= target
+                        and item.timestamp <= now
+                        and (item.available_at is None or item.available_at <= now)
+                    ]
+                    if not prior:
+                        continue
+                    reference = max(
+                        prior,
+                        key=lambda item: (item.timestamp, item.available_at or item.timestamp),
+                    )
+                    if (target - reference.timestamp).total_seconds() > maximum_reference_gap:
+                        continue
+                    raw_return_bps = 10000.0 * log(current_quote.mid / reference.mid)
+                    component_returns[currency][symbol] = float(sign * raw_return_bps)
+                    component_times[currency][symbol] = current_quote.timestamp.isoformat()
+
+            currency_values = {}
+            for currency in ("EUR", "USD"):
+                values = sorted(component_returns[currency].values())
+                count = len(values)
+                currency_values[currency] = {
+                    "status": "available" if count >= 2 else "insufficient_coverage",
+                    "strength_change_bps": (
+                        float(median(values)) if count >= 2 else None
+                    ),
+                    "coverage": count,
+                    "required_minimum": 2,
+                    "components": component_returns[currency],
+                    "latest_component_event_times_utc": component_times[currency],
+                }
+            eur_value = currency_values["EUR"]["strength_change_bps"]
+            usd_value = currency_values["USD"]["strength_change_bps"]
+            relative = (
+                float(eur_value - usd_value)
+                if eur_value is not None and usd_value is not None else None
+            )
+            strength_horizons[label] = {
+                "status": "available" if relative is not None else "insufficient_coverage",
+                "eur": currency_values["EUR"],
+                "usd": currency_values["USD"],
+                "relative_eur_minus_usd_change_bps": relative,
+                "directional_pressure": (
+                    "bullish_eur_usd" if relative > 0.0 else
+                    "bearish_eur_usd" if relative < 0.0 else
+                    "neutral" if relative == 0.0 else "unavailable"
+                ),
+                "interpretation": (
+                    "Short-window cross-sectional return proxy; not a calibrated probability."
+                ),
+            }
+
+        components = {
+            symbol: quote_record(symbol, latest.get(symbol))
+            for symbol in DEFAULT_SYMBOLS
+        }
+        route_quotes: dict[str, Any] = {}
+        quote_book = FXQuoteBook([
+            quote for quote in latest.values()
+            if quote.available_at is not None
+            and ages(quote)[0] <= maximum_age
+            and ages(quote)[1] is not None
+            and ages(quote)[1] <= maximum_age
+        ])
+        for route, nodes in {
+            "GBP": ("EUR", "GBP", "USD"),
+            "JPY": ("EUR", "JPY", "USD"),
+            "CHF": ("EUR", "CHF", "USD"),
+        }.items():
+            try:
+                reconstructed = reconstruct_cross(
+                    nodes,
+                    quote_book,
+                    as_of=now,
+                    max_component_age=timedelta(seconds=maximum_age),
+                    max_component_skew=timedelta(seconds=2),
+                    max_component_receipt_skew=timedelta(seconds=3),
+                )
+                route_quotes[route] = {
+                    "status": "available",
+                    "bid": float(reconstructed.bid),
+                    "ask": float(reconstructed.ask),
+                    "mid": float(reconstructed.mid),
+                    "spread_pips": float(reconstructed.spread / pip),
+                    "event_timestamp_utc": reconstructed.timestamp.isoformat(),
+                    "available_at_utc": reconstructed.available_at.isoformat(),
+                    "component_skew_ms": reconstructed.component_skew_ms,
+                    "component_receipt_skew_ms": reconstructed.component_receipt_skew_ms,
+                    "maximum_component_age_ms": reconstructed.max_component_age_ms,
+                    "component_sources": list(reconstructed.component_sources),
+                    "source_independence_status": "not_independent_same_biquote_upstream",
+                    "model_eligible": False,
+                }
+            except SyntheticFXError as exc:
+                route_quotes[route] = {
+                    "status": "unavailable",
+                    "reason": str(exc)[:160],
+                    "model_eligible": False,
+                }
+
+        direct_fresh = bool(direct_record.get("fresh_for_live_analysis"))
+        fresh_component_count = sum(
+            1 for row in components.values()
+            if row.get("fresh_for_live_analysis")
+        )
+        return {
+            "status": "live" if direct_fresh else "stale_or_unavailable",
+            "symbol": "EUR/USD",
+            "as_of_utc": now.isoformat(),
+            "provider": "BiQuote SignalR",
+            "provider_family": "biquote",
+            "maximum_live_age_seconds": maximum_age,
+            "direct_eurusd": direct_record,
+            "pip_changes": pip_changes,
+            "currency_strength": strength_horizons,
+            "component_quotes": components,
+            "synthetic_routes": route_quotes,
+            "fresh_component_quote_count": fresh_component_count,
+            "component_quote_count": len(DEFAULT_SYMBOLS),
+            "source_independence": (
+                "Direct EURUSD and all synthetic routes originate from the same BiQuote feed; "
+                "route agreement is a consistency diagnostic, not independent confirmation."
+            ),
+            "limitations": [
+                "BiQuote quote data is an indicative/provider feed, not the user's broker Bid/Ask.",
+                "Pip changes use direct EURUSD bid/ask midpoint and are not realized trade P/L.",
+                "Currency strength is a short-window cross-sectional proxy, not a forecast probability.",
+                "Currency basket coverage is incomplete: only subscribed EUR and USD crosses are used.",
+                "Missing or stale components are not forward-filled or interpolated.",
+                "Live quote snapshots are held in memory and are not persisted as one row per tick.",
+            ],
+            "trading_enabled": False,
+        }
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             result = dict(self._state)

@@ -64,6 +64,26 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         ):
             build_currency_features(self.candles, self.histories)
 
+    def test_slow_official_daily_return_cannot_fill_missing_intraday_usd_basket(self):
+        reduced = {
+            pair: self.histories[pair]
+            for pair in ("EURGBP", "EURJPY", "EURCHF")
+        }
+        slow_reference = pd.DataFrame(
+            {"ecb_usd_strength_return": np.full(len(self.index), 0.0001)},
+            index=self.index,
+        )
+        with self.assertRaisesRegex(
+            CurrencyIntelligenceError,
+            "insufficient_aligned_currency_strength_history",
+        ):
+            build_currency_features(
+                self.candles,
+                reduced,
+                reference_context=slow_reference,
+                timeframe="H1",
+            )
+
     def test_requires_minimum_currency_basket_coverage(self):
         reduced = {"EURGBP": self.histories["EURGBP"], "USDJPY": self.histories["USDJPY"]}
         with self.assertRaises(CurrencyIntelligenceError):

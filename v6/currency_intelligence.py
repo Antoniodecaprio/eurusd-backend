@@ -1398,24 +1398,47 @@ def _latest_aligned_pair_source_observations(
         )
     return observations, providers
 
-def _exact_horizon_log_return_targets(close: pd.Series, horizon_bars: int, timeframe: str) -> tuple[pd.Series, pd.Series]:
-    """Create labels only when the exact H-bar elapsed-time endpoint exists."""
+def _exact_horizon_log_return_targets(
+    close: pd.Series,
+    horizon_bars: int,
+    timeframe: str,
+) -> tuple[pd.Series, pd.Series]:
+    """Create H-candle labels with the exact Hth subsequent candle as endpoint.
+
+    The model horizon is defined in observed completed bars, not wall-clock
+    hours. This is essential for FX, where weekends and market holidays create
+    legitimate timestamp gaps. Invalid/missing prices are never compressed
+    into adjacent observations: the original candle index is retained, and a
+    label is available only when both the origin and its exact Hth subsequent
+    candle have valid closes.
+    """
     tf = str(timeframe).strip().upper()
     horizon = int(horizon_bars)
     if tf not in INTERVAL_SECONDS or horizon < 1:
-        raise ValueError("exact_horizon_target_configuration_invalid")
+        raise ValueError("bar_horizon_target_configuration_invalid")
     clean = pd.to_numeric(close, errors="coerce").copy()
     clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index, utc=True, errors="coerce"))
     clean = clean[~clean.index.isna()]
     clean = clean[~clean.index.duplicated(keep="last")].sort_index()
     clean = clean.where(np.isfinite(clean) & (clean > 0))
-    delta = pd.Timedelta(seconds=INTERVAL_SECONDS[tf] * horizon)
-    endpoints = pd.Series(clean.index + delta, index=clean.index, name="target_endpoint")
-    future = clean.reindex(pd.DatetimeIndex(endpoints.to_numpy()))
-    future.index = clean.index
-    targets = (np.log(future) - np.log(clean)).where(lambda values: np.isfinite(values))
-    targets.name = f"log_return_{horizon}_{tf}_exact_elapsed_bars"
+    endpoints = pd.Series(pd.NaT, index=clean.index, dtype="datetime64[ns, UTC]", name="target_endpoint")
+    targets = pd.Series(np.nan, index=clean.index, dtype=float)
+    if len(clean) > horizon:
+        origins = clean.index[:-horizon]
+        target_times = clean.index[horizon:]
+        endpoints.loc[origins] = target_times
+        origin_prices = clean.iloc[:-horizon].to_numpy(dtype=float)
+        future_prices = clean.iloc[horizon:].to_numpy(dtype=float)
+        valid = (
+            np.isfinite(origin_prices) & (origin_prices > 0)
+            & np.isfinite(future_prices) & (future_prices > 0)
+        )
+        values = np.full(len(origins), np.nan, dtype=float)
+        values[valid] = np.log(future_prices[valid]) - np.log(origin_prices[valid])
+        targets.loc[origins] = values
+    targets.name = f"log_return_{horizon}_{tf}_exact_completed_bars"
     return targets, endpoints
+
 
 
 def _build_predictive_distribution(

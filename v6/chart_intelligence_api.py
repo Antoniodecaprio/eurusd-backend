@@ -109,6 +109,14 @@ def build_chart_intelligence_payload(
         "candles": candles,
     })
     quality = metadata.get("quality") or {}
+    if quality.get("stale") is True:
+        market_status = "stale"
+    elif quality.get("market_session_status") not in (None, "open"):
+        market_status = "market_closed"
+    elif quality.get("ready") is True:
+        market_status = "ready"
+    else:
+        market_status = "not_ready"
     return {
         "schema_version": "1.0",
         "service": "eurusd-v6-chart-intelligence",
@@ -116,11 +124,12 @@ def build_chart_intelligence_payload(
         "timeframe": timeframe,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "market": {
-            "status": "available" if quality.get("ready") is True else "not_ready",
+            "status": market_status,
             "candles": candles,
             "returned_candle_count": len(candles),
             "total_available_candle_count": int(len(ordered)),
             "latest_completed_candle_open_utc": candles[-1]["time"],
+            "latest_completed_candle_close_utc": quality.get("last_candle_close_utc"),
             "reference_price": candles[-1]["close"],
             "price_semantics": "last_completed_research_candle_close_not_executable_bid_ask",
         },

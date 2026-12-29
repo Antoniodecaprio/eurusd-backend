@@ -1303,8 +1303,9 @@ def generate_timestamped_path_archive(
 
     # Import lazily to avoid coupling the analytical walk-forward module to the
     # FastAPI router during normal distribution-validation imports.
-    from .forecast_path_api import simulate_adaptive_paths
+    from .forecast_path_api import simulate_adaptive_paths, _trade_barrier_distances
     from .forecast_products import (
+        DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
         derive_trade_plan,
         evaluate_walk_forward_archive,
         score_ohlc_barrier_outcome,
@@ -1354,8 +1355,9 @@ def generate_timestamped_path_archive(
 
             technical = build_technical_context(training)
             atr_pips = float(technical["volatility"]["atr_14_pips"])
-            stop_pips = float(np.clip(max(5.0, 0.8 * atr_pips), 5.0, 100.0))
-            target_pips = float(np.clip(max(1.5 * stop_pips, 1.2 * atr_pips), 7.5, 180.0))
+            stop_pips, target_pips, _entry_buffer_pips = _trade_barrier_distances(
+                atr_pips, round_trip_cost_pips,
+            )
             simulated_highs, simulated_lows = simulate_ohlc_excursions(
                 simulated, training, reference_price=reference,
                 seed=random_seed + position,
@@ -1366,7 +1368,7 @@ def generate_timestamped_path_archive(
                     direction=direction, entry_price=reference,
                     stop_pips=stop_pips, target_pips=target_pips,
                     round_trip_cost_pips=round_trip_cost_pips,
-                    minimum_tp_before_sl_probability=0.60,
+                    minimum_tp_before_sl_probability=DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
                     minimum_net_reward_risk=1.25,
                     high_paths=simulated_highs, low_paths=simulated_lows,
                 )

@@ -62,6 +62,34 @@ def _utc_index(values: Any) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(values, utc=True, errors="coerce"))
 
 
+def _strict_one_bar_log_returns(
+    series: pd.Series,
+    timeframe: str,
+) -> pd.Series:
+    """Compute returns only between adjacent, exactly one-bar-spaced observations.
+
+    A two-hour price change must not be mislabeled as a one-hour return merely
+    because one hourly observation is missing. Such gaps stay NaN and are
+    preserved by the caller's exact timestamp alignment.
+    """
+    tf = str(timeframe).strip().upper()
+    if tf not in INTERVAL_SECONDS:
+        raise ValueError("currency_timeframe_unsupported")
+    if not isinstance(series, pd.Series) or series.empty:
+        return pd.Series(dtype=float, name=getattr(series, "name", None))
+    clean = pd.to_numeric(series, errors="coerce").copy()
+    clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index, utc=True, errors="coerce"))
+    clean = clean[~clean.index.isna()]
+    clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+    clean = clean.where(np.isfinite(clean) & (clean > 0)).dropna()
+    log_returns = np.log(clean).diff()
+    gaps = clean.index.to_series().diff()
+    expected = pd.Timedelta(seconds=INTERVAL_SECONDS[tf])
+    log_returns = log_returns.where(gaps == expected)
+    log_returns.name = series.name
+    return log_returns
+
+
 def _parse_biquote(pair: str, payload: dict[str, Any], timeframe: str = "H1", *, now: pd.Timestamp | datetime | None = None) -> pd.Series:
     bars = payload.get("bars")
     if not isinstance(bars, list) or not bars:
@@ -800,12 +828,11 @@ def build_currency_features(
     for pair, series in histories.items():
         if pair not in PAIR_SIGN:
             continue
-        clean = pd.to_numeric(series, errors="coerce").copy()
-        clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index, utc=True))
-        clean = clean[~clean.index.duplicated(keep="last")].sort_index()
-        clean = clean.where(np.isfinite(clean) & (clean > 0))
+        # Preserve missing intervals: only exact one-bar pair returns may
+        # enter a one-bar-aligned currency-strength observation.
+        clean_returns = _strict_one_bar_log_returns(series, timeframe)
         # Exact timestamp reindex: no synthetic values and no cross-pair future fill.
-        pair_returns[pair] = (np.log(clean).diff()).reindex(index) * PAIR_SIGN[pair]
+        pair_returns[pair] = clean_returns.reindex(index) * PAIR_SIGN[pair]
 
     eur_available = [pair for pair in EUR_PAIRS if pair in pair_returns]
     usd_available = [pair for pair in USD_PAIRS if pair in pair_returns]

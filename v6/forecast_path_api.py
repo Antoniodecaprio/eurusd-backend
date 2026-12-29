@@ -329,6 +329,8 @@ def timestamped_forecast_path(
     simulations: int = Query(5000, ge=500, le=20000),
     seed: Optional[int] = Query(None, description="Optional reproducibility seed for research"),
     round_trip_cost_pips: float = Query(1.2, ge=0, le=20),
+    include_simulation_sample: bool = Query(False),
+    simulation_sample_count: int = Query(20, ge=1, le=50),
 ):
     """Return the baseline distribution while isolating non-essential output sections."""
     tf = timeframe.strip().upper()
@@ -387,6 +389,21 @@ def timestamped_forecast_path(
             summary = summarise_simulated_paths(
                 paths, timestamps=future_times, reference_price=reference,
             )
+            simulation_path_sample = None
+            if include_simulation_sample:
+                sample_indices=np.linspace(
+                    0,paths.shape[0]-1,min(simulation_sample_count,paths.shape[0]),dtype=int
+                )
+                simulation_path_sample=[
+                    {
+                        "simulation_index":int(index),
+                        "path":[
+                            {"timestamp":stamp.isoformat(),"price":float(price)}
+                            for stamp,price in zip(future_times,paths[index])
+                        ],
+                    }
+                    for index in sample_indices
+                ]
             _profile_stage("distribution_summary_complete", summary_started, summary_rows=len(summary["path"]))
             timings["fit_simulate_and_summarise"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
@@ -635,6 +652,14 @@ def timestamped_forecast_path(
                 "model_selection_reason": fit.get("selection_reason"),
                 "fit_diagnostics": fit.get("diagnostics"),
                 "forecast_path": summary["path"],
+                "simulation_path_sample": simulation_path_sample,
+                "simulation_path_sample_metadata": {
+                    "included": bool(include_simulation_sample),
+                    "sample_count": len(simulation_path_sample) if simulation_path_sample is not None else 0,
+                    "total_simulations": int(paths.shape[0]),
+                    "sampling_method": "evenly_spaced_simulation_indices" if include_simulation_sample else None,
+                    "note": "Illustrative path sample, not a substitute for the full empirical distribution or independent forecast paths.",
+                },
                 "factor_scenarios": factor_scenarios_out,
                 "factor_forecast_status": factor_status,
                 "terminal_directional_probability": {

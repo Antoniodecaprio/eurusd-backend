@@ -1415,20 +1415,22 @@ def generate_timestamped_path_archive(
                 )
                 realised_label = realised_trade_outcome["outcome"]
                 if realised_label != "unresolved":
-                    # Historical OHLC only identifies barrier touches, not exact
-                    # executable fills. Use the barrier price and deduct the
-                    # configured round-trip cost; gap-through fills are not modelled.
-                    gross_pips = (
-                        target_pips if realised_label == "tp_first" else -stop_pips
-                    )
-                    realised_trade_outcome["gross_pips_at_barrier"] = float(gross_pips)
+                    # Use the observed OHLC open for gap-through fills and the
+                    # touched barrier for ordinary/ambiguous outcomes. This is
+                    # still a candle-level approximation, not tick execution.
+                    exit_price=realised_trade_outcome.get("realised_exit_price")
+                    if exit_price is None:
+                        raise ForecastModelError("resolved_barrier_outcome_missing_exit_price")
+                    sign=1.0 if selected_plan["direction"]=="BUY" else -1.0
+                    gross_pips=float((float(exit_price)-reference)*sign*10000.0)
+                    realised_trade_outcome["gross_pips_at_exit"] = gross_pips
                     realised_trade_outcome["round_trip_cost_assumption_pips"] = float(round_trip_cost_pips)
-                    realised_trade_outcome["net_pips_at_barrier"] = float(gross_pips - round_trip_cost_pips)
+                    realised_trade_outcome["net_pips_at_exit"] = float(gross_pips-round_trip_cost_pips)
                     realised_trade_outcome["net_r_multiple"] = float(
-                        (gross_pips - round_trip_cost_pips) / (stop_pips + round_trip_cost_pips)
+                        (gross_pips-round_trip_cost_pips)/(stop_pips+round_trip_cost_pips)
                     )
                     realised_trade_outcome["fill_assumption"] = (
-                        "barrier_price_fill; gap-through slippage not modelled"
+                        "OHLC_open_for_gaps_and_barrier_price_for_intrabar_touches; spread_commission_and_additional_slippage_are_assumed_separately"
                     )
             archive.append({
                 "forecast_origin": origin.isoformat(),
@@ -1488,12 +1490,12 @@ def generate_timestamped_path_archive(
     ]
     outcome_counts = {
         name: sum(item["realised_trade_outcome"]["outcome"] == name for item in trade_rows)
-        for name in ("tp_first", "sl_first", "sl_first_conservative_ambiguous", "unresolved")
+        for name in ("tp_first", "tp_gap", "sl_first", "sl_gap", "sl_first_conservative_ambiguous", "unresolved")
     }
     scored_trades = sum(outcome_counts[name] for name in (
-        "tp_first", "sl_first", "sl_first_conservative_ambiguous"
+        "tp_first", "tp_gap", "sl_first", "sl_gap", "sl_first_conservative_ambiguous"
     ))
-    conservative_wins = outcome_counts["tp_first"]
+    conservative_wins = outcome_counts["tp_first"] + outcome_counts["tp_gap"]
     resolved_rows = [
         item for item in trade_rows
         if item["realised_trade_outcome"]["outcome"] != "unresolved"
@@ -1503,11 +1505,9 @@ def generate_timestamped_path_archive(
         pnl = []
         for item in resolved_rows:
             outcome = item["realised_trade_outcome"]["outcome"]
-            gross = (
-                item["trade_plan"]["target_distance_pips"]
-                if outcome == "tp_first"
-                else -item["trade_plan"]["stop_distance_pips"]
-            )
+            gross = item["realised_trade_outcome"].get("gross_pips_at_exit")
+            if gross is None:
+                continue
             pnl.append(float(gross - cost_pips))
         values = np.asarray(pnl, dtype=float)
         gains = float(values[values > 0].sum()) if values.size else 0.0

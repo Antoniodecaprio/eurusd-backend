@@ -458,6 +458,20 @@ def _pinball(actual: float, forecast: float, quantile: float) -> float:
     return float(max(quantile * error, (quantile - 1.0) * error) * PIP_FACTOR)
 
 
+def _wilson_lower_bound(successes: int, trials: int, z: float = 1.959963984540054) -> float | None:
+    """Two-sided 95% Wilson lower confidence bound for a binomial rate."""
+    n = int(trials)
+    k = int(successes)
+    if n <= 0 or k < 0 or k > n:
+        return None
+    p = k / n
+    z2 = float(z) ** 2
+    denominator = 1.0 + z2 / n
+    centre = p + z2 / (2.0 * n)
+    radius = float(z) * sqrt((p * (1.0 - p) / n) + z2 / (4.0 * n ** 2))
+    return float(max(0.0, (centre - radius) / denominator))
+
+
 def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if not rows:
         return {"status": "insufficient_evaluations", "n": 0}
@@ -488,6 +502,21 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
     q25 = np.asarray([r["quantiles"].get("q25", np.nan) for r in rows])
     q75 = np.asarray([r["quantiles"].get("q75", np.nan) for r in rows])
     q95 = np.asarray([r["quantiles"].get("q95", np.nan) for r in rows])
+    valid_90 = (
+        np.isfinite(actual) & np.isfinite(q05) & np.isfinite(q95)
+        & (q05 <= q95)
+    )
+    coverage_90_n = int(valid_90.sum())
+    coverage_90_successes = int(np.sum(
+        valid_90 & (actual >= q05) & (actual <= q95)
+    ))
+    coverage_90_rate = (
+        float(coverage_90_successes / coverage_90_n)
+        if coverage_90_n else None
+    )
+    coverage_90_wilson_lower = _wilson_lower_bound(
+        coverage_90_successes, coverage_90_n
+    )
     reliability = _probability_reliability(rows)
     return {
         "status": "provisional" if len(rows) < 30 else "evaluated",
@@ -505,7 +534,10 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "probability_reliability": reliability,
         "qlike": float(np.mean(np.log(forecast_var) + actual_rv / forecast_var)),
         "interval_50_coverage": float(np.mean((actual >= q25) & (actual <= q75))) if np.isfinite(q25).all() and np.isfinite(q75).all() else None,
-        "interval_90_coverage": float(np.mean((actual >= q05) & (actual <= q95))) if np.isfinite(q05).all() and np.isfinite(q95).all() else None,
+        "interval_90_coverage": coverage_90_rate,
+        "interval_90_coverage_n": coverage_90_n,
+        "interval_90_coverage_successes": coverage_90_successes,
+        "interval_90_coverage_wilson_lower_95": coverage_90_wilson_lower,
         "mean_interval_50_width_pips": float(np.nanmean(q75 - q25) * PIP_FACTOR),
         "mean_interval_90_width_pips": float(np.nanmean(q95 - q05) * PIP_FACTOR),
         "quantile_pinball_loss": pinball,
@@ -724,7 +756,8 @@ def _skill_report(
         and baseline_pinball is not None
         and candidate_pinball < baseline_pinball
         and candidate_coverage_90 is not None
-        and candidate_coverage_90 >= 0.70
+        and candidate_metrics.get("interval_90_coverage_wilson_lower_95") is not None
+        and candidate_metrics["interval_90_coverage_wilson_lower_95"] >= 0.70
     )
     promotion_eligible = directional_promotion_eligible or variance_promotion_eligible
 
@@ -764,7 +797,7 @@ def _skill_report(
     if not robust_positive(qlike_bootstrap_by_block):
         reasons.append("variance_qlike_bootstrap_not_robust_to_block_length")
     if not variance_promotion_eligible and candidate_pinball is not None:
-        reasons.append("variance_candidate_did_not_pass_pinball_or_90pct_coverage_check")
+        reasons.append("variance_candidate_did_not_pass_pinball_or_wilson_coverage_check")
 
     return {
         "status": "provisional" if n < 30 else "evaluated",

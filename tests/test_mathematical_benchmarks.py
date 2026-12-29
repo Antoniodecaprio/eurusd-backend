@@ -6,7 +6,7 @@ from v6.mathematical_benchmarks import (
     _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
     _past_only_volatility_regime,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
-    _moving_block_bootstrap_improvement, _skill_report,
+    _moving_block_bootstrap_improvement, _skill_report, _wilson_lower_bound,
     evaluate_mathematical_benchmarks,
 )
 
@@ -54,6 +54,17 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertTrue(np.isfinite(fit["variance"]))
         self.assertEqual(len(fit["block_forecasts"]), 3)
         self.assertFalse(fit["uses_future_observations"])
+
+    def test_wilson_coverage_bound_accounts_for_sample_size(self):
+        self.assertGreater(
+            _wilson_lower_bound(27, 30),
+            0.70,
+        )
+        self.assertLess(
+            _wilson_lower_bound(24, 30),
+            0.70,
+        )
+        self.assertIsNone(_wilson_lower_bound(0, 0))
 
     def test_moving_block_bootstrap_refuses_small_samples(self):
         result = _moving_block_bootstrap_improvement(np.ones(8), np.zeros(8))
@@ -124,6 +135,10 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         result = _skill_report(candidate, baseline)
         self.assertFalse(result["directional_promotion_eligible"])
         self.assertTrue(result["variance_promotion_eligible"])
+        self.assertGreaterEqual(
+            result["candidate"]["interval_90_coverage_wilson_lower_95"],
+            0.70,
+        )
         self.assertTrue(result["promotion_eligible"])
         self.assertTrue(result["positive_qlike_skill_in_both_folds"])
         self.assertTrue(all(

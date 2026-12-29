@@ -420,6 +420,7 @@ def score_ohlc_barrier_outcome(
     exit_price = None
     gap_through_barrier = False
     gap_slippage_pips = 0.0
+    gap_price_improvement_pips = 0.0
     for timestamp, candle in frame.iterrows():
         observed += 1
         high, low = float(candle["high"]), float(candle["low"])
@@ -433,7 +434,7 @@ def score_ohlc_barrier_outcome(
                 break
             if direction == "BUY" and open_price >= target:
                 outcome, exit_price, gap_through_barrier = "tp_gap", open_price, True
-                gap_slippage_pips = max(0.0, (open_price-target)/pip_size)
+                gap_price_improvement_pips = max(0.0, (open_price-target)/pip_size)
                 break
             if direction == "SELL" and open_price >= stop:
                 outcome, exit_price, gap_through_barrier = "sl_gap", open_price, True
@@ -441,7 +442,7 @@ def score_ohlc_barrier_outcome(
                 break
             if direction == "SELL" and open_price <= target:
                 outcome, exit_price, gap_through_barrier = "tp_gap", open_price, True
-                gap_slippage_pips = max(0.0, (target-open_price)/pip_size)
+                gap_price_improvement_pips = max(0.0, (target-open_price)/pip_size)
                 break
         tp_hit = high >= target if direction == "BUY" else low <= target
         sl_hit = low <= stop if direction == "BUY" else high >= stop
@@ -466,6 +467,7 @@ def score_ohlc_barrier_outcome(
         "realised_exit_price": float(exit_price) if exit_price is not None else None,
         "gap_through_barrier": bool(gap_through_barrier),
         "gap_slippage_pips": float(gap_slippage_pips),
+        "gap_price_improvement_pips": float(gap_price_improvement_pips),
         "ambiguous_candles": int(ambiguous),
         "candles_examined": int(observed),
         "last_examined_timestamp": frame.index[observed - 1].isoformat() if observed else None,

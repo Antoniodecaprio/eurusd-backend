@@ -26,5 +26,13 @@ jobs:
         run: python -m py_compile main.py trade_risk.py fred_fetch.py scripts/reconstruct_historical_forecasts.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py
       - name: Detect undefined names and local use-before-assignment
         run: ruff check --select F821,F823 main.py trade_risk.py fred_fetch.py scripts/reconstruct_historical_forecasts.py scripts/run_inflation_expectations_evaluation.py scripts/evaluate_short_term_feature_ablation.py short_term_features.py probability_diagnostics.py macro_math.py macro_validation.py inflation_expectations.py probability_engine.py arima_engine.py market_microstructure.py evaluate_market_structure.py fetch_eurusd_research_data.py tests
-      - name: Run unit tests
-        run: pytest -q
+      - name: Run V4.4 unit tests
+        # V6-only test modules import the separate v6 package, which is intentionally
+        # not part of the V4.4 production checkout. Keep those tests out of this
+        # V4.4 workflow rather than coupling the products or weakening V4.4 checks.
+        run: >-
+          pytest -q tests
+          --ignore=tests/test_v6_provider_snapshot_semantics.py
+          --ignore=tests/test_v6_synthetic_archive.py
+          --ignore=tests/test_v6_synthetic_close.py
+          --ignore=tests/test_v6_synthetic_forecast.py

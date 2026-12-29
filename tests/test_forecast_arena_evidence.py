@@ -62,7 +62,11 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             }],
         }
 
-        result = _build_reference_challengers(components, incumbent, 1.10)
+        result = _build_reference_challengers(
+            components, incumbent, 1.10,
+            ewma_horizon_variance=0.0001,
+            ewma_diagnostics={"method":"test_EWMA","decay":0.94},
+        )
         self.assertEqual(set(result), {"RANDOM_WALK", "EQUAL_WEIGHT"})
         self.assertEqual(
             result["RANDOM_WALK"]["diagnostics"]["role"],
@@ -90,6 +94,50 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         result = _build_reference_challengers({}, {}, 1.10)
         self.assertEqual(result["RANDOM_WALK"]["status"], "unavailable")
         self.assertEqual(result["EQUAL_WEIGHT"]["status"], "unavailable")
+
+    def test_random_walk_uses_independent_ewma_not_incumbent_sigma(self):
+        incumbent = {"forecasts":[{"horizon_bars":72,"forecast_log_sigma":0.5}]}
+        result = _build_reference_challengers(
+            {}, incumbent, 1.10,
+            ewma_horizon_variance=0.0004,
+            ewma_diagnostics={"method":"independent_test_EWMA"},
+        )
+        walk = result["RANDOM_WALK"]
+        self.assertEqual(walk["status"], "available")
+        self.assertAlmostEqual(walk["variance_log_price"], 0.0004)
+        self.assertFalse(walk["diagnostics"]["incumbent_uncertainty_used"])
+
+    def test_exact_h1_target_counts_observed_bars_across_weekend(self):
+        import pandas as pd
+        index = pd.date_range("2026-01-02T00:00:00Z",periods=24,freq="h").append(
+            pd.date_range("2026-01-04T23:00:00Z",periods=100,freq="h")
+        )
+        frame = pd.DataFrame({"close":np.exp(np.arange(len(index))*0.0001)},index=index)
+        origin = index[20]
+        target = _resolve_bar_horizon_target(frame,origin.isoformat(),72)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["target_position"],92)
+        self.assertEqual(target["target_candle_open_utc"],index[92].isoformat())
+        self.assertGreater((index[92]-origin).total_seconds(),72*3600)
+        self.assertEqual(target["realized_variance_return_count"],72)
+
+    def test_exact_h1_target_rejects_invalid_exact_target_price(self):
+        import pandas as pd
+        index = pd.date_range("2026-01-01T00:00:00Z",periods=90,freq="h")
+        prices = np.exp(np.arange(len(index))*0.0001)
+        prices[72]=np.nan
+        frame = pd.DataFrame({"close":prices},index=index)
+        self.assertIsNone(_resolve_bar_horizon_target(frame,index[0].isoformat(),72))
+
+    def test_vintage_non_overlap_uses_exact_target_endpoints(self):
+        records = [
+            {"issued_at":"2026-01-02T21:00:00+00:00","outcome":{"status":"scored","origin_candle_open_utc":"2026-01-02T20:00:00+00:00","target_candle_open_utc":"2026-01-07T20:00:00+00:00"}},
+            {"issued_at":"2026-01-05T21:00:00+00:00","outcome":{"status":"scored","origin_candle_open_utc":"2026-01-05T20:00:00+00:00","target_candle_open_utc":"2026-01-10T20:00:00+00:00"}},
+            {"issued_at":"2026-01-08T21:00:00+00:00","outcome":{"status":"scored","origin_candle_open_utc":"2026-01-08T20:00:00+00:00","target_candle_open_utc":"2026-01-13T20:00:00+00:00"}},
+        ]
+        selected = _non_overlapping_forecast_records(records)
+        self.assertEqual(len(selected),2)
+        self.assertEqual(selected[1]["issued_at"],records[2]["issued_at"])
 
     def test_no_evidence_uses_equal_priors(self):
         weights = _historical_weights([], ["A", "B"], "BMA", as_of=self.as_of)

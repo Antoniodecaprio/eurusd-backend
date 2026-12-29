@@ -250,21 +250,18 @@ def _historical_weights(records: list[dict[str, Any]], model_names: list[str],
     evidence = {name: [] for name in model_names}
     # Overlapping six-hour vintages share the same 72-hour outcome window.
     # Keep at most one vintage per non-overlapping horizon to avoid pseudo-replication.
-    ordered = []
+    matured_records = []
     for record in records:
         try:
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue
-        if issued < cutoff:
-            ordered.append((issued, record))
-    ordered.sort(key=lambda pair: pair[0])
-    independent = []
-    last_issued = None
-    for issued, record in ordered:
-        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
-            independent.append((issued, record))
-            last_issued = issued
+        if issued < cutoff and (record.get("outcome") or {}).get("status") == "scored":
+            matured_records.append(record)
+    independent = [
+        (pd_timestamp(record["issued_at"]), record)
+        for record in _non_overlapping_forecast_records(matured_records)
+    ]
     for issued, record in independent:
         outcome = record.get("outcome")
         if not isinstance(outcome, dict) or outcome.get("status") != "scored":
@@ -399,21 +396,18 @@ def _regime_aware_weights(
         }
 
     cutoff = as_of or _now()
-    ordered = []
+    matured_records = []
     for record in records:
         try:
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue
-        if issued < cutoff:
-            ordered.append((issued, record))
-    ordered.sort(key=lambda pair: pair[0])
-
-    independent = []
-    last_issued = None
-    for issued, record in ordered:
-        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
-            independent.append((issued, record))
+        if issued < cutoff and (record.get("outcome") or {}).get("status") == "scored":
+            matured_records.append(record)
+    independent = [
+        (pd_timestamp(record["issued_at"]), record)
+        for record in _non_overlapping_forecast_records(matured_records)
+    ]
             last_issued = issued
 
     rows = []
@@ -996,26 +990,15 @@ def _build_reference_challengers(
 
 def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
     # De-overlap the 72-hour target windows before reporting effective sample size.
-    ordered = []
-    for record in rows:
-        try:
-            issued = pd_timestamp(record["issued_at"])
-        except Exception:
-            continue
-        ordered.append((issued, record))
-    ordered.sort(key=lambda pair: pair[0])
-    independent = []
-    last_issued = None
-    raw_matured = 0
-    for issued, record in ordered:
-        outcome = record.get("outcome")
-        score = ((outcome or {}).get("models") or {}).get(model_key) or {}
-        if score.get("status") != "scored":
-            continue
-        raw_matured += 1
-        if last_issued is None or issued - last_issued >= timedelta(hours=HORIZON_HOURS):
-            independent.append(score)
-            last_issued = issued
+    raw_matured = sum(
+        1 for record in rows
+        if (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {}).get("status") == "scored"
+    )
+    independent = [
+        (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {})
+        for record in _non_overlapping_forecast_records(rows)
+        if (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {}).get("status") == "scored"
+    ]
     if not independent:
         return {
             "status": "insufficient_matured_forecasts",
@@ -1052,6 +1035,14 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             if row.get(field) is not None and np.isfinite(float(row[field]))
         ]
         return float(np.mean(values)) if values else None
+
+    qlike = optional_mean("qlike_score")
+    if qlike is not None:
+        metrics["qlike"] = qlike
+        metrics["qlike_evaluable_n"] = sum(
+            row.get("qlike_score") is not None and np.isfinite(float(row["qlike_score"]))
+            for row in independent
+        )
 
     covered_50 = [bool(row["covered_50"]) for row in independent if row.get("covered_50") is not None]
     covered_90 = [bool(row["covered_90"]) for row in independent if row.get("covered_90") is not None]
@@ -1531,11 +1522,17 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     tf = timeframe.upper()
     if tf != "H1":
         raise ValueError("Forecast Arena 72-hour cycle currently requires H1 candles")
+    import pandas as pd
     frame = candles.sort_index()
-    prices = np.asarray(frame["close"], dtype=float)
-    prices = prices[np.isfinite(prices) & (prices > 0)]
-    if len(prices) < 300:
-        raise ValueError("arena_insufficient_h1_history")
+    if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
+        raise ValueError("arena_h1_candle_index_invalid")
+    prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
+    if len(prices) < 300 or not np.isfinite(prices).all() or np.any(prices <= 0):
+        raise ValueError("arena_insufficient_or_invalid_h1_history")
+    from .mathematical_benchmarks import _validate_h1_timestamps
+    timestamp_quality = _validate_h1_timestamps(pd.DatetimeIndex(frame.index))
+    origin_timestamp = pd.Timestamp(frame.index[-1]).tz_convert("UTC").isoformat()
+    ewma_diagnostics = _independent_ewma_horizon_variance(prices, H1_HORIZON_BARS, decay=0.94)
     spot = float(prices[-1])
     calculation_started = _now()
 
@@ -1600,7 +1597,9 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
                 bma_inputs[name] = value
 
     supplementary: dict[str, dict[str, Any]] = _build_reference_challengers(
-        bma_inputs, incumbent, spot
+        bma_inputs, incumbent, spot,
+        ewma_horizon_variance=ewma_diagnostics["horizon_variance"],
+        ewma_diagnostics=ewma_diagnostics,
     )
     component_names = list(bma_inputs)
     current_high_volatility_probability = _high_volatility_state_probability(
@@ -1669,12 +1668,18 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
 
     # Freeze the cycle only after standalone and supplementary forecasts are complete.
     issued = _now()
+    # target_at is the earliest eligibility scan time; settlement resolves the
+    # actual target from the exact 72nd subsequent completed H1 candle.
     target = issued + timedelta(hours=HORIZON_HOURS)
 
     payload = {
         "cycle_id": str(uuid4()),
         "issued_at": _iso(issued),
         "target_at": _iso(target),
+        "target_horizon_bars": H1_HORIZON_BARS,
+        "origin_candle_open_utc": origin_timestamp,
+        "target_definition": "exact_Hth_subsequent_completed_H1_candle",
+        "settlement_eligibility_at": _iso(target),
         "forecast_generation": {
             "calculation_started_at": _iso(calculation_started),
             "component_models_completed_at": _iso(weight_evidence_as_of),
@@ -1699,7 +1704,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             "vintage_policy": "immutable_content_addressed_source_snapshots",
         },
         "horizon_hours": HORIZON_HOURS,
+        "horizon_bars": H1_HORIZON_BARS,
         "refresh_interval_hours": REFRESH_HOURS,
+        "timestamp_quality": timestamp_quality,
+        "zero_return_volatility_benchmark": ewma_diagnostics,
         "reference_price": spot,
         "standalone_models": standalone,
         "supplementary_models": supplementary,
@@ -1722,7 +1730,12 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             "quality": metadata.get("quality"),
             "limitations": metadata.get("limitations", []),
         },
-        "scoring": {"status": "pending_72h", "target_definition": "latest completed H1 close at or after issued_at + 72 hours"},
+        "scoring": {
+            "status": "pending_72h",
+            "target_definition": "exact 72nd subsequent completed H1 candle after origin_candle_open_utc",
+            "settlement_eligibility_at": _iso(target),
+            "target_at_is_exact_target": False,
+        },
     }
     record = {
         "id": payload["cycle_id"], "issued_at": payload["issued_at"],
@@ -1946,7 +1959,10 @@ def _forecast_cdf_at_log_price(
     })
 
 def settle_matured(candles: Any) -> dict[str, Any]:
-    """Score matured forecast vintages using the first completed H1 close at/after target."""
+    """Settle new vintages on their exact 72nd subsequent H1 candle.
+
+    Legacy vintages without a stored origin retain their old calendar-time rule.
+    """
     frame = candles.sort_index()
     timestamps = frame.index
     prices = np.asarray(frame["close"], dtype=float)
@@ -1954,12 +1970,26 @@ def settle_matured(candles: Any) -> dict[str, Any]:
     pending = store.pending(_now())
     scored = 0
     for record in pending:
-        target = pd_timestamp(record["target_at"])
-        candidates = np.flatnonzero(np.asarray(timestamps >= target))
-        if not len(candidates):
-            continue
-        actual = float(prices[int(candidates[0])])
-        payload = record["payload"]
+        payload = record.get("payload") or {}
+        origin_value, horizon = payload.get("origin_candle_open_utc"), payload.get("target_horizon_bars")
+        target_info = None
+        if origin_value and horizon is not None:
+            if int(horizon) != H1_HORIZON_BARS:
+                continue
+            target_info = _resolve_bar_horizon_target(frame, str(origin_value), H1_HORIZON_BARS)
+            if target_info is None:
+                continue
+            actual = float(target_info["actual_price"])
+        else:
+            target_time = pd_timestamp(record["target_at"])
+            candidates = np.flatnonzero(np.asarray(timestamps >= target_time))
+            if not len(candidates):
+                continue
+            pos = int(candidates[0])
+            if not np.isfinite(prices[pos]) or prices[pos] <= 0:
+                continue
+            actual = float(prices[pos])
+
         models: dict[str, Any] = {}
         all_models = {}
         all_models.update(payload.get("standalone_models", {}))
@@ -1970,34 +2000,20 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 continue
             p_up = float(forecast.get("probability_up", 0.5))
             actual_log_price = float(np.log(actual))
-            log_predictive_score = _forecast_log_predictive_score(
-                forecast, actual_log_price
-            )
-            pit_value = _forecast_cdf_at_log_price(
-                forecast, actual_log_price
-            )
-            interval_50 = forecast.get("interval_50") or {}
-            interval_90 = forecast.get("interval_90") or {}
-            lower_50, upper_50 = interval_50.get("lower"), interval_50.get("upper")
-            lower_90, upper_90 = interval_90.get("lower"), interval_90.get("upper")
-            covered_50 = (
-                bool(float(lower_50) <= actual <= float(upper_50))
-                if lower_50 is not None and upper_50 is not None else None
-            )
-            covered_90 = (
-                bool(float(lower_90) <= actual <= float(upper_90))
-                if lower_90 is not None and upper_90 is not None else None
-            )
-            quantile_points = _forecast_quantile_points(forecast)
-            quantile_probabilities = {
-                "q05": 0.05, "q25": 0.25, "q50": 0.50,
-                "q75": 0.75, "q95": 0.95,
+            log_score = _forecast_log_predictive_score(forecast, actual_log_price)
+            pit_value = _forecast_cdf_at_log_price(forecast, actual_log_price)
+            i50, i90 = forecast.get("interval_50") or {}, forecast.get("interval_90") or {}
+            low50, high50 = i50.get("lower"), i50.get("upper")
+            low90, high90 = i90.get("lower"), i90.get("upper")
+            covered50 = bool(float(low50) <= actual <= float(high50)) if low50 is not None and high50 is not None else None
+            covered90 = bool(float(low90) <= actual <= float(high90)) if low90 is not None and high90 is not None else None
+            quantiles = _forecast_quantile_points(forecast)
+            probabilities = {"q05":0.05,"q25":0.25,"q50":0.50,"q75":0.75,"q95":0.95}
+            pinball = {
+                key: _pinball_loss_pips(actual, value, probabilities[key])
+                for key, value in quantiles.items()
             }
-            pinball_losses = {
-                key: _pinball_loss_pips(actual, value, quantile_probabilities[key])
-                for key, value in quantile_points.items()
-            }
-            models[name] = {
+            score = {
                 "status": "scored",
                 "median": float(forecast["median"]),
                 "probability_up": p_up,
@@ -2007,37 +2023,57 @@ def settle_matured(candles: Any) -> dict[str, Any]:
                 "absolute_error_pips": abs(float(forecast["median"]) - actual) * 10000.0,
                 "signed_error_pips": (float(forecast["median"]) - actual) * 10000.0,
                 "brier_score": (p_up - int(actual > float(record["spot"]))) ** 2,
-                "log_predictive_score": float(log_predictive_score),
+                "log_predictive_score": float(log_score),
                 "pit_value": float(pit_value) if pit_value is not None else None,
-                "pit_status": (
-                    "scored" if pit_value is not None
-                    else "distribution_cdf_not_available"
-                ),
-                "covered_50": covered_50,
-                "covered_90": covered_90,
-                "forecast_quantiles": quantile_points,
-                "pinball_loss_pips": pinball_losses,
-                "interval_width_50_pips": (
-                    (float(upper_50) - float(lower_50)) * 10000.0
-                    if lower_50 is not None and upper_50 is not None else None
-                ),
-                "interval_width_90_pips": (
-                    (float(upper_90) - float(lower_90)) * 10000.0
-                    if lower_90 is not None and upper_90 is not None else None
-                ),
+                "pit_status": "scored" if pit_value is not None else "distribution_cdf_not_available",
+                "covered_50": covered50,
+                "covered_90": covered90,
+                "forecast_quantiles": quantiles,
+                "pinball_loss_pips": pinball,
+                "interval_width_50_pips": (float(high50)-float(low50))*10000.0 if low50 is not None and high50 is not None else None,
+                "interval_width_90_pips": (float(high90)-float(low90))*10000.0 if low90 is not None and high90 is not None else None,
+                "forecast_variance_log": float(forecast["variance_log_price"]) if forecast.get("variance_log_price") is not None else None,
             }
+            if target_info is not None:
+                score.update({
+                    "origin_candle_open_utc": target_info["origin_candle_open_utc"],
+                    "target_candle_open_utc": target_info["target_candle_open_utc"],
+                    "target_horizon_bars": target_info["horizon_bars"],
+                    "realized_variance": target_info["realized_variance"],
+                    "realized_variance_return_count": target_info["realized_variance_return_count"],
+                })
+                variance = score["forecast_variance_log"]
+                if variance is not None and np.isfinite(variance) and variance > 1e-12:
+                    score["qlike_score"] = float(np.log(variance) + target_info["realized_variance"]/variance)
+                    score["qlike_status"] = "scored"
+                else:
+                    score["qlike_score"] = None
+                    score["qlike_status"] = "forecast_variance_unavailable"
+            else:
+                score["qlike_score"] = None
+                score["qlike_status"] = "legacy_vintage_no_realized_variance"
+            models[name] = score
+
         outcome = {
             "status": "scored",
             "settled_at": _iso(_now()),
             "target_at": record["target_at"],
             "actual_price": actual,
-            "actual_return_pips": (actual - float(record["spot"])) * 10000.0,
+            "actual_return_pips": (actual-float(record["spot"]))*10000.0,
             "models": models,
         }
+        if target_info is not None:
+            outcome.update({
+                "origin_candle_open_utc": target_info["origin_candle_open_utc"],
+                "target_candle_open_utc": target_info["target_candle_open_utc"],
+                "target_horizon_bars": target_info["horizon_bars"],
+                "actual_log_return": target_info["actual_log_return"],
+                "realized_variance": target_info["realized_variance"],
+                "realized_variance_return_count": target_info["realized_variance_return_count"],
+            })
         store.update_outcome(record["id"], outcome)
         scored += 1
-    return {"status": "complete", "scored_records": scored,
-            "pending_records": max(0, len(pending) - scored)}
+    return {"status":"complete","scored_records":scored,"pending_records":max(0,len(pending)-scored)}
 
 
 def pd_timestamp(value: str) -> datetime:

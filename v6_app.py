@@ -43,6 +43,11 @@ from v6.synthetic_capture import (
     start_capture_service,
     stop_capture_service,
 )
+from v6.bybit_stream import (
+    get_bybit_stream_service,
+    start_bybit_stream,
+    stop_bybit_stream,
+)
 from v6.runtime_guard import (
     HEAVY, HeavyGateRejected, HeavyRouteGateMiddleware, PROCESS_STARTED_AT,
     DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, memory_limit, rss_mb,
@@ -507,11 +512,13 @@ def start_background_currency_scheduler() -> None:
     _start_currency_forecast_scheduler()
     _start_aire_reflection_scheduler()
     start_capture_service()
+    start_bybit_stream()
     _log_v6_memory_profile("startup_done")
 
 
 @app.on_event("shutdown")
 def stop_background_synthetic_capture() -> None:
+    stop_bybit_stream()
     stop_capture_service()
 
 
@@ -618,6 +625,7 @@ def status():
         "synthetic_fx_capture": _safe_synthetic_capture_status(
             get_synthetic_capture_service().status()
         ),
+        "bybit_kline_stream": get_bybit_stream_service().status(),
         "process": {
             "started_at_utc": PROCESS_STARTED_AT.isoformat(),
             "uptime_seconds": round(uptime_seconds(), 1),
@@ -798,221 +806,3 @@ def market_snapshot_lite(
 ):
     """Mobile-friendly snapshot: selected timeframes and bounded candle arrays."""
     requested = tuple(dict.fromkeys(
-        part.strip().upper() for part in timeframes.split(",") if part.strip()
-    ))
-    allowed = {"M15", "H1", "H4", "D1"}
-    if not requested or any(tf not in allowed for tf in requested):
-        raise HTTPException(status_code=400, detail="Use one or more timeframes from M15,H1,H4,D1")
-
-    try:
-        result = fetch_market_snapshot(requested, include_candles=True)
-    except Exception as exc:
-        logger.exception("Unexpected compact market snapshot failure")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Market snapshot failed: {type(exc).__name__}",
-        ) from exc
-
-    for timeframe, item in result.get("timeframes", {}).items():
-        candles = item.get("candles") or []
-        item["candles_total_returnable"] = len(candles)
-        item["candles_limit"] = limit
-        item["candles"] = candles[-limit:]
-
-    statuses = [item.get("status", "unknown") for item in result.get("timeframes", {}).values()]
-    result["overall_status"] = (
-        "market_closed" if statuses and all(status == "market_closed" for status in statuses)
-        else "ready" if statuses and all(status == "ready" for status in statuses)
-        else "partial_or_unavailable"
-    )
-    result["trading_enabled"] = False
-    result["response_mode"] = "compact"
-    result["note"] = "Candle arrays are capped per timeframe for mobile viewing; research data only."
-    return result
-
-
-@app.get("/v6/research/arima-backtest")
-def arima_backtest(
-    horizons: str = Query("24,72", description="Comma-separated H1 horizons in bars; up to three values"),
-    max_origins: int = Query(3, ge=2, le=6, description="Non-overlapping test origins per horizon"),
-):
-    """Run an opt-in, multi-horizon ARIMA vs random-walk walk-forward study."""
-    from v6.market_data import fetch_timeframe
-    from v6.research_models import backtest_arima_multiple_horizons
-
-    try:
-        requested_horizons = tuple(dict.fromkeys(
-            int(part.strip()) for part in horizons.split(",") if part.strip()
-        ))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Horizons must be comma-separated integers") from exc
-    if not requested_horizons or len(requested_horizons) > 3 or any(
-        horizon < 1 or horizon > 720 for horizon in requested_horizons
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Provide one to three H1 horizons between 1 and 720 bars",
-        )
-
-    try:
-        candles, metadata = fetch_timeframe("H1", minimum_candles=600)
-        prices = candles["close"].to_numpy(dtype=float)
-        result = backtest_arima_multiple_horizons(
-            prices,
-            horizons_bars=requested_horizons,
-            max_origins=max_origins,
-            min_train=600,
-        )
-        return {
-            "service": "eurusd-v6",
-            "research_only": True,
-            "trading_enabled": False,
-            "symbol": "EURUSD=X",
-            "timeframe": "H1",
-            "source": metadata.get("source"),
-            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
-            "data_quality": metadata.get("quality"),
-            "available_candles": int(len(prices)),
-            "result": result,
-        }
-    except Exception as exc:
-        logger.exception("ARIMA rolling-origin research failed")
-        raise HTTPException(
-            status_code=502,
-            detail=f"ARIMA research failed: {type(exc).__name__}",
-        ) from exc
-
-
-def _persist_provider_evidence(result: dict[str, Any]) -> float:
-    """Persist provider snapshots concurrently with a strict per-request budget."""
-    started = time.perf_counter()
-    try:
-        from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
-        from v6.intelligence.store import IntelligenceStore
-        snapshots = build_provider_data_snapshots(result)
-        # Three PostgREST writes may be needed per provider snapshot. A 3s
-        # timeout per write bounds each provider's persistence to about 9s.
-        memory = IntelligenceStore(request_timeout=3)
-    except Exception as exc:
-        logger.exception("Provider evidence memory persistence unavailable")
-        result["intelligence_memory_status"] = "unavailable"
-        result["intelligence_memory_error"] = type(exc).__name__
-        return (time.perf_counter() - started) * 1000.0
-    result["_intelligence_snapshot_ids"] = []
-    expected_provider_count = len(
-        result.get("configured_providers") or (result.get("providers") or {})
-    )
-    if not snapshots:
-        result["intelligence_memory_status"] = "no_provider_observations"
-        result["intelligence_memory_detail"] = {
-            "providers": {}, "expected_providers": expected_provider_count
-        }
-        return (time.perf_counter() - started) * 1000.0
-
-    def persist_one(name: str, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        try:
-            saved = memory.save_snapshot(snapshot_payload(snapshot))
-            state = "persisted" if saved else "already_present_or_not_confirmed"
-            return name, {"snapshot_id": snapshot.snapshot_id, "status": state}
-        except Exception as exc:
-            return name, {"snapshot_id": snapshot.snapshot_id,
-                          "status": "failed", "error": type(exc).__name__}
-
-    detail: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=min(2, len(snapshots)),
-                            thread_name_prefix="provider-persist") as pool:
-        futures = [pool.submit(persist_one, name, snapshot)
-                   for name, snapshot in snapshots.items()]
-        for future in as_completed(futures):
-            name, outcome = future.result()
-            detail[name] = outcome
-            if outcome["status"] in {"persisted", "already_present_or_not_confirmed"}:
-                result["_intelligence_snapshot_ids"].append(outcome["snapshot_id"])
-
-    failed = sum(item["status"] == "failed" for item in detail.values())
-    saved = sum(item["status"] == "persisted" for item in detail.values())
-    overall = (
-        "unavailable" if failed == len(detail)
-        else "partial" if failed
-        else "persisted" if saved == len(detail)
-        else "already_present_or_not_confirmed"
-    )
-    result["intelligence_memory_status"] = overall
-    result["intelligence_memory_detail"] = {
-        "providers": detail, "observed_provider_count": len(detail),
-        "expected_providers": expected_provider_count,
-        "partial_observations": len(detail) < expected_provider_count,
-        "request_timeout_seconds": 3,
-        "persistence_mode": "parallel_provider_snapshots",
-    }
-    return (time.perf_counter() - started) * 1000.0
-
-
-@app.get("/v6/provider-evidence")
-def provider_evidence(
-    timeframe: str = Query("M15", description="M15, H1 or D1"),
-):
-    """Compare independent EUR/USD research-feed observations; no trading signal."""
-    request_started = time.perf_counter()
-    requested = timeframe.strip().upper()
-    if requested not in {"M15", "H1", "H4", "D1"}:
-        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
-    try:
-        fetch_started = time.perf_counter()
-        result = fetch_provider_evidence(requested)
-        fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
-        # Persist BiQuote-derived observations for V6's internal research
-        # archive, but do not turn the backend into a public raw-feed endpoint.
-        # Its terms allow use inside our product and derived analytics, not
-        # redistribution of its raw OHLC/tick feed.
-        persistence_ms = _persist_provider_evidence(result)
-        redact_biquote_raw_observations(result)
-        result.pop("_source_snapshots", None)
-        result["timings_ms"] = {
-            "provider_fetch_ms": round(fetch_ms, 1),
-            "persistence_ms": round(persistence_ms, 1),
-            "provider_requests": {
-                name: timing.get("request_duration_ms")
-                for name, timing in (result.get("provider_fetch_timings") or {}).items()
-            },
-        }
-        total_ms = (time.perf_counter() - request_started) * 1000.0 if "request_started" in locals() else fetch_ms + persistence_ms
-        logger.info(
-            "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f persistence_ms=%.1f "
-            "retrieval_state=%s comparison_status=%s matched_candles=%s twelve_status=%s twelve_count=%s "
-            "twelve_error=%s biquote_status=%s biquote_count=%s biquote_error=%s "
-            "dukascopy_status=%s dukascopy_count=%s dukascopy_error=%s "
-            "alpha_status=%s alpha_count=%s alpha_error=%s "
-            "yahoo_status=%s yahoo_count=%s yahoo_error=%s "
-            "provider_request_ms=%s memory_status=%s",
-            requested, total_ms, fetch_ms, persistence_ms, result.get("retrieval_state"),
-            result.get("comparison", {}).get("status"),
-            result.get("comparison", {}).get("matched_candles"),
-            result.get("providers", {}).get("Twelve Data", {}).get("status"),
-            result.get("providers", {}).get("Twelve Data", {}).get("observations_returned"),
-            result.get("providers", {}).get("Twelve Data", {}).get("error"),
-            result.get("providers", {}).get("BiQuote", {}).get("status"),
-            result.get("providers", {}).get("BiQuote", {}).get("total_observations"),
-            result.get("providers", {}).get("BiQuote", {}).get("error"),
-            result.get("providers", {}).get("Dukascopy", {}).get("status"),
-            result.get("providers", {}).get("Dukascopy", {}).get("total_observations"),
-            result.get("providers", {}).get("Dukascopy", {}).get("error"),
-            result.get("providers", {}).get("Alpha Vantage", {}).get("status"),
-            result.get("providers", {}).get("Alpha Vantage", {}).get("total_observations"),
-            result.get("providers", {}).get("Alpha Vantage", {}).get("error"),
-            result.get("providers", {}).get("Yahoo Finance", {}).get("status"),
-            result.get("providers", {}).get("Yahoo Finance", {}).get("observations_returned"),
-            result.get("providers", {}).get("Yahoo Finance", {}).get("error"),
-            {
-                name: timing.get("request_duration_ms")
-                for name, timing in (result.get("provider_fetch_timings") or {}).items()
-            },
-            result.get("intelligence_memory_status"),
-        )
-        return result
-    except Exception as exc:
-        logger.exception("Unexpected provider evidence failure")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Provider evidence failed: {type(exc).__name__}",
-        ) from exc

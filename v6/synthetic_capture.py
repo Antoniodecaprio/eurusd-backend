@@ -395,9 +395,10 @@ class SyntheticCaptureService:
                 "usd": currency_values["USD"],
                 "relative_eur_minus_usd_change_bps": relative,
                 "directional_pressure": (
-                    "bullish_eur_usd" if relative > 0.0 else
-                    "bearish_eur_usd" if relative < 0.0 else
-                    "neutral" if relative == 0.0 else "unavailable"
+                    "bullish_eur_usd" if relative is not None and relative > 0.0 else
+                    "bearish_eur_usd" if relative is not None and relative < 0.0 else
+                    "neutral" if relative is not None and relative == 0.0 else
+                    "unavailable"
                 ),
                 "interpretation": (
                     "Short-window cross-sectional return proxy; not a calibrated probability."

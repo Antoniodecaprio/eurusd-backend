@@ -35,7 +35,8 @@ class ChartAnalysisTests(unittest.TestCase):
         }
 
     def test_forming_candle_is_excluded_from_indicators_and_levels(self):
-        result = analyse_chart_candles(self._payload())
+        payload = self._payload()
+        result = analyse_chart_candles(payload)
         self.assertEqual(result["status"], "available")
         self.assertTrue(result["forming_candle_excluded"])
         self.assertEqual(result["completed_candle_count"], 240)

@@ -448,7 +448,7 @@ def get_chart_analysis(
             "limitations":metadata.get("limitations",[]),
         }
         return result
-    except TechnicalFeatureError as exc:
+    except (TechnicalFeatureError, ValueError) as exc:
         raise HTTPException(status_code=422,detail={"status":"chart_analysis_unavailable","reason":str(exc)}) from exc
     except Exception as exc:
         raise HTTPException(status_code=502,detail=f"chart_analysis_failed:{type(exc).__name__}") from exc

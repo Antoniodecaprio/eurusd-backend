@@ -185,12 +185,60 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertTrue(result["promotion_gate_passed"])
 
 
+    def test_probability_skill_comparison_rejects_sparse_forecast_coverage(self):
+        reference, candidate = [], []
+        for i in range(500):
+            y = int(i % 2 == 1)
+            reference.append({
+                "origin": str(i), "origin_position": i * 6,
+                "actual_up": y, "probability_up": 0.65 if y else 0.35,
+            })
+            if i % 10 != 0:
+                candidate.append({
+                    "origin": str(i), "origin_position": i * 6,
+                    "actual_up": y, "probability_up": 0.90 if y else 0.10,
+                })
+        result = _probability_skill_comparison(
+            candidate, reference, include_final_holdout=True,
+        )
+        self.assertAlmostEqual(result["forecast_availability_rate"], 0.90)
+        self.assertFalse(result["forecast_coverage_gate_passed"])
+        self.assertFalse(result["development_gate_passed"])
+        self.assertFalse(result["promotion_gate_passed"])
+
     def test_probability_skill_comparison_refuses_mismatched_origin_samples(self):
         reference = [{"origin": "a", "actual_up": 1, "probability_up": 0.6}]
         candidate = [{"origin": "b", "actual_up": 1, "probability_up": 0.9}]
         result = _probability_skill_comparison(candidate, reference)
         self.assertEqual(result["status"], "no_common_origins")
         self.assertEqual(result["n_common_origins"], 0)
+
+    def test_skill_report_rejects_sparse_candidate_forecasts(self):
+        baseline, candidate = [], []
+        for i in range(500):
+            y = int(i % 2 == 1)
+            base = {
+                "origin": str(i), "origin_position": i * 6,
+                "actual_return": 0.001 if y else -0.001,
+                "actual_up": y, "realized_variance": 1e-5,
+                "mean": 0.0, "variance": 1e-5,
+                "probability_up": 0.65 if y else 0.35,
+                "quantiles": {"q05": -0.005, "q25": -0.002, "q50": 0.0, "q75": 0.002, "q95": 0.005},
+            }
+            baseline.append(dict(base))
+            if i % 10 != 0:
+                candidate.append({
+                    **base,
+                    "probability_up": 0.90 if y else 0.10,
+                    "mean": base["actual_return"] * 0.5,
+                })
+        result = _skill_report(
+            candidate, baseline, include_final_holdout=True,
+        )
+        self.assertAlmostEqual(result["forecast_availability_rate"], 0.90)
+        self.assertFalse(result["forecast_coverage_gate_passed"])
+        self.assertFalse(result["directional_development_gate_passed"])
+        self.assertFalse(result["promotion_eligible"])
 
     def test_skill_report_intersects_identical_origin_timestamps_and_refuses_small_sample_promotion(self):
         base, candidate = [], []

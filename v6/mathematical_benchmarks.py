@@ -741,6 +741,8 @@ def _probability_skill_comparison(
         return {"status": "no_common_origins", "n_common_origins": 0}
 
     n_total = len(common)
+    forecast_availability = float(n_total / len(reference_rows)) if reference_rows else 0.0
+    forecast_coverage_gate = forecast_availability >= 0.95
     holdout_n = max(1, int(np.ceil(n_total * float(holdout_fraction)))) if n_total >= 10 else 0
     development_n = n_total - holdout_n
     dev_candidate, dev_reference = common[:development_n], reference[:development_n]
@@ -815,6 +817,7 @@ def _probability_skill_comparison(
     development_gate = bool(
         development_n >= 100 and positive_folds >= 2 and robust_bootstrap
         and dev_cl is not None and dev_rl is not None and dev_cl <= dev_rl
+        and forecast_coverage_gate
     )
     holdout_gate = bool(
         holdout.get("status") == "released_confirmatory_only"
@@ -837,6 +840,9 @@ def _probability_skill_comparison(
         "positive_brier_skill_fold_count": int(positive_folds),
         "paired_brier_bootstrap_by_horizon_block": bootstrap,
         "robust_positive_bootstrap_all_block_lengths": robust_bootstrap,
+        "forecast_availability_rate": forecast_availability,
+        "minimum_forecast_availability_rate": 0.95,
+        "forecast_coverage_gate_passed": forecast_coverage_gate,
         "development_gate_passed": development_gate,
         "final_holdout": holdout,
         "promotion_gate_passed": bool(development_gate and holdout_gate),
@@ -865,6 +871,8 @@ def _skill_report(
     if not common:
         return {"status": "no_common_origins", "n": 0}
     n_total = len(common)
+    forecast_availability = float(n_total / len(baseline_rows)) if baseline_rows else 0.0
+    forecast_coverage_gate = forecast_availability >= 0.95
     holdout_n = max(1, int(np.ceil(n_total * float(holdout_fraction)))) if n_total >= 10 else 0
     development_n = n_total - holdout_n
     dev_candidate, dev_base = common[:development_n], base[:development_n]
@@ -973,6 +981,7 @@ def _skill_report(
         and skill["rmse_skill"] is not None and skill["rmse_skill"] >= 0
         and skill["log_loss_skill"] is not None and skill["log_loss_skill"] >= 0
         and qlike_improvement is not None and qlike_improvement >= 0
+        and forecast_coverage_gate
     )
     variance_dev_gate = bool(
         development_n >= 100 and positive_qlike_folds >= 2 and robust(qlike_bootstrap)
@@ -980,6 +989,7 @@ def _skill_report(
         and candidate_pinball < baseline_pinball and coverage_folds >= 2
         and candidate_metrics.get("interval_90_coverage_wilson_lower_95") is not None
         and candidate_metrics["interval_90_coverage_wilson_lower_95"] >= 0.70
+        and forecast_coverage_gate
     )
 
     regime_breakdown = {}
@@ -1040,6 +1050,8 @@ def _skill_report(
     reasons = []
     if development_n < 100:
         reasons.append("fewer_than_100_development_origins")
+    if not forecast_coverage_gate:
+        reasons.append("forecast_availability_below_95pct_of_reference_origins")
     if positive_brier_folds < 2:
         reasons.append("brier_skill_not_positive_in_at_least_two_of_three_development_windows")
     if not robust(brier_bootstrap):
@@ -1070,6 +1082,9 @@ def _skill_report(
         },
         "positive_brier_skill_development_window_count": int(positive_brier_folds),
         "positive_qlike_improvement_development_window_count": int(positive_qlike_folds),
+        "forecast_availability_rate": forecast_availability,
+        "minimum_forecast_availability_rate": 0.95,
+        "forecast_coverage_gate_passed": forecast_coverage_gate,
         "directional_development_gate_passed": directional_dev_gate,
         "variance_distribution_development_gate_passed": variance_dev_gate,
         "gate_components": {
@@ -1094,8 +1109,8 @@ def _skill_report(
         "promotion_eligible": holdout_ok,
         "promotion_failure_reasons": reasons,
         "promotion_policy": {
-            "directional_model": ">=100 development origins; Brier improvement in at least two of three chronological windows; positive horizon-block bootstrap lower 95% bounds; non-negative RMSE, log-loss and QLIKE skill; confirmatory holdout must also pass.",
-            "variance_distribution_model": ">=100 development origins; QLIKE improvement in at least two of three windows; positive horizon-block bootstrap bounds; lower pinball loss; 90% interval coverage 87-93% in at least two windows; confirmatory holdout must confirm.",
+            "directional_model": ">=100 development origins; >=95% forecast availability; Brier improvement in at least two of three chronological windows; positive horizon-block bootstrap lower 95% bounds; non-negative RMSE, log-loss and QLIKE improvement; confirmatory holdout must also pass.",
+            "variance_distribution_model": ">=100 development origins; >=95% forecast availability; QLIKE improvement in at least two of three windows; positive horizon-block bootstrap bounds; lower pinball loss; 90% interval coverage 87-93% in at least two windows; confirmatory holdout must confirm.",
             "automatic_promotion": False,
             "holdout_use": "single confirmatory release after development decisions are frozen",
         },

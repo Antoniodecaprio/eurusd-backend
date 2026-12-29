@@ -45,7 +45,9 @@ def build_fibonacci_overlay(frame: pd.DataFrame) -> dict[str, Any]:
     for right in range(len(pivots) - 1, 0, -1):
         left = pivots[right - 1]
         candidate = pivots[right]
-        if left["kind"] != candidate["kind"] and left["price"] != candidate["price"]:
+        if (left["kind"] != candidate["kind"]
+                and left["price"] != candidate["price"]
+                and left["time"] != candidate["time"]):
             pair = (left, candidate)
             break
     if pair is None:
@@ -238,7 +240,7 @@ def build_chart_intelligence_payload(
         },
         "studies": analysis,
         "overlays": {
-            "fibonacci": build_fibonacci_overlay(selected),
+            "fibonacci": build_fibonacci_overlay(ordered.tail(300)),
             "support_resistance": (analysis.get("structure") or {}),
             "atr_trade_references": analysis.get("atr_levels"),
         },

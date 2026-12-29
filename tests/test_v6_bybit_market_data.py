@@ -89,6 +89,7 @@ class BybitMarketDataTests(unittest.TestCase):
         fake_service.snapshot.return_value = {
             "status": "fresh", "enabled": True, "connected": True,
             "stream_fresh": True, "latest_event_received_age_seconds": 1.0,
+            "latest_source_event_age_seconds": 1.2,
             "last_message_at_utc": "2026-12-29T06:03:50+00:00",
             "last_error": None, "candles": [stream_candle],
         }
@@ -100,6 +101,7 @@ class BybitMarketDataTests(unittest.TestCase):
         self.assertTrue(data["candles"][-1]["is_complete"])
         self.assertEqual(data["candle_count"], 1)
         self.assertTrue(data["stream"]["merged"])
+        self.assertEqual(data["stream"]["latest_source_event_age_seconds"], 1.2)
 
     @patch("v6.forecast_api.fetch_timeframe", side_effect=AssertionError("hidden provider fallback called"))
     @patch("v6.forecast_api.fetch_twelvedata_candles")

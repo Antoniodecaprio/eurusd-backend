@@ -574,6 +574,19 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
         np.asarray([r["realized_variance"] for r in rows], dtype=float), 1e-12
     )
     error_pips = (predicted - actual) * PIP_FACTOR
+    # A 50/50 probability is a neutral forecast, not a bullish forecast.
+    # Exclude exact/near ties from directional accuracy and report directional
+    # coverage separately so the zero-return baseline is not mislabeled UP.
+    directional_mask = np.abs(probabilities - 0.5) > 1e-12
+    directional_call_count = int(directional_mask.sum())
+    directional_accuracy = (
+        float(np.mean(
+            (probabilities[directional_mask] > 0.5)
+            == (outcome[directional_mask] == 1.0)
+        ))
+        if directional_call_count else None
+    )
+    directional_coverage = float(directional_call_count / len(probabilities))
     pinball = {}
     for q in QUANTILES:
         key = f"q{int(q * 100):02d}"
@@ -613,7 +626,10 @@ def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "log_loss": float(-np.mean(
             outcome * np.log(probabilities) + (1.0 - outcome) * np.log(1.0 - probabilities)
         )),
-        "directional_accuracy": float(np.mean((probabilities >= 0.5) == (outcome == 1.0))),
+        "directional_accuracy": directional_accuracy,
+        "directional_call_count": directional_call_count,
+        "directional_coverage": directional_coverage,
+        "directional_tie_count": int(len(probabilities) - directional_call_count),
         "mean_predicted_probability_up": float(np.mean(probabilities)),
         "observed_up_frequency": float(np.mean(outcome)),
         "probability_reliability": reliability,

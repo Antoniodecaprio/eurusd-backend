@@ -6,7 +6,7 @@ from v6.mathematical_benchmarks import (
     _ewma_one_bar_variance, _ewma_horizon_variance, _har_rv_forecast, _garch_t_forecast,
     _validate_h1_timestamps, _past_only_volatility_regime, _laplace_smoothed_prevalence,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
-    _moving_block_bootstrap_improvement, _skill_report, _wilson_lower_bound,
+    _moving_block_bootstrap_improvement, _metric_row, _skill_report, _wilson_lower_bound,
     _probability_skill_comparison,
     evaluate_mathematical_benchmarks,
 )
@@ -95,6 +95,28 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertTrue(np.isfinite(fit["variance"]))
         self.assertEqual(len(fit["block_forecasts"]), 3)
         self.assertFalse(fit["uses_future_observations"])
+
+    def test_neutral_half_probability_is_not_counted_as_a_bullish_directional_call(self):
+        rows = []
+        for i in range(30):
+            rows.append({
+                "actual_return": 0.001 if i % 2 else -0.001,
+                "actual_up": int(i % 2 == 1),
+                "mean": 0.0,
+                "variance": 1e-5,
+                "probability_up": 0.5,
+                "realized_variance": 1e-5,
+                "quantiles": {
+                    "q05": -0.005, "q25": -0.002, "q50": 0.0,
+                    "q75": 0.002, "q95": 0.005,
+                },
+            })
+        result = _metric_row(rows)
+        self.assertIsNone(result["directional_accuracy"])
+        self.assertEqual(result["directional_call_count"], 0)
+        self.assertEqual(result["directional_tie_count"], 30)
+        self.assertEqual(result["directional_coverage"], 0.0)
+        self.assertAlmostEqual(result["brier_score"], 0.25)
 
     def test_wilson_coverage_bound_accounts_for_sample_size(self):
         self.assertGreater(

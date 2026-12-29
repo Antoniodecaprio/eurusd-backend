@@ -842,9 +842,11 @@ def market_snapshot_lite(
 @app.get("/v6/research/mathematical-benchmarks")
 def mathematical_benchmarks(
     minimum_training_candles: int = Query(1200, ge=800, le=4000),
-    max_origins: int = Query(36, ge=5, le=80),
+    max_origins: int = Query(400, ge=30, le=500),
+    origin_step_bars: int = Query(6, ge=1, le=72),
     max_garch_origins: int = Query(2, ge=1, le=4),
     include_garch: bool = Query(False),
+    release_final_holdout: bool = Query(False),
 ):
     """Research-only 72-completed-H1-bar point, probability and volatility benchmark."""
     from v6.mathematical_benchmarks import evaluate_mathematical_benchmarks
@@ -858,8 +860,10 @@ def mathematical_benchmarks(
         result = evaluate_mathematical_benchmarks(
             candles, timeframe="H1", horizon_bars=72,
             minimum_training_candles=minimum_training_candles,
-            max_origins=max_origins, max_garch_origins=max_garch_origins,
+            max_origins=max_origins, origin_step_bars=origin_step_bars,
+            max_garch_origins=max_garch_origins,
             include_garch=include_garch,
+            release_final_holdout=release_final_holdout,
         )
         result["data"] = {
             "source": metadata.get("source"),

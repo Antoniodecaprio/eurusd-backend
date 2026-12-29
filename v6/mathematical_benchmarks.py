@@ -684,349 +684,373 @@ def _moving_block_bootstrap_improvement(
     }
 
 
+def _origin_block_lengths(rows: list[dict[str, Any]], horizon_bars: int = HORIZON_BARS) -> tuple[int, ...]:
+    """Choose bootstrap blocks spanning 1x, 1.5x and 2x the bar horizon."""
+    positions = sorted({
+        int(row["origin_position"])
+        for row in rows
+        if row.get("origin_position") is not None
+    })
+    if len(positions) >= 2:
+        steps = np.diff(np.asarray(positions, dtype=int))
+        positive = steps[steps > 0]
+        step = float(np.median(positive)) if len(positive) else float(horizon_bars)
+    else:
+        step = float(horizon_bars)
+    base = max(1, int(np.ceil(float(horizon_bars) / max(step, 1.0))))
+    return tuple(sorted(set((
+        base,
+        max(base + 1, int(np.ceil(base * 1.5))),
+        max(base + 2, int(np.ceil(base * 2.0))),
+    )))
+
+
 def _probability_skill_comparison(
     candidate_rows: list[dict[str, Any]],
     reference_rows: list[dict[str, Any]],
+    *,
+    include_final_holdout: bool = False,
+    holdout_fraction: float = 0.20,
 ) -> dict[str, Any]:
-    """Compare Brier/log loss against another probability baseline on exact origins."""
+    """Compare probabilities on common origins; reserve the latest block as a lockbox."""
     reference_by_origin = {row["origin"]: row for row in reference_rows}
     common = [row for row in candidate_rows if row["origin"] in reference_by_origin]
     reference = [reference_by_origin[row["origin"]] for row in common]
     if not common:
         return {"status": "no_common_origins", "n_common_origins": 0}
-    candidate_p = np.clip(
-        np.asarray([row["probability_up"] for row in common], dtype=float),
-        1e-8, 1.0 - 1e-8,
-    )
-    reference_p = np.clip(
-        np.asarray([row["probability_up"] for row in reference], dtype=float),
-        1e-8, 1.0 - 1e-8,
-    )
-    y = np.asarray([row["actual_up"] for row in common], dtype=float)
+
+    n_total = len(common)
+    holdout_n = max(1, int(np.ceil(n_total * float(holdout_fraction)))) if n_total >= 10 else 0
+    development_n = n_total - holdout_n
+    dev_candidate, dev_reference = common[:development_n], reference[:development_n]
+    hold_candidate, hold_reference = common[development_n:], reference[development_n:]
+    candidate_p = np.clip(np.asarray([r["probability_up"] for r in dev_candidate], dtype=float), 1e-8, 1.0-1e-8)
+    reference_p = np.clip(np.asarray([r["probability_up"] for r in dev_reference], dtype=float), 1e-8, 1.0-1e-8)
+    y = np.asarray([r["actual_up"] for r in dev_candidate], dtype=float)
     candidate_brier = (candidate_p - y) ** 2
     reference_brier = (reference_p - y) ** 2
-    candidate_log = -(
-        y * np.log(candidate_p) + (1.0 - y) * np.log(1.0 - candidate_p)
-    )
-    reference_log = -(
-        y * np.log(reference_p) + (1.0 - y) * np.log(1.0 - reference_p)
-    )
+    candidate_log = -(y*np.log(candidate_p) + (1.0-y)*np.log(1.0-candidate_p))
+    reference_log = -(y*np.log(reference_p) + (1.0-y)*np.log(1.0-reference_p))
+    block_lengths = _origin_block_lengths(dev_candidate)
     bootstrap = {
         str(length): _moving_block_bootstrap_improvement(
-            reference_brier,
-            candidate_brier,
-            block_length=length,
-            seed=20261400 + length,
+            reference_brier, candidate_brier,
+            block_length=length, seed=20261400+length,
         )
-        for length in (1, 3, 5)
+        for length in block_lengths
     }
-    fold_boundary = len(common) // 2
     folds = []
-    for name, selection in (
-        ("early", slice(0, fold_boundary)),
-        ("late", slice(fold_boundary, len(common))),
-    ):
+    for number, selection in enumerate(np.array_split(np.arange(development_n), 3), start=1):
         cp, rp, outcomes = candidate_p[selection], reference_p[selection], y[selection]
-        if len(outcomes) == 0:
-            folds.append({"fold": name, "n": 0, "brier_skill": None})
+        if not len(outcomes):
+            folds.append({"fold": number, "n": 0, "brier_skill": None})
             continue
-        cb, rb = (cp - outcomes) ** 2, (rp - outcomes) ** 2
+        cb, rb = (cp-outcomes)**2, (rp-outcomes)**2
         folds.append({
-            "fold": name,
+            "fold": number,
+            "period_start": dev_candidate[int(selection[0])]["origin"],
+            "period_end": dev_candidate[int(selection[-1])]["origin"],
             "n": int(len(outcomes)),
             "candidate_brier": float(np.mean(cb)),
             "reference_brier": float(np.mean(rb)),
-            "brier_skill": float(1.0 - np.mean(cb) / np.mean(rb)) if np.mean(rb) > 0 else None,
-            "candidate_log_loss": float(np.mean(
-                -(outcomes * np.log(cp) + (1.0 - outcomes) * np.log(1.0 - cp))
-            )),
-            "reference_log_loss": float(np.mean(
-                -(outcomes * np.log(rp) + (1.0 - outcomes) * np.log(1.0 - rp))
-            )),
+            "brier_skill": float(1.0-np.mean(cb)/np.mean(rb)) if np.mean(rb)>0 else None,
+            "candidate_log_loss": float(np.mean(-(outcomes*np.log(cp)+(1.0-outcomes)*np.log(1.0-cp)))),
+            "reference_log_loss": float(np.mean(-(outcomes*np.log(rp)+(1.0-outcomes)*np.log(1.0-rp)))),
         })
-    positive_both = bool(
-        len(folds) == 2 and all(fold["n"] > 0 for fold in folds)
-        and all(fold.get("brier_skill") is not None and fold["brier_skill"] > 0 for fold in folds)
-    )
+    positive_folds = sum(1 for fold in folds if fold.get("brier_skill") is not None and fold["brier_skill"] > 0)
     robust_bootstrap = bool(all(
-        value.get("status") == "estimated"
-        and value.get("lower_95") is not None
-        and value["lower_95"] > 0
-        for value in bootstrap.values()
+        item.get("status") == "estimated" and item.get("lower_95") is not None and item["lower_95"] > 0
+        for item in bootstrap.values()
     ))
-    return {
-        "status": "provisional" if len(common) < 30 else "evaluated",
-        "n_common_origins": int(len(common)),
-        "candidate_brier": float(np.mean(candidate_brier)),
-        "historical_prevalence_brier": float(np.mean(reference_brier)),
-        "brier_skill": (
-            float(1.0 - np.mean(candidate_brier) / np.mean(reference_brier))
-            if np.mean(reference_brier) > 0 else None
-        ),
-        "candidate_log_loss": float(np.mean(candidate_log)),
-        "historical_prevalence_log_loss": float(np.mean(reference_log)),
-        "log_loss_skill": (
-            float(1.0 - np.mean(candidate_log) / np.mean(reference_log))
-            if np.mean(reference_log) > 0 else None
-        ),
-        "chronological_folds": folds,
-        "paired_brier_bootstrap_by_block_length": bootstrap,
-        "positive_brier_skill_in_both_folds": positive_both,
-        "robust_positive_bootstrap_all_block_lengths": robust_bootstrap,
-        "promotion_gate_passed": bool(
-            len(common) >= 30 and positive_both and robust_bootstrap
-            and np.mean(candidate_log) <= np.mean(reference_log)
-        ),
-        "origin_alignment": "exact timestamp intersection; no candidate-only or reference-only samples",
-        "reference": "rolling training-only Laplace-smoothed up-frequency with Beta(1,1) prior from the last 30 non-overlapping 72-bar labels",
+    dev_cb = float(np.mean(candidate_brier)) if len(candidate_brier) else None
+    dev_rb = float(np.mean(reference_brier)) if len(reference_brier) else None
+    dev_cl = float(np.mean(candidate_log)) if len(candidate_log) else None
+    dev_rl = float(np.mean(reference_log)) if len(reference_log) else None
+
+    holdout = {
+        "status": "not_released",
+        "n_withheld_origins": int(len(hold_candidate)),
+        "release_policy": "release only after development decisions and candidate specifications are frozen",
     }
+    if include_final_holdout and hold_candidate:
+        hp = np.clip(np.asarray([r["probability_up"] for r in hold_candidate], dtype=float), 1e-8, 1.0-1e-8)
+        hr = np.clip(np.asarray([r["probability_up"] for r in hold_reference], dtype=float), 1e-8, 1.0-1e-8)
+        hy = np.asarray([r["actual_up"] for r in hold_candidate], dtype=float)
+        cb = float(np.mean((hp-hy)**2))
+        rb = float(np.mean((hr-hy)**2))
+        cl = float(np.mean(-(hy*np.log(hp)+(1.0-hy)*np.log(1.0-hp))))
+        rl = float(np.mean(-(hy*np.log(hr)+(1.0-hy)*np.log(1.0-hr))))
+        holdout = {
+            "status": "released_confirmatory_only",
+            "n": int(len(hold_candidate)),
+            "candidate_brier": cb,
+            "reference_brier": rb,
+            "brier_skill": float(1.0-cb/rb) if rb > 0 else None,
+            "candidate_log_loss": cl,
+            "reference_log_loss": rl,
+            "log_loss_not_worse": bool(cl <= rl),
+            "warning": "Do not tune models, features or thresholds on this released holdout.",
+        }
+    development_gate = bool(
+        development_n >= 100 and positive_folds >= 2 and robust_bootstrap
+        and dev_cl is not None and dev_rl is not None and dev_cl <= dev_rl
+    )
+    holdout_gate = bool(
+        holdout.get("status") == "released_confirmatory_only"
+        and holdout.get("brier_skill") is not None
+        and holdout["brier_skill"] > 0
+        and holdout.get("log_loss_not_worse") is True
+    )
+    return {
+        "status": "provisional" if development_n < 100 else "development_evaluated",
+        "n_common_origins": int(n_total),
+        "development_n_origins": int(development_n),
+        "final_holdout_n_origins_withheld": int(holdout_n),
+        "development_candidate_brier": dev_cb,
+        "development_reference_brier": dev_rb,
+        "development_brier_skill": float(1.0-dev_cb/dev_rb) if dev_cb is not None and dev_rb is not None and dev_rb > 0 else None,
+        "development_candidate_log_loss": dev_cl,
+        "development_reference_log_loss": dev_rl,
+        "development_log_loss_skill": float(1.0-dev_cl/dev_rl) if dev_cl is not None and dev_rl is not None and dev_rl > 0 else None,
+        "chronological_development_folds": folds,
+        "positive_brier_skill_fold_count": int(positive_folds),
+        "paired_brier_bootstrap_by_horizon_block": bootstrap,
+        "robust_positive_bootstrap_all_block_lengths": robust_bootstrap,
+        "development_gate_passed": development_gate,
+        "final_holdout": holdout,
+        "promotion_gate_passed": bool(development_gate and holdout_gate),
+        "origin_alignment": "exact timestamp intersection",
+        "bootstrap_policy": {
+            "block_lengths_in_origins": list(block_lengths),
+            "minimum_independent_blocks_per_length": 12,
+            "interpretation": "block lengths span 1x, 1.5x and 2x the 72-bar forecast horizon",
+        },
+        "reference": "rolling training-only Laplace-smoothed Beta(1,1) prevalence from prior non-overlapping 72-bar labels",
+    }
+
 
 
 def _skill_report(
     candidate_rows: list[dict[str, Any]],
     baseline_rows: list[dict[str, Any]],
+    *,
+    include_final_holdout: bool = False,
+    holdout_fraction: float = 0.20,
 ) -> dict[str, Any]:
-    """Compare candidates on common origins with role-specific promotion safeguards."""
-    base_by_origin = {row["origin"]: row for row in baseline_rows}
-    common = [row for row in candidate_rows if row["origin"] in base_by_origin]
-    base = [base_by_origin[row["origin"]] for row in common]
+    """Compare candidates on development origins and keep the latest block as lockbox."""
+    baseline_by_origin = {row["origin"]: row for row in baseline_rows}
+    common = [row for row in candidate_rows if row["origin"] in baseline_by_origin]
+    base = [baseline_by_origin[row["origin"]] for row in common]
     if not common:
         return {"status": "no_common_origins", "n": 0}
+    n_total = len(common)
+    holdout_n = max(1, int(np.ceil(n_total * float(holdout_fraction)))) if n_total >= 10 else 0
+    development_n = n_total - holdout_n
+    dev_candidate, dev_base = common[:development_n], base[:development_n]
+    hold_candidate, hold_base = common[development_n:], base[development_n:]
+    candidate_metrics, baseline_metrics = _metric_row(dev_candidate), _metric_row(dev_base)
 
-    candidate_metrics = _metric_row(common)
-    baseline_metrics = _metric_row(base)
     skill = {}
     for metric, key in (
-        ("rmse_skill", "rmse_return_pips"),
-        ("mae_skill", "mae_return_pips"),
-        ("brier_skill", "brier_score"),
-        ("log_loss_skill", "log_loss"),
+        ("rmse_skill", "rmse_return_pips"), ("mae_skill", "mae_return_pips"),
+        ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
         ("qlike_skill", "qlike"),
     ):
-        b_value = baseline_metrics.get(key)
-        c_value = candidate_metrics.get(key)
-        skill[metric] = (
-            float(1.0 - c_value / b_value)
-            if b_value is not None and c_value is not None and b_value > 0
-            else None
-        )
+        bv, cv = baseline_metrics.get(key), candidate_metrics.get(key)
+        skill[metric] = float(1.0-cv/bv) if bv is not None and cv is not None and bv > 0 else None
 
-    base_brier = np.asarray([
-        (float(row["probability_up"]) - float(row["actual_up"])) ** 2
-        for row in base
-    ])
-    candidate_brier = np.asarray([
-        (float(row["probability_up"]) - float(row["actual_up"])) ** 2
-        for row in common
-    ])
-    base_squared_error = np.asarray([
-        ((float(row["mean"]) - float(row["actual_return"])) * PIP_FACTOR) ** 2
-        for row in base
-    ])
-    candidate_squared_error = np.asarray([
-        ((float(row["mean"]) - float(row["actual_return"])) * PIP_FACTOR) ** 2
-        for row in common
-    ])
+    base_brier = np.asarray([(r["probability_up"]-r["actual_up"])**2 for r in dev_base], dtype=float)
+    cand_brier = np.asarray([(r["probability_up"]-r["actual_up"])**2 for r in dev_candidate], dtype=float)
+    base_se = np.asarray([((r["mean"]-r["actual_return"])*PIP_FACTOR)**2 for r in dev_base], dtype=float)
+    cand_se = np.asarray([((r["mean"]-r["actual_return"])*PIP_FACTOR)**2 for r in dev_candidate], dtype=float)
     base_qlike = np.asarray([
-        np.log(max(float(row["variance"]), 1e-12))
-        + float(row["realized_variance"]) / max(float(row["variance"]), 1e-12)
-        for row in base
-    ])
-    candidate_qlike = np.asarray([
-        np.log(max(float(row["variance"]), 1e-12))
-        + float(row["realized_variance"]) / max(float(row["variance"]), 1e-12)
-        for row in common
-    ])
-
-    block_lengths = (1, 3, 5)
-    brier_bootstrap_by_block = {
+        np.log(max(float(r["variance"]), 1e-12)) + float(r["realized_variance"])/max(float(r["variance"]), 1e-12)
+        for r in dev_base
+    ], dtype=float)
+    cand_qlike = np.asarray([
+        np.log(max(float(r["variance"]), 1e-12)) + float(r["realized_variance"])/max(float(r["variance"]), 1e-12)
+        for r in dev_candidate
+    ], dtype=float)
+    block_lengths = _origin_block_lengths(dev_candidate)
+    brier_bootstrap = {
         str(length): _moving_block_bootstrap_improvement(
-            base_brier,
-            candidate_brier,
-            block_length=length,
-            seed=20261229 + length,
-        )
-        for length in block_lengths
+            base_brier, cand_brier, block_length=length, seed=20261229+length
+        ) for length in block_lengths
     }
-    qlike_bootstrap_by_block = {
+    qlike_bootstrap = {
         str(length): _moving_block_bootstrap_improvement(
-            base_qlike,
-            candidate_qlike,
-            block_length=length,
-            seed=20261329 + length,
-        )
-        for length in block_lengths
+            base_qlike, cand_qlike, block_length=length, seed=20261329+length
+        ) for length in block_lengths
     }
     bootstrap = {
         "brier_score": _moving_block_bootstrap_improvement(
-            base_brier, candidate_brier, block_length=3, seed=20261229,
+            base_brier, cand_brier, block_length=block_lengths[0], seed=20261229
         ),
         "squared_return_error": _moving_block_bootstrap_improvement(
-            base_squared_error, candidate_squared_error, block_length=3, seed=20261230,
+            base_se, cand_se, block_length=block_lengths[0], seed=20261230
         ),
         "qlike": _moving_block_bootstrap_improvement(
-            base_qlike, candidate_qlike, block_length=3, seed=20261231,
+            base_qlike, cand_qlike, block_length=block_lengths[0], seed=20261231
         ),
         "block_length_sensitivity": {
             "tested_origin_block_lengths": list(block_lengths),
-            "brier_score": brier_bootstrap_by_block,
-            "qlike": qlike_bootstrap_by_block,
-            "interpretation": (
-                "Promotion requires a positive paired-bootstrap lower 95% bound "
-                "at all tested block lengths, not only at one selected length."
-            ),
+            "brier_score": brier_bootstrap,
+            "qlike": qlike_bootstrap,
+            "minimum_independent_blocks_per_length": 12,
         },
     }
 
-    n = len(common)
-    fold_boundary = n // 2
     folds = []
-    for fold_name, chunk in (("early", common[:fold_boundary]), ("late", common[fold_boundary:])):
-        base_chunk = [base_by_origin[row["origin"]] for row in chunk]
+    for number, indexes in enumerate(np.array_split(np.arange(development_n), 3), start=1):
+        crows = [dev_candidate[int(i)] for i in indexes]
+        brows = [dev_base[int(i)] for i in indexes]
         folds.append({
-            "fold": fold_name,
-            "n": len(chunk),
-            "candidate": _metric_row(chunk),
-            "zero_return_ewma_baseline": _metric_row(base_chunk),
+            "fold": number,
+            "period_start": crows[0]["origin"] if crows else None,
+            "period_end": crows[-1]["origin"] if crows else None,
+            "n": len(crows),
+            "candidate": _metric_row(crows),
+            "zero_return_ewma_baseline": _metric_row(brows),
         })
-
-    positive_brier_both = bool(
-        len(folds) == 2
-        and all(fold["n"] > 0 for fold in folds)
-        and all(
-            fold["candidate"].get("brier_score") is not None
-            and fold["zero_return_ewma_baseline"].get("brier_score") is not None
-            and fold["candidate"]["brier_score"] < fold["zero_return_ewma_baseline"]["brier_score"]
-            for fold in folds
-        )
+    positive_brier_folds = sum(
+        1 for f in folds if f["n"] and f["candidate"].get("brier_score") is not None
+        and f["zero_return_ewma_baseline"].get("brier_score") is not None
+        and f["candidate"]["brier_score"] < f["zero_return_ewma_baseline"]["brier_score"]
     )
-    positive_qlike_both = bool(
-        len(folds) == 2
-        and all(fold["n"] > 0 for fold in folds)
-        and all(
-            fold["candidate"].get("qlike") is not None
-            and fold["zero_return_ewma_baseline"].get("qlike") is not None
-            and fold["candidate"]["qlike"] < fold["zero_return_ewma_baseline"]["qlike"]
-            for fold in folds
-        )
+    positive_qlike_folds = sum(
+        1 for f in folds if f["n"] and f["candidate"].get("qlike") is not None
+        and f["zero_return_ewma_baseline"].get("qlike") is not None
+        and f["candidate"]["qlike"] < f["zero_return_ewma_baseline"]["qlike"]
     )
 
-    def robust_positive(bootstrap_by_block: dict[str, dict[str, Any]]) -> bool:
-        return bool(
-            all(
-                result.get("status") == "estimated"
-                and result.get("lower_95") is not None
-                and result["lower_95"] > 0.0
-                for result in bootstrap_by_block.values()
-            )
-        )
-
-    directional_promotion_eligible = bool(
-        n >= 30
-        and positive_brier_both
-        and robust_positive(brier_bootstrap_by_block)
-        and skill["rmse_skill"] is not None
-        and skill["rmse_skill"] >= 0.0
-        and skill["log_loss_skill"] is not None
-        and skill["log_loss_skill"] >= 0.0
-        and (skill["qlike_skill"] is None or skill["qlike_skill"] >= 0.0)
-    )
-
-    def average_pinball(metric: dict[str, Any]) -> float | None:
-        values = [
-            float(item["mean_loss_pips"])
-            for item in (metric.get("quantile_pinball_loss") or {}).values()
-            if item.get("mean_loss_pips") is not None and np.isfinite(float(item["mean_loss_pips"]))
+    def robust(results: dict[str, dict[str, Any]]) -> bool:
+        return bool(all(
+            x.get("status") == "estimated" and x.get("lower_95") is not None and x["lower_95"] > 0
+            for x in results.values()
+        ))
+    def mean_pinball(metrics: dict[str, Any]) -> float | None:
+        vals = [
+            float(x["mean_loss_pips"])
+            for x in (metrics.get("quantile_pinball_loss") or {}).values()
+            if x.get("mean_loss_pips") is not None and np.isfinite(float(x["mean_loss_pips"]))
         ]
-        return float(np.mean(values)) if values else None
+        return float(np.mean(vals)) if vals else None
 
-    candidate_pinball = average_pinball(candidate_metrics)
-    baseline_pinball = average_pinball(baseline_metrics)
-    candidate_coverage_90 = candidate_metrics.get("interval_90_coverage")
-    variance_promotion_eligible = bool(
-        n >= 30
-        and positive_qlike_both
-        and robust_positive(qlike_bootstrap_by_block)
-        and candidate_pinball is not None
-        and baseline_pinball is not None
-        and candidate_pinball < baseline_pinball
-        and candidate_coverage_90 is not None
+    candidate_pinball, baseline_pinball = mean_pinball(candidate_metrics), mean_pinball(baseline_metrics)
+    coverage_folds = sum(
+        1 for f in folds if f["candidate"].get("interval_90_coverage") is not None
+        and 0.87 <= f["candidate"]["interval_90_coverage"] <= 0.93
+    )
+    directional_dev_gate = bool(
+        development_n >= 100 and positive_brier_folds >= 2 and robust(brier_bootstrap)
+        and skill["rmse_skill"] is not None and skill["rmse_skill"] >= 0
+        and skill["log_loss_skill"] is not None and skill["log_loss_skill"] >= 0
+        and skill["qlike_skill"] is not None and skill["qlike_skill"] >= 0
+    )
+    variance_dev_gate = bool(
+        development_n >= 100 and positive_qlike_folds >= 2 and robust(qlike_bootstrap)
+        and candidate_pinball is not None and baseline_pinball is not None
+        and candidate_pinball < baseline_pinball and coverage_folds >= 2
         and candidate_metrics.get("interval_90_coverage_wilson_lower_95") is not None
         and candidate_metrics["interval_90_coverage_wilson_lower_95"] >= 0.70
     )
-    promotion_eligible = directional_promotion_eligible or variance_promotion_eligible
 
     regime_breakdown = {}
     for regime in ("normal_volatility", "high_volatility"):
-        regime_candidate = [row for row in common if row.get("volatility_regime") == regime]
-        regime_base = [base_by_origin[row["origin"]] for row in regime_candidate]
-        if regime_candidate:
-            candidate_regime_metrics = _metric_row(regime_candidate)
-            baseline_regime_metrics = _metric_row(regime_base)
+        cr = [row for row in dev_candidate if row.get("volatility_regime") == regime]
+        br = [baseline_by_origin[row["origin"]] for row in cr]
+        if cr:
+            cm, bm = _metric_row(cr), _metric_row(br)
             regime_breakdown[regime] = {
-                "n_common_origins": len(regime_candidate),
-                "candidate": candidate_regime_metrics,
-                "zero_return_ewma_baseline": baseline_regime_metrics,
-                "brier_skill": (
-                    1.0 - candidate_regime_metrics["brier_score"] / baseline_regime_metrics["brier_score"]
-                    if baseline_regime_metrics["brier_score"] > 0 else None
-                ),
-                "qlike_skill": (
-                    1.0 - candidate_regime_metrics["qlike"] / baseline_regime_metrics["qlike"]
-                    if baseline_regime_metrics["qlike"] > 0 else None
-                ),
-                "interpretation": "descriptive only; regime labels use only returns available before each forecast origin",
+                "n_development_origins": len(cr),
+                "candidate": cm, "zero_return_ewma_baseline": bm,
+                "brier_skill": 1.0-cm["brier_score"]/bm["brier_score"] if bm["brier_score"] > 0 else None,
+                "qlike_skill": 1.0-cm["qlike"]/bm["qlike"] if bm["qlike"] > 0 else None,
+                "interpretation": "development-only; regime labels use only information available before each origin",
             }
         else:
-            regime_breakdown[regime] = {"status": "no_common_origins", "n_common_origins": 0}
+            regime_breakdown[regime] = {"status": "no_development_origins", "n_development_origins": 0}
 
+    final_holdout = {
+        "status": "not_released",
+        "n_withheld_origins": int(len(hold_candidate)),
+        "release_policy": "release once after development and candidate choices are frozen",
+    }
+    if include_final_holdout and hold_candidate:
+        cm, bm = _metric_row(hold_candidate), _metric_row(hold_base)
+        hold_skills = {}
+        for metric, key in (
+            ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
+            ("rmse_skill", "rmse_return_pips"), ("qlike_skill", "qlike"),
+        ):
+            bv, cv = bm.get(key), cm.get(key)
+            hold_skills[metric] = float(1.0-cv/bv) if bv is not None and cv is not None and bv > 0 else None
+        final_holdout = {
+            "status": "released_confirmatory_only",
+            "n": int(len(hold_candidate)),
+            "candidate": cm,
+            "zero_return_ewma_baseline": bm,
+            "skill_vs_zero_return": hold_skills,
+            "warning": "Do not tune models or features using this released holdout.",
+        }
+    holdout_ok = bool(
+        final_holdout.get("status") == "released_confirmatory_only"
+        and (
+            (directional_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("brier_skill") is not None
+             and final_holdout["skill_vs_zero_return"]["brier_skill"] > 0
+             and final_holdout["skill_vs_zero_return"].get("log_loss_skill") is not None
+             and final_holdout["skill_vs_zero_return"]["log_loss_skill"] >= 0)
+            or
+            (variance_dev_gate and final_holdout.get("skill_vs_zero_return", {}).get("qlike_skill") is not None
+             and final_holdout["skill_vs_zero_return"]["qlike_skill"] > 0)
+        )
+    )
     reasons = []
-    if n < 30:
-        reasons.append("fewer_than_30_common_non_overlapping_origins")
-    if not positive_brier_both:
-        reasons.append("directional_brier_skill_not_positive_in_both_chronological_halves")
-    if not robust_positive(brier_bootstrap_by_block):
-        reasons.append("directional_brier_bootstrap_not_robust_to_block_length")
-    if not positive_qlike_both:
-        reasons.append("variance_qlike_skill_not_positive_in_both_chronological_halves")
-    if not robust_positive(qlike_bootstrap_by_block):
-        reasons.append("variance_qlike_bootstrap_not_robust_to_block_length")
-    if not variance_promotion_eligible and candidate_pinball is not None:
-        reasons.append("variance_candidate_did_not_pass_pinball_or_wilson_coverage_check")
+    if development_n < 100:
+        reasons.append("fewer_than_100_development_origins")
+    if positive_brier_folds < 2:
+        reasons.append("brier_skill_not_positive_in_at_least_two_of_three_development_windows")
+    if not robust(brier_bootstrap):
+        reasons.append("brier_bootstrap_not_positive_at_all_horizon_scaled_block_lengths")
+    if positive_qlike_folds < 2:
+        reasons.append("qlike_skill_not_positive_in_at_least_two_of_three_development_windows")
+    if not robust(qlike_bootstrap):
+        reasons.append("qlike_bootstrap_not_positive_at_all_horizon_scaled_block_lengths")
+    if final_holdout.get("status") != "released_confirmatory_only":
+        reasons.append("final_confirmatory_holdout_still_withheld")
+    elif not holdout_ok:
+        reasons.append("final_confirmatory_holdout_did_not_confirm_development_gate")
 
     return {
-        "status": "provisional" if n < 30 else "evaluated",
-        "n_common_origins": n,
+        "status": "provisional" if development_n < 100 else "development_evaluated",
+        "n_common_origins": int(n_total),
+        "development_n_origins": int(development_n),
+        "final_holdout_n_origins_withheld": int(len(hold_candidate)),
         "candidate": candidate_metrics,
         "zero_return_ewma_baseline": baseline_metrics,
         "skill_vs_zero_return": skill,
         "paired_block_bootstrap": bootstrap,
-        "chronological_folds": folds,
+        "chronological_development_windows": folds,
         "volatility_regime_breakdown": regime_breakdown,
         "mean_pinball_loss_pips": {
             "candidate": candidate_pinball,
             "zero_return_ewma_baseline": baseline_pinball,
         },
-        "positive_brier_skill_in_both_folds": positive_brier_both,
-        "positive_qlike_skill_in_both_folds": positive_qlike_both,
-        "directional_promotion_eligible": directional_promotion_eligible,
-        "variance_promotion_eligible": variance_promotion_eligible,
-        "promotion_eligible": promotion_eligible,
+        "positive_brier_skill_development_window_count": int(positive_brier_folds),
+        "positive_qlike_skill_development_window_count": int(positive_qlike_folds),
+        "directional_development_gate_passed": directional_dev_gate,
+        "variance_distribution_development_gate_passed": variance_dev_gate,
+        "final_holdout": final_holdout,
+        "promotion_eligible": holdout_ok,
         "promotion_failure_reasons": reasons,
         "promotion_policy": {
-            "directional_model": (
-                ">=30 common non-overlapping origins; Brier improvement in both chronological halves; "
-                "paired Brier bootstrap lower 95% bound >0 at block lengths 1,3,5; "
-                "RMSE and log-loss skill non-negative; QLIKE not worse."
-            ),
-            "variance_distribution_model": (
-                ">=30 common non-overlapping origins; QLIKE improvement in both chronological halves; "
-                "paired QLIKE bootstrap lower 95% bound >0 at block lengths 1,3,5; "
-                "mean quantile pinball loss lower than baseline; 90% interval coverage >=70%."
-            ),
+            "directional_model": ">=100 development origins; Brier improvement in at least two of three chronological windows; positive horizon-block bootstrap lower 95% bounds; non-negative RMSE, log-loss and QLIKE skill; confirmatory holdout must also pass.",
+            "variance_distribution_model": ">=100 development origins; QLIKE improvement in at least two of three windows; positive horizon-block bootstrap bounds; lower pinball loss; 90% interval coverage 87-93% in at least two windows; confirmatory holdout must confirm.",
             "automatic_promotion": False,
+            "holdout_use": "single confirmatory release after development decisions are frozen",
         },
     }
+
 
 
 def evaluate_mathematical_benchmarks(
@@ -1035,9 +1059,11 @@ def evaluate_mathematical_benchmarks(
     timeframe: str = "H1",
     horizon_bars: int = HORIZON_BARS,
     minimum_training_candles: int = 1200,
-    max_origins: int = 24,
+    max_origins: int = 400,
+    origin_step_bars: int = 6,
     max_garch_origins: int = 2,
     include_garch: bool = False,
+    release_final_holdout: bool = False,
 ) -> dict[str, Any]:
     """Evaluate mathematical challengers on identical chronological H1/72 origins."""
     tf = str(timeframe).strip().upper()
@@ -1048,6 +1074,10 @@ def evaluate_mathematical_benchmarks(
         raise ValueError("max_garch_origins_must_be_between_1_and_4")
     if not isinstance(include_garch, (bool, np.bool_)):
         raise ValueError("include_garch_must_be_boolean")
+    if not 1 <= int(origin_step_bars) <= 72:
+        raise ValueError("origin_step_bars_must_be_between_1_and_72")
+    if not isinstance(release_final_holdout, (bool, np.bool_)):
+        raise ValueError("release_final_holdout_must_be_boolean")
     if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
         raise ValueError("benchmark_requires_unique_datetime_index")
     frame = candles.sort_index()
@@ -1060,7 +1090,11 @@ def evaluate_mathematical_benchmarks(
         raise ValueError("benchmark_invalid_or_missing_closes_not_compressed")
     logs = np.log(prices)
     returns = np.diff(logs)
-    candidates = list(range(int(minimum_training_candles) - 1, len(prices) - horizon, horizon))
+    candidates = list(range(
+        int(minimum_training_candles) - 1,
+        len(prices) - horizon,
+        int(origin_step_bars),
+    ))
     if len(candidates) > int(max_origins):
         chosen = np.linspace(0, len(candidates) - 1, int(max_origins)).round().astype(int)
         origins = [candidates[i] for i in np.unique(chosen)]
@@ -1091,7 +1125,9 @@ def evaluate_mathematical_benchmarks(
         regime = _past_only_volatility_regime(train_returns)
         common = {
             "origin": str(frame.index[origin].isoformat()),
+            "origin_position": int(origin),
             "target_timestamp": str(frame.index[origin + horizon].isoformat()),
+            "target_position": int(origin + horizon),
             "actual_return": actual,
             "actual_up": int(actual > 0.0),
             "realized_variance": realized_variance,
@@ -1099,14 +1135,21 @@ def evaluate_mathematical_benchmarks(
             "volatility_regime_diagnostics": regime,
         }
         try:
-            one_bar_variance = _ewma_one_bar_variance(train_returns)
-            horizon_variance = horizon * one_bar_variance
+            ewma_variance = _ewma_horizon_variance(
+                train_returns, horizon_bars=horizon, decay=EWMA_LAMBDA
+            )
+            horizon_variance = ewma_variance["horizon_variance"]
             zero = _normal_forecast(0.0, horizon_variance)
+            zero["diagnostics"] = ewma_variance
             rows_by_model["ZERO_RETURN_EWMA"].append({**common, **zero})
             drift = float(np.mean(train_returns[-200:]) * horizon * 0.25)
-            rows_by_model["SHRUNK_DRIFT_EWMA"].append({
-                **common, **_normal_forecast(drift, horizon_variance)
-            })
+            shrunk = _normal_forecast(drift, horizon_variance)
+            shrunk["diagnostics"] = {
+                "drift_shrinkage": 0.25,
+                "drift_lookback_bars": min(200, len(train_returns)),
+                "ewma_variance": ewma_variance,
+            }
+            rows_by_model["SHRUNK_DRIFT_EWMA"].append({**common, **shrunk})
             past_labels = [
                 int(logs[start + horizon] - logs[start] > 0.0)
                 for start in range(0, origin - horizon + 1, horizon)
@@ -1170,14 +1213,17 @@ def evaluate_mathematical_benchmarks(
             continue
         candidate_rows = rows_by_model[name]
         metrics = _metric_row(candidate_rows)
-        comparison = _skill_report(candidate_rows, baseline)
+        comparison = _skill_report(
+            candidate_rows, baseline,
+            include_final_holdout=release_final_holdout,
+        )
         prevalence_comparison = _probability_skill_comparison(
-            candidate_rows,
-            rows_by_model["PAST_PREVALENCE"],
+            candidate_rows, rows_by_model["PAST_PREVALENCE"],
+            include_final_holdout=release_final_holdout,
         )
         if name != "PAST_PREVALENCE":
             directional_pass = bool(
-                comparison.get("directional_promotion_eligible")
+                comparison.get("directional_development_gate_passed")
                 and prevalence_comparison.get("promotion_gate_passed")
             )
             comparison["directional_promotion_eligible"] = directional_pass
@@ -1191,7 +1237,11 @@ def evaluate_mathematical_benchmarks(
         else:
             comparison["historical_prevalence_self_comparison"] = True
         models[name] = {
-            "metrics": metrics,
+            "metrics": comparison.get("candidate", metrics),
+            "all_data_metrics": (
+                metrics if release_final_holdout
+                else {"status": "withheld_to_preserve_final_holdout"}
+            ),
             "versus_zero_return_ewma": comparison,
             "versus_historical_prevalence": prevalence_comparison,
             "fit_failures": failures[name],
@@ -1209,7 +1259,7 @@ def evaluate_mathematical_benchmarks(
         "historical_prevalence_baseline": {
             "model": "PAST_PREVALENCE",
             "probability_method": "rolling training-only Laplace-smoothed up-frequency with Beta(1,1) prior over at most 30 non-overlapping 72-bar labels",
-            "metrics": _metric_row(rows_by_model["PAST_PREVALENCE"]),
+            "metrics": _metric_row(rows_by_model["PAST_PREVALENCE"][:int(np.floor(len(rows_by_model["PAST_PREVALENCE"]) * 0.8))]),
         },
         "zero_return_baseline": {
             "model": "ZERO_RETURN_EWMA",
@@ -1218,9 +1268,9 @@ def evaluate_mathematical_benchmarks(
             "variance_method": (
                 "Zero-mean RiskMetrics EWMA; daily lambda=0.94 converted to "
                 f"H1 observed-bar lambda={EWMA_LAMBDA:.8f} over 24 active bars/day; "
-                "H-step integrated variance = H times current one-bar variance"
+                "expected future conditional variance reverts geometrically toward the training-period long-run second moment"
             ),
-            "metrics": _metric_row(baseline),
+            "metrics": _metric_row(baseline[:int(np.floor(len(baseline) * 0.8))]),
         },
         "models": models,
         "timestamp_quality": timestamp_quality,
@@ -1229,16 +1279,23 @@ def evaluate_mathematical_benchmarks(
             "last": str(frame.index[origins[-1]].isoformat()),
             "minimum_training_candles": int(minimum_training_candles),
             "maximum_outer_origins": int(max_origins),
-            "non_overlapping_horizon_origins": True,
+            "origin_step_bars": int(origin_step_bars),
+            "target_windows_overlap": bool(origin_step_bars < horizon),
+            "approximate_independent_horizon_blocks": int(
+                len(origins) // max(1, int(np.ceil(horizon / origin_step_bars)))
+            ),
+            "development_fraction": 0.80,
+            "final_holdout_fraction": 0.20,
+            "final_holdout_released": bool(release_final_holdout),
             "requested_garch_origins": len(garch_indexes),
         },
         "methodology": {
             "target": "log close-to-close return over 72 subsequent observed H1 candles",
             "realized_variance": "sum of squared H1 log returns over the 72-bar forecast window",
             "qlike": "log(forecast integrated variance) + realised integrated variance / forecast integrated variance",
-            "bootstrap": "paired circular moving-block bootstrap of baseline-minus-candidate losses, block length 3 origins",
-            "folds": "two chronological halves; compare candidates on exact common origin timestamps",
-            "promotion": "research-only: >=30 origins, positive Brier skill in both folds, paired bootstrap Brier lower 95% bound > 0, and QLIKE not worse",
+            "bootstrap": "paired circular moving-block bootstrap with origin blocks spanning 1x, 1.5x and 2x the 72-bar horizon; require at least 12 effective blocks at each length",
+            "folds": "three chronological development windows; latest 20% reserved as a separate confirmatory holdout",
+            "promotion": "at least 100 development origins; positive skill in at least two of three windows; horizon-scaled bootstrap confirmation; separate final holdout must also pass",
             "limitations": [
                 "HAR uses rolling 24-observed-H1-bar blocks, not verified UTC or broker trading sessions.",
                 "GARCH/GJR/EGARCH are opt-in only and fit on at most four evenly spaced origins to bound single-instance CPU.",

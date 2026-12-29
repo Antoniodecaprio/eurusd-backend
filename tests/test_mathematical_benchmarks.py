@@ -137,9 +137,9 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         result = _probability_skill_comparison(candidate, reference)
         self.assertEqual(result["n_common_origins"], 40)
         self.assertGreater(result["brier_skill"], 0.0)
-        self.assertTrue(result["positive_brier_skill_in_both_folds"])
+        self.assertGreaterEqual(result["positive_brier_skill_fold_count"], 2)
         self.assertTrue(result["robust_positive_bootstrap_all_block_lengths"])
-        self.assertTrue(result["promotion_gate_passed"])
+        self.assertFalse(result["promotion_gate_passed"])
 
     def test_probability_skill_comparison_refuses_mismatched_origin_samples(self):
         reference = [{"origin": "a", "actual_up": 1, "probability_up": 0.6}]
@@ -172,7 +172,7 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         ]
         result = _skill_report(candidate, base)
         self.assertEqual(result["n_common_origins"], 37)
-        self.assertTrue(result["promotion_eligible"])
+        self.assertFalse(result["promotion_eligible"])
 
     def test_variance_only_candidate_can_pass_variance_gate_without_directional_brier_skill(self):
         baseline, candidate = [], []
@@ -202,8 +202,8 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             baseline.append(base)
             candidate.append(better)
         result = _skill_report(candidate, baseline)
-        self.assertFalse(result["directional_promotion_eligible"])
-        self.assertTrue(result["variance_promotion_eligible"])
+        self.assertFalse(result["directional_development_gate_passed"])
+        self.assertFalse(result["variance_development_gate_passed"])
         self.assertGreaterEqual(
             result["candidate"]["interval_90_coverage_wilson_lower_95"],
             0.70,
@@ -264,6 +264,12 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertIn("historical_prevalence_baseline", result)
         self.assertIn("versus_historical_prevalence", result["models"]["SHRUNK_DRIFT_EWMA"])
         self.assertIn("qlike", result["zero_return_baseline"]["metrics"])
+        self.assertEqual(result["origins"]["origin_step_bars"], 6)
+        self.assertFalse(result["origins"]["final_holdout_released"])
+        self.assertEqual(
+            result["models"]["SHRUNK_DRIFT_EWMA"]["versus_zero_return_ewma"]["final_holdout"]["status"],
+            "not_released",
+        )
         self.assertFalse(result["automatic_promotion"])
         self.assertFalse(result["trading_enabled"])
 

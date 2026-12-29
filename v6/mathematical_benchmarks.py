@@ -259,7 +259,10 @@ def _garch_t_forecast(
     else:
         stationarity_measure = persistence
         stable = (
-            omega > 0 and alpha >= 0 and beta >= 0 and gamma >= 0
+            omega > 0
+            and alpha >= 0
+            and beta >= 0
+            and (alpha + gamma >= 0 if gjr else gamma == 0.0)
             and persistence < 0.999
         )
     if (
@@ -346,7 +349,12 @@ def _garch_t_forecast(
         "stationarity_measure_definition": "abs(beta)" if egarch else "alpha + beta + 0.5*gamma",
         "degrees_of_freedom": degrees,
         "convergence_flag": convergence,
-        "stationarity_gate": "abs(beta) < 0.999" if egarch else "alpha + beta + 0.5*gamma < 0.999",
+        "stationarity_gate": (
+            "abs(beta) < 0.999" if egarch else
+            "omega>0; alpha>=0; beta>=0; alpha+gamma>=0; alpha+beta+0.5*gamma<0.999"
+            if gjr else
+            "omega>0; alpha>=0; beta>=0; alpha+beta<0.999"
+        ),
         "uses_future_observations": False,
     }
 

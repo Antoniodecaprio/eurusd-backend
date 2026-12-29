@@ -1,0 +1,101 @@
+import unittest
+import numpy as np
+import pandas as pd
+
+from v6.mathematical_benchmarks import (
+    _ewma_one_bar_variance, _har_rv_forecast,
+    _moving_block_bootstrap_improvement, _skill_report,
+    evaluate_mathematical_benchmarks,
+)
+
+
+class MathematicalBenchmarkTests(unittest.TestCase):
+    def test_ewma_variance_is_causal_and_positive(self):
+        rng = np.random.default_rng(10)
+        returns = rng.normal(0.0, 0.001, 500)
+        first = _ewma_one_bar_variance(returns[:400])
+        changed_future = returns.copy()
+        changed_future[400:] *= 100.0
+        self.assertAlmostEqual(first, _ewma_one_bar_variance(changed_future[:400]))
+        self.assertGreater(first, 0.0)
+
+    def test_har_rv_forecast_is_finite_and_uses_only_past_blocks(self):
+        rng = np.random.default_rng(11)
+        returns = rng.normal(0.0, 0.0007, 24 * 70)
+        fit = _har_rv_forecast(returns)
+        self.assertGreater(fit["variance"], 0.0)
+        self.assertTrue(np.isfinite(fit["variance"]))
+        self.assertEqual(len(fit["block_forecasts"]), 3)
+        self.assertFalse(fit["uses_future_observations"])
+
+    def test_moving_block_bootstrap_refuses_small_samples(self):
+        result = _moving_block_bootstrap_improvement(np.ones(8), np.zeros(8))
+        self.assertEqual(result["status"], "insufficient_independent_origins")
+        self.assertIsNone(result["lower_95"])
+
+    def test_moving_block_bootstrap_detects_paired_improvement(self):
+        result = _moving_block_bootstrap_improvement(
+            np.ones(40), np.zeros(40), replicates=300,
+        )
+        self.assertEqual(result["status"], "estimated")
+        self.assertGreater(result["lower_95"], 0.0)
+        self.assertEqual(result["n"], 40)
+
+    def test_skill_report_intersects_identical_origin_timestamps(self):
+        base, candidate = [], []
+        for i in range(40):
+            row = {
+                "origin": str(i),
+                "actual_return": 0.001 if i % 2 else -0.001,
+                "actual_up": int(i % 2 == 1),
+                "realized_variance": 1e-5,
+                "mean": 0.0,
+                "variance": 1e-5,
+                "probability_up": 0.5,
+                "quantiles": {"q05": -0.005, "q25": -0.002, "q50": 0.0, "q75": 0.002, "q95": 0.005},
+            }
+            base.append(dict(row))
+            changed = dict(row)
+            changed["probability_up"] = 0.9 if i % 2 else 0.1
+            changed["mean"] = changed["actual_return"] * 0.5
+            candidate.append(changed)
+        candidate = candidate[:-3] + [
+            {**row, "origin": f"candidate_only_{i}"}
+            for i, row in enumerate(candidate[-3:])
+        ]
+        result = _skill_report(candidate, base)
+        self.assertEqual(result["n_common_origins"], 37)
+        self.assertFalse(result["promotion_eligible"])
+
+    def test_full_research_benchmark_scores_candidates_against_zero_return(self):
+        rng = np.random.default_rng(72)
+        n = 2500
+        returns = rng.normal(0.0, 0.00055, n - 1)
+        for start in (800, 1600):
+            returns[start:start + 120] *= 2.8
+        close = 1.08 * np.exp(np.r_[0.0, np.cumsum(returns)])
+        index = pd.date_range("2025-01-01", periods=n, freq="h", tz="UTC")
+        frame = pd.DataFrame({"close": close}, index=index)
+        result = evaluate_mathematical_benchmarks(
+            frame, minimum_training_candles=1200,
+            max_origins=8, include_garch=False,
+        )
+        self.assertEqual(result["status"], "research_evaluated")
+        self.assertEqual(result["zero_return_baseline"]["model"], "ZERO_RETURN_EWMA")
+        self.assertGreater(result["origin_count_available"], 0)
+        self.assertIn("SHRUNK_DRIFT_EWMA", result["models"])
+        self.assertIn("HAR_RV_ZERO_DRIFT", result["models"])
+        self.assertIn("PAST_PREVALENCE", result["models"])
+        self.assertIn("qlike", result["zero_return_baseline"]["metrics"])
+        self.assertFalse(result["automatic_promotion"])
+        self.assertFalse(result["trading_enabled"])
+
+    def test_benchmark_rejects_non_h1_or_non_72_bar_request(self):
+        index = pd.date_range("2025-01-01", periods=1500, freq="h", tz="UTC")
+        frame = pd.DataFrame({"close": np.linspace(1.0, 1.1, len(index))}, index=index)
+        with self.assertRaisesRegex(ValueError, "requires_H1_72_bar"):
+            evaluate_mathematical_benchmarks(frame, timeframe="H4")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,566 @@
+"""Research-only H1/72 mathematical benchmark suite.
+
+Every candidate is evaluated on common chronological, non-overlapping
+72-completed-bar origins. ZERO_RETURN_EWMA is the primary benchmark: zero
+conditional mean with an independently estimated RiskMetrics EWMA variance.
+HAR-RV and Student-t GARCH/GJR-GARCH are volatility challengers, not production
+forecast replacements. No candidate is automatically promoted.
+"""
+from __future__ import annotations
+
+from math import erf, log, sqrt
+import warnings
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+HORIZON_BARS = 72
+EWMA_LAMBDA = 0.94
+PIP_FACTOR = 10000.0
+QUANTILES = (0.05, 0.25, 0.50, 0.75, 0.95)
+NORMAL_Z = {
+    0.05: -1.6448536269514722,
+    0.25: -0.6744897501960817,
+    0.50: 0.0,
+    0.75: 0.6744897501960817,
+    0.95: 1.6448536269514722,
+}
+
+
+def _normal_cdf(value: float) -> float:
+    return 0.5 * (1.0 + erf(float(value) / sqrt(2.0)))
+
+
+def _ewma_one_bar_variance(returns: np.ndarray, decay: float = EWMA_LAMBDA) -> float:
+    """RiskMetrics-style zero-mean EWMA conditional variance."""
+    values = np.asarray(returns, dtype=float).reshape(-1)
+    if len(values) < 30 or not np.isfinite(values).all():
+        raise ValueError("ewma_insufficient_or_invalid_returns")
+    lam = float(decay)
+    if not 0.0 < lam < 1.0:
+        raise ValueError("ewma_decay_must_be_between_zero_and_one")
+    seed_n = min(50, len(values))
+    variance = float(np.mean(values[:seed_n] ** 2))
+    for value in values[seed_n:]:
+        variance = lam * variance + (1.0 - lam) * float(value) ** 2
+    if not np.isfinite(variance) or variance <= 1e-14:
+        variance = max(float(np.var(values, ddof=1)), 1e-12)
+    return float(variance)
+
+
+def _har_rv_forecast(
+    returns: np.ndarray,
+    horizon_bars: int = HORIZON_BARS,
+    *,
+    block_bars: int = 24,
+    ridge_alpha: float = 5.0,
+) -> dict[str, Any]:
+    """HAR-RV on 24-observed-H1-bar blocks, recursively forecast forward.
+
+    These fixed observed-bar blocks are not calendar-day or broker-session
+    buckets. The model predicts next-block log realised variance using the
+    prior 1, 5 and 22 block RVs. It is a slow variance challenger only.
+    """
+    values = np.asarray(returns, dtype=float).reshape(-1)
+    if not np.isfinite(values).all() or len(values) < 900:
+        raise ValueError("har_rv_insufficient_or_invalid_returns")
+    block = int(block_bars)
+    if block < 2 or horizon_bars % block:
+        raise ValueError("har_rv_horizon_must_be_multiple_of_block_bars")
+    blocks_n = len(values) // block
+    blocks = values[-blocks_n * block:].reshape(blocks_n, block)
+    rv = np.sum(blocks ** 2, axis=1)
+    log_rv = np.log(np.maximum(rv, 1e-14))
+    x_rows, y_rows = [], []
+    for target_index in range(22, len(log_rv)):
+        x_rows.append([
+            log_rv[target_index - 1],
+            float(np.mean(log_rv[target_index - 5:target_index])),
+            float(np.mean(log_rv[target_index - 22:target_index])),
+        ])
+        y_rows.append(log_rv[target_index])
+    if len(y_rows) < 25:
+        raise ValueError("har_rv_insufficient_training_blocks")
+
+    from sklearn.linear_model import Ridge
+    model = Ridge(alpha=float(ridge_alpha), fit_intercept=True)
+    model.fit(np.asarray(x_rows, dtype=float), np.asarray(y_rows, dtype=float))
+    history = list(map(float, log_rv))
+    lower, upper = np.quantile(log_rv, [0.01, 0.99])
+    predicted_blocks = []
+    for _ in range(horizon_bars // block):
+        x = np.asarray([[
+            history[-1],
+            float(np.mean(history[-5:])),
+            float(np.mean(history[-22:])),
+        ]])
+        next_log_rv = float(np.clip(float(model.predict(x)[0]), lower, upper))
+        next_rv = float(np.exp(next_log_rv))
+        predicted_blocks.append(next_rv)
+        history.append(next_log_rv)
+    integrated_variance = float(sum(predicted_blocks))
+    if not np.isfinite(integrated_variance) or integrated_variance <= 1e-12:
+        raise ValueError("har_rv_forecast_variance_invalid")
+    return {
+        "variance": integrated_variance,
+        "block_forecasts": predicted_blocks,
+        "training_blocks": int(len(y_rows)),
+        "block_bars": block,
+        "method": "ridge_har_rv_log_variance_1_5_22_observed_bar_blocks",
+        "ridge_alpha": float(ridge_alpha),
+        "uses_future_observations": False,
+    }
+
+
+def _garch_t_forecast(
+    returns: np.ndarray,
+    horizon_bars: int = HORIZON_BARS,
+    *,
+    gjr: bool = False,
+    simulations: int = 1500,
+    seed: int = 20261229,
+) -> dict[str, Any]:
+    """Fit GARCH(1,1) or GJR-GARCH(1,1) with Student-t shocks and simulate H bars."""
+    values = np.asarray(returns, dtype=float).reshape(-1)[-2000:]
+    if len(values) < 500 or not np.isfinite(values).all():
+        raise ValueError("garch_insufficient_or_invalid_returns")
+    try:
+        from arch import arch_model
+    except ImportError as exc:
+        raise RuntimeError("arch_dependency_not_installed") from exc
+
+    scaled = values * PIP_FACTOR
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = arch_model(
+            scaled, mean="Zero", vol="GARCH", p=1,
+            o=1 if gjr else 0, q=1, dist="t", rescale=False,
+        )
+        fitted = model.fit(
+            disp="off", show_warning=False, options={"maxiter": 160}
+        )
+    convergence = int(getattr(fitted, "convergence_flag", 1))
+    params = fitted.params
+    omega = float(params.get("omega", np.nan))
+    alpha = float(params.get("alpha[1]", np.nan))
+    beta = float(params.get("beta[1]", np.nan))
+    gamma = float(params.get("gamma[1]", 0.0)) if gjr else 0.0
+    degrees = float(params.get("nu", np.nan))
+    persistence = alpha + beta + 0.5 * gamma
+    if (
+        convergence != 0
+        or not np.isfinite([omega, alpha, beta, gamma, degrees]).all()
+        or omega <= 0 or alpha < 0 or beta < 0 or gamma < 0
+        or degrees <= 2.05 or persistence >= 0.999
+    ):
+        raise ValueError("garch_fit_failed_convergence_or_stationarity_gate")
+
+    conditional_vol = np.asarray(fitted.conditional_volatility, dtype=float)
+    variance_state = np.full(
+        max(500, int(simulations)), float(conditional_vol[-1] ** 2), dtype=float
+    )
+    if not np.isfinite(variance_state).all() or variance_state[0] <= 0:
+        raise ValueError("garch_last_conditional_variance_invalid")
+    rng = np.random.default_rng(int(seed))
+    standardizer = sqrt(degrees / (degrees - 2.0))
+    cumulative = np.zeros(len(variance_state), dtype=float)
+    for _ in range(int(horizon_bars)):
+        shock = rng.standard_t(degrees, size=len(cumulative)) / standardizer
+        epsilon = np.sqrt(np.maximum(variance_state, 1e-12)) * shock
+        cumulative += epsilon
+        variance_state = (
+            omega + alpha * epsilon ** 2 + beta * variance_state
+            + gamma * epsilon ** 2 * (epsilon < 0.0)
+        )
+        variance_state = np.maximum(variance_state, 1e-12)
+
+    simulated = cumulative / PIP_FACTOR
+    quantile_values = np.quantile(simulated, QUANTILES)
+    forecast_variance = float(np.mean(simulated ** 2))
+    if not np.isfinite(forecast_variance) or forecast_variance <= 1e-12:
+        raise ValueError("garch_simulated_integrated_variance_invalid")
+    return {
+        "variance": forecast_variance,
+        "mean": 0.0,
+        "probability_up": float(np.mean(simulated > 0.0)),
+        "quantiles": {
+            f"q{int(q * 100):02d}": float(value)
+            for q, value in zip(QUANTILES, quantile_values)
+        },
+        "method": "GJR_GARCH_1_1_student_t_simulation" if gjr else "GARCH_1_1_student_t_simulation",
+        "training_observations": int(len(values)),
+        "simulations": int(len(simulated)),
+        "omega": omega,
+        "alpha": alpha,
+        "gamma": gamma,
+        "beta": beta,
+        "persistence": float(persistence),
+        "degrees_of_freedom": degrees,
+        "convergence_flag": convergence,
+        "stationarity_gate": "alpha + beta + 0.5*gamma < 0.999",
+        "uses_future_observations": False,
+    }
+
+
+def _normal_forecast(mean: float, variance: float) -> dict[str, Any]:
+    if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-12:
+        raise ValueError("normal_forecast_invalid_mean_or_variance")
+    sigma = sqrt(float(variance))
+    return {
+        "mean": float(mean),
+        "variance": float(variance),
+        "probability_up": float(np.clip(_normal_cdf(float(mean) / sigma), 0.001, 0.999)),
+        "quantiles": {
+            f"q{int(q * 100):02d}": float(mean + NORMAL_Z[q] * sigma)
+            for q in QUANTILES
+        },
+        "method": "normal_moment_approximation",
+    }
+
+
+def _pinball(actual: float, forecast: float, quantile: float) -> float:
+    error = float(actual) - float(forecast)
+    return float(max(quantile * error, (quantile - 1.0) * error) * PIP_FACTOR)
+
+
+def _metric_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        return {"status": "insufficient_evaluations", "n": 0}
+    actual = np.asarray([r["actual_return"] for r in rows], dtype=float)
+    predicted = np.asarray([r["mean"] for r in rows], dtype=float)
+    outcome = np.asarray([r["actual_up"] for r in rows], dtype=float)
+    probabilities = np.clip(
+        np.asarray([r["probability_up"] for r in rows], dtype=float),
+        1e-8, 1.0 - 1e-8,
+    )
+    forecast_var = np.maximum(
+        np.asarray([r["variance"] for r in rows], dtype=float), 1e-12
+    )
+    actual_rv = np.maximum(
+        np.asarray([r["realized_variance"] for r in rows], dtype=float), 1e-12
+    )
+    error_pips = (predicted - actual) * PIP_FACTOR
+    pinball = {}
+    for q in QUANTILES:
+        key = f"q{int(q * 100):02d}"
+        losses = [
+            _pinball(r["actual_return"], r["quantiles"][key], q)
+            for r in rows if key in r["quantiles"]
+        ]
+        if losses:
+            pinball[key] = {"mean_loss_pips": float(np.mean(losses)), "n": len(losses)}
+    q05 = np.asarray([r["quantiles"].get("q05", np.nan) for r in rows])
+    q25 = np.asarray([r["quantiles"].get("q25", np.nan) for r in rows])
+    q75 = np.asarray([r["quantiles"].get("q75", np.nan) for r in rows])
+    q95 = np.asarray([r["quantiles"].get("q95", np.nan) for r in rows])
+    return {
+        "status": "provisional" if len(rows) < 30 else "evaluated",
+        "n": int(len(rows)),
+        "mae_return_pips": float(np.mean(np.abs(error_pips))),
+        "rmse_return_pips": float(np.sqrt(np.mean(error_pips ** 2))),
+        "bias_return_pips": float(np.mean(error_pips)),
+        "brier_score": float(np.mean((probabilities - outcome) ** 2)),
+        "log_loss": float(-np.mean(
+            outcome * np.log(probabilities) + (1.0 - outcome) * np.log(1.0 - probabilities)
+        )),
+        "directional_accuracy": float(np.mean((probabilities >= 0.5) == (outcome == 1.0))),
+        "mean_predicted_probability_up": float(np.mean(probabilities)),
+        "observed_up_frequency": float(np.mean(outcome)),
+        "qlike": float(np.mean(np.log(forecast_var) + actual_rv / forecast_var)),
+        "interval_50_coverage": float(np.mean((actual >= q25) & (actual <= q75))) if np.isfinite(q25).all() and np.isfinite(q75).all() else None,
+        "interval_90_coverage": float(np.mean((actual >= q05) & (actual <= q95))) if np.isfinite(q05).all() and np.isfinite(q95).all() else None,
+        "mean_interval_50_width_pips": float(np.nanmean(q75 - q25) * PIP_FACTOR),
+        "mean_interval_90_width_pips": float(np.nanmean(q95 - q05) * PIP_FACTOR),
+        "quantile_pinball_loss": pinball,
+    }
+
+
+def _moving_block_bootstrap_improvement(
+    baseline_losses: np.ndarray,
+    candidate_losses: np.ndarray,
+    *,
+    block_length: int = 3,
+    replicates: int = 1500,
+    seed: int = 20261229,
+) -> dict[str, Any]:
+    """Paired circular moving-block CI for baseline loss minus candidate loss."""
+    base = np.asarray(baseline_losses, dtype=float).reshape(-1)
+    candidate = np.asarray(candidate_losses, dtype=float).reshape(-1)
+    if base.shape != candidate.shape:
+        raise ValueError("paired_bootstrap_loss_arrays_must_match")
+    valid = np.isfinite(base) & np.isfinite(candidate)
+    difference = base[valid] - candidate[valid]
+    n = len(difference)
+    if n < 12:
+        return {
+            "status": "insufficient_independent_origins", "n": n,
+            "minimum_n": 12,
+            "mean_improvement": float(np.mean(difference)) if n else None,
+            "lower_95": None, "upper_95": None,
+        }
+    length = max(1, min(int(block_length), n))
+    rng = np.random.default_rng(seed)
+    n_blocks = int(np.ceil(n / length))
+    offsets = np.arange(length)
+    boot = np.empty(int(replicates), dtype=float)
+    for b in range(int(replicates)):
+        starts = rng.integers(0, n, size=n_blocks)
+        indexes = np.concatenate([(start + offsets) % n for start in starts])[:n]
+        boot[b] = float(np.mean(difference[indexes]))
+    return {
+        "status": "estimated", "n": n, "block_length_origins": length,
+        "replicates": int(replicates),
+        "mean_improvement": float(np.mean(difference)),
+        "lower_95": float(np.quantile(boot, 0.025)),
+        "upper_95": float(np.quantile(boot, 0.975)),
+        "positive_means_candidate_better": True,
+        "method": "paired_circular_moving_block_bootstrap",
+    }
+
+
+def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    base_by_origin = {row["origin"]: row for row in baseline_rows}
+    common = [row for row in candidate_rows if row["origin"] in base_by_origin]
+    base = [base_by_origin[row["origin"]] for row in common]
+    if not common:
+        return {"status": "no_common_origins", "n": 0}
+    candidate_metrics = _metric_row(common)
+    baseline_metrics = _metric_row(base)
+    skill = {}
+    for metric, key in [
+        ("rmse_skill", "rmse_return_pips"), ("mae_skill", "mae_return_pips"),
+        ("brier_skill", "brier_score"), ("log_loss_skill", "log_loss"),
+        ("qlike_skill", "qlike"),
+    ]:
+        b, c = baseline_metrics.get(key), candidate_metrics.get(key)
+        skill[metric] = float(1.0 - c / b) if b is not None and c is not None and b > 0 else None
+    bootstrap = {}
+    for key in ("brier_score", "rmse_return_pips", "qlike"):
+        bootstrap[key] = _moving_block_bootstrap_improvement(
+            np.asarray([row[key] for row in base]),
+            np.asarray([row[key] for row in common]),
+            block_length=3,
+            seed=20261229 + len(key),
+        )
+    n = len(common)
+    fold_boundary = n // 2
+    folds = []
+    for fold_name, chunk in (("early", common[:fold_boundary]), ("late", common[fold_boundary:])):
+        base_chunk = [base_by_origin[row["origin"]] for row in chunk]
+        folds.append({
+            "fold": fold_name, "n": len(chunk),
+            "candidate": _metric_row(chunk),
+            "zero_return_baseline": _metric_row(base_chunk),
+        })
+    positive_both = bool(
+        len(folds) == 2 and all(fold["n"] > 0 for fold in folds)
+        and all(
+            fold["candidate"].get("brier_score") is not None
+            and fold["zero_return_baseline"].get("brier_score") is not None
+            and fold["candidate"]["brier_score"] < fold["zero_return_baseline"]["brier_score"]
+            for fold in folds
+        )
+    )
+    promotion_eligible = bool(
+        n >= 30 and positive_both
+        and bootstrap["brier_score"]["status"] == "estimated"
+        and bootstrap["brier_score"]["lower_95"] is not None
+        and bootstrap["brier_score"]["lower_95"] > 0
+        and (skill["qlike_skill"] is None or skill["qlike_skill"] >= 0.0)
+    )
+    return {
+        "status": "provisional" if n < 30 else "evaluated",
+        "n_common_origins": n,
+        "candidate": candidate_metrics,
+        "zero_return_ewma_baseline": baseline_metrics,
+        "skill_vs_zero_return": skill,
+        "paired_block_bootstrap": bootstrap,
+        "chronological_folds": folds,
+        "positive_brier_skill_in_both_folds": positive_both,
+        "promotion_eligible": promotion_eligible,
+        "promotion_policy": (
+            "at least 30 non-overlapping origins; positive Brier skill in both halves; "
+            "paired block-bootstrap Brier improvement lower 95% bound > 0; QLIKE not worse"
+        ),
+    }
+
+
+def evaluate_mathematical_benchmarks(
+    candles: pd.DataFrame,
+    *,
+    timeframe: str = "H1",
+    horizon_bars: int = HORIZON_BARS,
+    minimum_training_candles: int = 1200,
+    max_origins: int = 24,
+    max_garch_origins: int = 6,
+    include_garch: bool = True,
+) -> dict[str, Any]:
+    """Evaluate mathematical challengers on identical chronological H1/72 origins."""
+    tf = str(timeframe).strip().upper()
+    horizon = int(horizon_bars)
+    if tf != "H1" or horizon != HORIZON_BARS:
+        raise ValueError("mathematical_benchmark_currently_requires_H1_72_bar_horizon")
+    if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
+        raise ValueError("benchmark_requires_unique_datetime_index")
+    frame = candles.sort_index()
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    prices = close.to_numpy(dtype=float)
+    if len(prices) < minimum_training_candles + horizon + 2:
+        raise ValueError("benchmark_insufficient_candles")
+    if not np.isfinite(prices).all() or np.any(prices <= 0):
+        raise ValueError("benchmark_invalid_or_missing_closes_not_compressed")
+    logs = np.log(prices)
+    returns = np.diff(logs)
+    candidates = list(range(int(minimum_training_candles) - 1, len(prices) - horizon, horizon))
+    if len(candidates) > int(max_origins):
+        chosen = np.linspace(0, len(candidates) - 1, int(max_origins)).round().astype(int)
+        origins = [candidates[i] for i in np.unique(chosen)]
+    else:
+        origins = candidates
+    if len(origins) < 5:
+        raise ValueError("benchmark_too_few_outer_origins")
+    if max_garch_origins < 1 or max_garch_origins > 12:
+        raise ValueError("max_garch_origins_must_be_between_1_and_12")
+
+    garch_indexes = set()
+    if include_garch:
+        selected = np.linspace(0, len(origins) - 1, min(max_garch_origins, len(origins))).round().astype(int)
+        garch_indexes = set(int(x) for x in np.unique(selected))
+    model_names = (
+        "ZERO_RETURN_EWMA", "SHRUNK_DRIFT_EWMA", "HAR_RV_ZERO_DRIFT",
+        "GARCH_T_ZERO_DRIFT", "GJR_GARCH_T_ZERO_DRIFT", "PAST_PREVALENCE",
+    )
+    rows_by_model = {name: [] for name in model_names}
+    failures = {name: {} for name in model_names}
+
+    for origin_number, origin in enumerate(origins):
+        train_returns = returns[:origin]
+        future_returns = returns[origin:origin + horizon]
+        if len(future_returns) != horizon or not np.isfinite(train_returns).all() or not np.isfinite(future_returns).all():
+            continue
+        actual = float(logs[origin + horizon] - logs[origin])
+        realized_variance = float(np.sum(future_returns ** 2))
+        if not np.isfinite(actual) or not np.isfinite(realized_variance) or realized_variance <= 0:
+            continue
+        common = {
+            "origin": str(frame.index[origin].isoformat()),
+            "target_timestamp": str(frame.index[origin + horizon].isoformat()),
+            "actual_return": actual,
+            "actual_up": int(actual > 0.0),
+            "realized_variance": realized_variance,
+        }
+        try:
+            one_bar_variance = _ewma_one_bar_variance(train_returns)
+            horizon_variance = horizon * one_bar_variance
+            zero = _normal_forecast(0.0, horizon_variance)
+            rows_by_model["ZERO_RETURN_EWMA"].append({**common, **zero})
+            drift = float(np.mean(train_returns[-200:]) * horizon * 0.25)
+            rows_by_model["SHRUNK_DRIFT_EWMA"].append({
+                **common, **_normal_forecast(drift, horizon_variance)
+            })
+            past_labels = [
+                int(logs[start + horizon] - logs[start] > 0.0)
+                for start in range(0, origin - horizon + 1, horizon)
+            ]
+            past_rate = float(np.mean(past_labels)) if len(past_labels) >= 5 else 0.5
+            prevalence = dict(zero)
+            prevalence["probability_up"] = float(np.clip(past_rate, 0.001, 0.999))
+            prevalence["method"] = "past_only_non_overlapping_horizon_prevalence"
+            rows_by_model["PAST_PREVALENCE"].append({**common, **prevalence})
+        except Exception as exc:
+            for name in ("ZERO_RETURN_EWMA", "SHRUNK_DRIFT_EWMA", "PAST_PREVALENCE"):
+                key = type(exc).__name__
+                failures[name][key] = failures[name].get(key, 0) + 1
+
+        try:
+            har = _har_rv_forecast(train_returns, horizon)
+            har_forecast = _normal_forecast(0.0, har["variance"])
+            har_forecast["diagnostics"] = har
+            rows_by_model["HAR_RV_ZERO_DRIFT"].append({**common, **har_forecast})
+        except Exception as exc:
+            key = type(exc).__name__
+            failures["HAR_RV_ZERO_DRIFT"][key] = failures["HAR_RV_ZERO_DRIFT"].get(key, 0) + 1
+
+        if origin_number in garch_indexes:
+            for gjr, name in (
+                (False, "GARCH_T_ZERO_DRIFT"),
+                (True, "GJR_GARCH_T_ZERO_DRIFT"),
+            ):
+                try:
+                    fitted = _garch_t_forecast(
+                        train_returns, horizon, gjr=gjr, simulations=1500,
+                        seed=20261229 + origin * (2 if gjr else 1),
+                    )
+                    rows_by_model[name].append({
+                        **common,
+                        "mean": 0.0,
+                        "variance": fitted["variance"],
+                        "probability_up": fitted["probability_up"],
+                        "quantiles": fitted["quantiles"],
+                        "method": fitted["method"],
+                        "diagnostics": fitted,
+                    })
+                except Exception as exc:
+                    key = type(exc).__name__
+                    failures[name][key] = failures[name].get(key, 0) + 1
+
+    baseline = rows_by_model["ZERO_RETURN_EWMA"]
+    if not baseline:
+        raise ValueError("zero_return_ewma_baseline_unavailable")
+    models = {}
+    for name in model_names:
+        if name == "ZERO_RETURN_EWMA":
+            continue
+        candidate_rows = rows_by_model[name]
+        metrics = _metric_row(candidate_rows)
+        comparison = _skill_report(candidate_rows, baseline)
+        models[name] = {
+            "metrics": metrics,
+            "versus_zero_return_ewma": comparison,
+            "fit_failures": failures[name],
+            "paired_origin_policy": "exact origin timestamp intersection",
+            "sample_scope": "all origins" if len(candidate_rows) == len(baseline) else "model-specific subset; paired baseline recomputed on same origins",
+        }
+
+    return {
+        "status": "research_evaluated",
+        "symbol": "EUR/USD",
+        "timeframe": tf,
+        "horizon_bars": horizon,
+        "horizon_definition": "the exact 72nd subsequent completed H1 candle; weekends do not change the bar count",
+        "origin_count_available": len(origins),
+        "zero_return_baseline": {
+            "model": "ZERO_RETURN_EWMA",
+            "mean_log_return": 0.0,
+            "probability_up": 0.5,
+            "variance_method": "RiskMetrics EWMA lambda=0.94; H-step integrated variance = H times current one-bar variance",
+            "metrics": _metric_row(baseline),
+        },
+        "models": models,
+        "origins": {
+            "first": str(frame.index[origins[0]].isoformat()),
+            "last": str(frame.index[origins[-1]].isoformat()),
+            "minimum_training_candles": int(minimum_training_candles),
+            "maximum_outer_origins": int(max_origins),
+            "non_overlapping_horizon_origins": True,
+            "requested_garch_origins": len(garch_indexes),
+        },
+        "methodology": {
+            "target": "log close-to-close return over 72 subsequent observed H1 candles",
+            "realized_variance": "sum of squared H1 log returns over the 72-bar forecast window",
+            "qlike": "log(forecast integrated variance) + realised integrated variance / forecast integrated variance",
+            "bootstrap": "paired circular moving-block bootstrap of baseline-minus-candidate losses, block length 3 origins",
+            "folds": "two chronological halves; compare candidates on exact common origin timestamps",
+            "promotion": "research-only: >=30 origins, positive Brier skill in both folds, paired bootstrap Brier lower 95% bound > 0, and QLIKE not worse",
+            "limitations": [
+                "HAR uses rolling 24-observed-H1-bar blocks, not verified UTC or broker trading sessions.",
+                "GARCH/GJR are fit on a limited evenly spaced subset to bound CPU.",
+                "EWMA and HAR predictive tails use a Gaussian approximation; coverage and pinball scores evaluate its adequacy.",
+                "GARCH/GJR Student-t terminal distributions are simulated and are not assumed calibrated.",
+                "No candidate changes the production Forecast Arena or main forecast endpoint.",
+            ],
+        },
+        "trading_enabled": False,
+        "automatic_promotion": False,
+    }

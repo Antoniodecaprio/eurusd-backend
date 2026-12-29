@@ -839,6 +839,50 @@ def market_snapshot_lite(
     return result
 
 
+@app.get("/v6/research/mathematical-benchmarks")
+def mathematical_benchmarks(
+    minimum_training_candles: int = Query(1200, ge=800, le=4000),
+    max_origins: int = Query(24, ge=5, le=80),
+    max_garch_origins: int = Query(6, ge=1, le=12),
+    include_garch: bool = Query(True),
+):
+    """Research-only 72-completed-H1-bar point, probability and volatility benchmark."""
+    from v6.mathematical_benchmarks import evaluate_mathematical_benchmarks
+    try:
+        candles, metadata = fetch_timeframe(
+            "H1", minimum_candles=minimum_training_candles + 72 + 2
+        )
+        quality = metadata.get("quality") or {}
+        if quality.get("ready") is False or quality.get("stale") is True:
+            raise ValueError("market_data_quality_gate_failed")
+        result = evaluate_mathematical_benchmarks(
+            candles, timeframe="H1", horizon_bars=72,
+            minimum_training_candles=minimum_training_candles,
+            max_origins=max_origins, max_garch_origins=max_garch_origins,
+            include_garch=include_garch,
+        )
+        result["data"] = {
+            "source": metadata.get("source"),
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "quality": quality,
+            "candle_count": int(len(candles)),
+            "last_completed_candle_close_utc": quality.get("last_candle_close_utc"),
+        }
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={
+            "status": "mathematical_benchmark_unavailable",
+            "reason": str(exc),
+            "trading_enabled": False,
+        }) from exc
+    except Exception as exc:
+        logger.exception("Mathematical benchmark evaluation failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Mathematical benchmark failed: {type(exc).__name__}",
+        ) from exc
+
+
 @app.get("/v6/research/arima-backtest")
 def arima_backtest(
     horizons: str = Query("24,72", description="Comma-separated H1 horizons in bars; up to three values"),

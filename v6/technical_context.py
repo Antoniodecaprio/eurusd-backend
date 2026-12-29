@@ -393,7 +393,13 @@ def build_chart_analysis(candles: pd.DataFrame, *, include_indicator_series: boo
     if len(frame)<60: raise TechnicalFeatureError("at_least_60_valid_completed_candles_required")
     latest,series=_chart_indicators(frame)
     swings=_confirmed_chart_swings(frame)
-    candles_out=[{"time":t.isoformat(),"open":float(r.open),"high":float(r.high),"low":float(r.low),"close":float(r.close)} for t,r in frame.iterrows()]
+    candles_out=[]
+    for stamp,row in frame.iterrows():
+        candle={"time":stamp.isoformat(),"open":float(row.open),"high":float(row.high),"low":float(row.low),"close":float(row.close)}
+        if "volume" in frame:
+            volume_value=pd.to_numeric(pd.Series([row.get("volume")]),errors="coerce").iloc[0]
+            candle["volume"]=float(volume_value) if pd.notna(volume_value) and np.isfinite(volume_value) else None
+        candles_out.append(candle)
     result={
         "schema_version":"1.0","instrument":"EUR/USD","status":"ready",
         "price_basis":"provider_completed_candle_close_not_executable_bid_ask",

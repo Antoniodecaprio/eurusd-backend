@@ -144,6 +144,21 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             self.assertIn("q95", result["quantiles"])
             self.assertTrue(np.isfinite(result["probability_up"]))
 
+    def test_garch_family_is_opt_in_and_origin_limited_by_default(self):
+        import inspect
+        signature = inspect.signature(evaluate_mathematical_benchmarks)
+        self.assertFalse(signature.parameters["include_garch"].default)
+        self.assertEqual(signature.parameters["max_garch_origins"].default, 2)
+        with self.assertRaisesRegex(ValueError, "max_garch_origins_must_be_between_1_and_4"):
+            evaluate_mathematical_benchmarks(
+                pd.DataFrame(
+                    {"close": np.linspace(1.0, 1.1, 1500)},
+                    index=pd.date_range("2025-01-01", periods=1500, freq="h", tz="UTC"),
+                ),
+                include_garch=False,
+                max_garch_origins=5,
+            )
+
     def test_benchmark_rejects_non_h1_or_non_72_bar_request(self):
         index = pd.date_range("2025-01-01", periods=1500, freq="h", tz="UTC")
         frame = pd.DataFrame({"close": np.linspace(1.0, 1.1, len(index))}, index=index)

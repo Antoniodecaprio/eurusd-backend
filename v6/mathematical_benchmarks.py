@@ -639,8 +639,8 @@ def evaluate_mathematical_benchmarks(
     horizon_bars: int = HORIZON_BARS,
     minimum_training_candles: int = 1200,
     max_origins: int = 24,
-    max_garch_origins: int = 6,
-    include_garch: bool = True,
+    max_garch_origins: int = 2,
+    include_garch: bool = False,
 ) -> dict[str, Any]:
     """Evaluate mathematical challengers on identical chronological H1/72 origins."""
     tf = str(timeframe).strip().upper()
@@ -667,8 +667,10 @@ def evaluate_mathematical_benchmarks(
         origins = candidates
     if len(origins) < 5:
         raise ValueError("benchmark_too_few_outer_origins")
-    if max_garch_origins < 1 or max_garch_origins > 12:
-        raise ValueError("max_garch_origins_must_be_between_1_and_12")
+    if max_garch_origins < 1 or max_garch_origins > 4:
+        raise ValueError("max_garch_origins_must_be_between_1_and_4")
+    if not isinstance(include_garch, (bool, np.bool_)):
+        raise ValueError("include_garch_must_be_boolean")
 
     garch_indexes = set()
     if include_garch:
@@ -812,11 +814,12 @@ def evaluate_mathematical_benchmarks(
             "promotion": "research-only: >=30 origins, positive Brier skill in both folds, paired bootstrap Brier lower 95% bound > 0, and QLIKE not worse",
             "limitations": [
                 "HAR uses rolling 24-observed-H1-bar blocks, not verified UTC or broker trading sessions.",
-                "GARCH/GJR/EGARCH are fit on a limited evenly spaced subset to bound CPU.",
+                "GARCH/GJR/EGARCH are opt-in only and fit on at most four evenly spaced origins to bound single-instance CPU.",
 
                 "EWMA and HAR predictive tails use a Gaussian approximation; coverage and pinball scores evaluate its adequacy.",
                 "GARCH/GJR Student-t terminal distributions are simulated and are not assumed calibrated.",
-                "No candidate changes the production Forecast Arena or main forecast endpoint.",
+                "The default run excludes ARCH-family fits; enable_garch explicitly for a separate, bounded challenger run.",
+            "No candidate changes the production Forecast Arena or main forecast endpoint.",
             ],
         },
         "trading_enabled": False,

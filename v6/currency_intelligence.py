@@ -90,6 +90,64 @@ def _strict_one_bar_log_returns(
     return log_returns
 
 
+
+
+def _select_archive_backfill_pairs(
+    histories: dict[str, pd.Series],
+    pairs: tuple[str, ...] | list[str],
+    timeframe: str,
+    primary_index: pd.DatetimeIndex | None,
+    *,
+    minimum_aligned_returns: int = CURRENCY_MIN_PAIR_HISTORY_BARS,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Select only currency crosses whose live data cannot support the model origin.
+
+    A pair needs archive backfill when it is absent, lacks the exact latest
+    primary candle bucket, or has too few exact one-bar returns aligned to the
+    primary EUR/USD candle index. This avoids rereading every full archive on
+    every refresh when the live provider already supplies sufficient history.
+    """
+    required = max(1, int(minimum_aligned_returns))
+    aligned_index = (
+        pd.DatetimeIndex(pd.to_datetime(primary_index, utc=True, errors="coerce"))
+        if primary_index is not None else pd.DatetimeIndex([])
+    )
+    expected_latest = aligned_index[-1] if len(aligned_index) else None
+    selected: list[str] = []
+    diagnostics: dict[str, dict[str, Any]] = {}
+    for pair in pairs:
+        series = histories.get(pair)
+        if not isinstance(series, pd.Series) or series.empty:
+            selected.append(pair)
+            diagnostics[pair] = {
+                "reason": "live_history_unavailable",
+                "aligned_one_bar_returns": 0,
+                "latest_primary_origin_present": False,
+            }
+            continue
+        returns = _strict_one_bar_log_returns(series, timeframe)
+        if len(aligned_index):
+            aligned_returns = returns.reindex(aligned_index)
+            aligned_count = int(aligned_returns.notna().sum())
+            latest_present = bool(expected_latest in series.index)
+        else:
+            aligned_count = int(returns.notna().sum())
+            latest_present = False
+        reasons = []
+        if aligned_count < required:
+            reasons.append("insufficient_aligned_one_bar_returns")
+        if expected_latest is not None and not latest_present:
+            reasons.append("latest_primary_origin_missing")
+        if reasons:
+            selected.append(pair)
+        diagnostics[pair] = {
+            "reason": reasons or ["live_history_sufficient"],
+            "aligned_one_bar_returns": aligned_count,
+            "required_aligned_one_bar_returns": required,
+            "latest_primary_origin_present": latest_present,
+        }
+    return selected, diagnostics
+
 def _parse_biquote(pair: str, payload: dict[str, Any], timeframe: str = "H1", *, now: pd.Timestamp | datetime | None = None) -> pd.Series:
     bars = payload.get("bars")
     if not isinstance(bars, list) or not bars:
@@ -568,22 +626,41 @@ def fetch_currency_inputs(
         archive_write = {"status": "degraded", "error": type(exc).__name__}
     stage_timings_ms["archive_write"] = round((time.perf_counter() - archive_write_started) * 1000, 2)
     archive_read_started = time.perf_counter()
-    try:
-        archived, archive_read = load_currency_histories(
-            list(pairs), tf,
-            start_at=getattr(candles, "index", pd.DatetimeIndex([])).min()
-            if len(getattr(candles, "index", [])) else None,
-            end_at=getattr(candles, "index", pd.DatetimeIndex([])).max()
-            if len(getattr(candles, "index", [])) else None,
-            max_rows_per_pair=max(1000, len(candles) + 100) if candles is not None else 3000,
-            preferred_provider_families={
-                pair: str(meta["provider_family"])
-                for pair, meta in pair_metadata.items()
-                if meta.get("provider_family")
-            },
-        )
-    except Exception as exc:
-        archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}
+    archive_pairs, archive_need = _select_archive_backfill_pairs(
+        histories,
+        pairs,
+        tf,
+        pd.DatetimeIndex(candles.index) if candles is not None else None,
+        minimum_aligned_returns=CURRENCY_MIN_PAIR_HISTORY_BARS,
+    )
+    if archive_pairs:
+        try:
+            archived, archive_read = load_currency_histories(
+                archive_pairs, tf,
+                start_at=getattr(candles, "index", pd.DatetimeIndex([])).min()
+                if len(getattr(candles, "index", [])) else None,
+                end_at=getattr(candles, "index", pd.DatetimeIndex([])).max()
+                if len(getattr(candles, "index", [])) else None,
+                max_rows_per_pair=max(1000, len(candles) + 100) if candles is not None else 3000,
+                preferred_provider_families={
+                    pair: str(meta["provider_family"])
+                    for pair, meta in pair_metadata.items()
+                    if meta.get("provider_family")
+                },
+            )
+        except Exception as exc:
+            archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}
+    else:
+        archived = {}
+        archive_read = {
+            "status": "not_required",
+            "reason": "live_provider_histories_cover_exact_primary_origin",
+            "requested_pairs": [],
+            "selected_provider_family_by_pair": {},
+        }
+    archive_read["requested_pairs"] = list(archive_pairs)
+    archive_read["backfill_selection"] = archive_need
+    archive_read["potential_pairs"] = list(pairs)
     stage_timings_ms["archive_read"] = round((time.perf_counter() - archive_read_started) * 1000, 2)
     merge_started = time.perf_counter()
     histories = merge_currency_histories(histories, archived)

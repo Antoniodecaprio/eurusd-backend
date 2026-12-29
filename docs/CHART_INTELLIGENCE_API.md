@@ -42,3 +42,17 @@ Currency-derived intelligence remains a separate model/data product. Do not infe
 4. Keep forecast probability/calibration panels separate from technical indicator values.
 5. Render unavailable overlays as unavailable; do not draw guessed levels.
 6. Manual drawing objects are frontend interactions and should not be persisted as backend market facts unless a separate user-drawing storage contract is implemented.
+
+
+## Current V6 frontend integration audit (29 December 2026)
+
+The existing Floot V6 project currently routes `forecast-path` to `/v6/forecast-path` and `currency-forecast` to `/v6/research/currency-forecast`. It also has proxy views for market snapshot/quality, provider evidence, synthetic FX and the existing research panels. The current forecast page builds its projected chart from `forecast.forecast_path` and scenario paths; it does not yet request `/v6/chart-candles`, `/v6/chart-analysis` or the new `/v6/chart-intelligence` endpoint.
+
+The future frontend adapter should add a `chart-intelligence` view to the Zod view enum and proxy switch, forwarding `timeframe` and `limit` (30–500). It should continue to use the existing `currency-forecast` view for currency-derived factors and the existing `forecast-path` view for simulated forecast paths and trade plans. Do not introduce a second client-side implementation of those calculations.
+
+The new chart screen will therefore compose three independent responses:
+1. `chart-intelligence`: historical candles, studies, Fibonacci/swing overlays and market provenance.
+2. `forecast-path`: future quantile paths, scenario factors, decision diagnostics and trade-plan candidates.
+3. `currency-forecast`: persisted currency-strength/model output and its freshness/validation metadata.
+
+Align them by instrument, timeframe and explicit source candle-close/forecast-origin timestamps. A response being available does not imply that another response is available or aligned.

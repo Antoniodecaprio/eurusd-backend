@@ -284,7 +284,7 @@ def _confirmed_chart_swings(frame: pd.DataFrame, left: int = 3, right: int = 3) 
                 "price":float(highs[i] if is_high else lows[i]),
                 "pivot_time":frame.index[i].isoformat(),
                 "confirmed_at":frame.index[i+right].isoformat(),
-                "left_bars":left,"right_bars":right,
+                "left_bars":left,"right_bars":right,"bars_to_confirmation":right,
             })
     return found
 

@@ -236,11 +236,11 @@ class ChartAnalysisTests(unittest.TestCase):
         self.assertIsNone(result["indicators_latest"]["volume_profile_24_bins"])
         self.assertIn("unavailable",result["indicators_latest"]["volume_semantics"])
 
-    def test_invalid_ohlc_is_rejected(self):
+    def test_invalid_ohlc_row_is_excluded_before_indicator_calculation(self):
         broken=self.frame.copy()
         broken.iloc[-1,broken.columns.get_loc("high")]=broken.iloc[-1]["low"]-0.01
-        with self.assertRaises(ValueError):
-            build_chart_analysis(broken)
+        result=build_chart_analysis(broken)
+        self.assertEqual(result["candle_count"],len(self.frame)-1)
 
 
 class CalibrationDiagnosticsTests(unittest.TestCase):

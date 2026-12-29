@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from fastapi import APIRouter, HTTPException, Query
 
 
 class TechnicalFeatureError(ValueError):
@@ -166,8 +167,6 @@ def build_technical_context(candles: pd.DataFrame) -> dict[str, Any]:
 # automatically derived Fibonacci levels. This router is independent from
 # the forecast-path calculation so optional chart analysis can fail alone.
 # ---------------------------------------------------------------------------
-from fastapi import APIRouter, HTTPException, Query
-
 chart_router = APIRouter()
 _PIP_SIZE = 0.0001
 
@@ -442,7 +441,9 @@ def get_chart_analysis(
             raise TechnicalFeatureError("start_time_must_precede_end_time")
         candles,metadata=fetch_timeframe(tf,minimum_candles=min(limit,5000))
         quality=metadata.get("quality",{})
-        if quality.get("ready") is False or quality.get("stale") is True:
+        stale=bool(quality.get("stale") or metadata.get("stale_cache_fallback"))
+        market_closed=str(quality.get("market_session_status","")).lower() in {"closed","market_closed"}
+        if quality.get("ready") is False and not stale and not market_closed:
             raise TechnicalFeatureError("market_data_quality_gate_failed")
         available_start=candles.index[0].isoformat() if len(candles) else None
         available_end=candles.index[-1].isoformat() if len(candles) else None
@@ -453,6 +454,7 @@ def get_chart_analysis(
         candles=candles.tail(limit)
         result=build_chart_analysis(candles,include_indicator_series=include_indicator_series)
         result["timeframe"]=tf
+        result["status"]="stale" if stale else "market_closed" if market_closed else "ready"
         result["history_window"]={
             "requested_start_utc":start.isoformat() if start is not None else None,
             "requested_end_utc":end.isoformat() if end is not None else None,
@@ -465,6 +467,7 @@ def get_chart_analysis(
             "retrieved_at_utc":metadata.get("retrieved_at_utc"),
             "last_completed_candle_close_utc":metadata.get("last_completed_candle_close_utc"),
             "stale_cache_fallback":metadata.get("stale_cache_fallback",False),
+            "freshness_status":"stale" if stale else "market_closed" if market_closed else "current",
             "limitations":metadata.get("limitations",[]),
         }
         return result

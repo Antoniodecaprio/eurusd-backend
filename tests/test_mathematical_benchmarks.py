@@ -7,6 +7,7 @@ from v6.mathematical_benchmarks import (
     _past_only_volatility_regime,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
     _moving_block_bootstrap_improvement, _skill_report, _wilson_lower_bound,
+    _probability_skill_comparison,
     evaluate_mathematical_benchmarks,
 )
 

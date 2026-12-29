@@ -208,6 +208,41 @@ def build_factor_scenarios(
     combined_prices = np.exp(base_logs + structural_weight * trend_drift * step_index)
     combined = _path(baseline_path, combined_prices)
 
+    # Quantify disagreement among available median-path hypotheses. These
+    # ranges are structural dispersion diagnostics, not prediction intervals.
+    disagreement_paths=[("adaptive_baseline",base_prices)]
+    for scenario in scenarios:
+        scenario_path=scenario.get("path") or []
+        if scenario.get("status")=="available" and len(scenario_path)==steps and all(
+            isinstance(point,dict) and point.get("median_price") is not None for point in scenario_path
+        ):
+            disagreement_paths.append((
+                str(scenario.get("id")),
+                np.asarray([float(point["median_price"]) for point in scenario_path],dtype=float),
+            ))
+    disagreement_matrix=np.vstack([item[1] for item in disagreement_paths])
+    disagreement_low=np.min(disagreement_matrix,axis=0)
+    disagreement_high=np.max(disagreement_matrix,axis=0)
+    disagreement_rows=[
+        {
+            "timestamp":baseline_path[i]["timestamp"],
+            "lower_scenario_price":float(disagreement_low[i]),
+            "upper_scenario_price":float(disagreement_high[i]),
+            "scenario_range_pips":float((disagreement_high[i]-disagreement_low[i])*10000.0),
+        }
+        for i in range(steps)
+    ]
+    scenario_disagreement={
+        "status":"available" if len(disagreement_paths)>=2 else "insufficient_scenario_paths",
+        "scenario_count":len(disagreement_paths),
+        "scenario_ids":[item[0] for item in disagreement_paths],
+        "maximum_range_pips":float(np.max(disagreement_high-disagreement_low)*10000.0),
+        "mean_range_pips":float(np.mean(disagreement_high-disagreement_low)*10000.0),
+        "terminal_range_pips":float((disagreement_high[-1]-disagreement_low[-1])*10000.0),
+        "path":disagreement_rows,
+        "interpretation":"Range across conditional scenario medians; not a calibrated confidence interval or probability.",
+    }
+
     factor_contributions = {
         "adaptive_baseline_weight": 1.0 - structural_weight,
         "technical_structure_weight": structural_weight,
@@ -272,6 +307,7 @@ def build_factor_scenarios(
             "path": combined,
         },
         "factor_scenarios": scenarios,
+        "scenario_disagreement": scenario_disagreement,
         "factor_contributions": factor_contributions,
         "validation_status": "not_yet_walk_forward_validated",
         "notes": [

@@ -672,7 +672,7 @@ def evaluate_walk_forward_archive(
                 "conformal_holdout_coverage":float(np.mean(adjusted_covered)),
                 "raw_mean_interval_width_pips":float(np.mean(raw_width)*10000.0),
                 "conformal_mean_interval_width_pips":float(np.mean(adjusted_width)*10000.0),
-                "warning":"Calibration and evaluation are chronological partitions of this historical archive; this is still research-feed evidence, not a live calibration guarantee.",
+                "warning":"Calibration and evaluation are chronological partitions of this historical archive. Financial time-series dependence and overlapping origins weaken classical exchangeability guarantees; this is research evidence, not a live calibration guarantee.",
             }
         item["split_conformal_calibration"]=conformal_results
         metrics[str(lead)] = item

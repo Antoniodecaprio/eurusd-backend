@@ -155,7 +155,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             parsed, metadata = _fetch_twelve_data_pair("EURGBP", "H1", now=now)
         self.assertEqual(parsed.index[-1], pd.Timestamp("2026-12-29T05:00:00Z"))
         self.assertNotIn(pd.Timestamp("2026-12-29T06:00:00Z"), parsed.index)
-        self.assertEqual(metadata["incomplete_bars_excluded"], 1)
+        self.assertEqual(metadata["excluded_observations"], 1)
         self.assertTrue(metadata["open_bars_excluded"])
 
     def test_fetch_pair_uses_twelve_data_when_long_biquote_history_misses_exact_origin(self):

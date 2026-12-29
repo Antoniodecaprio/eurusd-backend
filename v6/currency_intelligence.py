@@ -1634,13 +1634,16 @@ def fit_currency_derived_forecast(
                 CURRENCY_VALIDATION_ORIGIN_BUDGET,
             ).round().astype(int)
             candidate_rows = candidate_rows[np.unique(offsets)]
-        last_origin_timestamp = None
+        last_validation_endpoint = None
         validation_started = time.perf_counter()
         for row_index in candidate_rows:
             if cancel_event is not None and cancel_event.is_set():
                 raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
             origin_timestamp = origin_times[row_index]
-            if last_origin_timestamp is not None and origin_timestamp - last_origin_timestamp < pd.Timedelta(seconds=INTERVAL_SECONDS[tf] * horizon):
+            if (
+                last_validation_endpoint is not None
+                and origin_timestamp <= last_validation_endpoint
+            ):
                 continue
             train_mask = matured & (endpoint_times < origin_timestamp)
             x_fit = x_all[train_mask]
@@ -1706,7 +1709,7 @@ def fit_currency_derived_forecast(
                     )
             validation_actual.append(float(y_all[row_index]))
             validation_origins.append(features.index[row_index].isoformat())
-            last_origin_timestamp = origin_timestamp
+            last_validation_endpoint = endpoint_times[row_index]
 
         stage_timings_ms["walk_forward_validation"] = round((time.perf_counter() - validation_started) * 1000, 2)
         # Validation lists can contain NaN for a failed candidate. Preserve a

@@ -35,27 +35,44 @@ class CurrencyIntelligenceTests(unittest.TestCase):
                 1.2 * np.exp(np.cumsum(returns)), index=self.index, name=pair
             )
 
-    def test_exact_horizon_targets_reject_row_shift_across_missing_candle(self):
+    def test_exact_horizon_targets_follow_exact_completed_bar_count_across_weekend_gap(self):
         index = pd.date_range("2026-01-01T00:00:00Z", periods=12, freq="h").delete(5)
         close = pd.Series(np.exp(np.arange(len(index)) * 0.001), index=index)
         targets, endpoints = _exact_horizon_log_return_targets(close, 3, "H1")
+        origin = pd.Timestamp("2026-01-01T02:00:00Z")
+        expected_endpoint = index[index.get_loc(origin) + 3]
+        self.assertEqual(endpoints.loc[origin], expected_endpoint)
+        self.assertEqual(expected_endpoint, pd.Timestamp("2026-01-01T06:00:00Z"))
         self.assertAlmostEqual(
-            targets.loc[pd.Timestamp("2026-01-01T01:00:00Z")],
-            0.003,
-        )
-        # The exact 3-hour endpoint for 02:00 is 05:00, which is absent.
-        self.assertTrue(pd.isna(targets.loc[pd.Timestamp("2026-01-01T02:00:00Z")]))
-        self.assertEqual(
-            endpoints.loc[pd.Timestamp("2026-01-01T02:00:00Z")],
-            pd.Timestamp("2026-01-01T05:00:00Z"),
+            targets.loc[origin],
+            np.log(close.loc[expected_endpoint] / close.loc[origin]),
         )
 
-    def test_exact_horizon_targets_do_not_use_next_available_timestamp(self):
-        index = pd.DatetimeIndex(["2026-01-01T00:00:00Z","2026-01-01T01:00:00Z","2026-01-01T03:00:00Z","2026-01-01T04:00:00Z"])
-        close = pd.Series([1.0,1.1,1.2,1.3], index=index)
-        targets, _ = _exact_horizon_log_return_targets(close, 2, "H1")
-        self.assertTrue(pd.isna(targets.loc[index[0]]))
-        self.assertAlmostEqual(targets.loc[index[1]], np.log(1.2/1.1))
+    def test_exact_horizon_target_does_not_skip_an_invalid_candle_to_find_a_later_price(self):
+        index = pd.date_range("2026-01-01T00:00:00Z", periods=12, freq="h")
+        values = np.exp(np.arange(len(index)) * 0.001)
+        values[5] = np.nan
+        close = pd.Series(values, index=index)
+        targets, endpoints = _exact_horizon_log_return_targets(close, 3, "H1")
+        origin = pd.Timestamp("2026-01-01T02:00:00Z")
+        self.assertEqual(endpoints.loc[origin], pd.Timestamp("2026-01-01T05:00:00Z"))
+        self.assertTrue(pd.isna(targets.loc[origin]))
+
+    def test_exact_horizon_targets_require_exact_bar_endpoint_not_dropped_row_offset(self):
+        index = pd.DatetimeIndex([
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            "2026-01-01T03:00:00Z",
+            "2026-01-01T04:00:00Z",
+            "2026-01-01T06:00:00Z",
+        ])
+        close = pd.Series([1.0, 1.1, 1.2, 1.3, 1.4], index=index)
+        targets, endpoints = _exact_horizon_log_return_targets(close, 2, "H1")
+        self.assertEqual(endpoints.loc[index[0]], index[2])
+        self.assertAlmostEqual(targets.loc[index[0]], np.log(1.2 / 1.0))
+        self.assertEqual(endpoints.loc[index[1]], index[3])
+        self.assertAlmostEqual(targets.loc[index[1]], np.log(1.3 / 1.1))
+
 
     def test_currency_ensemble_uses_bounded_cpu_profile(self):
         factories = _model_factories()

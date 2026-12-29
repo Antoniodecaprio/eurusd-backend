@@ -262,14 +262,9 @@ def fetch_pair_history(
         )
         metadata["fallback_reason"] = list(errors)
         if aligned:
-            if biquote_series is not None and len(biquote_series) > len(series):
-                # A longer BiQuote history may still be retained, but its exact
-                # primary origin is mandatory for the latest feature row.
-                union = pd.concat([biquote_series, series]).sort_index()
-                union = union[~union.index.duplicated(keep="last")].rename(pair)
-                metadata["history_sources"] = ["BiQuote", "Twelve Data"]
-                metadata["history_source_merge"] = "Twelve Data wins exact timestamp ties"
-                return union, metadata
+            # Keep a single source family per returned history. Merging values
+            # from two providers under one metadata label would falsify per-row
+            # provenance and the archive's provider_family conflict key.
             return series, metadata
         errors.append("twelve_data:missing_exact_primary_origin")
     except Exception as exc:
@@ -598,16 +593,3 @@ def fetch_currency_inputs(
     archive_read_started = time.perf_counter()
     try:
         archived, archive_read = load_currency_histories(
-            list(pairs), tf,
-            start_at=getattr(candles, "index", pd.DatetimeIndex([])).min()
-            if len(getattr(candles, "index", [])) else None,
-            end_at=getattr(candles, "index", pd.DatetimeIndex([])).max()
-            if len(getattr(candles, "index", [])) else None,
-            max_rows_per_pair=max(1000, len(candles) + 100) if candles is not None else 3000,
-        )
-    except Exception as exc:
-        archived, archive_read = {}, {"status": "degraded", "error": type(exc).__name__}
-    stage_timings_ms["archive_read"] = round((time.perf_counter() - archive_read_started) * 1000, 2)
-    merge_started = time.perf_counter()
-    histories = merge_currency_histories(histories, archived)
-    stage_timings_ms["archive_merge"] = round((time.perf_counter() - merge_started) * 1000, 2)

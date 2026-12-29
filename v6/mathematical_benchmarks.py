@@ -647,6 +647,10 @@ def evaluate_mathematical_benchmarks(
     horizon = int(horizon_bars)
     if tf != "H1" or horizon != HORIZON_BARS:
         raise ValueError("mathematical_benchmark_currently_requires_H1_72_bar_horizon")
+    if max_garch_origins < 1 or max_garch_origins > 4:
+        raise ValueError("max_garch_origins_must_be_between_1_and_4")
+    if not isinstance(include_garch, (bool, np.bool_)):
+        raise ValueError("include_garch_must_be_boolean")
     if not isinstance(candles.index, pd.DatetimeIndex) or candles.index.has_duplicates:
         raise ValueError("benchmark_requires_unique_datetime_index")
     frame = candles.sort_index()
@@ -667,11 +671,6 @@ def evaluate_mathematical_benchmarks(
         origins = candidates
     if len(origins) < 5:
         raise ValueError("benchmark_too_few_outer_origins")
-    if max_garch_origins < 1 or max_garch_origins > 4:
-        raise ValueError("max_garch_origins_must_be_between_1_and_4")
-    if not isinstance(include_garch, (bool, np.bool_)):
-        raise ValueError("include_garch_must_be_boolean")
-
     garch_indexes = set()
     if include_garch:
         selected = np.linspace(0, len(origins) - 1, min(max_garch_origins, len(origins))).round().astype(int)

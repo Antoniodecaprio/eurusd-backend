@@ -261,8 +261,14 @@ def _garch_t_forecast(
     volatility_model = "EGARCH" if egarch else "GARCH"
     asymmetric_order = 1 if (gjr or egarch) else 0
     from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+    diagnostic_lags = min(10, max(2, len(scaled) // 20))
+    pre_fit_ljung = acorr_ljungbox(
+        scaled, lags=[diagnostic_lags], return_df=True
+    )
+    pre_fit_ljung_statistic = float(pre_fit_ljung["lb_stat"].iloc[-1])
+    pre_fit_ljung_pvalue = float(pre_fit_ljung["lb_pvalue"].iloc[-1])
     initial_arch_lm_stat, initial_arch_lm_pvalue, _, _ = het_arch(
-        scaled, nlags=min(10, max(2, len(scaled) // 20))
+        scaled, nlags=diagnostic_lags
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -295,6 +301,9 @@ def _garch_t_forecast(
     )
     residual_ljung_pvalue = float(residual_ljung["lb_pvalue"].iloc[-1])
     residual_diagnostics = {
+        "pre_fit_return_ljung_box_statistic": pre_fit_ljung_statistic,
+        "pre_fit_return_ljung_box_pvalue": pre_fit_ljung_pvalue,
+        "pre_fit_serial_dependence_detected_at_5pct": bool(pre_fit_ljung_pvalue < 0.05),
         "initial_arch_lm_statistic": float(initial_arch_lm_stat),
         "initial_arch_lm_pvalue": float(initial_arch_lm_pvalue),
         "standardized_residual_ljung_box_statistic": float(residual_ljung["lb_stat"].iloc[-1]),
@@ -310,7 +319,7 @@ def _garch_t_forecast(
             if residual_ljung_pvalue < 0.05 or residual_arch_pvalue < 0.05
             else "no_5pct_residual_diagnostic_rejection"
         ),
-        "interpretation": "Diagnostics are specification checks, not proof of correct conditional distribution or out-of-sample forecast value.",
+        "interpretation": "Pre-fit Ljung-Box checks the zero-mean/serial-independence assumption; ARCH-LM checks volatility clustering; post-fit standardized-residual tests check remaining dependence. These are specification checks, not proof of correct conditional distribution or out-of-sample forecast value.",
     }
     params = fitted.params
     omega = float(params.get("omega", np.nan))

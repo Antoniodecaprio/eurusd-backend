@@ -8,6 +8,8 @@ from __future__ import annotations
 from math import exp, isfinite, log, sqrt
 from typing import Any, Sequence
 
+DICKEY_FULLER_5PCT_CRITICAL = 2.86
+
 import numpy as np
 
 
@@ -89,7 +91,7 @@ def diagnose_ou_stability(
     admissible = [
         f for f in fits
         if 0 < f["phi"] < 1 and f["phi_se"] > 0
-        and (1.0 - f["phi"]) >= 1.96 * f["phi_se"]
+        and (1.0 - f["phi"]) >= DICKEY_FULLER_5PCT_CRITICAL * f["phi_se"]
         and isfinite(f["theta_log"]) and abs(f["theta_log"]) < 20
     ]
     if len(admissible) != len(fits):

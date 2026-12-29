@@ -7,6 +7,7 @@ from v6.synthetic_api import (
     _assert_synthetic_research_access,
     _safe_capture_status,
     synthetic_fx_candles,
+    synthetic_fx_live,
 )
 
 
@@ -24,6 +25,27 @@ class SyntheticApiSecurityTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as raised:
                     _assert_synthetic_research_access(supplied)
                 self.assertEqual(raised.exception.status_code, 401)
+
+    def test_live_quote_api_requires_the_configured_synthetic_key(self):
+        with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
+            with self.assertRaises(HTTPException) as raised:
+                synthetic_fx_live(None)
+        self.assertEqual(raised.exception.status_code, 401)
+
+    @patch("v6.synthetic_capture.get_capture_service")
+    def test_live_quote_api_returns_snapshot_only_after_key_validation(self, get_service):
+        expected = {
+            "status": "live",
+            "direct_eurusd": {"mid": 1.0803, "fresh_for_live_analysis": True},
+            "pip_changes": {"1m": {"status": "available", "change_pips": 3.0}},
+            "trading_enabled": False,
+        }
+        service = get_service.return_value
+        service.live_market_snapshot.return_value = expected
+        with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
+            result = synthetic_fx_live("test-secret")
+        self.assertEqual(result, expected)
+        service.live_market_snapshot.assert_called_once_with()
 
     def test_detailed_research_api_accepts_correct_key(self):
         with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):

@@ -96,14 +96,14 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         except ImportError:
             self.skipTest("arch dependency unavailable")
         rng = np.random.default_rng(1234)
-        returns = np.empty(900, dtype=float)
+        returns = np.empty(1200, dtype=float)
         variance = 0.0006 ** 2
+        omega = 0.04 * 0.0006 ** 2
+        alpha, beta = 0.08, 0.88
         for i in range(len(returns)):
-            if i in (300, 600):
-                variance *= 5.0
             shock = rng.standard_t(7) / np.sqrt(7.0 / 5.0)
             returns[i] = np.sqrt(variance) * shock
-            variance = 0.08 * 0.0006 ** 2 + 0.08 * returns[i] ** 2 + 0.84 * variance
+            variance = omega + alpha * returns[i] ** 2 + beta * variance
         for gjr in (False, True):
             result = _garch_t_forecast(
                 returns, horizon_bars=72, gjr=gjr,

@@ -177,6 +177,8 @@ class SplitConformalArchiveTests(unittest.TestCase):
                     "lower_90":1.0000,"upper_90":1.0010,
                     "probability_up":0.6,
                 }],
+                "baseline_probability_up":0.5,
+                "baseline_probability_method":"origin_specific_training_prevalence_same_horizon",
             })
             actual_index.append(target)
             actual_values.append(1.002)
@@ -188,3 +190,6 @@ class SplitConformalArchiveTests(unittest.TestCase):
         self.assertEqual(conformal["evaluation_sample_count"],40)
         self.assertEqual(conformal["raw_holdout_coverage"],0.0)
         self.assertEqual(conformal["conformal_holdout_coverage"],1.0)
+        probability_baseline=result["horizons"]["1"]["probability_baseline"]
+        self.assertGreater(probability_baseline["brier_skill_vs_training_prevalence"],0.0)
+        self.assertEqual(probability_baseline["sample_count"],80)

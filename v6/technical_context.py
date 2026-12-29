@@ -355,9 +355,23 @@ def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]
             "latest_confirmation":max(cluster["confirmed_at"]),
         })
     levels.sort(key=lambda x:abs(x["price"]-close))
+    # Classic floor-pivot arithmetic from the previous completed candle.
+    # It is explicitly labelled previous-bar pivots, not a daily pivot unless
+    # the requested timeframe itself is D1.
+    prior=frame.iloc[-2]
+    pivot=float((prior.high+prior.low+prior.close)/3.0)
+    range_size=float(prior.high-prior.low)
+    previous_bar_pivots={
+        "source_candle_time":frame.index[-2].isoformat(),
+        "pivot":pivot,"r1":float(2*pivot-prior.low),"s1":float(2*pivot-prior.high),
+        "r2":float(pivot+range_size),"s2":float(pivot-range_size),
+        "method":"classic_floor_pivots_from_previous_completed_candle",
+        "timeframe_semantics":"D1 floor pivots only when timeframe=D1; otherwise prior-bar reference levels.",
+    }
     return {
         "market_structure":state,"latest_confirmed_swing_high":high,"latest_confirmed_swing_low":low,
         "confirmed_swings":swings[-100:],"support_resistance_levels":levels[:20],"fibonacci":fib,
+        "previous_bar_pivots":previous_bar_pivots,
         "confirmation_policy":"A pivot is available only after three subsequent completed candles; pivot_time differs from confirmed_at.",
         "support_resistance_method":"confirmed fractal pivots clustered within max(0.15*ATR14, 1 pip); descriptive only, not a probability.",
     }

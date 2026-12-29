@@ -1398,6 +1398,26 @@ def _latest_aligned_pair_source_observations(
         )
     return observations, providers
 
+def _exact_horizon_log_return_targets(close: pd.Series, horizon_bars: int, timeframe: str) -> tuple[pd.Series, pd.Series]:
+    """Create labels only when the exact H-bar elapsed-time endpoint exists."""
+    tf = str(timeframe).strip().upper()
+    horizon = int(horizon_bars)
+    if tf not in INTERVAL_SECONDS or horizon < 1:
+        raise ValueError("exact_horizon_target_configuration_invalid")
+    clean = pd.to_numeric(close, errors="coerce").copy()
+    clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index, utc=True, errors="coerce"))
+    clean = clean[~clean.index.isna()]
+    clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+    clean = clean.where(np.isfinite(clean) & (clean > 0))
+    delta = pd.Timedelta(seconds=INTERVAL_SECONDS[tf] * horizon)
+    endpoints = pd.Series(clean.index + delta, index=clean.index, name="target_endpoint")
+    future = clean.reindex(pd.DatetimeIndex(endpoints.to_numpy()))
+    future.index = clean.index
+    targets = (np.log(future) - np.log(clean)).where(lambda values: np.isfinite(values))
+    targets.name = f"log_return_{horizon}_{tf}_exact_elapsed_bars"
+    return targets, endpoints
+
+
 def _build_predictive_distribution(
     expected_log_return: float,
     residuals: list[float] | np.ndarray,
@@ -1536,12 +1556,12 @@ def fit_currency_derived_forecast(
         close = pd.to_numeric(candles.sort_index()["close"], errors="coerce")
         close.index = pd.DatetimeIndex(pd.to_datetime(close.index, utc=True))
         close = close.where(np.isfinite(close) & (close > 0))
-        log_price = np.log(close)
         horizon = int(horizon_bars)
-        target = log_price.shift(-horizon) - log_price
-        positions = close.index.get_indexer(features.index)
-        if np.any(positions < 0):
+        target, target_endpoints = _exact_horizon_log_return_targets(close, horizon, tf)
+        if not features.index.isin(target.index).all():
             raise CurrencyIntelligenceError("currency_feature_price_index_mismatch")
+        target = target.reindex(features.index)
+        target_endpoints = target_endpoints.reindex(features.index)
         x_all = features.to_numpy(dtype=float)
         x_baseline_all = (
             baseline_features.to_numpy(dtype=float)
@@ -1551,11 +1571,12 @@ def fit_currency_derived_forecast(
             rate_baseline_features.to_numpy(dtype=float)
             if rate_baseline_features is not None else None
         )
-        y_all = target.reindex(features.index).to_numpy(dtype=float)
-        matured = np.isfinite(y_all) & ((positions + horizon) < len(close))
+        y_all = target.to_numpy(dtype=float)
+        origin_times = pd.DatetimeIndex(features.index)
+        endpoint_times = pd.DatetimeIndex(target_endpoints)
+        matured = np.isfinite(y_all) & ~endpoint_times.isna() & (endpoint_times <= close.index[-1])
         x_train_all = x_all[matured]
         y_train_all = y_all[matured]
-        pos_train_all = positions[matured]
         if len(y_train_all) < 220:
             raise CurrencyIntelligenceError(
                 f"currency_model_insufficient_matured_samples:{len(y_train_all)}_need_220"
@@ -1590,15 +1611,15 @@ def fit_currency_derived_forecast(
                 CURRENCY_VALIDATION_ORIGIN_BUDGET,
             ).round().astype(int)
             candidate_rows = candidate_rows[np.unique(offsets)]
-        last_origin_position = -10**12
+        last_origin_timestamp = None
         validation_started = time.perf_counter()
         for row_index in candidate_rows:
             if cancel_event is not None and cancel_event.is_set():
                 raise CurrencyIntelligenceError("currency_model_cancelled_after_timeout")
-            origin_position = int(positions[row_index])
-            if origin_position - last_origin_position < horizon:
+            origin_timestamp = origin_times[row_index]
+            if last_origin_timestamp is not None and origin_timestamp - last_origin_timestamp < pd.Timedelta(seconds=INTERVAL_SECONDS[tf] * horizon):
                 continue
-            train_mask = matured & ((positions + horizon) < origin_position)
+            train_mask = matured & (endpoint_times < origin_timestamp)
             x_fit = x_all[train_mask]
             y_fit = y_all[train_mask]
             if len(y_fit) < 180 or not np.isfinite(y_all[row_index]):
@@ -1662,7 +1683,7 @@ def fit_currency_derived_forecast(
                     )
             validation_actual.append(float(y_all[row_index]))
             validation_origins.append(features.index[row_index].isoformat())
-            last_origin_position = origin_position
+            last_origin_timestamp = origin_timestamp
 
         stage_timings_ms["walk_forward_validation"] = round((time.perf_counter() - validation_started) * 1000, 2)
         # Validation lists can contain NaN for a failed candidate. Preserve a

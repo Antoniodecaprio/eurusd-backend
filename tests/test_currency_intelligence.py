@@ -12,7 +12,7 @@ from v6.currency_intelligence import (
     _fractional_difference_weights, _fractional_difference_fixed_width,
     fetch_pair_history, _fetch_twelve_data_pair, _strict_one_bar_log_returns,
     _select_archive_backfill_pairs,
-    _build_predictive_distribution,
+    _build_predictive_distribution, _exact_horizon_log_return_targets,
 )
 
 
@@ -34,6 +34,21 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             self.histories[pair] = pd.Series(
                 1.2 * np.exp(np.cumsum(returns)), index=self.index, name=pair
             )
+
+    def test_exact_horizon_targets_reject_row_shift_across_missing_candle(self):
+        index = pd.date_range("2026-01-01T00:00:00Z", periods=12, freq="h").delete(5)
+        close = pd.Series(np.exp(np.arange(len(index)) * 0.001), index=index)
+        targets, endpoints = _exact_horizon_log_return_targets(close, 3, "H1")
+        self.assertAlmostEqual(targets.loc[pd.Timestamp("2026-01-01T02:00:00Z")], 0.003)
+        self.assertTrue(pd.isna(targets.loc[pd.Timestamp("2026-01-01T03:00:00Z")]))
+        self.assertEqual(endpoints.loc[pd.Timestamp("2026-01-01T03:00:00Z")], pd.Timestamp("2026-01-01T06:00:00Z"))
+
+    def test_exact_horizon_targets_do_not_use_next_available_timestamp(self):
+        index = pd.DatetimeIndex(["2026-01-01T00:00:00Z","2026-01-01T01:00:00Z","2026-01-01T03:00:00Z","2026-01-01T04:00:00Z"])
+        close = pd.Series([1.0,1.1,1.2,1.3], index=index)
+        targets, _ = _exact_horizon_log_return_targets(close, 2, "H1")
+        self.assertTrue(pd.isna(targets.loc[index[0]]))
+        self.assertAlmostEqual(targets.loc[index[1]], np.log(1.2/1.1))
 
     def test_currency_ensemble_uses_bounded_cpu_profile(self):
         factories = _model_factories()

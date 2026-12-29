@@ -129,12 +129,27 @@ def fetch_candles(
             "close_time_utc": end.isoformat(),
             "volume_semantics": "Bybit linear perpetual contract base-asset volume; not OTC spot FX volume",
         })
-    candles.sort(key=lambda item: item["start_ms"])
+    # Normalize duplicate bucket rows before exposing them to the chart.
+    by_start: dict[int, dict[str, Any]] = {}
+    for candle in candles:
+        by_start[int(candle["start_ms"])] = candle
+    candles = [by_start[key] for key in sorted(by_start)]
     if not candles:
         raise BybitMarketDataError("bybit_returned_no_valid_candles")
 
     forming = [item for item in candles if item["is_forming"]]
+    completed = [item for item in candles if item["is_complete"]]
     latest = candles[-1]
+    source_server_time_ms = payload.get("time")
+    try:
+        source_server_time_ms = int(source_server_time_ms) if source_server_time_ms is not None else None
+    except (TypeError, ValueError, OverflowError):
+        source_server_time_ms = None
+    retrieved_at = datetime.now(timezone.utc)
+    source_response_age_seconds = (
+        max(0.0, (retrieved_at.timestamp() * 1000.0 - source_server_time_ms) / 1000.0)
+        if source_server_time_ms is not None else None
+    )
     result = {
         "status": "available",
         "symbol": "EUR/USD",
@@ -145,12 +160,17 @@ def fetch_candles(
         "underlying": "EUR/USD",
         "timeframe": tf,
         "candles": candles,
-        "candle_count": len(candles),
+        "candle_count": len(completed),
+        "completed_candle_count": len(completed),
+        "returned_candle_count": len(candles),
         "latest_candle": latest,
         "forming_candle": forming[-1] if forming else None,
         "latest_candle_is_forming": bool(latest["is_forming"]),
-        "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source_server_time_ms": payload.get("time"),
+        "retrieved_at_utc": retrieved_at.isoformat(),
+        "source_server_time_ms": source_server_time_ms,
+        "source_response_age_seconds": source_response_age_seconds,
+        "latest_candle_age_seconds": max(0.0, (retrieved_at.timestamp() - latest["start_ms"] / 1000.0)),
+        "last_completed_candle_time": completed[-1]["close_time_utc"] if completed else None,
         "source_semantics": {
             "price": "Bybit linear EURUSDUSDT last traded contract price",
             "not_spot": True,

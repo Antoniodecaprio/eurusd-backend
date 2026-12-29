@@ -9,10 +9,9 @@ from __future__ import annotations
 import logging
 import math
 import os
-from time import perf_counter
 from datetime import datetime, time, timedelta
-from typing import Any, Optional
 from time import perf_counter
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -264,6 +263,37 @@ def _timestamp_alignment(origin: pd.Timestamp, quality: dict) -> dict:
         }
 
 
+
+def _select_demo_signal(
+    terminal_probability_up: float,
+    recent_probability_up: Optional[float],
+    plans: dict,
+) -> tuple[str, Optional[dict], str]:
+    """Select an experimental manual-demo signal from path and barrier evidence.
+
+    This enables the forecast decision layer; it does not submit broker orders.
+    """
+    if recent_probability_up is None:
+        return "HOLD", None, "path_persistence_unavailable"
+    rules = {
+        "BUY": terminal_probability_up >= 0.55 and recent_probability_up >= 0.52,
+        "SELL": terminal_probability_up <= 0.45 and recent_probability_up <= 0.48,
+    }
+    for direction in ("BUY", "SELL"):
+        candidate = plans.get(direction)
+        if not rules[direction]:
+            continue
+        if not isinstance(candidate, dict) or candidate.get("status") != "candidate":
+            continue
+        probability = float(candidate.get("probability_tp_before_sl", 0.0))
+        reward_risk = float(candidate.get("net_reward_risk", 0.0))
+        decision_rule = candidate.get("decision_rule") or {}
+        minimum_probability = float(decision_rule.get("minimum_tp_before_sl_probability", 0.55))
+        minimum_rr = float(decision_rule.get("minimum_net_reward_risk", 1.25))
+        if probability >= minimum_probability and reward_risk >= minimum_rr:
+            return direction, candidate, "demo_signal_enabled_experimental"
+    return "HOLD", None, "directional_or_barrier_evidence_below_demo_threshold"
+
 def _validate_factor_path(result: Any, expected_steps: int) -> None:
     combined = result.get("combined_factors_prediction") if isinstance(result, dict) else None
     path = combined.get("path") if isinstance(combined, dict) else None
@@ -466,10 +496,11 @@ def timestamped_forecast_path(
             timings["trade_plan"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
             terminal = summary["path"][-1]
-            signal = "HOLD"
-            signal_gate_status = "blocked_until_out_of_sample_calibration"
-            block_reason = "uncalibrated_simulation_probabilities_and_first_touch_estimates"
             plans = trade_data["plans"] if trade_data else {}
+            signal, selected_candidate, signal_reason = _select_demo_signal(
+                float(terminal["probability_up"]), recent_up, plans,
+            )
+            signal_gate_status = "demo_signal_enabled_experimental"
             candidate_diagnostics = {}
             for direction, candidate in plans.items():
                 rule = candidate["decision_rule"]
@@ -482,6 +513,12 @@ def timestamped_forecast_path(
                     rejected.append("net_reward_non_positive")
                 candidate_diagnostics[direction] = {
                     "status": candidate["status"], "rejection_reasons": rejected,
+                    "directional_gate_passed": bool(
+                        (direction == "BUY" and terminal["probability_up"] >= 0.55
+                         and recent_up is not None and recent_up >= 0.52)
+                        or (direction == "SELL" and terminal["probability_up"] <= 0.45
+                            and recent_up is not None and recent_up <= 0.48)
+                    ),
                 }
             decision_diagnostics = {
                 "terminal_probability_up": float(terminal["probability_up"]),
@@ -491,31 +528,43 @@ def timestamped_forecast_path(
                 "persistence_buy_gate_passed": None if recent_up is None else bool(recent_up >= 0.52),
                 "persistence_sell_gate_passed": None if recent_up is None else bool(recent_up <= 0.48),
                 "candidate_diagnostics": candidate_diagnostics,
-                "selected_direction": None, "calibration_gate_passed": False,
-                "signal_gate_status": signal_gate_status, "signal_block_reason": block_reason,
+                "selected_direction": signal if signal in {"BUY", "SELL"} else None,
+                "calibration_gate_passed": False,
+                "calibration_gate_required_for_demo_signal": False,
+                "signal_gate_status": signal_gate_status,
+                "signal_block_reason": None if signal in {"BUY", "SELL"} else signal_reason,
+                "execution_enabled": False,
+                "execution_mode": "manual_demo_only",
             }
             if trade_data:
                 trade_plan = {
-                    "signal": signal, "status": "provisional_research_candidate" if any(
-                        item["status"] == "candidate" for item in plans.values()
-                    ) else "no_trade",
+                    "signal": signal,
+                    "status": "demo_signal" if signal in {"BUY", "SELL"} else (
+                        "provisional_research_candidate" if any(
+                            item["status"] == "candidate" for item in plans.values()
+                        ) else "no_trade"
+                    ),
                     "availability": "available", "signal_gate_status": signal_gate_status,
-                    "signal_block_reason": block_reason, "selected": None, "candidates": plans,
+                    "signal_block_reason": None if signal in {"BUY", "SELL"} else signal_reason,
+                    "selected": selected_candidate, "candidates": plans,
                     "entry_zone_reference": trade_data["entry_zone"],
                     "entry_zone_half_width_pips": trade_data["entry_buffer_pips"],
-                    "entry_note": "Research-feed reference zone, not executable. Recheck broker bid/ask, spread and slippage.",
+                    "entry_note": "Manual demo reference only; verify broker bid/ask, spread and slippage before placing an order.",
                     "barrier_basis": "completed_candle_ATR_14",
                     "stop_distance_pips": trade_data["stop_pips"],
                     "target_distance_pips": trade_data["target_pips"],
                     "first_touch_method": "empirical_atr_normalised_simulated_ohlc_ranges",
                     "intrabar_sequence": "same_candle_double_touches_are_ambiguous_and_not_counted_as_tp_first",
+                    "execution_enabled": False,
+                    "execution_mode": "manual_demo_only",
                 }
             else:
                 trade_plan = {
-                    "signal": signal, "status": "unavailable", "availability": "unavailable",
+                    "signal": "HOLD", "status": "unavailable", "availability": "unavailable",
                     "reason": section_status["trade_plan"]["reason"],
                     "signal_gate_status": signal_gate_status,
-                    "signal_block_reason": block_reason, "selected": None, "candidates": {},
+                    "signal_block_reason": "trade_plan_unavailable",
+                    "selected": None, "candidates": {}, "execution_enabled": False,
                 }
 
             if factor_scenarios is None:
@@ -612,7 +661,10 @@ def timestamped_forecast_path(
                     "last_completed_candle": quality.get("last_candle_close_utc"),
                     "limitations": metadata.get("limitations", []), "cache": metadata.get("cache"),
                 },
-                "trading_enabled": False,
+                "trading_enabled": True,
+                "signal_mode": "experimental_manual_demo",
+                "execution_enabled": False,
+                "execution_mode": "manual_demo_only",
             }
             response = _json_safe(response, counter)
             response["data_integrity"] = {

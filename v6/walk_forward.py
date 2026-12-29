@@ -1345,6 +1345,19 @@ def generate_timestamped_path_archive(
         reference = float(training["close"].iloc[-1])
         origin = training.index[-1] + delta
         target_times = [stamp + delta for stamp in future.index]
+        training_logs=np.log(pd.to_numeric(training["close"],errors="coerce").to_numpy(dtype=float))
+        training_horizon_returns=(
+            training_logs[horizon_bars:]-training_logs[:-horizon_bars]
+            if len(training_logs)>horizon_bars else np.asarray([],dtype=float)
+        )
+        baseline_has_history=len(training_horizon_returns)>=20
+        baseline_probability_up=(
+            float(np.mean(training_horizon_returns>0)) if baseline_has_history else 0.5
+        )
+        baseline_probability_method=(
+            "origin_specific_training_prevalence_same_horizon"
+            if baseline_has_history else "fixed_50_50_insufficient_training_history"
+        )
         try:
             fit = fit_adaptive(training["close"].to_numpy(dtype=float))
             simulated = simulate_adaptive_paths(
@@ -1457,6 +1470,8 @@ def generate_timestamped_path_archive(
                 "training_last_candle_open": training.index[-1].isoformat(),
                 "training_candle_count": int(len(training)),
                 "reference_price": reference,
+                "baseline_probability_up":baseline_probability_up,
+                "baseline_probability_method":baseline_probability_method,
                 "selected_model": fit["model"],
                 "forecast_path": summary["path"],
                 "simulation_method": (

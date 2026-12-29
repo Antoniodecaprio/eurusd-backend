@@ -159,3 +159,244 @@ def build_technical_context(candles: pd.DataFrame) -> dict[str, Any]:
         "reversal_risk_state": "elevated_context" if reversal_flags else "no_extreme_flag",
         "lookback_candles": int(len(frame)),
     }
+
+
+// ---------------------------------------------------------------------------
+/* Chart-analysis extension: causal indicators, confirmed structure and
+   automatically derived Fibonacci levels. This router is independent from
+   the forecast-path calculation so optional chart analysis can fail alone. */
+// ---------------------------------------------------------------------------
+from fastapi import APIRouter, HTTPException, Query
+
+chart_router = APIRouter()
+_PIP_SIZE = 0.0001
+
+
+def _chart_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/period, adjust=False, min_periods=period).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/period, adjust=False, min_periods=period).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out = 100.0 - 100.0 / (1.0 + rs)
+    return out.mask((loss == 0) & (gain > 0), 100.0).mask((gain == 0) & (loss > 0), 0.0)
+
+
+def _chart_indicators(frame: pd.DataFrame) -> tuple[dict[str, Any], dict[str, pd.Series]]:
+    """Calculate common chart studies; volume studies are conditional on data."""
+    o, h, l, c = (frame[x] for x in ("open", "high", "low", "close"))
+    prev = c.shift()
+    tr = pd.concat([h-l, (h-prev).abs(), (l-prev).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    ema = {n: c.ewm(span=n, adjust=False, min_periods=n).mean() for n in (20, 50, 200)}
+    sma = {n: c.rolling(n, min_periods=n).mean() for n in (20, 50)}
+    wma = c.rolling(20).apply(lambda x: float(np.dot(x, np.arange(1, 21))/210.0), raw=True)
+    rsi = _chart_rsi(c)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    macd_signal = macd.ewm(span=9, adjust=False).mean()
+    up, down = h.diff(), -l.diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    plus_di = 100*plus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr.replace(0, np.nan)
+    minus_di = 100*minus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean()/atr.replace(0, np.nan)
+    dx = 100*(plus_di-minus_di).abs()/(plus_di+minus_di).replace(0, np.nan)
+    adx = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    stoch_k = 100*(c-l.rolling(14).min())/(h.rolling(14).max()-l.rolling(14).min()).replace(0, np.nan)
+    stoch_d = stoch_k.rolling(3).mean()
+    typical = (h+l+c)/3
+    typical_mean = typical.rolling(20).mean()
+    typical_mad = typical.rolling(20).apply(lambda x: float(np.mean(np.abs(x-np.mean(x)))), raw=True)
+    cci = (typical-typical_mean)/(0.015*typical_mad.replace(0, np.nan))
+    bb_mid, bb_std = c.rolling(20).mean(), c.rolling(20).std(ddof=0)
+    bb_upper, bb_lower = bb_mid+2*bb_std, bb_mid-2*bb_std
+    kel_mid = c.ewm(span=20, adjust=False).mean()
+    kel_upper, kel_lower = kel_mid+2*atr, kel_mid-2*atr
+    don_upper, don_lower = h.rolling(20).max(), l.rolling(20).min()
+    tenkan = (h.rolling(9).max()+l.rolling(9).min())/2
+    kijun = (h.rolling(26).max()+l.rolling(26).min())/2
+    span_a, span_b = (tenkan+kijun)/2, (h.rolling(52).max()+l.rolling(52).min())/2
+    # Parabolic SAR. State updates use current and prior bars only.
+    sar_values = np.full(len(frame), np.nan)
+    if len(frame) > 2:
+        bull = bool(c.iloc[1] >= c.iloc[0])
+        ep = float(h.iloc[:2].max() if bull else l.iloc[:2].min())
+        sar_values[1] = float(l.iloc[:2].min() if bull else h.iloc[:2].max())
+        af, step, cap = 0.02, 0.02, 0.20
+        for i in range(2, len(frame)):
+            candidate = sar_values[i-1] + af*(ep-sar_values[i-1])
+            if bull:
+                candidate = min(candidate, float(l.iloc[i-1]), float(l.iloc[i-2]))
+                if float(l.iloc[i]) < candidate:
+                    bull, candidate, ep, af = False, ep, float(l.iloc[i]), step
+                elif float(h.iloc[i]) > ep:
+                    ep, af = float(h.iloc[i]), min(cap, af+step)
+            else:
+                candidate = max(candidate, float(h.iloc[i-1]), float(h.iloc[i-2]))
+                if float(h.iloc[i]) > candidate:
+                    bull, candidate, ep, af = True, ep, float(h.iloc[i]), step
+                elif float(l.iloc[i]) < ep:
+                    ep, af = float(l.iloc[i]), min(cap, af+step)
+            sar_values[i] = candidate
+    series = {
+        "sma_20":sma[20], "sma_50":sma[50], "wma_20":wma,
+        "ema_20":ema[20], "ema_50":ema[50], "ema_200":ema[200],
+        "rsi_14":rsi, "macd":macd, "macd_signal":macd_signal, "macd_histogram":macd-macd_signal,
+        "adx_14":adx, "plus_di_14":plus_di, "minus_di_14":minus_di,
+        "stochastic_k_14":stoch_k, "stochastic_d_3":stoch_d, "cci_20":cci, "atr_14":atr,
+        "bollinger_upper_20_2":bb_upper, "bollinger_middle_20":bb_mid, "bollinger_lower_20_2":bb_lower,
+        "keltner_upper_20_2atr":kel_upper, "keltner_middle_20":kel_mid, "keltner_lower_20_2atr":kel_lower,
+        "donchian_upper_20":don_upper, "donchian_lower_20":don_lower,
+        "ichimoku_tenkan_9":tenkan, "ichimoku_kijun_26":kijun,
+        "ichimoku_span_a_unshifted":span_a, "ichimoku_span_b_unshifted":span_b,
+        "parabolic_sar":pd.Series(sar_values, index=frame.index),
+    }
+    volume_note = "unavailable: provider supplied no volume field"
+    volume_profile = None
+    if "volume" in frame:
+        volume = pd.to_numeric(frame["volume"], errors="coerce")
+        if volume.notna().sum() >= 20 and (volume.dropna() >= 0).all():
+            volume = volume.fillna(0)
+            vwap = (typical*volume).rolling(24).sum()/volume.rolling(24).sum().replace(0, np.nan)
+            series["rolling_vwap_24"] = vwap
+            volume_note = "provider volume supplied; semantics are source-dependent and not consolidated spot-FX volume"
+            valid = volume > 0
+            if valid.sum() >= 20:
+                hist, edges = np.histogram(c[valid], bins=24, weights=volume[valid])
+                volume_profile = [{"lower":float(edges[i]),"upper":float(edges[i+1]),"volume":float(hist[i])} for i in range(len(hist))]
+    latest = {}
+    for name, values in series.items():
+        v = values.iloc[-1]
+        latest[name] = float(v) if pd.notna(v) and np.isfinite(v) else None
+    latest["volume_semantics"] = volume_note
+    latest["volume_profile_24_bins"] = volume_profile
+    return latest, series
+
+
+def _confirmed_chart_swings(frame: pd.DataFrame, left: int = 3, right: int = 3) -> list[dict[str, Any]]:
+    """Fractal pivots are only emitted after right-side bars have completed."""
+    highs, lows = frame.high.to_numpy(), frame.low.to_numpy()
+    found = []
+    for i in range(left, len(frame)-right):
+        hs, ls = highs[i-left:i+right+1], lows[i-left:i+right+1]
+        is_high = highs[i] == np.max(hs) and np.count_nonzero(hs == highs[i]) == 1
+        is_low = lows[i] == np.min(ls) and np.count_nonzero(ls == lows[i]) == 1
+        if is_high or is_low:
+            found.append({
+                "type":"swing_high" if is_high else "swing_low",
+                "price":float(highs[i] if is_high else lows[i]),
+                "pivot_time":frame.index[i].isoformat(),
+                "confirmed_at":frame.index[i+right].isoformat(),
+                "left_bars":left,"right_bars":right,
+            })
+    return found
+
+
+def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]) -> dict[str, Any]:
+    highs=[s for s in swings if s["type"]=="swing_high"]
+    lows=[s for s in swings if s["type"]=="swing_low"]
+    high=highs[-1] if highs else None
+    low=lows[-1] if lows else None
+    close=float(frame.close.iloc[-1])
+    state="range_or_unconfirmed"
+    if high and low:
+        if close > high["price"]: state="bullish_break_of_structure"
+        elif close < low["price"]: state="bearish_break_of_structure"
+        elif len(highs)>1 and len(lows)>1:
+            prior_high, prior_low=highs[-2], lows[-2]
+            if high["price"] < prior_high["price"] and low["price"] < prior_low["price"]:
+                state="lower_high_lower_low"
+            elif high["price"] > prior_high["price"] and low["price"] > prior_low["price"]:
+                state="higher_high_higher_low"
+    fib=None
+    if high and low and high["pivot_time"] != low["pivot_time"]:
+        lo,hi=sorted((low["price"],high["price"]))
+        span=hi-lo
+        if span>0:
+            upswing=low["pivot_time"] < high["pivot_time"]
+            ratios=(0.0,0.236,0.382,0.5,0.618,0.786,1.0)
+            fib={
+                "status":"descriptive_swing_levels",
+                "direction":"upswing" if upswing else "downswing",
+                "swing_low":low,"swing_high":high,
+                "retracements":[
+                    {"ratio":r,"price":float(hi-r*span if upswing else lo+r*span),
+                     "distance_from_close_pips":float(((hi-r*span if upswing else lo+r*span)-close)/_PIP_SIZE)}
+                    for r in ratios
+                ],
+                "extensions":[
+                    {"ratio":r,"price":float(lo+r*span if upswing else hi-r*span)}
+                    for r in (1.272,1.414,1.618,2.0,2.618)
+                ],
+                "warning":"Levels are descriptive projections from confirmed swings, not calibrated support, resistance or price targets.",
+            }
+    return {
+        "market_structure":state,"latest_confirmed_swing_high":high,"latest_confirmed_swing_low":low,
+        "confirmed_swings":swings[-100:],"fibonacci":fib,
+        "confirmation_policy":"A pivot is available only after three subsequent completed candles; pivot_time differs from confirmed_at.",
+    }
+
+
+def build_chart_analysis(candles: pd.DataFrame, *, include_indicator_series: bool = True) -> dict[str, Any]:
+    """Create the versioned chart contract from completed, validated OHLC candles."""
+    required={"open","high","low","close"}
+    if not isinstance(candles,pd.DataFrame) or not required.issubset(candles.columns):
+        raise TechnicalFeatureError("completed_ohlc_columns_required")
+    frame=candles.copy().sort_index()
+    if not isinstance(frame.index,pd.DatetimeIndex) or frame.index.has_duplicates:
+        raise TechnicalFeatureError("unique_datetime_index_required")
+    frame.index=frame.index.tz_localize("UTC") if frame.index.tz is None else frame.index.tz_convert("UTC")
+    for col in required: frame[col]=pd.to_numeric(frame[col],errors="coerce")
+    frame=frame.replace([np.inf,-np.inf],np.nan).dropna(subset=list(required))
+    valid=(frame[list(required)]>0).all(axis=1) & (frame.high>=frame[["open","close","low"]].max(axis=1)) & (frame.low<=frame[["open","close","high"]].min(axis=1))
+    frame=frame.loc[valid]
+    if len(frame)<60: raise TechnicalFeatureError("at_least_60_valid_completed_candles_required")
+    latest,series=_chart_indicators(frame)
+    swings=_confirmed_chart_swings(frame)
+    candles_out=[{"time":t.isoformat(),"open":float(r.open),"high":float(r.high),"low":float(r.low),"close":float(r.close)} for t,r in frame.iterrows()]
+    result={
+        "schema_version":"1.0","instrument":"EUR/USD","status":"ready",
+        "price_basis":"provider_completed_candle_close_not_executable_bid_ask",
+        "latest_completed_candle":frame.index[-1].isoformat(),"candle_count":len(frame),
+        "indicators_latest":latest,"structure":_chart_structure_fibonacci(frame,swings),
+        "candles":candles_out,
+        "limitations":[
+            "Technical indicators are descriptive and are not calibrated directional probabilities.",
+            "Spot FX has no consolidated exchange volume; tick/provider volume is not centralised traded volume.",
+            "Automatic Fibonacci levels use confirmed historical swings and are not validated predictive features.",
+        ],
+    }
+    if include_indicator_series:
+        result["indicator_series"]={name:[None if not np.isfinite(v) else float(v) for v in values.to_numpy(dtype=float)] for name,values in series.items()}
+    return result
+
+
+@chart_router.get("/v6/chart-analysis")
+def get_chart_analysis(
+    timeframe: str = Query("H1"),
+    limit: int = Query(500, ge=100, le=2000),
+    include_indicator_series: bool = Query(True),
+):
+    """Bounded chart-history and technical-analysis contract for the frontend."""
+    from .market_cache import fetch_timeframe
+    from .probabilistic_forecast import BAR_MINUTES
+    tf=timeframe.upper()
+    if tf not in BAR_MINUTES:
+        raise HTTPException(status_code=422, detail="unsupported_timeframe")
+    try:
+        candles,metadata=fetch_timeframe(tf,minimum_candles=min(limit,5000))
+        quality=metadata.get("quality",{})
+        if quality.get("ready") is False or quality.get("stale") is True:
+            raise TechnicalFeatureError("market_data_quality_gate_failed")
+        result=build_chart_analysis(candles.tail(limit),include_indicator_series=include_indicator_series)
+        result["timeframe"]=tf
+        result["data"]={
+            "source":metadata.get("source"),"quality":quality,
+            "retrieved_at_utc":metadata.get("retrieved_at_utc"),
+            "last_completed_candle_close_utc":metadata.get("last_completed_candle_close_utc"),
+            "stale_cache_fallback":metadata.get("stale_cache_fallback",False),
+            "limitations":metadata.get("limitations",[]),
+        }
+        return result
+    except TechnicalFeatureError as exc:
+        raise HTTPException(status_code=422,detail={"status":"chart_analysis_unavailable","reason":str(exc)}) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502,detail=f"chart_analysis_failed:{type(exc).__name__}") from exc

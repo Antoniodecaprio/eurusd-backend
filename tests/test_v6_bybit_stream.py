@@ -74,7 +74,8 @@ class BybitKlineStreamTests(unittest.TestCase):
                     "confirm": True, "timestamp": start + 30_000,
                 }],
             }
-            service.ingest(event, received_at=self.now)
+            received_at = datetime.fromtimestamp((start + 30_000) / 1000.0, tz=timezone.utc)
+            service.ingest(event, received_at=received_at)
         self.assertEqual(len(service.snapshot("M1")["candles"]), 3)
         self.assertEqual(service.status()["retained_candle_count"], 3)
 

@@ -918,6 +918,10 @@ def build_currency_features(
     eur_intraday = usd_intraday = pd.Series(np.nan, index=index)
     eur_dispersion = usd_dispersion = pd.Series(np.nan, index=index)
     eur_intraday_breadth = usd_intraday_breadth = pd.Series(np.nan, index=index)
+    # Retain slow official-series counts for diagnostics only. These are not
+    # substituted into intraday currency-strength returns or breadth.
+    eur_official = features.get("ecb_eur_strength_return", pd.Series(np.nan, index=index))
+    usd_official = features.get("ecb_usd_strength_return", pd.Series(np.nan, index=index))
     if len(eur_available) >= 2:
         eur_intraday, eur_dispersion, eur_intraday_breadth = _robust_cross_section(
             pair_returns[eur_available], 2

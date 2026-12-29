@@ -1,8 +1,8 @@
-"""Timestamped EUR/USD path endpoint for the V6 research API.
+"""Timestamped EUR/USD forecast path and experimental manual-demo signals.
 
-Uses the existing adaptive model fit, then simulates conditional paths. It is
-research output only: no broker executable quote, calibration certification,
-position sizing or order execution is implied.
+The endpoint produces conditional price distributions and BUY/SELL/HOLD demo
+signals from path and barrier evidence. It never submits broker orders; prices
+are research-feed references and signals remain subject to calibration review.
 """
 from __future__ import annotations
 

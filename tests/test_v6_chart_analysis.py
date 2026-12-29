@@ -51,6 +51,22 @@ class ChartAnalysisTests(unittest.TestCase):
             self.assertEqual(levels["reward_risk_before_costs"], 1.5)
             self.assertTrue(any("broker bid/ask" in item for item in levels["limitations"]))
 
+    def test_adx_and_directional_indicators_are_reported(self):
+        result = analyse_chart_candles(self._payload())
+        strength = result["trend_strength"]
+        self.assertIsNotNone(strength["adx14"])
+        self.assertGreaterEqual(strength["adx14"], 0.0)
+        self.assertGreaterEqual(strength["plus_di14"], 0.0)
+        self.assertGreaterEqual(strength["minus_di14"], 0.0)
+        self.assertIn(strength["classification"], {"strong_trend", "weak_or_range_bound", "warming"})
+
+    def test_conflicting_forming_flag_overrides_complete_flag(self):
+        payload = self._payload()
+        payload["candles"][-1]["is_complete"] = True
+        result = analyse_chart_candles(payload)
+        self.assertEqual(result["completed_candle_count"], 240)
+        self.assertEqual(result["data_quality"]["valid_completed_rows"], 240)
+
     def test_rsi_handles_zero_loss_and_flat_market_edges(self):
         rising = pd.Series([1.0 + i * 0.001 for i in range(30)])
         flat = pd.Series([1.0 for _ in range(30)])

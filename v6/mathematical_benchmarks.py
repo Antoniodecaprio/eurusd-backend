@@ -118,6 +118,7 @@ def _garch_t_forecast(
     horizon_bars: int = HORIZON_BARS,
     *,
     gjr: bool = False,
+    egarch: bool = False,
     simulations: int = 1500,
     seed: int = 20261229,
 ) -> dict[str, Any]:
@@ -133,9 +134,13 @@ def _garch_t_forecast(
     scaled = values * PIP_FACTOR
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        model = arch_model(
-            scaled, mean="Zero", vol="GARCH", p=1,
-            o=1 if gjr else 0, q=1, dist="t", rescale=False,
+        if gjr and egarch:
+        raise ValueError("garch_variant_must_be_exclusive")
+    volatility_model = "EGARCH" if egarch else "GARCH"
+    asymmetric_order = 1 if (gjr or egarch) else 0
+    model = arch_model(
+            scaled, mean="Zero", vol=volatility_model, p=1,
+            o=asymmetric_order, q=1, dist="t", rescale=False,
         )
         fitted = model.fit(
             disp="off", show_warning=False, options={"maxiter": 160}
@@ -148,34 +153,66 @@ def _garch_t_forecast(
     gamma = float(params.get("gamma[1]", 0.0)) if gjr else 0.0
     degrees = float(params.get("nu", np.nan))
     persistence = alpha + beta + 0.5 * gamma
+    if egarch:
+        # EGARCH evolves log conditional variance; positivity of omega/alpha
+        # is not required. The key persistence check is |beta| < 1.
+        stationarity_measure = abs(beta)
+        stable = stationarity_measure < 0.999
+    else:
+        stationarity_measure = persistence
+        stable = (
+            omega > 0 and alpha >= 0 and beta >= 0 and gamma >= 0
+            and persistence < 0.999
+        )
     if (
         convergence != 0
         or not np.isfinite([omega, alpha, beta, gamma, degrees]).all()
-        or omega <= 0 or alpha < 0 or beta < 0 or gamma < 0
-        or degrees <= 2.05 or persistence >= 0.999
+        or degrees <= 2.05
+        or not stable
     ):
         raise ValueError("garch_fit_failed_convergence_or_stationarity_gate")
 
-    conditional_vol = np.asarray(fitted.conditional_volatility, dtype=float)
-    variance_state = np.full(
-        max(500, int(simulations)), float(conditional_vol[-1] ** 2), dtype=float
-    )
-    if not np.isfinite(variance_state).all() or variance_state[0] <= 0:
-        raise ValueError("garch_last_conditional_variance_invalid")
     rng = np.random.default_rng(int(seed))
     standardizer = sqrt(degrees / (degrees - 2.0))
-    cumulative = np.zeros(len(variance_state), dtype=float)
-    for _ in range(int(horizon_bars)):
-        shock = rng.standard_t(degrees, size=len(cumulative)) / standardizer
-        epsilon = np.sqrt(np.maximum(variance_state, 1e-12)) * shock
-        cumulative += epsilon
-        variance_state = (
-            omega + alpha * epsilon ** 2 + beta * variance_state
-            + gamma * epsilon ** 2 * (epsilon < 0.0)
-        )
-        variance_state = np.maximum(variance_state, 1e-12)
+    if egarch:
+        def standardized_student_t(shape):
+            return rng.standard_t(degrees, size=shape) / standardizer
 
-    simulated = cumulative / PIP_FACTOR
+        simulated_forecast = fitted.forecast(
+            horizon=int(horizon_bars),
+            method="simulation",
+            simulations=max(500, int(simulations)),
+            reindex=False,
+            rng=standardized_student_t,
+        )
+        path_values = getattr(
+            getattr(simulated_forecast, "simulations", None), "values", None
+        )
+        if path_values is None:
+            raise ValueError("egarch_simulation_paths_unavailable")
+        paths = np.asarray(path_values, dtype=float)
+        if paths.ndim != 3 or paths.shape[-1] != int(horizon_bars):
+            raise ValueError("egarch_simulation_path_shape_invalid")
+        terminal_pips = np.sum(paths[-1], axis=1)
+        simulated = terminal_pips / PIP_FACTOR
+    else:
+        conditional_vol = np.asarray(fitted.conditional_volatility, dtype=float)
+        variance_state = np.full(
+            max(500, int(simulations)), float(conditional_vol[-1] ** 2), dtype=float
+        )
+        if not np.isfinite(variance_state).all() or variance_state[0] <= 0:
+            raise ValueError("garch_last_conditional_variance_invalid")
+        cumulative = np.zeros(len(variance_state), dtype=float)
+        for _ in range(int(horizon_bars)):
+            shock = rng.standard_t(degrees, size=len(cumulative)) / standardizer
+            epsilon = np.sqrt(np.maximum(variance_state, 1e-12)) * shock
+            cumulative += epsilon
+            variance_state = (
+                omega + alpha * epsilon ** 2 + beta * variance_state
+                + gamma * epsilon ** 2 * (epsilon < 0.0)
+            )
+            variance_state = np.maximum(variance_state, 1e-12)
+        simulated = cumulative / PIP_FACTOR
     quantile_values = np.quantile(simulated, QUANTILES)
     forecast_variance = float(np.mean(simulated ** 2))
     if not np.isfinite(forecast_variance) or forecast_variance <= 1e-12:
@@ -188,7 +225,11 @@ def _garch_t_forecast(
             f"q{int(q * 100):02d}": float(value)
             for q, value in zip(QUANTILES, quantile_values)
         },
-        "method": "GJR_GARCH_1_1_student_t_simulation" if gjr else "GARCH_1_1_student_t_simulation",
+        "method": (
+            "EGARCH_1_1_student_t_arch_simulation" if egarch else
+            "GJR_GARCH_1_1_student_t_simulation" if gjr else
+            "GARCH_1_1_student_t_simulation"
+        ),
         "training_observations": int(len(values)),
         "simulations": int(len(simulated)),
         "omega": omega,
@@ -196,9 +237,11 @@ def _garch_t_forecast(
         "gamma": gamma,
         "beta": beta,
         "persistence": float(persistence),
+        "stationarity_measure": float(stationarity_measure),
+        "stationarity_measure_definition": "abs(beta)" if egarch else "alpha + beta + 0.5*gamma",
         "degrees_of_freedom": degrees,
         "convergence_flag": convergence,
-        "stationarity_gate": "alpha + beta + 0.5*gamma < 0.999",
+        "stationarity_gate": "abs(beta) < 0.999" if egarch else "alpha + beta + 0.5*gamma < 0.999",
         "uses_future_observations": False,
     }
 
@@ -458,7 +501,7 @@ def evaluate_mathematical_benchmarks(
         garch_indexes = set(int(x) for x in np.unique(selected))
     model_names = (
         "ZERO_RETURN_EWMA", "SHRUNK_DRIFT_EWMA", "HAR_RV_ZERO_DRIFT",
-        "GARCH_T_ZERO_DRIFT", "GJR_GARCH_T_ZERO_DRIFT", "PAST_PREVALENCE",
+        "GARCH_T_ZERO_DRIFT", "GJR_GARCH_T_ZERO_DRIFT", "EGARCH_T_ZERO_DRIFT", "PAST_PREVALENCE",
     )
     rows_by_model = {name: [] for name in model_names}
     failures = {name: {} for name in model_names}
@@ -512,14 +555,16 @@ def evaluate_mathematical_benchmarks(
             failures["HAR_RV_ZERO_DRIFT"][key] = failures["HAR_RV_ZERO_DRIFT"].get(key, 0) + 1
 
         if origin_number in garch_indexes:
-            for gjr, name in (
-                (False, "GARCH_T_ZERO_DRIFT"),
-                (True, "GJR_GARCH_T_ZERO_DRIFT"),
+            for gjr, egarch, name in (
+                (False, False, "GARCH_T_ZERO_DRIFT"),
+                (True, False, "GJR_GARCH_T_ZERO_DRIFT"),
+                (False, True, "EGARCH_T_ZERO_DRIFT"),
             ):
                 try:
                     fitted = _garch_t_forecast(
-                        train_returns, horizon, gjr=gjr, simulations=1500,
-                        seed=20261229 + origin * (2 if gjr else 1),
+                        train_returns, horizon, gjr=gjr, egarch=egarch,
+                        simulations=1500,
+                        seed=20261229 + origin * (3 if egarch else 2 if gjr else 1),
                     )
                     rows_by_model[name].append({
                         **common,
@@ -584,7 +629,8 @@ def evaluate_mathematical_benchmarks(
             "promotion": "research-only: >=30 origins, positive Brier skill in both folds, paired bootstrap Brier lower 95% bound > 0, and QLIKE not worse",
             "limitations": [
                 "HAR uses rolling 24-observed-H1-bar blocks, not verified UTC or broker trading sessions.",
-                "GARCH/GJR are fit on a limited evenly spaced subset to bound CPU.",
+                "GARCH/GJR/EGARCH are fit on a limited evenly spaced subset to bound CPU.",
+
                 "EWMA and HAR predictive tails use a Gaussian approximation; coverage and pinball scores evaluate its adequacy.",
                 "GARCH/GJR Student-t terminal distributions are simulated and are not assumed calibrated.",
                 "No candidate changes the production Forecast Arena or main forecast endpoint.",

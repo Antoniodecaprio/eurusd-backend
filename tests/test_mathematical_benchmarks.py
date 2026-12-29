@@ -104,14 +104,14 @@ class MathematicalBenchmarkTests(unittest.TestCase):
             shock = rng.standard_t(7) / np.sqrt(7.0 / 5.0)
             returns[i] = np.sqrt(variance) * shock
             variance = omega + alpha * returns[i] ** 2 + beta * variance
-        for gjr in (False, True):
+        for gjr, egarch in ((False, False), (True, False), (False, True)):
             result = _garch_t_forecast(
-                returns, horizon_bars=72, gjr=gjr,
+                returns, horizon_bars=72, gjr=gjr, egarch=egarch,
                 simulations=500, seed=20261229,
             )
             self.assertGreater(result["variance"], 0.0)
             self.assertGreater(result["degrees_of_freedom"], 2.05)
-            self.assertLess(result["persistence"], 0.999)
+            self.assertLess(result["stationarity_measure"], 0.999)
             self.assertEqual(result["convergence_flag"], 0)
             self.assertIn("q05", result["quantiles"])
             self.assertIn("q95", result["quantiles"])

@@ -164,6 +164,8 @@ def build_chart_intelligence_payload(
             "forecast_path": "/v6/forecast-path",
             "currency_derived_forecast": "/v6/research/currency-forecast?timeframe=H1&horizon_bars=72",
             "forecast_validation": "/v6/walk-forward-model-validation",
+            "adaptive_accuracy": "/v6/adaptive-accuracy",
+            "outcome_validation": "/v6/outcome-validation",
             "path_backtest": "/v6/walk-forward-path-backtest",
             "market_quality": "/v6/market-quality",
             "provider_selected_chart_candles": "/v6/chart-candles",

@@ -337,7 +337,7 @@ def _chart_structure_fibonacci(frame: pd.DataFrame, swings: list[dict[str, Any]]
     clusters=[]
     for swing in swings[-80:]:
         price=float(swing["price"])
-        match=next((cluster for cluster in clusters if abs(cluster["mean_price"]-price)<=tolerance),None)
+        match=next((cluster for cluster in clusters if abs(float(np.mean(cluster["prices"]))-price)<=tolerance),None)
         if match is None:
             clusters.append({"prices":[price],"types":[swing["type"]],"confirmed_at":[swing["confirmed_at"]]})
         else:

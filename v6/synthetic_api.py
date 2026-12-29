@@ -155,6 +155,22 @@ def synthetic_fx_status():
     }
 
 
+@router.get("/v6/synthetic-fx/live")
+def synthetic_fx_live(
+    x_v6_synthetic_key: str | None = Header(None),
+):
+    """Expose fresh quote-level pip and currency-strength diagnostics to the app."""
+    _assert_synthetic_research_access(x_v6_synthetic_key)
+    from .synthetic_capture import get_capture_service
+    try:
+        return get_capture_service().live_market_snapshot()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"live_currency_snapshot_unavailable:{type(exc).__name__}",
+        ) from exc
+
+
 @router.get("/v6/synthetic-fx/candles")
 def synthetic_fx_candles(
     route: str = Query("GBP"),

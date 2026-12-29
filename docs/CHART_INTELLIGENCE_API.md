@@ -14,7 +14,7 @@ Supported timeframes are M15, H1, H4 and D1. Limit is 30–500 completed candles
 - `overlays.support_resistance`: nearest confirmed swing references from the existing chart-analysis module.
 - `overlays.atr_trade_references`: existing 1.0 ATR stop / 1.5 ATR target research reference. It is not an execution order and excludes actual broker costs.
 - `capabilities`: separates server-calculated studies, client-side manual drawing objects, and unavailable data-dependent features.
-- `linked_analytics`: points to the existing forecast-path, validation, backtest and market-quality endpoints.
+- `linked_analytics`: points to the existing forecast-path, adaptive accuracy, outcome validation, path backtest, currency-intelligence, synthetic-FX and market-quality endpoints.
 
 ## Currency-derived factor read path
 

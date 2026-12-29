@@ -86,9 +86,29 @@ def build_chart_intelligence_payload(
     """Compose the stable frontend chart contract from validated market data."""
     if frame is None or frame.empty:
         raise ValueError("chart_requires_nonempty_candles")
-    ordered = frame.sort_index()
-    if not ordered.index.is_unique or not ordered.index.is_monotonic_increasing:
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 30 <= limit <= 500:
+        raise ValueError("chart_limit_must_be_between_30_and_500")
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(frame.columns):
+        raise ValueError("chart_candles_missing_ohlc_columns")
+    if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
         raise ValueError("chart_candles_must_be_unique_and_chronological")
+    try:
+        parsed_index = pd.DatetimeIndex(pd.to_datetime(frame.index, utc=True, errors="raise"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("chart_candle_timestamps_must_be_valid") from exc
+    if parsed_index.has_duplicates or not parsed_index.is_monotonic_increasing:
+        raise ValueError("chart_candles_must_be_unique_and_chronological")
+    ordered = frame.copy()
+    ordered.index = parsed_index
+    values = ordered[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("chart_ohlc_must_be_positive_and_finite")
+    opens, highs, lows, closes = (values[:, i] for i in range(4))
+    if ((highs < np.maximum.reduce([opens, lows, closes])).any()
+            or (lows > np.minimum.reduce([opens, highs, closes])).any()):
+        raise ValueError("chart_ohlc_relationships_invalid")
+    ordered[["open", "high", "low", "close"]] = values
     selected = ordered.tail(limit)
     candles = [
         {
@@ -109,14 +129,24 @@ def build_chart_intelligence_payload(
         "candles": candles,
     })
     quality = metadata.get("quality") or {}
-    if quality.get("stale") is True:
+    stale_fallback = bool(
+        metadata.get("stale_cache_fallback")
+        or quality.get("stale") is True
+        or quality.get("source_cache_fallback") is True
+    )
+    session_status = str(quality.get("market_session_status") or "").strip().lower()
+    if stale_fallback:
         market_status = "stale"
-    elif quality.get("market_session_status") not in (None, "open"):
+    elif session_status in {"closed", "market_closed", "weekend", "holiday"}:
         market_status = "market_closed"
     elif quality.get("ready") is True:
         market_status = "ready"
     else:
         market_status = "not_ready"
+    latest_close = (
+        quality.get("last_candle_close_utc")
+        or metadata.get("last_completed_candle_close_utc")
+    )
     return {
         "schema_version": "1.0",
         "service": "eurusd-v6-chart-intelligence",
@@ -129,8 +159,10 @@ def build_chart_intelligence_payload(
             "returned_candle_count": len(candles),
             "total_available_candle_count": int(len(ordered)),
             "latest_completed_candle_open_utc": candles[-1]["time"],
-            "latest_completed_candle_close_utc": quality.get("last_candle_close_utc"),
+            "latest_completed_candle_close_utc": latest_close,
             "reference_price": candles[-1]["close"],
+            "alignment_key": latest_close,
+            "alignment_semantics": "join_forecast_origin_to_last_completed_candle_close_utc_not_candle_open",
             "price_semantics": "last_completed_research_candle_close_not_executable_bid_ask",
         },
         "provenance": {
@@ -146,6 +178,9 @@ def build_chart_intelligence_payload(
             "provider_cache_age_seconds": metadata.get("provider_cache_age_seconds"),
             "persistent_snapshot_id": metadata.get("persistent_snapshot_id"),
             "quality": quality,
+            "stale_cache_fallback": stale_fallback,
+            "market_session_status": quality.get("market_session_status", "unknown"),
+            "last_completed_candle_close_utc": latest_close,
             "limitations": metadata.get("limitations", []),
             "broker_alignment_verified": quality.get("broker_alignment_verified", False),
         },

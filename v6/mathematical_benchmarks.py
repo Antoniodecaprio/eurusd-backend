@@ -335,14 +335,43 @@ def _skill_report(candidate_rows: list[dict[str, Any]], baseline_rows: list[dict
     ]:
         b, c = baseline_metrics.get(key), candidate_metrics.get(key)
         skill[metric] = float(1.0 - c / b) if b is not None and c is not None and b > 0 else None
-    bootstrap = {}
-    for key in ("brier_score", "rmse_return_pips", "qlike"):
-        bootstrap[key] = _moving_block_bootstrap_improvement(
-            np.asarray([row[key] for row in base]),
-            np.asarray([row[key] for row in common]),
-            block_length=3,
-            seed=20261229 + len(key),
-        )
+    base_brier = np.asarray([
+        (float(row["probability_up"]) - float(row["actual_up"])) ** 2
+        for row in base
+    ])
+    candidate_brier = np.asarray([
+        (float(row["probability_up"]) - float(row["actual_up"])) ** 2
+        for row in common
+    ])
+    base_squared_error = np.asarray([
+        ((float(row["mean"]) - float(row["actual_return"])) * PIP_FACTOR) ** 2
+        for row in base
+    ])
+    candidate_squared_error = np.asarray([
+        ((float(row["mean"]) - float(row["actual_return"])) * PIP_FACTOR) ** 2
+        for row in common
+    ])
+    base_qlike = np.asarray([
+        np.log(max(float(row["variance"]), 1e-12))
+        + float(row["realized_variance"]) / max(float(row["variance"]), 1e-12)
+        for row in base
+    ])
+    candidate_qlike = np.asarray([
+        np.log(max(float(row["variance"]), 1e-12))
+        + float(row["realized_variance"]) / max(float(row["variance"]), 1e-12)
+        for row in common
+    ])
+    bootstrap = {
+        "brier_score": _moving_block_bootstrap_improvement(
+            base_brier, candidate_brier, block_length=3, seed=20261229,
+        ),
+        "squared_return_error": _moving_block_bootstrap_improvement(
+            base_squared_error, candidate_squared_error, block_length=3, seed=20261230,
+        ),
+        "qlike": _moving_block_bootstrap_improvement(
+            base_qlike, candidate_qlike, block_length=3, seed=20261231,
+        ),
+    }
     n = len(common)
     fold_boundary = n // 2
     folds = []

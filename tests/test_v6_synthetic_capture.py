@@ -647,6 +647,67 @@ class SyntheticCaptureTests(unittest.TestCase):
         self.assertIn("request_started_at_utc", timing)
         self.assertIn("request_completed_at_utc", timing)
 
+    def test_live_market_snapshot_reports_direct_pips_and_timestamped_currency_strength(self):
+        service = SyntheticCaptureService(enabled=False)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        event_now = now - timedelta(seconds=1)
+        receipt_now = now - timedelta(milliseconds=500)
+        symbols = {
+            "EURGBP": ("EUR", "GBP", 0.8550, 0.00008, 1.0),
+            "EURJPY": ("EUR", "JPY", 160.0, 0.0100, 1.0),
+            "EURCHF": ("EUR", "CHF", 0.9500, 0.00010, 1.0),
+            "USDJPY": ("USD", "JPY", 147.0, 0.0060, 1.0),
+            "USDCHF": ("USD", "CHF", 0.8800, 0.00004, 1.0),
+            "GBPUSD": ("GBP", "USD", 1.2700, -0.00006, -1.0),
+            "EURUSD": ("EUR", "USD", 1.0800, 0.00030, 1.0),
+        }
+        for symbol, (base, quote, mid_now, delta, sign) in symbols.items():
+            history = []
+            for horizon in (900, 300, 60):
+                stamp = event_now - timedelta(seconds=horizon + 5)
+                reference_mid = mid_now - (delta if symbol == "EURUSD" else sign * delta)
+                spread = 0.00002 if quote not in {"JPY"} else 0.02
+                history.append(FXQuote(
+                    base, quote, reference_mid - spread / 2,
+                    reference_mid + spread / 2, stamp,
+                    "BiQuote:ScoreCM.com", stamp + timedelta(milliseconds=100),
+                ))
+            spread_now = 0.00002 if quote not in {"JPY"} else 0.02
+            current = FXQuote(
+                base, quote, mid_now - spread_now / 2,
+                mid_now + spread_now / 2, event_now,
+                "BiQuote:ScoreCM.com", receipt_now,
+            )
+            history.append(current)
+            service._history[symbol] = history
+            service._latest[symbol] = current
+
+        result = service.live_market_snapshot()
+        self.assertEqual(result["status"], "live")
+        self.assertEqual(result["direct_eurusd"]["status"], "fresh")
+        for horizon in ("1m", "5m", "15m"):
+            self.assertEqual(result["pip_changes"][horizon]["status"], "available")
+            self.assertEqual(result["currency_strength"][horizon]["status"], "available")
+            self.assertGreaterEqual(result["currency_strength"][horizon]["eur"]["coverage"], 2)
+            self.assertGreaterEqual(result["currency_strength"][horizon]["usd"]["coverage"], 2)
+        self.assertEqual(result["synthetic_routes"]["GBP"]["status"], "available")
+        self.assertFalse(result["trading_enabled"])
+        self.assertIn("not_independent", result["synthetic_routes"]["GBP"]["source_independence_status"])
+        self.assertIn("not persisted", result["limitations"][-1])
+
+    def test_live_market_snapshot_fails_closed_on_stale_or_unverified_direct_quote(self):
+        service = SyntheticCaptureService(enabled=False)
+        old = datetime.now(timezone.utc) - timedelta(minutes=2)
+        service._latest["EURUSD"] = FXQuote(
+            "EUR", "USD", 1.0800, 1.0802, old,
+            "BiQuote:ScoreCM.com", None,
+        )
+        service._history["EURUSD"] = [service._latest["EURUSD"]]
+        result = service.live_market_snapshot()
+        self.assertEqual(result["status"], "stale_or_unavailable")
+        self.assertFalse(result["direct_eurusd"]["fresh_for_live_analysis"])
+        self.assertEqual(result["pip_changes"]["1m"]["status"], "unavailable")
+
     def test_disabled_service_does_not_start_thread(self):
         service = SyntheticCaptureService(enabled=False)
         service.start()

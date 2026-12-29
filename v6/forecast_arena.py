@@ -100,7 +100,15 @@ def _non_overlapping_forecast_records(records: list[dict[str, Any]]) -> list[dic
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue
-        if (record.get("outcome") or {}).get("status") == "scored":
+        outcome = record.get("outcome") or {}
+        models = outcome.get("models") or {}
+        # Older persisted/test vintages may not have a top-level outcome status;
+        # accept them only when at least one model has an explicit scored result.
+        has_scored_model = any(
+            isinstance(item, dict) and item.get("status") == "scored"
+            for item in models.values()
+        )
+        if outcome.get("status") == "scored" or (outcome.get("status") is None and has_scored_model):
             ordered.append((issued, record))
     ordered.sort(key=lambda pair: pair[0])
     selected = []
@@ -937,7 +945,7 @@ def _build_reference_challengers(
         variance = float(ewma_horizon_variance)
         if not np.isfinite(variance) or variance <= 1e-12:
             raise ValueError("independent_ewma_variance_unavailable")
-        from math import log
+        from math import log, sqrt
         from statistics import NormalDist
         centre, sigma = log(float(spot)), sqrt(variance)
         z50, z90 = NormalDist().inv_cdf(0.75), NormalDist().inv_cdf(0.95)

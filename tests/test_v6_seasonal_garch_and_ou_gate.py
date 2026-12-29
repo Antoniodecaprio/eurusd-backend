@@ -228,6 +228,7 @@ class ChartAnalysisTests(unittest.TestCase):
         self.assertIn("fibonacci",result["structure"])
         self.assertIn("support_resistance_levels",result["structure"])
         self.assertIn("previous_bar_pivots",result["structure"])
+        self.assertIn(result["structure"]["market_structure_event"],{"none","bullish_break_of_structure","bearish_break_of_structure","bullish_change_of_character","bearish_change_of_character"})
         self.assertEqual(result["structure"]["previous_bar_pivots"]["method"],"classic_floor_pivots_from_previous_completed_candle")
         self.assertIn("not calibrated", " ".join(result["limitations"]))
 

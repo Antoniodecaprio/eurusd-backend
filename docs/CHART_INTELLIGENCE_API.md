@@ -33,7 +33,7 @@ Currency-derived intelligence remains a separate model/data product. Do not infe
 - Fibonacci and swing levels are descriptive objects, not standalone signals.
 - Technical studies are descriptive and are not calibrated probabilities.
 - `trading_enabled` and `execution_enabled` remain false.
-- If market quality is not ready, the payload says `market.status=not_ready`; the frontend must display that state rather than presenting the data as live/validated.
+- Market state is explicit: `ready`, `market_closed`, `stale` or `not_ready`. The frontend must preserve the returned state rather than presenting every non-empty candle array as live/validated.
 
 ## Frontend integration requirements
 1. Treat `schema_version` as the contract version.

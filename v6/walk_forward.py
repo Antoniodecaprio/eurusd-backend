@@ -1441,6 +1441,11 @@ def generate_timestamped_path_archive(
                     realised_trade_outcome["gross_pips_at_exit"] = gross_pips
                     realised_trade_outcome["round_trip_cost_assumption_pips"] = float(round_trip_cost_pips)
                     realised_trade_outcome["net_pips_at_exit"] = float(gross_pips-round_trip_cost_pips)
+                    # Retain the previous field names for existing API clients;
+                    # their values now reflect the observed OHLC exit, including gaps.
+                    realised_trade_outcome["gross_pips_at_barrier"] = gross_pips
+                    realised_trade_outcome["net_pips_at_barrier"] = float(gross_pips-round_trip_cost_pips)
+                    realised_trade_outcome["legacy_pnl_field_note"] = "Legacy barrier field names are retained; values now use observed OHLC gap exits where applicable."
                     realised_trade_outcome["net_r_multiple"] = float(
                         (gross_pips-round_trip_cost_pips)/(stop_pips+round_trip_cost_pips)
                     )
@@ -1531,6 +1536,7 @@ def generate_timestamped_path_archive(
             "round_trip_cost_pips": float(cost_pips),
             "resolved_trade_count": int(values.size),
             "total_net_pips_at_exit": float(values.sum()) if values.size else None,
+            "total_net_pips_at_barrier": float(values.sum()) if values.size else None,  # legacy alias
             "average_net_pips_per_resolved_trade": float(values.mean()) if values.size else None,
             "net_win_rate": float(np.mean(values > 0)) if values.size else None,
             "profit_factor": float(gains / losses) if losses > 0 else None,

@@ -70,6 +70,7 @@ class ChartAnalysisTests(unittest.TestCase):
         self.assertGreater(rows[-1]["atr14"], 0)
         self.assertGreaterEqual(rows[-1]["rsi14"], 0)
         self.assertLessEqual(rows[-1]["rsi14"], 100)
+        self.assertEqual(rows[-1]["time"], result["as_of_candle"])
 
     def test_conflicting_forming_flag_overrides_complete_flag(self):
         payload = self._payload()

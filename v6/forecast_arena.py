@@ -41,21 +41,19 @@ def _iso(value: datetime) -> str:
 
 def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float | None = None) -> dict[str, Any]:
     """Independent zero-mean RiskMetrics EWMA variance benchmark."""
-    from .mathematical_benchmarks import EWMA_LAMBDA, _ewma_one_bar_variance
+    from .mathematical_benchmarks import EWMA_LAMBDA, _ewma_horizon_variance
     decay = EWMA_LAMBDA if decay is None else float(decay)
     values = np.asarray(prices, dtype=float).reshape(-1)
     if len(values) < 31 or not np.isfinite(values).all() or np.any(values <= 0):
         raise ValueError("random_walk_ewma_benchmark_insufficient_prices")
     returns = np.diff(np.log(values))
-    one_bar = _ewma_one_bar_variance(returns, decay=decay)
+    forecast = _ewma_horizon_variance(
+        returns, horizon_bars=int(horizon_bars), decay=decay
+    )
     return {
-        "one_bar_variance": float(one_bar),
-        "horizon_variance": float(int(horizon_bars) * one_bar),
-        "horizon_bars": int(horizon_bars),
-        "decay": float(decay),
+        **forecast,
         "training_return_count": int(len(returns)),
-        "method": "independent_RiskMetrics_zero_mean_EWMA",
-        "uses_future_observations": False,
+        "method": "independent_RiskMetrics_zero_mean_EWMA_expected_integrated_variance",
     }
 
 

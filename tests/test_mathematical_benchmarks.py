@@ -3,8 +3,8 @@ import numpy as np
 import pandas as pd
 
 from v6.mathematical_benchmarks import (
-    _ewma_one_bar_variance, _har_rv_forecast, _garch_t_forecast,
-    _past_only_volatility_regime, _laplace_smoothed_prevalence,
+    _ewma_one_bar_variance, _ewma_horizon_variance, _har_rv_forecast, _garch_t_forecast,
+    _validate_h1_timestamps, _past_only_volatility_regime, _laplace_smoothed_prevalence,
     EWMA_LAMBDA, DAILY_EWMA_LAMBDA, H1_BARS_PER_ACTIVE_DAY,
     _moving_block_bootstrap_improvement, _skill_report, _wilson_lower_bound,
     _probability_skill_comparison,
@@ -50,6 +50,33 @@ class MathematicalBenchmarkTests(unittest.TestCase):
         self.assertAlmostEqual(balanced["probability_up"], 0.5)
         self.assertLess(all_up["probability_up"], 1.0)
         self.assertGreater(all_down["probability_up"], 0.0)
+
+    def test_ewma_horizon_variance_accounts_for_expected_mean_reversion(self):
+        returns = np.r_[np.full(450, 0.0002), np.full(50, 0.0015)]
+        result = _ewma_horizon_variance(returns, horizon_bars=72)
+        self.assertGreater(result["one_bar_variance"], result["long_run_variance"])
+        self.assertLess(result["horizon_variance"], 72 * result["one_bar_variance"])
+        self.assertGreater(result["horizon_variance"], 72 * result["long_run_variance"])
+
+    def test_ewma_horizon_variance_is_causal(self):
+        rng = np.random.default_rng(109)
+        returns = rng.normal(0.0, 0.0006, 700)
+        first = _ewma_horizon_variance(returns[:500], horizon_bars=72)
+        changed_future = returns.copy()
+        changed_future[500:] *= 20.0
+        replay = _ewma_horizon_variance(changed_future[:500], horizon_bars=72)
+        self.assertAlmostEqual(first["horizon_variance"], replay["horizon_variance"])
+
+    def test_timestamp_validator_accepts_verified_christmas_early_close(self):
+        index = pd.DatetimeIndex(["2026-12-24T21:00:00Z", "2026-12-27T22:00:00Z", "2026-12-27T23:00:00Z"])
+        quality = _validate_h1_timestamps(index)
+        self.assertEqual(quality["recognised_holiday_session_gap_count"], 1)
+        self.assertEqual(quality["weekend_session_gap_count"], 0)
+
+    def test_timestamp_validator_rejects_arbitrary_thursday_73_hour_gap(self):
+        index = pd.DatetimeIndex(["2026-06-25T21:00:00Z", "2026-06-28T22:00:00Z"])
+        with self.assertRaisesRegex(ValueError, "unexplained_h1_timestamp_gaps"):
+            _validate_h1_timestamps(index)
 
     def test_ewma_variance_is_causal_and_positive(self):
         rng = np.random.default_rng(10)

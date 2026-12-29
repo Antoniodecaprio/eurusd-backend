@@ -43,17 +43,27 @@ def _validate_h1_timestamps(index: pd.DatetimeIndex) -> dict[str, Any]:
     deltas = np.diff(utc.asi8) / 3.6e12
     invalid = []
     weekend_gaps = []
+    holiday_gaps = []
     for i, hours in enumerate(deltas):
         if abs(float(hours) - 1.0) <= (1.0 / 60.0):
             continue
         start, end = utc[i], utc[i + 1]
-        weekend_closed = (
+        ordinary_weekend_closed = (
             30.0 <= float(hours) <= 96.0
             and start.weekday() in (4, 5)
             and end.weekday() in (6, 0, 1)
         )
-        if weekend_closed:
+        # EUR/USD may close early for Christmas. Allow this longer gap only
+        # when explicitly anchored on 24/25 December, not any Thursday closure.
+        christmas_session_closed = (
+            60.0 <= float(hours) <= 96.0
+            and (start.month, start.day) in {(12, 24), (12, 25)}
+            and end.weekday() in (6, 0, 1)
+        )
+        if ordinary_weekend_closed:
             weekend_gaps.append(float(hours))
+        elif christmas_session_closed:
+            holiday_gaps.append(float(hours))
         else:
             invalid.append({
                 "start": start.isoformat(),
@@ -71,6 +81,8 @@ def _validate_h1_timestamps(index: pd.DatetimeIndex) -> dict[str, Any]:
         "intraday_gap_count": 0,
         "weekend_session_gap_count": len(weekend_gaps),
         "weekend_session_gap_hours": weekend_gaps[:20],
+        "recognised_holiday_session_gap_count": len(holiday_gaps),
+        "recognised_holiday_session_gap_hours": holiday_gaps[:20],
         "timezone": "UTC",
     }
 
@@ -193,7 +205,7 @@ def _past_only_volatility_regime(
 
 
 def _ewma_one_bar_variance(returns: np.ndarray, decay: float = EWMA_LAMBDA) -> float:
-    """RiskMetrics-style zero-mean EWMA conditional variance."""
+    """RiskMetrics-style zero-mean EWMA conditional variance after the last return."""
     values = np.asarray(returns, dtype=float).reshape(-1)
     if len(values) < 30 or not np.isfinite(values).all():
         raise ValueError("ewma_insufficient_or_invalid_returns")
@@ -207,6 +219,43 @@ def _ewma_one_bar_variance(returns: np.ndarray, decay: float = EWMA_LAMBDA) -> f
     if not np.isfinite(variance) or variance <= 1e-14:
         variance = max(float(np.var(values, ddof=1)), 1e-12)
     return float(variance)
+
+
+def _ewma_horizon_variance(
+    returns: np.ndarray,
+    horizon_bars: int = HORIZON_BARS,
+    decay: float = EWMA_LAMBDA,
+) -> dict[str, Any]:
+    """Expected integrated H-bar variance under mean-reverting EWMA forecasts."""
+    values = np.asarray(returns, dtype=float).reshape(-1)
+    horizon = int(horizon_bars)
+    lam = float(decay)
+    if horizon < 1:
+        raise ValueError("ewma_horizon_must_be_positive")
+    if not 0.0 < lam < 1.0:
+        raise ValueError("ewma_decay_must_be_between_zero_and_one")
+    one_bar = _ewma_one_bar_variance(values, decay=lam)
+    long_run = float(np.mean(values ** 2))
+    if not np.isfinite(long_run) or long_run <= 1e-14:
+        long_run = max(float(np.var(values, ddof=1)), 1e-12)
+    powers = np.power(lam, np.arange(horizon, dtype=float))
+    expected_path = long_run + (one_bar - long_run) * powers
+    integrated = float(np.sum(expected_path))
+    if not np.isfinite(integrated) or integrated <= 1e-12:
+        raise ValueError("ewma_integrated_horizon_variance_invalid")
+    return {
+        "one_bar_variance": float(one_bar),
+        "long_run_variance": float(long_run),
+        "horizon_variance": integrated,
+        "horizon_bars": horizon,
+        "decay": lam,
+        "mean_future_bar_variance": float(integrated / horizon),
+        "terminal_expected_variance": float(expected_path[-1]),
+        "method": "RiskMetrics_EWMA_expected_integrated_variance_with_long_run_reversion",
+        "uses_future_observations": False,
+        "assumption": "future squared returns have expectation equal to the training-period long-run second moment",
+    }
+
 
 
 def _har_rv_forecast(
@@ -604,6 +653,18 @@ def _moving_block_bootstrap_improvement(
             "lower_95": None, "upper_95": None,
         }
     length = max(1, min(int(block_length), n))
+    independent_blocks = n // length
+    if independent_blocks < 12:
+        return {
+            "status": "insufficient_independent_blocks",
+            "n": n,
+            "block_length_origins": length,
+            "independent_blocks": int(independent_blocks),
+            "minimum_independent_blocks": 12,
+            "mean_improvement": float(np.mean(difference)),
+            "lower_95": None,
+            "upper_95": None,
+        }
     rng = np.random.default_rng(seed)
     n_blocks = int(np.ceil(n / length))
     offsets = np.arange(length)

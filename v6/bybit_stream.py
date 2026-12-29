@@ -31,6 +31,8 @@ INTERVALS = {
 INTERVAL_TO_TIMEFRAME = {value[0]: key for key, value in INTERVALS.items()}
 MAX_CANDLES_PER_TIMEFRAME = 3
 STREAM_STALE_AFTER_SECONDS = 90
+MAX_EVENT_AGE_SECONDS = 90
+MAX_EVENT_FUTURE_SKEW_SECONDS = 5
 
 
 def parse_kline_message(
@@ -84,6 +86,14 @@ def parse_kline_message(
             continue
         if start_ms > int(now.timestamp() * 1000) + 1000:
             continue
+        if event_timestamp_ms <= 0 or server_timestamp_ms <= 0:
+            continue
+        event_age_seconds = now.timestamp() - event_timestamp_ms / 1000.0
+        if (
+            event_age_seconds > MAX_EVENT_AGE_SECONDS
+            or event_age_seconds < -MAX_EVENT_FUTURE_SKEW_SECONDS
+        ):
+            continue
         prices = list(values.values())
         if (
             not all(isfinite(value) and value > 0 for value in prices)
@@ -108,6 +118,7 @@ def parse_kline_message(
             "confirm": confirm,
             "event_timestamp_ms": event_timestamp_ms,
             "server_timestamp_ms": server_timestamp_ms,
+            "source_event_age_seconds_at_receipt": round(max(0.0, event_age_seconds), 3),
             "received_at_utc": now.isoformat(),
             "provider": "Bybit",
             "provider_family": "bybit_linear",
@@ -211,25 +222,42 @@ class BybitKlineStreamService:
             self._update(invalid_candles_rejected=self._state.get("invalid_candles_rejected", 0) + len(updates))
         return accepted
 
-    def snapshot(self, timeframe: str) -> dict[str, Any]:
+    def snapshot(
+        self,
+        timeframe: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
         tf = str(timeframe).strip().upper()
         if tf not in INTERVALS:
             raise ValueError(f"Unsupported Bybit stream timeframe: {timeframe}")
-        now = datetime.now(timezone.utc)
-        now_mono = monotonic()
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("snapshot_clock_must_be_timezone_aware")
+        current = current.astimezone(timezone.utc)
         with self._lock:
             rows = [dict(row) for row in self._candles[tf].values()]
             state = dict(self._state)
         latest = rows[-1] if rows else None
-        received_age = None
+        received_age = source_event_age = None
         if latest:
             try:
                 stamp = datetime.fromisoformat(latest["received_at_utc"].replace("Z", "+00:00"))
-                received_age = max(0.0, (now - stamp).total_seconds())
-            except (TypeError, ValueError):
+                received_age = max(0.0, (current - stamp).total_seconds())
+                source_event_age = max(
+                    0.0,
+                    current.timestamp() - int(latest["event_timestamp_ms"]) / 1000.0,
+                )
+            except (KeyError, TypeError, ValueError, OverflowError):
                 pass
         connected = bool(state.get("connected"))
-        stream_fresh = bool(latest and received_age is not None and received_age <= STREAM_STALE_AFTER_SECONDS)
+        stream_fresh = bool(
+            latest
+            and received_age is not None
+            and source_event_age is not None
+            and received_age <= STREAM_STALE_AFTER_SECONDS
+            and source_event_age <= MAX_EVENT_AGE_SECONDS
+        )
         return {
             "enabled": self.enabled,
             "status": "fresh" if stream_fresh else "stale" if latest else state.get("status"),
@@ -243,6 +271,7 @@ class BybitKlineStreamService:
             "latest_candle": latest,
             "forming_candle": next((row for row in reversed(rows) if row.get("is_forming")), None),
             "latest_event_received_age_seconds": received_age,
+            "latest_source_event_age_seconds": source_event_age,
             "last_message_at_utc": state.get("last_message_at_utc"),
             "last_error": state.get("last_error"),
             "state": state,
@@ -262,6 +291,7 @@ class BybitKlineStreamService:
             import websocket
         except ImportError:
             self._update(status="dependency_missing", last_error="websocket_client_dependency_missing")
+            LOGGER.error("Bybit Kline WebSocket unavailable: websocket-client dependency missing")
             return
 
         topics = [f"kline.{interval}.{SYMBOL}" for interval, _seconds in INTERVALS.values()]
@@ -285,6 +315,7 @@ class BybitKlineStreamService:
                 with self._lock:
                     self._socket = socket
                 socket.send(json.dumps({"op": "subscribe", "args": topics}))
+                LOGGER.info("Bybit Kline WebSocket connected; subscription requested topics=%s", len(topics))
                 self._update(
                     status="connected",
                     connected=True,
@@ -313,7 +344,12 @@ class BybitKlineStreamService:
                             messages_received=self._state.get("messages_received", 0) + 1,
                         )
                         if message.get("op") == "subscribe" and message.get("success") is True:
-                            self._update(subscription_state="subscribed")
+                            acknowledged_at = datetime.now(timezone.utc).isoformat()
+                            self._update(
+                                subscription_state="subscribed",
+                                last_subscribe_ack_at_utc=acknowledged_at,
+                            )
+                            LOGGER.info("Bybit Kline WebSocket subscription acknowledged topics=%s", len(topics))
                         elif message.get("op") == "subscribe" and message.get("success") is False:
                             raise ConnectionError(f"bybit_subscription_rejected:{str(message.get('ret_msg', 'unknown'))[:100]}")
                         elif message.get("op") == "ping":

@@ -13,7 +13,7 @@ from v6.forecast_path_api import (
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 from v6.technical_context import build_chart_analysis
-from v6.forecast_products import fit_split_conformal_interval_adjustment, apply_split_conformal_interval_adjustment
+from v6.forecast_products import fit_split_conformal_interval_adjustment, apply_split_conformal_interval_adjustment, score_ohlc_barrier_outcome
 from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike, _sequential_probability_shrinkage
 
 
@@ -319,3 +319,48 @@ class SplitConformalTests(unittest.TestCase):
     def test_conformal_rejects_reversed_interval(self):
         with self.assertRaises(ValueError):
             fit_split_conformal_interval_adjustment([{"actual":1.0,"lower":1.1,"upper":0.9}]*30)
+
+
+class HistoricalBarrierGapTests(unittest.TestCase):
+    def test_buy_stop_gap_uses_open_and_reports_adverse_slippage(self):
+        index=pd.date_range("2026-12-01",periods=2,freq="h",tz="UTC")
+        frame=pd.DataFrame({
+            "open":[1.1000,1.0980],"high":[1.1010,1.0990],
+            "low":[1.0990,1.0970],"close":[1.1005,1.0985],
+        },index=index)
+        result=score_ohlc_barrier_outcome(
+            frame,entry_timestamp=index[0],direction="BUY",entry_price=1.1000,
+            stop_pips=10,target_pips=20,
+        )
+        self.assertEqual(result["outcome"],"sl_gap")
+        self.assertTrue(result["gap_through_barrier"])
+        self.assertAlmostEqual(result["realised_exit_price"],1.0980)
+        self.assertAlmostEqual(result["gap_slippage_pips"],10.0)
+        self.assertEqual(result["gap_price_improvement_pips"],0.0)
+
+    def test_sell_target_gap_is_not_misreported_as_adverse_slippage(self):
+        index=pd.date_range("2026-12-01",periods=2,freq="h",tz="UTC")
+        frame=pd.DataFrame({
+            "open":[1.1000,1.0970],"high":[1.1010,1.0980],
+            "low":[1.0990,1.0960],"close":[1.1005,1.0975],
+        },index=index)
+        result=score_ohlc_barrier_outcome(
+            frame,entry_timestamp=index[0],direction="SELL",entry_price=1.1000,
+            stop_pips=10,target_pips=20,
+        )
+        self.assertEqual(result["outcome"],"tp_gap")
+        self.assertEqual(result["gap_slippage_pips"],0.0)
+        self.assertAlmostEqual(result["gap_price_improvement_pips"],10.0)
+
+    def test_same_candle_double_touch_remains_conservatively_ambiguous(self):
+        index=pd.date_range("2026-12-01",periods=2,freq="h",tz="UTC")
+        frame=pd.DataFrame({
+            "open":[1.1000,1.1000],"high":[1.1010,1.1030],
+            "low":[1.0990,1.0970],"close":[1.1005,1.1010],
+        },index=index)
+        result=score_ohlc_barrier_outcome(
+            frame,entry_timestamp=index[0],direction="BUY",entry_price=1.1000,
+            stop_pips=10,target_pips=20,
+        )
+        self.assertEqual(result["outcome"],"sl_first_conservative_ambiguous")
+        self.assertEqual(result["ambiguous_candles"],1)

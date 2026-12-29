@@ -5,7 +5,10 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from v6.forecast_path_api import (future_bar_close_times, timestamped_forecast_path,\n                                  _select_demo_signal, _trade_barrier_distances)
+from v6.forecast_path_api import (
+    future_bar_close_times, timestamped_forecast_path,
+    _select_demo_signal, _trade_barrier_distances,
+)
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 

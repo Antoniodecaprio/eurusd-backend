@@ -104,7 +104,7 @@ class ChartIntelligenceContractTests(unittest.TestCase):
         count = 360
         index = pd.date_range("2026-01-01T00:00:00Z", periods=count, freq="1h")
         x = np.arange(count, dtype=float)
-        close = 1.10 - 0.000002 * x + 0.0008 * np.sin(x / 9.0)
+        close = 1.10 - 0.000002 * x + 0.0008 * np.sin(x / 9.0 + np.pi)
         open_ = np.r_[close[0], close[:-1]]
         down = pd.DataFrame({
             "open": open_, "high": np.maximum(open_, close) + 0.00012,

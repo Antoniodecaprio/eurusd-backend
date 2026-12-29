@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from v6.bybit_stream import BybitKlineStreamService, parse_kline_message
 
@@ -39,7 +39,7 @@ class BybitKlineStreamTests(unittest.TestCase):
 
     def test_rejects_old_kline_event_even_when_received_now(self):
         delayed = self.message(confirm=True)
-        received_late = self.now + __import__("datetime").timedelta(minutes=5)
+        received_late = self.now + timedelta(minutes=5)
         self.assertEqual(
             parse_kline_message(delayed, received_at=received_late),
             [],

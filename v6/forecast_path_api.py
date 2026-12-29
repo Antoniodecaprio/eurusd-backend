@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from time import perf_counter
 from datetime import datetime, time, timedelta
 from typing import Any, Optional
@@ -185,6 +186,32 @@ def simulate_adaptive_paths(
     return paths
 
 
+def _simulate_seasonal_ranges(
+    candles: pd.DataFrame, fit: dict, timeframe: str, future_times: list,
+    *, simulations: int, seed: Optional[int],
+) -> tuple[Optional[np.ndarray], Optional[str], Optional[dict]]:
+    """Opt-in H1 range model; failures preserve the established simulator."""
+    if os.getenv("V6_VOL_MODEL", "").strip().lower() != "seasonal_garch":
+        return None, None, None
+    if timeframe != "H1":
+        return None, "seasonal_garch_supports_h1_only", None
+    if fit.get("model") != "random_walk":
+        return None, "seasonal_garch_applies_to_random_walk_only", None
+    try:
+        from .seasonal_garch import simulate_seasonal_garch
+        paths, diagnostics = simulate_seasonal_garch(
+            candles, future_times, simulations=simulations, seed=seed,
+            return_diagnostics=True,
+        )
+        if not np.isfinite(paths).all() or (paths <= 0).any():
+            raise ValueError("simulated_path_invalid")
+        return paths, None, diagnostics
+    except Exception as exc:
+        reason = _section_error(exc)
+        logger.warning("seasonal GARCH unavailable, using default simulator: %s", reason)
+        return None, f"seasonal_garch_failed:{reason}", None
+
+
 class _GateFailure(ForecastModelError):
     def __init__(self, reason: str, **extra: Any):
         super().__init__(reason)
@@ -297,14 +324,19 @@ def timestamped_forecast_path(
             fit = fit_adaptive(prices)
             _profile_stage("adaptive_fit_complete", stage_started, model=fit.get("model"))
             simulation_started = perf_counter()
-            paths = simulate_adaptive_paths(
-                fit, reference_price=reference, steps=horizon_bars,
-                simulations=simulations, seed=seed,
-            )
-            _profile_stage("close_path_simulation_complete", simulation_started, path_shape=list(paths.shape), path_bytes=int(paths.nbytes))
-            summary_started = perf_counter()
             origin = completed_bar_close_time(frame.index[-1], tf)
             future_times = future_bar_close_times(frame.index[-1], tf, horizon_bars)
+            paths, range_model_note, seasonal_diagnostics = _simulate_seasonal_ranges(
+                frame, fit, tf, future_times, simulations=simulations, seed=seed,
+            )
+            seasonal_ranges = paths is not None
+            if paths is None:
+                paths = simulate_adaptive_paths(
+                    fit, reference_price=reference, steps=horizon_bars,
+                    simulations=simulations, seed=seed,
+                )
+            _profile_stage("close_path_simulation_complete", simulation_started, path_shape=list(paths.shape), path_bytes=int(paths.nbytes))
+            summary_started = perf_counter()
             summary = summarise_simulated_paths(
                 paths, timestamps=future_times, reference_price=reference,
             )
@@ -557,12 +589,18 @@ def timestamped_forecast_path(
                 "simulation": {
                     "count": simulations, "seed": seed,
                     "method": (
-                        "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
+                        "seasonal_garch11_filtered_historical_simulation_zero_drift"
+                        if seasonal_ranges
+                        else "conditional_adaptive_model_with_moving_block_bootstrap_innovations"
                         if _usable_innovation_residuals(fit).size
                         else "conditional_adaptive_model_with_gaussian_innovations"
                     ),
+                    "range_model_note": range_model_note,
+                    "range_model_diagnostics": seasonal_diagnostics,
                     "limitations": [
-                        "Moving-block bootstrap is not a fitted GARCH or stochastic-volatility model.",
+                        "Seasonal GARCH changes conditional range width, not directional drift; UTC hour buckets do not model DST session shifts."
+                        if seasonal_ranges
+                        else "Moving-block bootstrap is not a fitted GARCH or stochastic-volatility model.",
                         "Future candle ranges are empirical ATR-normalised wick excursions, not tick paths.",
                         "Indicators are descriptive research inputs, not independently calibrated probabilities.",
                     ],

@@ -13,6 +13,7 @@ from v6.forecast_path_api import (
 from v6.probabilistic_forecast import fit_ou_candidate
 from v6.seasonal_garch import simulate_seasonal_garch
 from v6.technical_context import build_chart_analysis
+from v6.forecast_products import fit_split_conformal_interval_adjustment, apply_split_conformal_interval_adjustment
 from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike, _sequential_probability_shrinkage
 
 
@@ -297,3 +298,22 @@ class SequentialShrinkageTests(unittest.TestCase):
         result=_sequential_probability_shrinkage([],min_history=20)
         self.assertEqual(result["status"],"insufficient_prior_oos_history")
         self.assertEqual(result["evaluation_count"],0)
+
+
+class SplitConformalTests(unittest.TestCase):
+    def test_conformal_adjustment_uses_finite_sample_quantile(self):
+        records=[{"actual":float(i%3)/10+1.0,"lower":0.95,"upper":1.05} for i in range(40)]
+        fit=fit_split_conformal_interval_adjustment(records,nominal_coverage=0.9,minimum_samples=30)
+        self.assertEqual(fit["status"],"fitted_on_supplied_calibration_partition")
+        self.assertEqual(fit["finite_sample_rank_1_based"],37)
+        lower,upper=apply_split_conformal_interval_adjustment(1.0,1.1,fit["adjustment"])
+        self.assertLess(lower,upper)
+
+    def test_conformal_refuses_to_fit_small_sample(self):
+        fit=fit_split_conformal_interval_adjustment([{"actual":1.0,"lower":0.9,"upper":1.1}])
+        self.assertEqual(fit["status"],"insufficient_calibration_sample")
+        self.assertIsNone(fit["adjustment"])
+
+    def test_conformal_rejects_reversed_interval(self):
+        with self.assertRaises(ValueError):
+            fit_split_conformal_interval_adjustment([{"actual":1.0,"lower":1.1,"upper":0.9}]*30)

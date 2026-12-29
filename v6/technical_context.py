@@ -373,21 +373,45 @@ def build_chart_analysis(candles: pd.DataFrame, *, include_indicator_series: boo
 def get_chart_analysis(
     timeframe: str = Query("H1"),
     limit: int = Query(500, ge=100, le=2000),
+    start_time: str | None = Query(None),
+    end_time: str | None = Query(None),
     include_indicator_series: bool = Query(True),
 ):
-    """Bounded chart-history and technical-analysis contract for the frontend."""
+    """Bounded, optionally time-ranged chart history and technical analysis."""
     from .market_cache import fetch_timeframe
     from .probabilistic_forecast import BAR_MINUTES
     tf=timeframe.upper()
     if tf not in BAR_MINUTES:
         raise HTTPException(status_code=422, detail="unsupported_timeframe")
     try:
+        start=pd.Timestamp(start_time) if start_time else None
+        end=pd.Timestamp(end_time) if end_time else None
+        if start is not None:
+            start=start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+        if end is not None:
+            end=end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
+        if start is not None and end is not None and start >= end:
+            raise TechnicalFeatureError("start_time_must_precede_end_time")
         candles,metadata=fetch_timeframe(tf,minimum_candles=min(limit,5000))
         quality=metadata.get("quality",{})
         if quality.get("ready") is False or quality.get("stale") is True:
             raise TechnicalFeatureError("market_data_quality_gate_failed")
-        result=build_chart_analysis(candles.tail(limit),include_indicator_series=include_indicator_series)
+        available_start=candles.index[0].isoformat() if len(candles) else None
+        available_end=candles.index[-1].isoformat() if len(candles) else None
+        if start is not None:
+            candles=candles.loc[candles.index >= start]
+        if end is not None:
+            candles=candles.loc[candles.index <= end]
+        candles=candles.tail(limit)
+        result=build_chart_analysis(candles,include_indicator_series=include_indicator_series)
         result["timeframe"]=tf
+        result["history_window"]={
+            "requested_start_utc":start.isoformat() if start is not None else None,
+            "requested_end_utc":end.isoformat() if end is not None else None,
+            "available_start_utc":available_start,"available_end_utc":available_end,
+            "returned_candles":len(candles),"limit":limit,
+            "pagination_note":"The provider adapter currently exposes a bounded recent history window; older history requires a dedicated historical-page adapter.",
+        }
         result["data"]={
             "source":metadata.get("source"),"quality":quality,
             "retrieved_at_utc":metadata.get("retrieved_at_utc"),

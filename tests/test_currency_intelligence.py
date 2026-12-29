@@ -307,7 +307,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
 
     @patch("v6.currency_intelligence.requests.get")
     @patch("v6.currency_intelligence._reserve_twelve_data_pair_request_slot")
-    def test_twelve_data_pair_cache_reuses_only_when_exact_primary_origin_is_present(self, reserve, get):
+    def test_twelve_data_pair_cache_reuses_only_when_exact_primary_origin_is_present(self):
         from v6 import currency_intelligence as currency_module
         with currency_module._PAIR_HISTORY_CACHE_LOCK:
             currency_module._PAIR_HISTORY_CACHE.clear()
@@ -324,6 +324,7 @@ class CurrencyIntelligenceTests(unittest.TestCase):
         }
         get.return_value = response
         expected = pd.Timestamp("2026-12-29T05:00:00Z")
+        missing_expected = pd.Timestamp("2026-12-29T06:00:00Z")
         with patch.dict(os.environ, {"TWELVE_DATA_KEY": "test-key"}):
             first, first_meta = _fetch_twelve_data_pair(
                 "EURGBP", "H1", now=now, expected_latest_timestamp=expected,
@@ -331,18 +332,16 @@ class CurrencyIntelligenceTests(unittest.TestCase):
             second, second_meta = _fetch_twelve_data_pair(
                 "EURGBP", "H1", now=now, expected_latest_timestamp=expected,
             )
+            third, third_meta = _fetch_twelve_data_pair(
+                "EURGBP", "H1", now=now, expected_latest_timestamp=missing_expected,
+            )
         self.assertEqual(len(first), len(second))
         self.assertEqual(first_meta["cache"]["status"], "miss")
         self.assertEqual(second_meta["cache"]["status"], "hit")
-        self.assertEqual(get.call_count, 1)
-        self.assertEqual(reserve.call_count, 1)
-        # A different, unavailable primary origin must bypass this cache.
-        older_expected = pd.Timestamp("2026-12-29T04:00:00Z")
-        third, third_meta = _fetch_twelve_data_pair(
-            "EURGBP", "H1", now=now, expected_latest_timestamp=older_expected,
-        )
-        self.assertEqual(third_meta["cache"]["status"], "hit")
-        self.assertEqual(get.call_count, 1)
+        self.assertEqual(third_meta["cache"]["status"], "miss")
+        self.assertEqual(third_meta["cache"]["primary_origin_alignment"], "missing_exact_primary_origin")
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(reserve.call_count, 2)
         with currency_module._PAIR_HISTORY_CACHE_LOCK:
             currency_module._PAIR_HISTORY_CACHE.clear()
 

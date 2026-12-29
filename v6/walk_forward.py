@@ -97,6 +97,60 @@ def _metrics(records: list[dict[str, float]]) -> dict[str, Any]:
     result["observed_probability_above_origin"] = float(outcomes.mean())
     result["mean_forecast_probability_above_origin"] = float(probabilities.mean())
     result["probability_above_origin_reliability_bins"] = _reliability_bins(records)
+
+    # Each origin's climatology is estimated strictly from its training prefix
+    # using the same horizon-specific event definition. This is a fair,
+    # point-in-time benchmark and avoids using test-fold prevalence.
+    baseline_values = np.asarray(
+        [r.get("baseline_probability_above_origin", np.nan) for r in records], dtype=float
+    )
+    if np.isfinite(baseline_values).all() and ((baseline_values >= 0) & (baseline_values <= 1)).all():
+        baseline_values = np.clip(baseline_values, 1e-9, 1-1e-9)
+        baseline_brier = float(np.mean((baseline_values-outcomes)**2))
+        baseline_log_loss = float(-np.mean(
+            outcomes*np.log(baseline_values)+(1-outcomes)*np.log(1-baseline_values)
+        ))
+        result["baseline"] = {
+            "method":"origin_specific_training_prevalence_same_horizon",
+            "brier_score":baseline_brier,
+            "log_loss":baseline_log_loss,
+        }
+        result["brier_skill_score_vs_training_prevalence"] = (
+            float(1.0-result["brier_score_above_origin"]/baseline_brier)
+            if baseline_brier > 0 else None
+        )
+        result["log_loss_skill_vs_training_prevalence"] = (
+            float(1.0-result["log_loss_above_origin"]/baseline_log_loss)
+            if baseline_log_loss > 0 else None
+        )
+    else:
+        result["baseline"] = {"status":"unavailable","reason":"origin_specific_training_prevalence_missing"}
+        result["brier_skill_score_vs_training_prevalence"] = None
+
+    bins = result["probability_above_origin_reliability_bins"]
+    n_total = len(records)
+    if bins:
+        ece = sum(
+            b["n"]/n_total*abs(b["mean_predicted_probability"]-b["observed_frequency"])
+            for b in bins
+        )
+        base_rate = float(outcomes.mean())
+        reliability = sum(
+            b["n"]/n_total*(b["mean_predicted_probability"]-b["observed_frequency"])**2
+            for b in bins
+        )
+        resolution = sum(
+            b["n"]/n_total*(b["observed_frequency"]-base_rate)**2
+            for b in bins
+        )
+        result["calibration_diagnostics"] = {
+            "expected_calibration_error_10_bins":float(ece),
+            "brier_reliability_component_10_bins":float(reliability),
+            "brier_resolution_component_10_bins":float(resolution),
+            "brier_uncertainty_component":float(base_rate*(1-base_rate)),
+            "decomposition_note":"Binned Murphy components are approximate and depend on binning; raw Brier score remains the primary proper score.",
+            "calibration_status":"descriptive_out_of_sample_not_a_fitted_calibrator",
+        }
     return result
 
 
@@ -176,6 +230,12 @@ def walk_forward_validation(
             train = logs[:origin]
             origin_rows: dict[str, dict[str, float]] = {}
             actual = float(logs[origin + horizon - 1])
+            # Point-in-time prevalence baseline: training-only h-step returns.
+            training_horizon_returns = logs[horizon:origin] - logs[:-horizon]
+            baseline_probability = (
+                float(np.mean(training_horizon_returns > 0))
+                if len(training_horizon_returns) >= 20 else 0.5
+            )
             for model in records:
                 try:
                     mean, variance, probability = _distribution(model, train, horizon)
@@ -184,7 +244,8 @@ def walk_forward_validation(
                            "actual_price": exp(actual), "median_price": exp(mean),
                            "mean_price": exp(mean + 0.5 * variance),
                            "event": float(actual > train[-1]),
-                           "probability_above": probability}
+                           "probability_above": probability,
+                           "baseline_probability_above_origin": baseline_probability}
                     for level, z in (("50", 0.6744897501960817), ("90", 1.6448536269514722)):
                         lo, hi = mean - z * sd, mean + z * sd
                         row[f"covered_{level}"] = float(lo <= actual <= hi)

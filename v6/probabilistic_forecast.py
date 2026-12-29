@@ -15,7 +15,7 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-from .ou_refurbishment import diagnose_ou_stability
+from .ou_refurbishment import DICKEY_FULLER_5PCT_CRITICAL, diagnose_ou_stability
 
 MODEL = "discrete_ou_ar1"
 DEFAULT_HORIZONS = {"M15": [1, 4, 16, 32, 96], "H1": [1, 4, 8, 24, 72],
@@ -72,7 +72,7 @@ def fit_ou_candidate(prices: Sequence[float], *, min_observations: int = 120) ->
     reasons = []
     if not 0 < phi < 1:
         reasons.append("fitted_phi_outside_stationary_mean_reversion_range")
-    if phi_se <= 0 or (1 - phi) < 1.96 * phi_se:
+    if phi_se <= 0 or (1 - phi) < DICKEY_FULLER_5PCT_CRITICAL * phi_se:
         reasons.append("mean_reversion_not_established_phi_not_separated_from_one")
     if theta is None or not isfinite(theta) or abs(theta) > 20:
         reasons.append("equilibrium_estimate_unstable")

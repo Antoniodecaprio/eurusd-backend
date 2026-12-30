@@ -1,6 +1,7 @@
 """Supabase persistence and atomic lease coordination for AIRE."""
 from __future__ import annotations
 import os
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -78,22 +79,49 @@ class AIREStore:
                 failures += 1
             last_success = next((row for row in history if row.get("status") == "succeeded"), None)
             latest_succeeded = latest.get("status") == "succeeded"
+            execution_age_hours = None
+            completed_at = latest.get("completed_at")
+            if completed_at:
+                try:
+                    completed = datetime.fromisoformat(str(completed_at).replace("Z", "+00:00"))
+                    if completed.tzinfo is None:
+                        completed = completed.replace(tzinfo=timezone.utc)
+                    execution_age_hours = max(
+                        0.0,
+                        (datetime.now(timezone.utc) - completed.astimezone(timezone.utc)).total_seconds() / 3600.0,
+                    )
+                except (TypeError, ValueError):
+                    execution_age_hours = None
+            stale = execution_age_hours is None or execution_age_hours > 12.0
             health = (
                 "failed" if failures >= 3
-                else ("healthy" if latest_succeeded and failures == 0 else "degraded")
+                else (
+                    "degraded" if not latest_succeeded or failures
+                    else ("stale" if stale else "healthy")
+                )
+            )
+            reason = (
+                (latest.get("error_message") or latest.get("error_type"))
+                if not latest_succeeded
+                else ("model_execution_stale_over_12h" if stale else None)
+            )
+            next_action = (
+                "Trigger a fresh six-hour Arena cycle; the last successful model execution is older than 12 hours."
+                if health == "stale"
+                else (
+                    "Inspect the latest execution error and verify model inputs before the next staging run."
+                    if health != "healthy"
+                    else "Continue scheduled monitoring and score matured forecast outcomes."
+                )
             )
             models.append({
                 "model_id": name, "latest": latest,
                 "consecutive_failures": failures,
                 "health": health,
+                "execution_age_hours": round(execution_age_hours, 2) if execution_age_hours is not None else None,
                 "last_successful_execution": last_success.get("completed_at") if last_success else None,
-                "reason": (latest.get("error_message") or latest.get("error_type"))
-                if latest.get("status") != "succeeded" else None,
-                "next_action": (
-                    "Inspect the latest execution error and verify model inputs before the next staging run."
-                    if health != "healthy"
-                    else "Continue scheduled monitoring and score matured forecast outcomes."
-                ),
+                "reason": reason,
+                "next_action": next_action,
             })
         return {"status": "available", "model_count": len(models), "models": models}
 

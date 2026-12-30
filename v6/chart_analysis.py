@@ -170,7 +170,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         }
     forming = payload.get("forming_candle")
     indicator_series = []
-    for index in range(max(0, len(frame) - 500), len(frame)):
+    for index in range(max(0, len(frame) - 5000), len(frame)):
         stamp = str(frame.iloc[index]["time"])
         indicator_series.append({
             "time": stamp,
@@ -193,7 +193,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         "forming_candle_time": forming.get("time") if isinstance(forming, dict) else None,
         "last_completed_close": latest,
         "indicator_series": indicator_series,
-        "indicator_series_cap": min(5000, len(rich_rows)),
+        "indicator_series_cap": min(5000, len(indicator_series)),
         "directional_bias": bias,
         "trend": {
             "ema20": e20, "ema50": e50, "ema200": e200,

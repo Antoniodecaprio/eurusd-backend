@@ -74,7 +74,7 @@ jobs:
             })
           }' | tee capture-diagnostics.json
           for route in GBP JPY CHF; do
-            url="$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10"
+            url="$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=200"
             response=""
             verified=0
             for attempt in $(seq 1 12); do

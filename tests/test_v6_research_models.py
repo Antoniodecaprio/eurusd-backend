@@ -330,16 +330,61 @@ class ResearchModelTests(unittest.TestCase):
         np.testing.assert_allclose(actual[3], reference[3], rtol=1e-9, atol=1e-10)
 
     def test_arima_candidate_grid_is_bounded_and_explicit(self):
-        self.assertEqual(len(ARIMA_CANDIDATE_PQ), 4)
+        self.assertEqual(len(ARIMA_CANDIDATE_PQ), 5)
         self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 4)
         self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
         level_specs = _arima_candidate_specs(0)
         integrated_specs = _arima_candidate_specs(1)
-        self.assertEqual(len(level_specs), 4)
+        self.assertEqual(len(level_specs), 5)
         self.assertTrue(all(spec[3] == "c" for spec in level_specs))
-        self.assertEqual(len(integrated_specs), 8)
+        self.assertEqual(len(integrated_specs), 10)
         self.assertEqual({spec[3] for spec in integrated_specs}, {"n", "t"})
+
+    def test_arima_candidate_grid_includes_random_walk_and_drift_baselines(self):
+        integrated = _arima_candidate_specs(1)
+        self.assertIn((0, 1, 0, "n"), integrated)
+        self.assertIn((0, 1, 0, "t"), integrated)
+        self.assertEqual(len(integrated), 10)
+
+    def test_arima_baseline_retries_with_powell_after_nonconvergence(self):
+        class FitResult:
+            nobs = 200
+            params = np.array([0.0001])
+            aic = -100.0
+
+            def __init__(self, converged):
+                self.mle_retvals = {"converged": converged, "iterations": 2}
+
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def fit(self, **kwargs):
+                self.calls.append(kwargs)
+                return FitResult(converged=len(self.calls) > 1)
+
+        model = FakeModel()
+        fitted, attempts = research_models._fit_arima_baseline_with_retry(model)
+        self.assertTrue(fitted.mle_retvals["converged"])
+        self.assertEqual([item["optimizer"] for item in attempts], ["lbfgs", "powell"])
+        self.assertEqual(model.calls[1]["method_kwargs"]["method"], "powell")
+        self.assertEqual(model.calls[1]["method_kwargs"]["maxiter"], 120)
+        np.testing.assert_allclose(model.calls[1]["start_params"], np.array([0.0001]))
+
+    def test_arima_baseline_retry_does_not_hide_double_failure(self):
+        class FitResult:
+            nobs = 200
+            params = np.array([0.0001])
+            aic = -100.0
+            mle_retvals = {"converged": False}
+
+        class FakeModel:
+            def fit(self, **kwargs):
+                return FitResult()
+
+        with self.assertRaisesRegex(ValueError, "arima_baseline_optimizer_retries_exhausted"):
+            research_models._fit_arima_baseline_with_retry(FakeModel())
 
     def test_arima_differencing_is_selected_before_aicc_order_search(self):
         with (
@@ -496,12 +541,12 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(len({order[1] for order in diagnostics["candidate_orders"]}), 1)
         self.assertIn("differencing_selection", diagnostics)
         self.assertEqual(diagnostics["candidate_orders_searched"], len(diagnostics["candidate_orders"]))
-        self.assertEqual(diagnostics["candidate_search_profile"], "bounded_aicc_grid_with_drift_challenger_v4")
+        self.assertEqual(diagnostics["candidate_search_profile"], "bounded_aicc_grid_with_random_walk_baseline_and_optimizer_retry_v5")
         self.assertEqual(diagnostics["candidate_maxiter"], 40)
         self.assertEqual(len(diagnostics["candidate_fit_summaries"]), diagnostics["candidate_orders_searched"])
         if diagnostics["order"][1] == 1:
             self.assertIn(diagnostics["selected_trend"], {"n", "t"})
-            self.assertEqual(diagnostics["drift_candidate_count"], 4)
+            self.assertEqual(diagnostics["drift_candidate_count"], 5)
         self.assertGreaterEqual(diagnostics["aicc_ensemble_effective_count"], 1.0)
         self.assertIn(diagnostics["garch_challenger_status"], {"available", "unavailable"})
         if diagnostics["garch_challenger_status"] == "available":

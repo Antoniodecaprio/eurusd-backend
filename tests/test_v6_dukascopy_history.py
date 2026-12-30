@@ -47,7 +47,7 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
     assert frame.iloc[0]["Open"] == 1.08
     assert calls[0]["offer_side"] == "bid"
     assert calls[0]["validate_instrument_name"] is False
-    assert calls[0]["version"] == 2
+    assert calls[0]["version"] == 1
 
 
 def test_currency_derived_component_bars_use_conservative_ohlc_envelope(monkeypatch):

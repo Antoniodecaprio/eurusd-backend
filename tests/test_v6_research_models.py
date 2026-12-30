@@ -331,7 +331,7 @@ class ResearchModelTests(unittest.TestCase):
 
     def test_arima_candidate_grid_is_bounded_and_explicit(self):
         self.assertEqual(len(ARIMA_CANDIDATE_PQ), 5)
-        self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 4)
+        self.assertEqual(len(set(ARIMA_CANDIDATE_PQ)), 5)
         self.assertIn((1, 1), ARIMA_CANDIDATE_PQ)
         self.assertIn((1, 0), ARIMA_CANDIDATE_PQ)
         level_specs = _arima_candidate_specs(0)

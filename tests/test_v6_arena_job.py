@@ -28,7 +28,7 @@ class ForecastArenaJobTests(unittest.TestCase):
 
         self.assertEqual(result["job_status"], "settled_only_no_new_cycle_due")
         self.assertEqual(result["settlement"], {"settled": 2})
-        fetch.assert_called_once_with("H1", minimum_candles=400)
+        fetch.assert_called_once_with("H1", minimum_candles=400, fresh=True)
         settle.assert_called_once_with([])
         run_cycle.assert_not_called()
         self.lease_store.release_lease.assert_called_once_with(

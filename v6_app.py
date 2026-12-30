@@ -325,14 +325,16 @@ def _run_due_forecast_arena_cycle() -> float | None:
         )
         return 900.0
     except HeavyGateRejected as rejection:
-        reason = f"heavy_gate_{rejection.payload.get('status', 'rejected')}"
+        gate_status = str(rejection.payload.get("status", "rejected"))
+        reason = f"heavy_gate_{gate_status}"
+        retry_seconds = 60.0 if gate_status == "memory_pressure" else 30.0
         _set_forecast_arena_scheduler_state(
             status="synchronizing",
             reason=reason,
-            next_action="Another heavy task is active or memory is tight; retrying in five minutes.",
+            next_action=f"Another heavy task is active or memory is tight; retrying in {int(retry_seconds)} seconds.",
         )
-        logger.warning("Forecast Arena cycle deferred: %s", reason)
-        return 300.0
+        logger.warning("Forecast Arena cycle deferred: %s retry_seconds=%s", reason, retry_seconds)
+        return retry_seconds
     except Exception as exc:
         reason = f"forecast_arena_scheduler_error:{type(exc).__name__}"
         _set_forecast_arena_scheduler_state(

@@ -51,6 +51,25 @@ jobs:
           V6_WORKER_URL: https://eurusd-v6.lugyaantonio.workers.dev
         run: |
           set -euo pipefail
+          capture_status="$(curl --fail --silent --show-error --retry 4 --retry-all-errors --retry-delay 5 --max-time 40 "https://eurusd-v6-staging-keiu.onrender.com/v6/synthetic-fx/status")"
+          printf '%s' "$capture_status" | jq -c '{
+            status: .status,
+            capture: (.capture | {
+              status,
+              live_data_status,
+              route_observations,
+              historical_route_observations,
+              candle_buckets_finalized_count,
+              candle_buckets_without_candidate_count,
+              candle_buckets_coverage_rejected_count,
+              candle_buckets_archive_failure_count,
+              synthetic_candle_snapshots_saved_or_confirmed,
+              last_candle_quality,
+              last_candle_finalization,
+              last_archive_error,
+              last_error
+            })
+          }' | tee capture-diagnostics.json
           for route in GBP JPY CHF; do
             response="$(curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10")"
             summary="$(printf '%s' "$response" | jq -c '{

@@ -408,8 +408,10 @@ def _range_nonconformity(actual_log: float, lower_log: float, upper_log: float) 
 
 
 def _range_pinball(actual_log: float, forecast_log: float, quantile: float) -> float:
-    error = float(actual_log) - float(forecast_log)
-    return float(max(quantile * error, (quantile - 1.0) * error) * PIP * 10000.0)
+    # Transform both log-price values back to EUR/USD before converting the
+    # quantile loss to pips; this avoids treating one log basis point as one pip.
+    error_pips = (exp(float(actual_log)) - exp(float(forecast_log))) / PIP
+    return float(max(quantile * error_pips, (quantile - 1.0) * error_pips))
 
 
 
@@ -482,6 +484,7 @@ def adaptive_accuracy_validation(
         calibration_methods: dict[str, int] = {}
         range_calibration_records: list[dict[str, Any]] = []
         range_evaluations: dict[int, list[dict[str, Any]]] = {50: [], 90: []}
+        no_change_range_evaluations: dict[int, list[dict[str, Any]]] = {50: [], 90: []}
         aci_alpha = {50: 0.50, 90: 0.10}
         aci_alpha_history: dict[int, list[float]] = {50: [], 90: []}
         range_calibration_minimum = 30
@@ -539,6 +542,13 @@ def adaptive_accuracy_validation(
                      current_mean_log + 0.6744897501960817 * current_sigma),
                 90: (current_mean_log - 1.6448536269514722 * current_sigma,
                      current_mean_log + 1.6448536269514722 * current_sigma),
+            }
+            no_change_mean_log = float(tables.mean_log[baseline_row, k])
+            no_change_bounds = {
+                50: (no_change_mean_log - 0.6744897501960817 * current_sigma,
+                     no_change_mean_log + 0.6744897501960817 * current_sigma),
+                90: (no_change_mean_log - 1.6448536269514722 * current_sigma,
+                     no_change_mean_log + 1.6448536269514722 * current_sigma),
             }
             # Previous outer targets must be fully matured before this origin.
             # Outer origins are horizon-spaced (or a larger multiple), so their
@@ -627,6 +637,11 @@ def adaptive_accuracy_validation(
                     evaluation["lower_pinball_pips"] = _range_pinball(actual_log, lower_cal, quantile_level)
                     evaluation["upper_pinball_pips"] = _range_pinball(actual_log, upper_cal, upper_quantile_level)
                 range_evaluations[level].append(evaluation)
+                baseline_lower, baseline_upper = no_change_bounds[level]
+                no_change_range_evaluations[level].append({
+                    "covered": bool(baseline_lower <= actual_log <= baseline_upper),
+                    "width_pips": float((exp(baseline_upper) - exp(baseline_lower)) / PIP),
+                })
             baseline_records.append({
                 "actual_price": actual_price,
                 "predicted_price": float(tables.predicted_price[baseline_row, k]),
@@ -663,12 +678,19 @@ def adaptive_accuracy_validation(
             calibrated_widths = [item["calibrated_width_pips"] for item in calibrated_rows]
             lower_pinball = [item["lower_pinball_pips"] for item in calibrated_rows]
             upper_pinball = [item["upper_pinball_pips"] for item in calibrated_rows]
+            no_change_rows = no_change_range_evaluations[level]
             range_metrics[str(level)] = {
                 "nominal_coverage": nominal,
                 "raw_simulation": {
                     "n": len(observations),
                     "coverage": float(np.mean(raw_covered)) if raw_covered else None,
                     "mean_width_pips": float(np.mean(raw_widths)) if raw_widths else None,
+                },
+                "zero_return_no_change_range": {
+                    "n": len(no_change_rows),
+                    "coverage": float(np.mean([item["covered"] for item in no_change_rows])) if no_change_rows else None,
+                    "mean_width_pips": float(np.mean([item["width_pips"] for item in no_change_rows])) if no_change_rows else None,
+                    "note": "Same outer origins and same selected volatility estimate; only the mean is fixed at no-change.",
                 },
                 "prequential_aci": {
                     "status": "evaluated" if calibrated_rows else "insufficient_matured_residuals",

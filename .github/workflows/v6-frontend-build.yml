@@ -147,14 +147,21 @@ jobs:
               rm -f "$body_file"
               exit 1
             fi
-            jq -e --arg provider "$provider" '
+            echo "Validating $provider deep-history response."
+            if ! jq -e --arg provider "$provider" '
               .status == "available" and
               .provider_selection == $provider and
               (.completed_candle_count >= 4500) and
               (.quality.requested_candle_count == 5000) and
               (.indicator_series | type == "array" and length >= 4500) and
               (.trading_enabled == false)
-            ' "$body_file" >/dev/null
+            ' "$body_file" >/dev/null; then
+              echo "::error::$provider returned HTTP 200 but its deep-history payload failed JSON/schema validation."
+              head -c 2500 "$body_file"
+              echo
+              rm -f "$body_file"
+              exit 1
+            fi
             echo "Verified $provider deep history: at least 4,500 completed H1 candles and aligned indicator rows."
             rm -f "$body_file"
           done

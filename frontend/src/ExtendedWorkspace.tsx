@@ -1,0 +1,168 @@
+import {
+  AlertTriangle, BarChart3, Clock3, Cpu, Globe2, Network, Play, Workflow,
+} from 'lucide-react';
+
+type WorkspaceTab = 'Macro' | 'Synthetic' | 'Models' | 'Operations';
+type Props = {
+  tab: WorkspaceTab;
+  data: Record<string, any>;
+  runs: Record<string, any>;
+  runErrors: Record<string, string>;
+  loadingKey: string;
+  onRun: (key: string, path: string) => void;
+};
+
+function Panel({ title, note, children }: { title: string; note?: string; children: React.ReactNode }) {
+  return <section className="panel extended-panel"><div className="panel-title"><div><h3>{title}</h3>{note && <p>{note}</p>}</div></div>{children}</section>;
+}
+function Metric({ label, value, note, tone = 'normal' }: { label: string; value: unknown; note?: string; tone?: string }) {
+  return <article className={'metric-card ' + tone}><span className="metric-label">{label}</span><strong>{value === null || value === undefined || value === '' ? '—' : String(value)}</strong>{note && <small>{note}</small>}</article>;
+}
+function Tag({ value }: { value: unknown }) {
+  const text = String(value ?? 'unknown').replace(/_/g, ' ');
+  const low = text.toLowerCase();
+  const tone = ['available', 'ready', 'healthy', 'operational', 'ok'].includes(low) ? 'good' : ['partial', 'warming', 'stale', 'unknown'].includes(low) ? 'warn' : 'bad';
+  return <span className={'status-tag ' + tone}>{text}</span>;
+}
+function Details({ title, value }: { title: string; value: unknown }) {
+  if (value === null || value === undefined) return null;
+  return <details className="json-details"><summary>{title}</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>;
+}
+function fmt(value: unknown, digits = 1) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(digits) : '—';
+}
+function SourceRows({ value }: { value: Record<string, any> }) {
+  const rows = Object.entries(value || {});
+  if (!rows.length) return <p className="body-copy">No source-level status was returned.</p>;
+  return <div className="source-list">{rows.map(([name, status]) => <div className="source-row" key={name}><span>{name.replace(/_/g, ' ')}</span><Tag value={status}/></div>)}</div>;
+}
+
+export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingKey, onRun }: Props) {
+  if (tab === 'Macro') {
+    const macro = data.macro || {};
+    const market = data.market || {};
+    const sourceHealth = macro.source_health || {};
+    const events = macro.calendar?.events || macro.events || macro.calendar_events || [];
+    const fred = macro.fred || {};
+    const cpi = macro.bls || macro.official_cpi || {};
+    return <section className="workspace-view extended-workspace">
+      <div className="intro-strip"><div className="intro-icon"><Globe2 size={19}/></div><div><strong>Macro &amp; event intelligence</strong><p>Source-stamped economic context. Macro availability is separate from demonstrated predictive value.</p></div><Tag value={macro.status || 'awaiting source data'}/></div>
+      <div className="metric-grid four">
+        <Metric label="CALENDAR FEED" value={sourceHealth.calendar || '—'} note="Scheduled macro events"/>
+        <Metric label="OFFICIAL CPI" value={sourceHealth.official_cpi || cpi.status || '—'} note="US Bureau of Labor Statistics"/>
+        <Metric label="FRED CONTEXT" value={sourceHealth.fred || fred.status || '—'} note="Federal Reserve Bank of St. Louis"/>
+        <Metric label="MARKET SNAPSHOT" value={market.overall_status || '—'} note="V6 H1 research-feed context"/>
+      </div>
+      <div className="two-column">
+        <Panel title="Economic calendar" note="Upcoming and recent events returned by the connected calendar source">
+          {Array.isArray(events) && events.length ? <div className="extended-event-list">{events.slice(0, 12).map((event: any, index: number) => <article className="extended-event" key={event.id || event.timestamp || index}><div><strong>{event.title || event.name || event.event || 'Economic release'}</strong><small>{event.datetime || event.date || event.time || event.release_time || 'Time not supplied by source'}</small></div><Tag value={event.impact || event.importance || event.status || 'scheduled'}/></article>)}</div> : <div className="empty-state"><Clock3 size={21}/><strong>No calendar events in the returned payload</strong><p>The source may be unavailable or expose a different event schema. Inspect the response below.</p></div>}
+        </Panel>
+        <Panel title="Macro source health" note="Each provider is evaluated independently"><SourceRows value={sourceHealth}/><p className="tiny-note">Unavailable inputs are not silently replaced with invented values.</p></Panel>
+      </div>
+      <div className="two-column">
+        <Panel title="Official inflation data" note="BLS release and observation metadata">
+          <div className="health-line"><span>Source status</span><Tag value={cpi.status || 'not returned'}/></div>
+          <div className="health-line"><span>Latest observation</span><b>{cpi.latest_observation || cpi.latest_period || cpi.period || '—'}</b></div>
+          <div className="health-line"><span>Release date</span><b>{cpi.release_date || cpi.next_release || '—'}</b></div><Details title="BLS payload and release schedule" value={cpi}/>
+        </Panel>
+        <Panel title="FRED and other macro inputs" note="Series, timestamps and source diagnostics">
+          <div className="health-line"><span>FRED status</span><Tag value={fred.status || 'not returned'}/></div><Details title="FRED context" value={fred}/><Details title="Other macro inputs" value={macro.other_macro_inputs}/>
+        </Panel>
+      </div>
+      <Panel title="Market context alongside macro" note="A separate market observation, not a causal macro attribution"><Details title="H1 market snapshot and provenance" value={market}/><Details title="Complete macro response" value={macro}/></Panel>
+    </section>;
+  }
+
+  if (tab === 'Synthetic') {
+    const synthetic = data.synthetic || {};
+    const architecture = synthetic.architecture || {};
+    const routes = architecture.routes || {};
+    const capture = synthetic.capture || {};
+    return <section className="workspace-view extended-workspace">
+      <div className="intro-strip"><div className="intro-icon purple"><Network size={19}/></div><div><strong>Synthetic FX research fabric</strong><p>Cross-rate reconstructions and direct reference paths remain distinct from primary spot data. This is research infrastructure, not a broker quote.</p></div><Tag value={synthetic.status || 'unavailable'}/></div>
+      <div className="metric-grid four">
+        <Metric label="CAPTURE SERVICE" value={capture.status || capture.state || '—'} note="BiQuote stream capture"/>
+        <Metric label="TIMEFRAMES" value={(architecture.timeframes || []).join(' · ') || '—'} note="Configured archive intervals"/>
+        <Metric label="FORECAST INTEGRATION" value="Restricted" note={architecture.forecast_integration || 'No public integration status'}/>
+        <Metric label="EXECUTION" value="Disabled" note="Synthetic data is not broker-executable" tone="warn"/>
+      </div>
+      <div className="two-column">
+        <Panel title="Cross-rate construction" note="Route formulas returned by V6">{Object.entries(routes).map(([route, formula]) => <div className="extended-route" key={route}><span>{route}</span><strong>{String(formula)}</strong></div>)}</Panel>
+        <Panel title="Data integrity constraints" note="Lineage and eligibility controls">
+          <div className="health-line"><span>Source independence</span><Tag value={architecture.source_independence || 'not verified'}/></div>
+          <div className="health-line"><span>Direct reference candles</span><b>{architecture.direct_reference_candles || '—'}</b></div>
+          <div className="health-line"><span>Source</span><b>{architecture.source || '—'}</b></div>
+          <p className="warning-inline">Detailed synthetic candles, comparisons and challenger results require a server-side research key. The browser must not contain that key; a safe redacted backend read interface is required before public exposure.</p>
+        </Panel>
+      </div>
+      <Panel title="Capture service diagnostics" note="Read-only status without exposing protected research credentials"><Details title="Capture status" value={capture}/><Details title="Synthetic FX architecture" value={architecture}/></Panel>
+    </section>;
+  }
+
+  if (tab === 'Models') {
+    const status = data.status || {};
+    const aire = data.aire || {};
+    const checks = [
+      { key: 'adaptive', title: 'Adaptive accuracy validation', note: 'Nested rolling validation on completed H1 candles', path: '/v6/adaptive-accuracy?timeframe=H1&minimum_training_candles=400&max_origins=20' },
+      { key: 'benchmarks', title: 'Mathematical benchmark suite', note: '72-bar point, probability and volatility benchmark; GARCH disabled for this interactive run', path: '/v6/research/mathematical-benchmarks?minimum_training_candles=800&max_origins=30&origin_step_bars=12&include_garch=false' },
+      { key: 'walkforward', title: 'Walk-forward model validation', note: 'Chronological model validation; bounded origin count', path: '/v6/walk-forward-model-validation?timeframe=H1&max_origins=30' },
+    ];
+    return <section className="workspace-view extended-workspace">
+      <div className="intro-strip"><div className="intro-icon amber"><Cpu size={19}/></div><div><strong>V6 Model Lab</strong><p>Run evidence-generating tests on demand. A model is not promoted merely because it returns a result or beats one metric.</p></div><Tag value={aire.model_health?.status || 'registry not checked'}/></div>
+      <div className="metric-grid four">
+        <Metric label="REGISTERED MODELS" value={aire.model_health?.model_count ?? '—'} note="AIRE registry"/>
+        <Metric label="DEGRADED MODELS" value={aire.model_health?.degraded_count ?? '—'} note="Reported by model health"/>
+        <Metric label="AWAITING DATA" value={aire.model_health?.awaiting_data_count ?? '—'} note="No fresh evidence yet"/>
+        <Metric label="ARENA STATUS" value={status.forecast_arena_enabled ? 'Enabled' : 'Not confirmed'} note={status.mode || 'V6 runtime'}/>
+      </div>
+      <Panel title="Research runs" note="User-triggered checks; duration depends on provider freshness and available compute">
+        <div className="extended-run-grid">{checks.map((check) => <article className="extended-run" key={check.key}>
+          <div className="extended-run-icon"><BarChart3 size={17}/></div><div className="extended-run-copy"><strong>{check.title}</strong><p>{check.note}</p></div>
+          <button className="button primary" disabled={loadingKey === check.key} onClick={() => onRun(check.key, check.path)}><Play size={14}/>{loadingKey === check.key ? 'Running…' : 'Run test'}</button>
+          {runErrors[check.key] && <div className="inline-warning"><AlertTriangle size={14}/>{runErrors[check.key]}</div>}
+          {runs[check.key] && <Details title="Latest result and diagnostics" value={runs[check.key]}/>}
+        </article>)}</div>
+      </Panel>
+      <div className="two-column">
+        <Panel title="Promotion governance" note="Current V6 safeguards">
+          <div className="health-line"><span>Automatic promotion</span><Tag value={aire.automatic_model_promotion === true ? 'enabled' : 'disabled'}/></div>
+          <div className="health-line"><span>Trading enabled</span><Tag value={status.live_trading_enabled === true ? 'enabled' : 'disabled'}/></div>
+          <div className="health-line"><span>Execution mode</span><b>{status.mode || 'research'}</b></div><p className="tiny-note">Validation results remain research evidence. They do not authorize automatic promotion or live execution.</p>
+        </Panel>
+        <Panel title="AIRE model health" note="Model registry snapshot"><Details title="Model health payload" value={aire.model_health}/><Details title="V6 status payload" value={status}/></Panel>
+      </div>
+    </section>;
+  }
+
+  const runtime = data.runtime || {};
+  const process = runtime.process || {};
+  const architecture = data.architecture || {};
+  const schedulers = runtime.schedulers || {};
+  const schedulerRows = Array.isArray(schedulers) ? schedulers : Object.entries(schedulers).map(([name, value]) => ({ name, ...(value as any) }));
+  return <section className="workspace-view extended-workspace">
+    <div className="intro-strip"><div className="intro-icon"><Workflow size={19}/></div><div><strong>V6 operations console</strong><p>Process resources, workload gates, scheduler state and service architecture. Diagnostics are read-only.</p></div><Tag value={runtime.service || architecture.status || 'awaiting runtime'}/></div>
+    <div className="metric-grid four">
+      <Metric label="PROCESS UPTIME" value={process.uptime_seconds === undefined ? '—' : fmt(Number(process.uptime_seconds) / 3600) + ' hr'} note={process.started_at_utc || 'Process start not reported'}/>
+      <Metric label="MEMORY RSS" value={process.rss_mb === undefined || process.rss_mb === null ? '—' : fmt(process.rss_mb) + ' MB'} note={'Limit ' + (process.memory_limit_mb ?? '—') + ' MB'}/>
+      <Metric label="HEAVY WORK" value={runtime.heavy_work?.active_count ?? runtime.heavy_work?.active ?? '—'} note="Current reserved workloads"/>
+      <Metric label="SCHEDULERS" value={schedulerRows.length || '—'} note="Runtime scheduler snapshots"/>
+    </div>
+    <div className="two-column">
+      <Panel title="Scheduler status" note="Observed scheduler snapshots from the running Render process">
+        {schedulerRows.length ? schedulerRows.map((row: any, index: number) => <div className="health-line" key={row.name || row.scheduler || index}><span>{row.name || row.scheduler || 'Scheduler'}</span><Tag value={row.status || row.state || 'unknown'}/></div>) : <div className="empty-state"><Clock3 size={20}/><strong>No scheduler snapshots returned</strong><p>The process may not have initialized its scheduler registry yet.</p></div>}
+      </Panel>
+      <Panel title="Runtime workload gate" note="Memory-aware concurrency and active jobs">
+        <Details title="Heavy-work reservations" value={runtime.heavy_work}/>
+        <div className="health-line"><span>Memory limit source</span><b>{process.memory_limit_source || '—'}</b></div><div className="health-line"><span>Service uptime</span><b>{fmt(process.uptime_seconds, 0)} sec</b></div>
+      </Panel>
+    </div>
+    <Panel title="AIRE architecture and governance" note="Registered subsystems and operational constraints">
+      <div className="health-line"><span>Scheduler state</span><Tag value={architecture.scheduler_status || architecture.scheduler_state || 'unknown'}/></div>
+      <div className="health-line"><span>Scheduler cadence</span><b>{architecture.scheduler_cadence || architecture.cadence?.description || '—'}</b></div>
+      <div className="health-line"><span>Reflection mode</span><b>{architecture.reflection_mode || '—'}</b></div>
+      <div className="health-line"><span>Automatic promotion</span><Tag value={architecture.automatic_model_promotion ? 'enabled' : 'disabled'}/></div>
+      <Details title="Full AIRE architecture" value={architecture}/><Details title="Full runtime diagnostics" value={runtime}/><Details title="Backend market-quality response" value={data.quality}/>
+    </Panel>
+  </section>;
+}

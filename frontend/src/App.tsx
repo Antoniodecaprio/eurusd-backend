@@ -3,14 +3,15 @@ import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
   BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Download,
   ExternalLink, FlaskConical, Gauge, LayoutDashboard, RefreshCw,
-  ShieldCheck, Wifi, WifiOff,
+  ShieldCheck, Wifi, WifiOff, Cpu, Globe2, Network, Workflow,
 } from 'lucide-react';
 import {
   CandlestickSeries, ColorType, createChart, LineSeries, LineStyle,
   type UTCTimestamp,
 } from 'lightweight-charts';
+import ExtendedWorkspace from './ExtendedWorkspace';
 
-type Tab = 'Overview' | 'Forecast' | 'Charts' | 'Intelligence' | 'Research';
+type Tab = 'Overview' | 'Forecast' | 'Charts' | 'Intelligence' | 'Research' | 'Macro' | 'Synthetic' | 'Models' | 'Operations';
 type Json = Record<string, any>;
 type SafeResult = { data: Json | null; error: string | null };
 type PromptEvent = Event & {
@@ -28,6 +29,10 @@ const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description
   { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Provider OHLC and technical context' },
   { name: 'Intelligence', label: 'Intelligence', icon: BrainCircuit, description: 'Currency strength and autonomous model health' },
   { name: 'Research', label: 'Research', icon: FlaskConical, description: 'Forecast Arena, validation and model scores' },
+  { name: 'Macro', label: 'Macro', icon: Globe2, description: 'Economic releases, rates and source-stamped macro context' },
+  { name: 'Synthetic', label: 'Synthetic FX', icon: Network, description: 'Cross-rate reconstruction and synthetic market-data research' },
+  { name: 'Models', label: 'Model Lab', icon: Cpu, description: 'Adaptive accuracy, mathematical benchmarks and validation' },
+  { name: 'Operations', label: 'Operations', icon: Workflow, description: 'Runtime, schedulers, provider evidence and system architecture' },
 ];
 
 function tabFromHash(): Tab {
@@ -123,9 +128,10 @@ function JsonDetails({ title, value }: { title: string; value: unknown }) {
   return <details className="json-details"><summary>{title}</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>;
 }
 
-function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 = true, showEma50 = true, showEma200 = false, referencePrice }: {
+function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 = true, showEma50 = true, showEma200 = false, referencePrice, levels = [] }: {
   candles?: Candle[]; indicators?: IndicatorPoint[]; forecast?: ForecastPoint[];
   showEma20?: boolean; showEma50?: boolean; showEma200?: boolean; referencePrice?: number;
+  levels?: Array<{ price: number; title: string; color: string }>;
 }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -153,6 +159,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
         price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
         axisLabelVisible: true, title: 'Reference',
       });
+      levels.forEach((level) => candleSeries.createPriceLine({ price: level.price, color: level.color, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: level.title }));
       const addEma = (key: 'ema20' | 'ema50' | 'ema200', color: string, visible: boolean) => {
         if (!visible) return;
         const series = chart.addSeries(LineSeries, { color, lineWidth: 1, title: key.toUpperCase(), lastValueVisible: false, priceLineVisible: false });
@@ -178,8 +185,8 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
     }
     chart.timeScale().fitContent();
     return () => chart.remove();
-  }, [candles, indicators, forecast, showEma20, showEma50, showEma200, referencePrice]);
-  return <div className="chart-shell"><div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/><div className="chart-credit">Interactive chart by <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a></div></div>;
+  }, [candles, indicators, forecast, showEma20, showEma50, showEma200, referencePrice, levels]);
+  return <div className="chart-shell"><div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/><div className="chart-credit">V6 market data &amp; analysis · Render API · Chart engine: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Lightweight Charts</a></div></div>;
 }
 
 function App() {
@@ -201,6 +208,9 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState<PromptEvent | null>(null);
   const [installHint, setInstallHint] = useState(false);
   const [isStandalone, setIsStandalone] = useState(false);
+  const [modelRuns, setModelRuns] = useState<Record<string, Json>>({});
+  const [modelRunErrors, setModelRunErrors] = useState<Record<string, string>>({});
+  const [modelRunLoading, setModelRunLoading] = useState('');
 
   async function loadTab(tab: Tab, force = false) {
     if (!force && data[tab]) return;
@@ -230,12 +240,14 @@ function App() {
         result = { candles: candles.data, analysis: analysis.data, errors: { candles: candles.error, analysis: analysis.error } };
         if (!candles.data && !analysis.data) throw new Error([candles.error, analysis.error].filter(Boolean).join(' · ') || 'Chart data unavailable');
       } else if (tab === 'Intelligence') {
-        const [currency, aire] = await Promise.all([
+        const [currency, aire, memory, focus] = await Promise.all([
           safeRequest('/v6/research/currency-forecast?timeframe=H1&horizon_bars=72'),
           safeRequest('/v6/aire/health'),
+          safeRequest('/v6/intelligence/memory'),
+          safeRequest('/v6/intelligence/focus'),
         ]);
-        result = { currency: currency.data, aire: aire.data, errors: { currency: currency.error, aire: aire.error } };
-        if (!currency.data && !aire.data) throw new Error([currency.error, aire.error].filter(Boolean).join(' · ') || 'Intelligence data unavailable');
+        result = { currency: currency.data, aire: aire.data, memory: memory.data, focus: focus.data, errors: { currency: currency.error, aire: aire.error, memory: memory.error, focus: focus.error } };
+        if (![currency, aire, memory, focus].some((item) => item.data)) throw new Error([currency, aire, memory, focus].map((item) => item.error).filter(Boolean).join(' · ') || 'Intelligence data unavailable');
       } else if (tab === 'Research') {
         const [history, leaderboard] = await Promise.all([
           safeRequest('/v6/arena/history?days=56&limit=250'),
@@ -243,6 +255,22 @@ function App() {
         ]);
         result = { history: history.data, leaderboard: leaderboard.data, errors: { history: history.error, leaderboard: leaderboard.error } };
         if (!history.data && !leaderboard.data) throw new Error([history.error, leaderboard.error].filter(Boolean).join(' · ') || 'Research records unavailable');
+      } else if (tab === 'Macro') {
+        const [macro, market] = await Promise.all([safeRequest('/v6/macro-context?days=7'), safeRequest('/v6/market-snapshot-lite?timeframe=H1')]);
+        result = { macro: macro.data, market: market.data, errors: { macro: macro.error, market: market.error } };
+        if (!macro.data && !market.data) throw new Error([macro.error, market.error].filter(Boolean).join(' · ') || 'Macro context unavailable');
+      } else if (tab === 'Synthetic') {
+        const synthetic = await safeRequest('/v6/synthetic-fx/status');
+        result = { synthetic: synthetic.data, errors: { synthetic: synthetic.error } };
+        if (!synthetic.data) throw new Error(synthetic.error || 'Synthetic FX status unavailable');
+      } else if (tab === 'Models') {
+        const [status, aire] = await Promise.all([safeRequest('/v6/status'), safeRequest('/v6/aire/health')]);
+        result = { status: status.data, aire: aire.data, errors: { status: status.error, aire: aire.error } };
+        if (!status.data && !aire.data) throw new Error([status.error, aire.error].filter(Boolean).join(' · ') || 'Model registry unavailable');
+      } else if (tab === 'Operations') {
+        const [runtime, architecture, quality] = await Promise.all([safeRequest('/v6/ops/runtime'), safeRequest('/v6/aire/architecture'), safeRequest('/v6/market-quality')]);
+        result = { runtime: runtime.data, architecture: architecture.data, quality: quality.data, errors: { runtime: runtime.error, architecture: architecture.error, quality: quality.error } };
+        if (![runtime, architecture, quality].some((item) => item.data)) throw new Error([runtime, architecture, quality].map((item) => item.error).filter(Boolean).join(' · ') || 'Operations diagnostics unavailable');
       }
       setData((previous) => ({ ...previous, [tab]: result }));
       setUpdatedAt((previous) => ({ ...previous, [tab]: new Date() }));
@@ -302,6 +330,19 @@ function App() {
     setInstallHint((value) => !value);
   }
 
+  async function runModelCheck(key: string, path: string) {
+    setModelRunLoading(key);
+    setModelRunErrors((previous) => ({ ...previous, [key]: '' }));
+    try {
+      const result = await requestJson(path);
+      setModelRuns((previous) => ({ ...previous, [key]: result }));
+    } catch (error) {
+      setModelRunErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : 'Research request failed' }));
+    } finally {
+      setModelRunLoading('');
+    }
+  }
+
   async function runValidation() {
     setValidationLoading(true);
     setValidationError('');
@@ -334,6 +375,10 @@ function App() {
   const aire = intelligence?.aire || overview?.aire || {};
   const ranking = research?.leaderboard?.ranking || [];
   const modelRows = aire?.model_health?.models || [];
+  const structureLevels = [
+    ...(analysis.structure?.nearest_supports || []).slice(0, 3).map((item: any) => ({ price: Number(typeof item === 'object' ? item.price : item), title: 'Support', color: '#4b9e8a' })),
+    ...(analysis.structure?.nearest_resistances || []).slice(0, 3).map((item: any) => ({ price: Number(typeof item === 'object' ? item.price : item), title: 'Resistance', color: '#b9787d' })),
+  ].filter((item: any) => Number.isFinite(item.price));
 
   return <div className="app-frame">
     <header className="topbar">
@@ -464,7 +509,7 @@ function App() {
           {chart?.candles?.provider_family === 'bybit' && <div className="inline-warning"><AlertTriangle size={15}/>Bybit EURUSDUSDT is a USDT-settled perpetual derivative referencing EUR/USD, not OTC spot FX. Its candles are intentionally kept separate from Twelve Data spot-series and are not broker-executable prices.</div>}
           {!chart && !loadingTab && <Empty title="Chart workspace" body="Choose a timeframe and provider, then load a chart. The selected provider is reported explicitly; this screen does not silently blend sources."/>}
           {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom and inspect candle values with the crosshair">
-              {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={analysis.indicator_series || []} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
+              {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={analysis.indicator_series || []} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200} levels={structureLevels}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
               <div className="indicator-controls"><span className="micro-label">OVERLAYS</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label></div>
               <div className="chart-legend"><span><i className="legend-up"/>Bullish candle</span><span><i className="legend-down"/>Bearish candle</span></div>
             </Panel>
@@ -565,6 +610,8 @@ function App() {
           </>}
           <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The Arena avoids treating overlapping 72-bar outcomes as independent evidence. A lower score alone does not establish statistical significance or future profitability.</span></div>
         </section>}
+
+        {(['Macro', 'Synthetic', 'Models', 'Operations'] as Tab[]).includes(activeTab) && <ExtendedWorkspace tab={activeTab as 'Macro' | 'Synthetic' | 'Models' | 'Operations'} data={data[activeTab] || {}} runs={modelRuns} runErrors={modelRunErrors} loadingKey={modelRunLoading} onRun={runModelCheck}/>}
 
         <footer className="app-footer"><span>EUR/USD V6 · CLOUDFLARE FRONTEND</span><span>{API_BASE}</span><span>Prices in research-feed terms · Kampala time (EAT)</span></footer>
       </main>

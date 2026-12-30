@@ -157,3 +157,30 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 }
 @media(max-width:360px){.main-content{padding-left:11px;padding-right:11px}.mobile-nav{padding-left:2px;padding-right:2px}.mobile-nav-item span{font-size:8px}.api-indicator{font-size:7px}.brand-copy small{letter-spacing:.06em}.metric-card strong{font-size:15px}.timeframe-details{font-size:9px}.forecast-signal>span{max-width:110px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+
+/* Expanded V6 research workspaces */
+.extended-workspace{padding-bottom:18px}
+.extended-panel{min-width:0}
+.extended-event-list{display:grid;gap:7px}
+.extended-event{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 12px;border:1px solid #263744;border-radius:8px;background:#0d1821}
+.extended-event strong{display:block;color:#dce7ed;font-size:11px}
+.extended-event small{display:block;margin-top:5px;color:#8096a7;font-size:9px}
+.extended-route{display:grid;grid-template-columns:55px minmax(0,1fr);gap:12px;padding:12px 0;border-top:1px solid #20303d}
+.extended-route span{color:#8fe0c7;font:700 11px 'DM Mono',monospace}
+.extended-route strong{color:#d7e3ea;font-size:11px;line-height:1.6}
+.extended-run-grid{display:grid;gap:10px}
+.extended-run{display:grid;grid-template-columns:34px minmax(0,1fr) auto;align-items:center;gap:12px;padding:13px;border:1px solid #263744;border-radius:9px;background:#0d1821}
+.extended-run-icon{width:34px;height:34px;display:grid;place-items:center;border-radius:8px;background:#1c302e;color:#83ddc2}
+.extended-run-copy{min-width:0}
+.extended-run-copy strong{display:block;color:#e0eaf0;font-size:11px}
+.extended-run-copy p{margin:5px 0 0;color:#8297a7;font-size:10px;line-height:1.5}
+.extended-run>.inline-warning,.extended-run>.json-details{grid-column:1/-1}
+@media(max-width:760px){
+  .extended-run{grid-template-columns:32px minmax(0,1fr)}
+  .extended-run>.button{grid-column:1/-1;width:100%;min-height:44px}
+  .extended-event{align-items:flex-start}
+  .extended-event>.status-tag{max-width:105px}
+  .mobile-nav{display:flex;justify-content:flex-start;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none}
+  .mobile-nav::-webkit-scrollbar{display:none}
+  .mobile-nav-item{flex:0 0 76px}
+}

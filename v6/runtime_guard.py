@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
+import gc
 from datetime import datetime, timezone
 from threading import BoundedSemaphore, Lock
 from time import monotonic
@@ -33,6 +35,25 @@ def rss_mb() -> float | None:
         return float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0)
     except Exception:
         return None
+
+
+def release_process_memory() -> dict[str, Any]:
+    """Collect completed-job objects and return free glibc heap pages to the OS."""
+    collected = gc.collect()
+    trimmed = False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        malloc_trim = libc.malloc_trim
+        malloc_trim.argtypes = [ctypes.c_size_t]
+        malloc_trim.restype = ctypes.c_int
+        trimmed = bool(malloc_trim(0))
+    except (OSError, AttributeError):
+        trimmed = False
+    return {
+        "gc_collected": int(collected),
+        "malloc_trimmed": trimmed,
+        "rss_mb_after": rss_mb(),
+    }
 
 
 def memory_limit() -> tuple[float, str]:

@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from math import erf, exp, log, sqrt
+from math import ceil, erf, exp, log, sqrt
 from typing import Any, Callable
 
 import numpy as np
@@ -332,6 +332,87 @@ def _ms(seconds: float) -> float:
     return round(seconds * 1000.0, 1)
 
 
+
+
+def _finite_sample_conformal_quantile(
+    nonconformity_scores: list[float] | np.ndarray,
+    *,
+    nominal_coverage: float,
+    minimum_samples: int = 30,
+) -> dict[str, Any]:
+    """Finite-sample split-conformal expansion from strictly prior residual scores.
+
+    Returns the higher order statistic at ceil((n+1)*coverage). If that rank
+    exceeds n, no finite adjustment exists and the result remains unavailable.
+    """
+    coverage = float(nominal_coverage)
+    if not np.isfinite(coverage) or not 0.0 < coverage < 1.0:
+        raise ValueError("nominal_coverage_must_be_between_zero_and_one")
+    values = np.asarray(nonconformity_scores, dtype=float).reshape(-1)
+    values = values[np.isfinite(values) & (values >= 0.0)]
+    n = int(len(values))
+    if n < int(minimum_samples):
+        return {
+            "status": "insufficient_calibration_sample",
+            "n": n,
+            "minimum_samples": int(minimum_samples),
+            "adjustment_log_price": None,
+            "finite_sample_rank_1_based": None,
+        }
+    rank = int(ceil((n + 1) * coverage))
+    if rank > n:
+        return {
+            "status": "no_finite_conformal_quantile",
+            "n": n,
+            "minimum_samples": int(minimum_samples),
+            "adjustment_log_price": None,
+            "finite_sample_rank_1_based": rank,
+        }
+    adjustment = float(np.partition(values, rank - 1)[rank - 1])
+    return {
+        "status": "calibrated",
+        "n": n,
+        "minimum_samples": int(minimum_samples),
+        "adjustment_log_price": adjustment,
+        "finite_sample_rank_1_based": rank,
+        "method": "finite_sample_higher_order_statistic",
+    }
+
+
+def _aci_update_alpha(
+    alpha: float,
+    *,
+    target_miscoverage: float,
+    observed_miss: bool,
+    learning_rate: float = 0.05,
+    minimum_alpha: float = 0.01,
+    maximum_alpha: float = 0.90,
+) -> float:
+    """Prequential ACI update: reduce alpha after a miss, increase it after a hit."""
+    values = [alpha, target_miscoverage, learning_rate, minimum_alpha, maximum_alpha]
+    if not np.isfinite(values).all() or not 0.0 < minimum_alpha < maximum_alpha < 1.0:
+        raise ValueError("invalid_aci_update_parameters")
+    if not 0.0 < target_miscoverage < 1.0 or learning_rate <= 0:
+        raise ValueError("invalid_aci_target_or_learning_rate")
+    updated = float(alpha) + float(learning_rate) * (
+        float(target_miscoverage) - float(bool(observed_miss))
+    )
+    return float(np.clip(updated, minimum_alpha, maximum_alpha))
+
+
+def _range_nonconformity(actual_log: float, lower_log: float, upper_log: float) -> float:
+    """Nonnegative log-price expansion needed to include the realised value."""
+    if not np.isfinite([actual_log, lower_log, upper_log]).all() or lower_log > upper_log:
+        raise ValueError("invalid_range_nonconformity_inputs")
+    return float(max(lower_log - actual_log, actual_log - upper_log, 0.0))
+
+
+def _range_pinball(actual_log: float, forecast_log: float, quantile: float) -> float:
+    error = float(actual_log) - float(forecast_log)
+    return float(max(quantile * error, (quantile - 1.0) * error) * PIP * 10000.0)
+
+
+
 def adaptive_accuracy_validation(
     candles: pd.DataFrame,
     timeframe: str,
@@ -399,6 +480,12 @@ def adaptive_accuracy_validation(
         selected_counts: dict[str, int] = {}
         selected_by_origin: list[dict[str, Any]] = []
         calibration_methods: dict[str, int] = {}
+        range_calibration_records: list[dict[str, Any]] = []
+        range_evaluations: dict[int, list[dict[str, Any]]] = {50: [], 90: []}
+        aci_alpha = {50: 0.50, 90: 0.10}
+        aci_alpha_history: dict[int, list[float]] = {50: [], 90: []}
+        range_calibration_minimum = 30
+        range_calibration_learning_rate = 0.05
         tuning_failures = 0
 
         # 3. Every candidate forecast for this horizon, built once.
@@ -442,7 +529,46 @@ def adaptive_accuracy_validation(
             # Untouched outer scoring.
             k = int(tables.positions([outer])[0])
             actual_price = float(tables.actual_price[k])
+            actual_log = float(log(actual_price))
             outcome = float(tables.outcome[k])
+            current_mean_log = float(tables.mean_log[best_i, k])
+            current_variance = float(tables.variance[best_j, k])
+            current_sigma = sqrt(current_variance)
+            raw_bounds = {
+                50: (current_mean_log - 0.6744897501960817 * current_sigma,
+                     current_mean_log + 0.6744897501960817 * current_sigma),
+                90: (current_mean_log - 1.6448536269514722 * current_sigma,
+                     current_mean_log + 1.6448536269514722 * current_sigma),
+            }
+            # Previous outer targets must be fully matured before this origin.
+            # Outer origins are horizon-spaced (or a larger multiple), so their
+            # target windows cannot overlap one another.
+            matured = [
+                item for item in range_calibration_records
+                if item["target_position"] < outer
+                and outer - item["origin_position"] >= horizon
+            ]
+            calibrated_bounds: dict[int, tuple[float, float] | None] = {}
+            calibration_details: dict[int, dict[str, Any]] = {}
+            for level, target_alpha in ((50, 0.50), (90, 0.10)):
+                quantile = _finite_sample_conformal_quantile(
+                    [item["score_" + str(level)] for item in matured],
+                    nominal_coverage=1.0 - aci_alpha[level],
+                    minimum_samples=range_calibration_minimum,
+                )
+                calibration_details[level] = {
+                    **quantile,
+                    "adaptive_alpha": float(aci_alpha[level]),
+                    "target_alpha": target_alpha,
+                    "learning_rate": range_calibration_learning_rate,
+                }
+                if quantile["adjustment_log_price"] is None:
+                    calibrated_bounds[level] = None
+                else:
+                    adjustment = float(quantile["adjustment_log_price"])
+                    lower, upper = raw_bounds[level]
+                    calibrated_bounds[level] = (lower - adjustment, upper + adjustment)
+
             adaptive_records.append({
                 "actual_price": actual_price,
                 "predicted_price": float(tables.predicted_price[best_i, k]),
@@ -451,6 +577,56 @@ def adaptive_accuracy_validation(
                 "probability": _calibrate(float(tables.probability[best_i, best_j, k]), calibration),
                 "outcome": outcome,
             })
+            # Record only the untouched outer forecast after its outcome has
+            # matured. These residuals are eligible for later origins, never
+            # for the forecast that generated them.
+            current_range_record = {
+                "origin_position": int(outer),
+                "target_position": int(outer + horizon - 1),
+                "forecast_origin": timestamps[outer - 1].isoformat(),
+                "target_timestamp": timestamps[outer + horizon - 1].isoformat(),
+                "score_50": _range_nonconformity(actual_log, *raw_bounds[50]),
+                "score_90": _range_nonconformity(actual_log, *raw_bounds[90]),
+            }
+            range_calibration_records.append(current_range_record)
+            for level, target_alpha in ((50, 0.50), (90, 0.10)):
+                lower_raw, upper_raw = raw_bounds[level]
+                raw_covered = bool(lower_raw <= actual_log <= upper_raw)
+                calibrated = calibrated_bounds[level]
+                evaluation = {
+                    "origin_position": int(outer),
+                    "target_position": int(outer + horizon - 1),
+                    "raw_covered": raw_covered,
+                    "raw_width_pips": float((exp(upper_raw) - exp(lower_raw)) / PIP),
+                    "calibration_status": calibration_details[level]["status"],
+                    "calibration_n": int(calibration_details[level]["n"]),
+                    "alpha": float(aci_alpha[level]),
+                    "raw_lower_log": lower_raw,
+                    "raw_upper_log": upper_raw,
+                    "actual_log": actual_log,
+                }
+                if calibrated is not None:
+                    lower_cal, upper_cal = calibrated
+                    calibrated_miss = not (lower_cal <= actual_log <= upper_cal)
+                    evaluation.update({
+                        "calibrated_covered": not calibrated_miss,
+                        "calibrated_width_pips": float((exp(upper_cal) - exp(lower_cal)) / PIP),
+                        "calibrated_lower_log": lower_cal,
+                        "calibrated_upper_log": upper_cal,
+                    })
+                    aci_alpha[level] = _aci_update_alpha(
+                        aci_alpha[level],
+                        target_miscoverage=target_alpha,
+                        observed_miss=calibrated_miss,
+                        learning_rate=range_calibration_learning_rate,
+                        minimum_alpha=max(0.01, 1.0 / (len(matured) + 1) + 1e-6),
+                    )
+                    aci_alpha_history[level].append(float(aci_alpha[level]))
+                    quantile_level = target_alpha / 2.0
+                    upper_quantile_level = 1.0 - quantile_level
+                    evaluation["lower_pinball_pips"] = _range_pinball(actual_log, lower_cal, quantile_level)
+                    evaluation["upper_pinball_pips"] = _range_pinball(actual_log, upper_cal, upper_quantile_level)
+                range_evaluations[level].append(evaluation)
             baseline_records.append({
                 "actual_price": actual_price,
                 "predicted_price": float(tables.predicted_price[baseline_row, k]),
@@ -477,6 +653,42 @@ def adaptive_accuracy_validation(
             a, b = adaptive_metrics.get(metric), baseline_metrics.get(metric)
             return float(1 - a / b) if a is not None and b is not None and b > 0 else None
 
+        range_metrics: dict[str, Any] = {}
+        for level, nominal in ((50, 0.50), (90, 0.90)):
+            observations = range_evaluations[level]
+            calibrated_rows = [item for item in observations if "calibrated_covered" in item]
+            raw_covered = [item["raw_covered"] for item in observations]
+            raw_widths = [item["raw_width_pips"] for item in observations]
+            calibrated_covered = [item["calibrated_covered"] for item in calibrated_rows]
+            calibrated_widths = [item["calibrated_width_pips"] for item in calibrated_rows]
+            lower_pinball = [item["lower_pinball_pips"] for item in calibrated_rows]
+            upper_pinball = [item["upper_pinball_pips"] for item in calibrated_rows]
+            range_metrics[str(level)] = {
+                "nominal_coverage": nominal,
+                "raw_simulation": {
+                    "n": len(observations),
+                    "coverage": float(np.mean(raw_covered)) if raw_covered else None,
+                    "mean_width_pips": float(np.mean(raw_widths)) if raw_widths else None,
+                },
+                "prequential_aci": {
+                    "status": "evaluated" if calibrated_rows else "insufficient_matured_residuals",
+                    "n": len(calibrated_rows),
+                    "coverage": float(np.mean(calibrated_covered)) if calibrated_covered else None,
+                    "mean_width_pips": float(np.mean(calibrated_widths)) if calibrated_widths else None,
+                    "mean_lower_pinball_pips": float(np.mean(lower_pinball)) if lower_pinball else None,
+                    "mean_upper_pinball_pips": float(np.mean(upper_pinball)) if upper_pinball else None,
+                    "mean_matured_calibration_sample": (
+                        float(np.mean([item["calibration_n"] for item in calibrated_rows]))
+                        if calibrated_rows else None
+                    ),
+                    "mean_adaptive_alpha": (
+                        float(np.mean([item["alpha"] for item in calibrated_rows]))
+                        if calibrated_rows else None
+                    ),
+                    "final_adaptive_alpha": aci_alpha[level],
+                    "adaptive_alpha_updates": len(aci_alpha_history[level]),
+                },
+            }
         horizon_output[str(horizon)] = {
             "horizon_bars": horizon,
             "outer_origins_attempted": len(outer_origins),
@@ -496,6 +708,17 @@ def adaptive_accuracy_validation(
                 "methods": calibration_methods,
                 "reliability_bins": _reliability(adaptive_records),
                 "calibration_is_fitted_inside_each_outer_training_prefix": True,
+            },
+            "range_calibration": {
+                "status": "prequential_aci_evaluated" if any(range_metrics[str(level)]["prequential_aci"]["n"] for level in (50, 90)) else "insufficient_matured_residuals",
+                "method": "prequential_nonoverlapping_finite_sample_conformal_expansion_with_aci_alpha_updates",
+                "minimum_matured_residuals": range_calibration_minimum,
+                "learning_rate": range_calibration_learning_rate,
+                "target_windows_nonoverlapping": True,
+                "calibration_residuals_used_only_after_target_maturity": True,
+                "coverage_interpretation": "empirical long-run marginal coverage diagnostic under nonstationary time-series conditions; not a pointwise conditional coverage guarantee",
+                "levels": range_metrics,
+                "raw_outer_residual_count": len(range_calibration_records),
             },
         }
 

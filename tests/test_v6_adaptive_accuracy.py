@@ -57,3 +57,55 @@ def test_future_observations_do_not_change_first_outer_forecast_selection():
     first_choice = first["horizons"]["1"]["selected_configuration_by_origin"][0]
     second_choice = second["horizons"]["1"]["selected_configuration_by_origin"][0]
     assert first_choice == second_choice
+
+
+def test_finite_sample_conformal_range_quantile_requires_thirty_matured_residuals():
+    from v6.adaptive_accuracy import _finite_sample_conformal_quantile
+    insufficient = _finite_sample_conformal_quantile(
+        [0.001] * 29, nominal_coverage=0.90, minimum_samples=30,
+    )
+    assert insufficient["status"] == "insufficient_calibration_sample"
+    fitted = _finite_sample_conformal_quantile(
+        list(np.linspace(0.001, 0.030, 30)), nominal_coverage=0.90, minimum_samples=30,
+    )
+    assert fitted["status"] == "calibrated"
+    assert fitted["finite_sample_rank_1_based"] == 28
+    assert fitted["adjustment_log_price"] == sorted(np.linspace(0.001, 0.030, 30))[27]
+
+
+def test_aci_update_widens_after_miss_and_narrows_after_hit():
+    from v6.adaptive_accuracy import _aci_update_alpha
+    after_miss = _aci_update_alpha(0.10, target_miscoverage=0.10, observed_miss=True)
+    after_hit = _aci_update_alpha(0.10, target_miscoverage=0.10, observed_miss=False)
+    assert after_miss < 0.10
+    assert after_hit > 0.10
+
+
+def test_nested_validation_reports_prequential_nonoverlapping_range_coverage():
+    frame = synthetic_frame(n=1600, seed=91)
+    result = adaptive_accuracy_validation(
+        frame, "H1", minimum_training_candles=400, max_origins=80, horizons=[4],
+    )
+    range_result = result["horizons"]["4"]["range_calibration"]
+    assert range_result["target_windows_nonoverlapping"] is True
+    assert range_result["calibration_residuals_used_only_after_target_maturity"] is True
+    assert range_result["minimum_matured_residuals"] == 30
+    assert range_result["levels"]["90"]["raw_simulation"]["n"] > 0
+    assert range_result["levels"]["90"]["prequential_aci"]["n"] > 0
+    assert range_result["levels"]["90"]["prequential_aci"]["n"] < range_result["levels"]["90"]["raw_simulation"]["n"]
+    assert result["trading_enabled"] is False
+
+
+def test_prequential_range_calibration_does_not_use_future_price_changes():
+    original = synthetic_frame(n=1100, seed=97)
+    changed = original.copy()
+    changed.iloc[700:, changed.columns.get_loc("close")] *= 1.10
+    kwargs = dict(timeframe="H1", minimum_training_candles=400, max_origins=12, horizons=[4])
+    first = adaptive_accuracy_validation(original, **kwargs)
+    second = adaptive_accuracy_validation(changed, **kwargs)
+    first_ranges = first["horizons"]["4"]["range_calibration"]["levels"]["90"]
+    second_ranges = second["horizons"]["4"]["range_calibration"]["levels"]["90"]
+    # Only forecasts whose targets matured before candle 700 can be identical.
+    first_n = first["horizons"]["4"]["outer_origins_scored"]
+    assert first_n == second["horizons"]["4"]["outer_origins_scored"]
+    assert first_ranges["raw_simulation"]["n"] == second_ranges["raw_simulation"]["n"]

@@ -455,12 +455,12 @@ def _bybit_completed_frame(payload: dict[str, Any]) -> pd.DataFrame:
 
 @chart_router.get("/v6/chart-analysis")
 def get_chart_analysis(
-    provider: str = Query("twelve_data"),
     timeframe: str = Query("H1"),
     limit: int = Query(500, ge=100, le=2000),
     start_time: str | None = Query(None),
     end_time: str | None = Query(None),
     include_indicator_series: bool = Query(True),
+    provider: str = Query("twelve_data"),
 ):
     """Return chart studies computed from the exact provider selected by the chart."""
     from .probabilistic_forecast import BAR_MINUTES

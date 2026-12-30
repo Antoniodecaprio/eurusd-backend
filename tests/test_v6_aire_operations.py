@@ -116,6 +116,18 @@ class AIREOperationsTests(unittest.TestCase):
         self.assertEqual(first["report"]["report_id"], second["report"]["report_id"])
         self.assertEqual(fake_store.save_reflection.call_count, 2)
 
+    def test_model_health_does_not_call_skipped_or_unavailable_run_healthy(self):
+        store = object.__new__(AIREStore)
+        rows = [
+            {"model_id": "ARIMA", "status": "skipped", "completed_at": "3"},
+            {"model_id": "MSM", "status": "succeeded", "completed_at": "3"},
+        ]
+        with patch.object(store, "_request", return_value=rows):
+            health = store.model_health()
+        models = {item["model_id"]: item for item in health["models"]}
+        self.assertEqual(models["ARIMA"]["health"], "degraded")
+        self.assertEqual(models["MSM"]["health"], "healthy")
+
     def test_model_health_counts_only_latest_consecutive_failure_streak(self):
         store = object.__new__(AIREStore)
         rows = [

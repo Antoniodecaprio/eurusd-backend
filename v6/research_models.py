@@ -1602,6 +1602,9 @@ def backtest_arima_rolling_origin(
     arima_metrics["log_loss_skill_vs_random_walk"] = float(
         1.0 - arima_metrics["log_loss"] / np.log(2.0)
     )
+    # Preserve the original response keys for existing Research clients.
+    arima_metrics["brier_skill_vs_50pct"] = arima_metrics["brier_skill_vs_random_walk"]
+    arima_metrics["log_loss_skill_vs_50pct"] = arima_metrics["log_loss_skill_vs_random_walk"]
     baseline_metrics["brier_score"] = 0.25
     baseline_metrics["log_loss"] = float(np.log(2.0))
     baseline_metrics["mean_probability_up"] = 0.5

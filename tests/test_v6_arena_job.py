@@ -53,6 +53,7 @@ class ForecastArenaJobTests(unittest.TestCase):
             patch("v6.arena_job.settle_matured", return_value={"settled": 1}),
             patch("v6.arena_job.arena_history", return_value={"records": [{"issued_at": latest}]}),
             patch("v6.arena_job.run_forecast_cycle", return_value={"forecast": forecast, "storage_mode": "supabase"}) as run_cycle,
+            patch("v6.forecast_api._build_aire_model_run_rows", return_value=[{"model_id": str(i)} for i in range(7)]),
         ):
             result = arena_job.run_once(self.now)
 
@@ -60,7 +61,11 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.assertEqual(result["cycle_id"], "cycle-new")
         self.assertEqual(result["arima_status"], "available")
         self.assertEqual(result["arima_diagnostics"], {"order": [1, 1, 0]})
+        self.assertEqual(result["aire_telemetry_status"], "recorded")
+        self.assertEqual(result["aire_telemetry_recorded_count"], 7)
+        self.assertEqual(result["aire_telemetry_expected_count"], 7)
         run_cycle.assert_called_once()
+        self.lease_store.record_model_runs.assert_called_once_with("cycle-new", [{"model_id": str(i)} for i in range(7)])
         self.lease_store.release_lease.assert_called_once()
 
     def test_arena_scheduler_uses_next_six_hour_utc_boundary(self):

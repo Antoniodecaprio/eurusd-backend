@@ -1,0 +1,19 @@
+{
+  "name": "EUR/USD V6 Quant Research Terminal",
+  "short_name": "EUR/USD V6",
+  "description": "Mobile-first EUR/USD forecasting and research workspace.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#070c12",
+  "theme_color": "#0b141d",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

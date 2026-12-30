@@ -545,6 +545,9 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(diagnostics["candidate_maxiter"], 40)
         self.assertEqual(diagnostics["input_price_scale"], 10000.0)
         self.assertEqual(diagnostics["input_price_scale_units"], "log_price_basis_points")
+        self.assertEqual(diagnostics["runtime_versions"]["statsmodels"], "0.14.6")
+        self.assertIn("python", diagnostics["runtime_versions"])
+        self.assertIn("scipy", diagnostics["runtime_versions"])
         self.assertEqual(len(diagnostics["candidate_fit_summaries"]), diagnostics["candidate_orders_searched"])
         if diagnostics["order"][1] == 1:
             self.assertIn(diagnostics["selected_trend"], {"n", "t"})

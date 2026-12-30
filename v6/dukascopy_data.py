@@ -295,7 +295,7 @@ def _fetch_native_bid_candles(
     unit_name, interval = _TIME_UNIT_NAMES[timeframe]
     time_unit = getattr(duka.TimeUnit, unit_name)
     candles = duka.fetch_candles(
-        instrument=instrument,
+        instrument=str(instrument).strip().upper().replace("/", "-"),
         interval=interval,
         time_unit=time_unit,
         offer_side=duka.OfferSide.BID,

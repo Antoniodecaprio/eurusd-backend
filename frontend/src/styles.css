@@ -247,3 +247,22 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .latest-market-meta small{color:#768e9f;font:700 8px 'DM Mono',monospace;letter-spacing:.06em}
 .latest-market-meta b{overflow-wrap:anywhere;color:#c2d1da;font:10px 'DM Mono',monospace}
 @media(max-width:760px){.latest-market-observation{grid-template-columns:1fr}.latest-market-meta{grid-template-columns:repeat(2,minmax(0,1fr))}.latest-market-price>strong{font-size:25px}}
+
+.weight-list,.importance-list{display:grid;gap:9px;margin-top:10px}
+.weight-row,.importance-row{display:grid;grid-template-columns:minmax(100px,1fr) minmax(70px,1.3fr) 54px;align-items:center;gap:9px}
+.weight-row>span,.importance-row>span{overflow-wrap:anywhere;color:#b7c8d2;font-size:9px}
+.weight-row>b,.importance-row>b{color:#d8e4eb;font:9px 'DM Mono',monospace;text-align:right}
+.weight-track{height:6px;overflow:hidden;border-radius:99px;background:#233541}
+.weight-track i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#3c8f80,#75d7b4)}
+.importance-row .weight-track i{background:linear-gradient(90deg,#496f9a,#8cb9e7)}
+.memory-list,.focus-list{display:grid;gap:8px}
+.memory-row,.focus-row{display:grid;gap:7px;padding:10px;border:1px solid #253744;border-radius:8px;background:#0c1721}
+.memory-row-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.memory-row-head strong{color:#dbe7ed;font-size:10px}
+.memory-row-head>b{color:#8fe0c0;font:700 10px 'DM Mono',monospace}
+.memory-row-meta{display:flex;gap:8px;flex-wrap:wrap;color:#8399a9;font:8px 'DM Mono',monospace}
+.memory-row>small,.focus-row>small{color:#748a9b;font:8px 'DM Mono',monospace}
+.focus-areas{display:flex;gap:5px;flex-wrap:wrap}
+.focus-chip{padding:4px 6px;border:1px solid #2b4350;border-radius:5px;background:#10212a;color:#9eb9c3;font:8px 'DM Mono',monospace}
+.governance-strip{display:flex;gap:6px;flex-wrap:wrap;padding-top:9px}
+@media(max-width:560px){.weight-row,.importance-row{grid-template-columns:minmax(80px,1fr) minmax(54px,1.1fr) 46px}.memory-row-head{align-items:flex-start;flex-direction:column}}

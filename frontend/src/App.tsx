@@ -757,6 +757,64 @@ function App() {
                   <div className="health-line"><span>Distribution method</span><b>{labelize(currency.diagnostics?.distribution_method)}</b></div>
                 </Panel>
               </div></> : <div className="empty-state"><AlertTriangle size={22}/><strong>Currency forecast unavailable</strong><p>{currency.reason || intelligence.errors?.currency || 'No cached forecast was returned.'}</p></div>}
+            <div className="two-column">
+              <Panel title="Currency-model composition" note="Weights and predictive-distribution diagnostics">
+                <div className="health-line"><span>Ensemble shrinkage</span><b>{numberText(currency.diagnostics?.ensemble_shrinkage, 3)}</b></div>
+                <div className="health-line"><span>Distribution method</span><b>{labelize(currency.diagnostics?.distribution_method || 'not reported')}</b></div>
+                <div className="health-line"><span>OOS residual count</span><b>{currency.diagnostics?.validation_residual_count ?? '—'}</b></div>
+                <div className="health-line"><span>Empirical residuals used</span><StatusTag value={currency.diagnostics?.empirical_residual_distribution_used ? 'yes' : 'no'}/></div>
+                <div className="health-line"><span>Slow macro vintage policy</span><StatusTag value={currency.diagnostics?.slow_reference_feature_policy?.status || 'not reported'}/></div>
+                <div className="weight-list">{Object.entries(currency.diagnostics?.ensemble_weights || {}).map(([name, weight]: [string, any]) => <div className="weight-row" key={name}>
+                  <span>{labelize(name)}</span><div className="weight-track"><i style={{ width: (Math.max(0, Math.min(1, Number(weight) || 0)) * 100) + '%' }}/></div><b>{pct(Number(weight))}</b>
+                </div>)}</div>
+                <p className="tiny-note">These weights describe this persisted fit, not global production weights or proof of predictive superiority.</p>
+              </Panel>
+              <Panel title="Feature importance" note="Importance within this fitted currency model">
+                {(currency.diagnostics?.feature_importance || []).length > 0 ? <div className="importance-list">{currency.diagnostics.feature_importance.slice(0, 10).map((item: any, index: number) => <div className="importance-row" key={item.feature || index}>
+                  <span>{labelize(item.feature || 'Feature')}</span><div className="weight-track"><i style={{ width: (Math.max(0, Math.min(1, Number(item.importance) || 0)) * 100) + '%' }}/></div><b>{numberText(item.importance, 3)}</b>
+                </div>)}</div> : <p className="body-copy">No feature-importance values were returned for this fit.</p>}
+                <p className="tiny-note">Feature importance is model-specific, not a causal effect or directional probability.</p>
+              </Panel>
+            </div>
+            <SectionHeading title="Persistent intelligence memory" note="Provider snapshots and research attention history"/>
+            <div className="two-column">
+              <Panel title="Market-data snapshots" note={(intelligence.memory?.snapshots || []).length + ' recent records'}>
+                {(intelligence.memory?.snapshots || []).length > 0 ? <div className="memory-list">{intelligence.memory.snapshots.slice(0, 8).map((item: any) => <article className="memory-row" key={item.snapshot_id}>
+                  <div className="memory-row-head"><strong>{item.symbol || 'EUR/USD'} · {item.timeframe || '—'}</strong><StatusTag value={item.independence_status || 'lineage unknown'}/></div>
+                  <div className="memory-row-meta"><span>{item.provider || item.provider_family || 'Unknown provider'}</span><span>{item.observation_count ?? '—'} observations</span><span>{localTime(item.retrieved_at)}</span></div>
+                  <small>{item.quality?.ready === true ? 'Quality ready' : item.quality?.status || 'Quality status not reported'} · {item.quality?.stale ? 'stale snapshot' : 'freshness not guaranteed'}</small>
+                </article>)}</div> : <div className="empty-state"><Database size={19}/><strong>No stored market snapshots returned</strong><p>Memory may be unavailable or no records are currently stored.</p></div>}
+              </Panel>
+              <Panel title="Auxiliary source-series snapshots" note={(intelligence.memory?.auxiliary_source_series || []).length + ' recent records'}>
+                {(intelligence.memory?.auxiliary_source_series || []).length > 0 ? <div className="memory-list">{intelligence.memory.auxiliary_source_series.slice(0, 8).map((item: any) => <article className="memory-row" key={item.snapshot_id}>
+                  <div className="memory-row-head"><strong>{item.series_id || 'Macro series'}</strong><StatusTag value={item.provider || 'unknown source'}/></div>
+                  <div className="memory-row-meta"><span>{item.observation_count ?? '—'} observations</span><span>{localTime(item.retrieved_at)}</span></div>
+                  <small>{item.first_observation_at || '—'} → {item.last_observation_at || '—'}</small>
+                </article>)}</div> : <div className="empty-state"><Database size={19}/><strong>No auxiliary source series</strong><p>No persisted macro/source-series snapshots were returned.</p></div>}
+              </Panel>
+            </div>
+            <div className="two-column">
+              <Panel title="Intelligence focus decisions" note={(intelligence.focus?.decisions || []).length + ' recent decisions'}>
+                {(intelligence.focus?.decisions || []).length > 0 ? <div className="focus-list">{intelligence.focus.decisions.slice(0, 6).map((decision: any) => <article className="focus-row" key={decision.decision_id}>
+                  <div className="memory-row-head"><strong>{labelize(decision.priority || 'unknown priority')} · {labelize(decision.compute_profile || 'standard')}</strong><b>{pct(Number(decision.focus_score))}</b></div>
+                  <div className="focus-areas">{(decision.attention_areas || []).map((area: any, index: number) => <span className="focus-chip" key={index}>{labelize(area.area)} · {labelize(area.priority)}</span>)}</div>
+                  <small>{localTime(decision.generated_at)} · snapshot {String(decision.snapshot_id || '').slice(0, 12) || '—'}</small>
+                </article>)}</div> : <div className="empty-state"><Activity size={19}/><strong>No focus decisions returned</strong><p>The focus engine has no persisted history in this response.</p></div>}
+                <div className="governance-strip">
+                  <StatusTag value={intelligence.focus?.governance?.forecast_weights_mutable ? 'weights mutable' : 'cannot change weights'}/>
+                  <StatusTag value={intelligence.focus?.governance?.standalone_models_can_be_blocked ? 'models can be blocked' : 'cannot block models'}/>
+                  <StatusTag value={intelligence.focus?.governance?.trading_enabled ? 'execution enabled' : 'execution disabled'}/>
+                </div>
+              </Panel>
+              <Panel title="Latest AIRE reflection" note="Append-only review of matured Arena evidence">
+                {aire?.latest_reflection ? <>
+                  <div className="health-line"><span>Generated</span><b>{localTime(aire.latest_reflection.generated_at)}</b></div>
+                  <div className="health-line"><span>Matured records</span><b>{aire.latest_reflection.matured_forecast_count ?? aire.latest_reflection.evidence_count ?? '—'}</b></div>
+                  <div className="health-line"><span>Production mutation</span><StatusTag value={aire.latest_reflection.can_mutate_production ? 'possible' : 'not permitted'}/></div>
+                  <JsonDetails title="Reflection findings, proposals and limitations" value={{ findings: aire.latest_reflection.findings, proposals: aire.latest_reflection.proposals, limitations: aire.latest_reflection.limitations }}/>
+                </> : <div className="empty-state"><Clock3 size={19}/><strong>No persisted AIRE reflection</strong><p>The reflection scheduler may not have written a report yet.</p></div>}
+              </Panel>
+            </div>
             <SectionHeading title="AIRE operations" note="Observed model registry and scheduler evidence"/>
             <div className="metric-grid four">
               <MetricCard label="SCHEDULER" value={labelize(aire?.scheduler_status)} note={aire?.autonomous_scheduler_enabled ? 'Operational evidence present' : 'Not certified operational'} tone={aire?.scheduler_status === 'operational' ? 'good' : 'warn'}/>
@@ -768,9 +826,7 @@ function App() {
               <div className="model-list">{modelRows.map((row: any, index: number) => <div className="model-row" key={row.model_id || row.name || index}><div><strong>{labelize(row.name || row.model_id || row.model)}</strong><small>{row.latest?.cycle_id ? 'Cycle ' + row.latest.cycle_id : row.reason || 'No latest cycle information'}</small></div><StatusTag value={row.health || row.status || 'unknown'}/></div>)}</div>
             </Panel>}
             {aire?.scheduler_reason && <div className="inline-warning"><AlertTriangle size={15}/>{aire.scheduler_reason}</div>}
-            <JsonDetails title="Currency feature importance and source metadata" value={{ feature_importance: currency.diagnostics?.feature_importance, currency_strength: currency.diagnostics?.currency_strength, pair_sources: currency.diagnostics?.pair_sources, slow_reference_feature_policy: currency.diagnostics?.slow_reference_feature_policy }}/>
-            <JsonDetails title="Persisted intelligence memory snapshots" value={intelligence.memory}/>
-            <JsonDetails title="Recent intelligence focus decisions and governance" value={intelligence.focus}/>
+            <JsonDetails title="Currency strength, pair-source lineage and ablation diagnostics" value={{ currency_strength: currency.diagnostics?.currency_strength, pair_sources: currency.diagnostics?.pair_sources, slow_reference_context: currency.diagnostics?.slow_reference_context, slow_reference_feature_policy: currency.diagnostics?.slow_reference_feature_policy, fractional_feature_ablation: currency.diagnostics?.fractional_feature_ablation, rate_spread_feature_ablation: currency.diagnostics?.rate_spread_feature_ablation }}/>
             <JsonDetails title="AIRE scheduler and model-health diagnostics" value={aire}/>
           </>}
           <div className="disclaimer"><AlertTriangle size={16}/><span>The currency model reports that its probability is not calibrated. Cross-pair returns are correlated exposures, not independent votes. Macroeconomic series are not automatically treated as point-in-time data.</span></div>

@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .technical_context import TechnicalFeatureError, build_chart_analysis
+
 
 def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     delta = close.diff()
@@ -31,13 +33,38 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         row for row in rows
         if row.get("is_forming") is not True and row.get("is_complete", True) is not False
     ]
+    common = {
+        "provider": payload.get("provider"),
+        "provider_family": payload.get("provider_family"),
+        "provider_instrument": payload.get("provider_instrument"),
+        "instrument_type": payload.get("instrument_type"),
+        "timeframe": payload.get("timeframe"),
+        "candles": rows,
+        "candle_count": payload.get("candle_count", len(completed)),
+        "completed_candle_count": len(completed),
+        "latest_candle": payload.get("latest_candle"),
+        "latest_completed_candle": payload.get("latest_completed_candle"),
+        "forming_candle": payload.get("forming_candle"),
+        "latest_candle_is_forming": payload.get("latest_candle_is_forming", False),
+        "retrieved_at_utc": payload.get("retrieved_at_utc"),
+        "source_fetched_at_utc": payload.get("source_fetched_at_utc"),
+        "source_cache_status": payload.get("source_cache_status"),
+        "source_cache_age_seconds": payload.get("source_cache_age_seconds"),
+        "source_semantics": payload.get("source_semantics", {}),
+        "quality": payload.get("quality", {}),
+        "price_basis": (
+            "bybit_eurusdusdt_last_trade_derivative_not_otc_spot"
+            if payload.get("provider_family") == "bybit_linear"
+            else "provider_completed_ohlc_not_executable_bid_ask"
+        ),
+        "trading_enabled": False,
+    }
     if len(completed) < 30:
         return {
+            **common,
             "status": "warming",
             "reason": "at_least_30_completed_candles_required",
-            "completed_candle_count": len(completed),
             "forming_candle_excluded": True,
-            "trading_enabled": False,
         }
     frame = pd.DataFrame(completed)
     raw_completed_count = len(frame)
@@ -57,7 +84,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     duplicate_timestamp_count = int(frame["time"].duplicated(keep="last").sum())
     frame = frame.sort_values("time").drop_duplicates("time", keep="last")
     if len(frame) < 30:
-        return {"status": "warming", "reason": "insufficient_valid_completed_candles", "trading_enabled": False}
+        return {**common, "status": "warming", "reason": "insufficient_valid_completed_candles", "forming_candle_excluded": True}
 
     close, high, low = frame["close"], frame["high"], frame["low"]
     ema20 = close.ewm(span=20, adjust=False, min_periods=20).mean()
@@ -154,7 +181,8 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
             "bollinger_upper": float(bb_mid.iloc[index] + 2 * bb_std.iloc[index]) if pd.notna(bb_mid.iloc[index]) and pd.notna(bb_std.iloc[index]) else None,
             "bollinger_lower": float(bb_mid.iloc[index] - 2 * bb_std.iloc[index]) if pd.notna(bb_mid.iloc[index]) and pd.notna(bb_std.iloc[index]) else None,
         })
-    return {
+    result = {
+        **common,
         "status": "available",
         "provider": payload.get("provider"),
         "provider_family": payload.get("provider_family"),
@@ -211,3 +239,103 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         "atr_levels": levels,
         "trading_enabled": False,
     }
+
+    # Use the canonical V6 technical-context implementation for the extended
+    # chart study family. This keeps indicator formulas and confirmed structure
+    # consistent with the research engine instead of maintaining a second set
+    # of formulas in the API adapter.
+    try:
+        canonical = build_chart_analysis(
+            frame.set_index("time").sort_index(),
+            include_indicator_series=True,
+        )
+    except TechnicalFeatureError:
+        canonical = None
+
+    if canonical:
+        source_series = canonical.get("indicator_series") or {}
+        series_map = {
+            "ema20": "ema_20",
+            "ema50": "ema_50",
+            "ema200": "ema_200",
+            "sma20": "sma_20",
+            "sma50": "sma_50",
+            "wma20": "wma_20",
+            "bollinger_middle": "bollinger_middle_20",
+            "bollinger_upper": "bollinger_upper_20_2",
+            "bollinger_lower": "bollinger_lower_20_2",
+            "keltner_middle": "keltner_middle_20",
+            "keltner_upper": "keltner_upper_20_2atr",
+            "keltner_lower": "keltner_lower_20_2atr",
+            "donchian_upper": "donchian_upper_20",
+            "donchian_lower": "donchian_lower_20",
+            "parabolic_sar": "parabolic_sar",
+            "ichimoku_tenkan": "ichimoku_tenkan_9",
+            "ichimoku_kijun": "ichimoku_kijun_26",
+            "ichimoku_span_a_unshifted": "ichimoku_span_a_unshifted",
+            "ichimoku_span_b_unshifted": "ichimoku_span_b_unshifted",
+            "rsi14": "rsi_14",
+            "macd": "macd",
+            "macd_signal": "macd_signal",
+            "macd_histogram": "macd_histogram",
+            "adx14": "adx_14",
+            "plus_di14": "plus_di_14",
+            "minus_di14": "minus_di_14",
+            "stochastic_k14": "stochastic_k_14",
+            "stochastic_d3": "stochastic_d_3",
+            "cci20": "cci_20",
+            "atr14": "atr_14",
+            "rolling_vwap24": "rolling_vwap_24",
+        }
+        rich_rows = []
+        for index, candle in enumerate(canonical.get("candles") or []):
+            item = {"time": candle["time"]}
+            for public_name, source_name in series_map.items():
+                values = source_series.get(source_name) or []
+                item[public_name] = values[index] if index < len(values) else None
+            rich_rows.append(item)
+
+        rich_structure = canonical.get("structure") or {}
+        result["indicator_schema_version"] = "2.0"
+        result["indicator_series"] = rich_rows
+        result["indicator_series_cap"] = 500
+        result["indicators_latest"] = canonical.get("indicators_latest") or {}
+        result["structure"].update({
+            "market_structure": rich_structure.get("market_structure"),
+            "market_structure_event": rich_structure.get("market_structure_event"),
+            "prior_swing_trend": rich_structure.get("prior_swing_trend"),
+            "latest_confirmed_swing_high": rich_structure.get("latest_confirmed_swing_high"),
+            "latest_confirmed_swing_low": rich_structure.get("latest_confirmed_swing_low"),
+            "confirmed_swings": rich_structure.get("confirmed_swings", []),
+            "support_resistance_levels": rich_structure.get("support_resistance_levels", []),
+            "fibonacci": rich_structure.get("fibonacci"),
+            "previous_bar_pivots": rich_structure.get("previous_bar_pivots"),
+            "confirmation_policy": rich_structure.get("confirmation_policy"),
+            "support_resistance_method": rich_structure.get("support_resistance_method"),
+        })
+        latest_indicators = canonical.get("indicators_latest") or {}
+        result["volatility"].update({
+            "atr14_pips": (
+                float(latest_indicators["atr_14"]) / 0.0001
+                if latest_indicators.get("atr_14") is not None else None
+            ),
+            "atr_percentile_100": latest_indicators.get("atr_percentile_100"),
+        })
+        result["volume_semantics"] = latest_indicators.get("volume_semantics")
+        result["volume_profile_24_bins"] = latest_indicators.get("volume_profile_24_bins")
+        result["data_quality"]["canonical_chart_candle_count"] = canonical.get("candle_count")
+    else:
+        result["indicator_schema_version"] = "1.0"
+        result["indicators_latest"] = {}
+        result["indicator_series_cap"] = 500
+
+    result["data"] = {
+        "retrieved_at_utc": payload.get("retrieved_at_utc"),
+        "source_fetched_at_utc": payload.get("source_fetched_at_utc"),
+        "source_cache_status": payload.get("source_cache_status"),
+        "source_cache_age_seconds": payload.get("source_cache_age_seconds"),
+        "quality": payload.get("quality", {}),
+        "price_basis": result["price_basis"],
+        "source_semantics": payload.get("source_semantics", {}),
+    }
+    return result

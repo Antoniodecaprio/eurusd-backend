@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import patch
 
 from v6.chart_analysis import _rsi, analyse_chart_candles
+from v6.forecast_api import chart_analysis
 import pandas as pd
 
 
@@ -85,6 +87,84 @@ class ChartAnalysisTests(unittest.TestCase):
         result = analyse_chart_candles(payload)
         self.assertEqual(result["status"], "warming")
         self.assertEqual(result["reason"], "at_least_30_completed_candles_required")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+class UnifiedChartContractTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = ChartAnalysisTests()._payload(count=260)
+        self.payload.update({
+            "candle_count": 260,
+            "latest_candle": self.payload["candles"][-1],
+            "latest_completed_candle": self.payload["candles"][-2],
+            "latest_candle_is_forming": True,
+        })
+
+    def test_series_are_timestamp_aligned_and_include_full_indicator_families(self):
+        result = analyse_chart_candles(self.payload)
+        rows = result["indicator_series"]
+        self.assertEqual(result["indicator_schema_version"], "2.0")
+        self.assertEqual(len(rows), result["completed_candle_count"])
+        self.assertEqual(rows[0]["time"], result["candles"][0]["time"])
+        for key in (
+            "ema20", "ema50", "ema200", "sma20", "sma50", "wma20",
+            "bollinger_upper", "bollinger_middle", "bollinger_lower",
+            "keltner_upper", "keltner_middle", "keltner_lower",
+            "donchian_upper", "donchian_lower", "parabolic_sar",
+            "ichimoku_tenkan", "ichimoku_kijun", "ichimoku_span_a_unshifted",
+            "ichimoku_span_b_unshifted", "rsi14", "macd", "macd_signal",
+            "macd_histogram", "adx14", "plus_di14", "minus_di14",
+            "stochastic_k14", "stochastic_d3", "cci20", "atr14",
+        ):
+            self.assertIn(key, rows[-1])
+        self.assertEqual(rows[-1]["time"], result["as_of_candle"])
+        self.assertEqual(result["data_quality"]["canonical_chart_candle_count"], len(rows))
+
+    def test_forming_candle_is_returned_for_display_but_not_in_indicator_series(self):
+        result = analyse_chart_candles(self.payload)
+        self.assertTrue(result["latest_candle_is_forming"])
+        self.assertEqual(result["candles"][-1]["time"], result["forming_candle_time"])
+        self.assertNotEqual(result["indicator_series"][-1]["time"], result["forming_candle_time"])
+        self.assertTrue(result["forming_candle_excluded"])
+
+    def test_previous_bar_pivots_and_fibonacci_contract_are_present(self):
+        result = analyse_chart_candles(self.payload)
+        pivots = result["structure"]["previous_bar_pivots"]
+        self.assertEqual(pivots["method"], "classic_floor_pivots_from_previous_completed_candle")
+        self.assertIn("pivot", pivots)
+        self.assertIn("r1", pivots)
+        self.assertIn("s1", pivots)
+        self.assertIn("fibonacci", result["structure"])
+
+    def test_endpoint_uses_the_selected_provider_candle_payload(self):
+        payload = self.payload
+        payload.update({
+            "provider": "Bybit",
+            "provider_family": "bybit_linear",
+            "provider_instrument": "EURUSDUSDT",
+            "instrument_type": "USDT-settled FX perpetual derivative",
+            "price_basis": "bybit_eurusdusdt_last_trade_derivative_not_otc_spot",
+            "source_semantics": {"price": "Bybit linear EURUSDUSDT last traded contract price"},
+        })
+        with patch("v6.forecast_api.chart_candles", return_value=payload):
+            result = chart_analysis(provider="bybit", timeframe="H1", limit=300)
+        self.assertEqual(result["provider_family"], "bybit_linear")
+        self.assertEqual(result["provider_instrument"], "EURUSDUSDT")
+        self.assertEqual(result["price_basis"], "bybit_eurusdusdt_last_trade_derivative_not_otc_spot")
+        self.assertEqual(result["candles"], payload["candles"])
+        self.assertFalse(result["trading_enabled"])
+
+    def test_provider_volume_is_kept_source_labelled(self):
+        payload = self.payload
+        for index, candle in enumerate(payload["candles"]):
+            if candle.get("is_complete"):
+                candle["volume"] = float(index + 1)
+        result = analyse_chart_candles(payload)
+        self.assertIn("source-dependent", result["volume_semantics"])
+        self.assertIsNotNone(result["volume_profile_24_bins"])
+        self.assertTrue(any(row["rolling_vwap24"] is not None for row in result["indicator_series"]))
 
 
 if __name__ == "__main__":

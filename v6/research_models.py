@@ -858,8 +858,91 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
     }
 
 
-ARIMA_CANDIDATE_PQ = ((0, 1), (1, 0), (1, 1), (2, 0))
+# Include the genuine random-walk ARIMA(0,1,0) baseline. It is not a
+# synthetic forecast fallback: it is a fitted member of the same likelihood
+# comparison and provides a low-parameter specification when richer orders
+# are weakly identified.
+ARIMA_CANDIDATE_PQ = ((0, 0), (0, 1), (1, 0), (1, 1), (2, 0))
 ARIMA_MAXITER = 40
+ARIMA_BASELINE_RETRY_MAXITER = 120
+
+
+def _arima_fit_is_usable(fitted: Any) -> bool:
+    try:
+        n = int(fitted.nobs)
+        k = int(len(fitted.params))
+        aic = float(fitted.aic)
+        retvals = getattr(fitted, "mle_retvals", {}) or {}
+        return bool(
+            np.isfinite(aic)
+            and n > k + 1
+            and retvals.get("converged", True)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _fit_arima_baseline_with_retry(model: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """Fit the low-parameter ARIMA baseline, retrying L-BFGS with Powell.
+
+    The retry is deliberately limited to the (0,d,0) baseline. It gives the
+    model one robust alternate optimizer without multiplying the runtime of
+    every candidate in the grid. A failed fit is never relabelled successful.
+    """
+    attempts: list[dict[str, Any]] = []
+    first_fit = None
+    try:
+        first_fit = model.fit(method_kwargs={"maxiter": ARIMA_MAXITER})
+        retvals = getattr(first_fit, "mle_retvals", {}) or {}
+        attempts.append({
+            "optimizer": "lbfgs",
+            "converged": bool(retvals.get("converged", True)),
+            "iterations": retvals.get("iterations", retvals.get("nit")),
+        })
+        if _arima_fit_is_usable(first_fit):
+            return first_fit, attempts
+    except Exception as exc:
+        attempts.append({
+            "optimizer": "lbfgs",
+            "converged": False,
+            "error_type": type(exc).__name__,
+        })
+
+    start_params = None
+    if first_fit is not None:
+        try:
+            candidate_params = np.asarray(first_fit.params, dtype=float)
+            if candidate_params.size and np.isfinite(candidate_params).all():
+                start_params = candidate_params
+        except (AttributeError, TypeError, ValueError):
+            start_params = None
+
+    try:
+        retry_kwargs = {
+            "maxiter": ARIMA_BASELINE_RETRY_MAXITER,
+            "method": "powell",
+            "disp": False,
+        }
+        if start_params is None:
+            retried = model.fit(method_kwargs=retry_kwargs)
+        else:
+            retried = model.fit(start_params=start_params, method_kwargs=retry_kwargs)
+        retvals = getattr(retried, "mle_retvals", {}) or {}
+        attempts.append({
+            "optimizer": "powell",
+            "converged": bool(retvals.get("converged", True)),
+            "iterations": retvals.get("iterations", retvals.get("nit")),
+        })
+        if _arima_fit_is_usable(retried):
+            return retried, attempts
+    except Exception as exc:
+        attempts.append({
+            "optimizer": "powell",
+            "converged": False,
+            "error_type": type(exc).__name__,
+        })
+
+    raise ValueError("arima_baseline_optimizer_retries_exhausted")
 
 
 def _arima_candidate_specs(differencing_order: int) -> tuple[tuple[int, int, int, str], ...]:
@@ -1068,10 +1151,21 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             candidate_started = perf_counter()
             summary: dict[str, Any] = {"order": [p, d, q], "trend": trend}
             try:
-                fitted_candidate = ARIMA(
+                candidate_model = ARIMA(
                     sample, order=(p, d, q), trend=trend,
                     enforce_stationarity=True, enforce_invertibility=True,
-                ).fit(method_kwargs={"maxiter": ARIMA_MAXITER})
+                )
+                if (p, q) == (0, 0):
+                    fitted_candidate, optimizer_attempts = _fit_arima_baseline_with_retry(
+                        candidate_model
+                    )
+                    summary["optimizer_attempts"] = optimizer_attempts
+                    summary["optimizer"] = optimizer_attempts[-1]["optimizer"]
+                else:
+                    fitted_candidate = candidate_model.fit(
+                        method_kwargs={"maxiter": ARIMA_MAXITER}
+                    )
+                    summary["optimizer"] = "lbfgs"
                 n = int(fitted_candidate.nobs)
                 k = int(len(fitted_candidate.params))
                 aic = float(fitted_candidate.aic)
@@ -1250,8 +1344,9 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "selected_aicc": float(aicc),
             "candidate_orders_searched": len(candidate_specs),
             "candidate_orders": [list(item) for item in candidate_specs],
-            "candidate_search_profile": "bounded_aicc_grid_with_drift_challenger_v4",
+            "candidate_search_profile": "bounded_aicc_grid_with_random_walk_baseline_and_optimizer_retry_v5",
             "candidate_maxiter": ARIMA_MAXITER,
+            "baseline_retry_maxiter": ARIMA_BASELINE_RETRY_MAXITER,
             "selected_trend": selected_trend,
             "drift_candidate_count": int(sum(spec[3] == "t" for spec in candidate_specs)),
             "candidate_fit_summaries": candidate_summaries,

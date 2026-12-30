@@ -595,7 +595,7 @@ def get_chart_analysis(
             "retrieved_at_utc": metadata.get("retrieved_at_utc"),
             "last_completed_candle_close_utc": metadata.get("last_completed_candle_close_utc"),
             "stale_cache_fallback": metadata.get("stale_cache_fallback", False),
-            "freshness_status": "stale" if stale else "market_closed" if market_closed else "provider_snapshot",
+            "freshness_status": "stale" if stale else "market_closed" if market_closed else "provider_snapshot" if selected_provider == "bybit" else "current",
             "source_response_age_seconds": quality.get("source_response_age_seconds"),
             "limitations": metadata.get("limitations", []),
         }

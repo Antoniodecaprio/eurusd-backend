@@ -73,8 +73,35 @@ jobs:
             })
           }' | tee capture-diagnostics.json
           for route in GBP JPY CHF; do
-            response="$(curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10")"
-            summary="$(printf '%s' "$response" | jq -c '{
+            url="$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10"
+            response=""
+            verified=0
+            for attempt in $(seq 1 12); do
+              response="$(curl --silent --show-error --max-time 30 "$url" || true)"
+              if [ -n "$response" ] && printf '%s' "$response" | jq -e --arg route "$route" '
+                .status == "available" and
+                .provider_family == "currency_derived_cross_rate" and
+                .route == $route and
+                .price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" and
+                (.candles | type == "array" and length > 0) and
+                (.candles[-1].is_complete == true) and
+                (.trading_enabled == false)
+              ' >/dev/null; then
+                verified=1
+                break
+              fi
+              summary="$(printf '%s' "${response:-{}}" | jq -c '{
+                status: (.status // null),
+                route: (.route // null),
+                candle_count: (.candle_count // null),
+                completed_candle_count: (.completed_candle_count // null),
+                archived_candle_count: (.archived_candle_count // null),
+                latest_candle_time: (.latest_candle_time // null)
+              }' 2>/dev/null || echo '{"status":"no_response"}')"
+              echo "Waiting for deployed backend/archive data for $route H1 (attempt $attempt/12): $summary"
+              sleep 10
+            done
+            summary="$(printf '%s' "${response:-{}}" | jq -c '{
               status: (.status // null),
               provider_family: (.provider_family // null),
               route: (.route // null),
@@ -85,18 +112,10 @@ jobs:
               archived_candle_count: (.archived_candle_count // null),
               latest_candle_time: (.latest_candle_time // null),
               root_keys: keys
-            }')"
+            }' 2>/dev/null || echo '{"status":"no_response"}')"
             echo "$route H1 response metadata: $summary"
-            if ! printf '%s' "$response" | jq -e --arg route "$route" '
-              .status == "available" and
-              .provider_family == "currency_derived_cross_rate" and
-              .route == $route and
-              .price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" and
-              (.candles | type == "array" and length > 0) and
-              (.candles[-1].is_complete == true) and
-              (.trading_enabled == false)
-            ' >/dev/null; then
-              echo "::error::The $route chart endpoint returned HTTP 200 but failed the completed-candle response checks."
+            if [ "$verified" -ne 1 ]; then
+              echo "::error::The $route H1 chart did not return certified archived currency-derived candles within the deployment verification window."
               exit 1
             fi
             count="$(printf '%s' "$response" | jq -r '.completed_candle_count // .candle_count // 0')"

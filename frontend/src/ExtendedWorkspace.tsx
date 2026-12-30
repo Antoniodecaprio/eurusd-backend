@@ -54,19 +54,23 @@ function pctText(value: number | null) {
 function ScoreTable({ entries, priceScale = 1 }: { entries: ScoreEntry[]; priceScale?: number }) {
   if (!entries.length) return <p className="tiny-note">No scored model rows were returned.</p>;
   return <div className="result-table-wrap"><table className="result-table">
-    <thead><tr><th>Model</th><th>n</th><th>MAE (pips)</th><th>RMSE (pips)</th><th>Brier</th><th>Log loss</th><th>90% cover</th><th>Direction</th></tr></thead>
+    <thead><tr><th>Model</th><th>n</th><th>MAE (pips)</th><th>RMSE (pips)</th><th>Brier</th><th>Log loss</th><th>90% cover</th><th>90% width (pips)</th><th>Pinball (pips)</th><th>Direction</th></tr></thead>
     <tbody>{entries.map((entry) => {
       const m = entry.metrics || {};
       const mae = readMetric(m, ['mae_pips', 'mae_return_pips']) ?? readMetric(m, ['mae'], priceScale);
       const rmse = readMetric(m, ['rmse_pips', 'rmse_return_pips']) ?? readMetric(m, ['rmse'], priceScale);
       const coverage = readMetric(m, ['coverage_90', 'interval_90_coverage']);
+      const width = readMetric(m, ['mean_interval_90_width_pips', 'interval_90_mean_width_pips']);
+      const pinballObject = m.quantile_pinball_loss || {};
+      const pinballValues = Object.values(pinballObject).map((value: any) => Number(value?.mean_loss_pips)).filter((value: number) => Number.isFinite(value));
+      const pinball = pinballValues.length ? pinballValues.reduce((sum: number, value: number) => sum + value, 0) / pinballValues.length : readMetric(m, ['mean_pinball_loss_pips']);
       const direction = readMetric(m, ['directional_accuracy']);
       const sample = entry.sample ?? m.n ?? m.scored_count ?? m.effective_independent_count ?? m.evaluated_origins ?? '—';
       return <tr key={entry.name}>
         <td><strong>{entry.name.replace(/_/g, ' ')}</strong>{entry.status && <small>{entry.status.replace(/_/g, ' ')}</small>}</td>
         <td>{sample}</td><td>{fmt(mae, 2)}</td><td>{fmt(rmse, 2)}</td>
         <td>{fmt(readMetric(m, ['brier_score']), 4)}</td><td>{fmt(readMetric(m, ['log_loss']), 4)}</td>
-        <td>{pctText(coverage)}</td><td>{pctText(direction)}</td>
+        <td>{pctText(coverage)}</td><td>{fmt(width, 1)}</td><td>{fmt(pinball, 2)}</td><td>{pctText(direction)}</td>
       </tr>;
     })}</tbody>
   </table></div>;
@@ -128,12 +132,16 @@ function ResearchResults({ kind, result }: { kind: string; result: Record<string
   }
   if (kind === 'benchmarks') {
     const models = result.models || {};
-    const entries = Object.entries(models).map(([name, raw]: [string, any]) => ({
-      name,
-      metrics: raw.metrics || raw.versus_zero_return_ewma?.candidate || {},
-      sample: raw.metrics?.n,
-      status: raw.versus_zero_return_ewma?.promotion_eligible === true ? 'promotion gate passed' : 'research only',
-    }));
+    const entries = [
+      { name: 'ZERO RETURN EWMA · reference', metrics: result.zero_return_baseline?.metrics || {}, status: 'no-change reference' },
+      { name: 'PAST PREVALENCE · reference', metrics: result.historical_prevalence_baseline?.metrics || {}, status: 'training-only prevalence reference' },
+      ...Object.entries(models).map(([name, raw]: [string, any]) => ({
+        name,
+        metrics: raw.metrics || raw.versus_zero_return_ewma?.candidate || {},
+        sample: raw.metrics?.n,
+        status: raw.versus_zero_return_ewma?.promotion_eligible === true ? 'promotion gate passed' : 'research only',
+      })),
+    ];
     return <div className="research-result">
       <div className="result-section-head"><strong>H1 · {result.horizon_bars ?? 72}-bar mathematical benchmark</strong><span>{result.origin_count_available ?? '—'} origins available</span></div>
       <ScoreTable entries={entries}/>

@@ -276,3 +276,6 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .legend-band.range-90{background:rgba(92,167,161,.10);border:1px solid rgba(92,167,161,.45)}
 .legend-band.range-50{background:rgba(92,167,161,.28);border:1px solid rgba(92,167,161,.65)}
 @media(max-width:740px){.direction-withheld{min-width:0}.range-first-banner{align-items:stretch;flex-direction:column}}
+
+.result-table{min-width:980px}
+.result-table th,.result-table td{font-size:8px}

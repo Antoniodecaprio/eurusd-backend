@@ -118,7 +118,7 @@ def test_dukascopy_rejects_unsupported_timeframes_without_substitution(monkeypat
     monkeypatch.setattr(synthetic_api, "_assert_synthetic_research_access", lambda token: None)
     try:
         synthetic_api.synthetic_fx_chart_analysis(
-            route="GBP", timeframe="H4", limit=100, provider="dukascopy",
+            route="GBP", timeframe="M5", limit=100, provider="dukascopy",
         )
     except Exception as exc:
         assert getattr(exc, "status_code", None) == 400

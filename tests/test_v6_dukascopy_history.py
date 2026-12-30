@@ -21,7 +21,7 @@ def test_5000_bar_history_window_accounts_for_forex_weekends():
     assert provider._TIME_UNIT_NAMES["D1"] == ("DAY", 1)
 
 
-def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
+def test_native_bid_candle_adapter_preserves_exact_provider_ohlc(monkeypatch):
     start = datetime(2026, 12, 29, tzinfo=timezone.utc)
     session = SimpleNamespace(send=lambda request, **kwargs: "sent")
     duka = SimpleNamespace(
@@ -39,7 +39,6 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
         return [candle]
 
     duka.fetch_candles = fetch_candles
-    monkeypatch = __import__("pytest").MonkeyPatch()
     monkeypatch.setitem(sys.modules, "dukascopy_python.instruments", SimpleNamespace(I_EUR_USD="EUR-USD"))
     frame = provider._fetch_native_bid_candles(
         duka, "EUR/USD", "H1", limit=5000,
@@ -50,7 +49,6 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
     assert calls[0]["instrument"] == "EUR-USD"
     assert calls[0]["offer_side"] == "bid"
     assert calls[0]["validate_instrument_name"] is True
-    monkeypatch.undo()
     assert calls[0]["version"] == 1
 
 

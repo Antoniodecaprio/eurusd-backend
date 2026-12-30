@@ -13,7 +13,7 @@ from .forecast_arena import ArenaStore, arena_history, run_forecast_cycle, settl
 from .market_data import fetch_timeframe
 
 
-ARENA_JOB_LEASE_KEY = "forecast-arena-six-hour-cycle"
+ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"
 
 
 def run_once(now: datetime | None = None) -> dict:
@@ -50,6 +50,27 @@ def run_once(now: datetime | None = None) -> dict:
         forecast = result.get("forecast") or {}
         standalone = forecast.get("standalone_models") or {}
         arima = standalone.get("ARIMA") or {}
+
+        # Keep the cron/process runner's telemetry path identical to the
+        # authenticated API runner. A forecast vintage without aire_model_runs
+        # rows cannot update model health and must remain visibly degraded.
+        telemetry_status = "degraded"
+        telemetry_reason = None
+        recorded_count = 0
+        expected_count = 0
+        try:
+            from .forecast_api import _build_aire_model_run_rows
+
+            cycle_id = forecast.get("cycle_id")
+            if not cycle_id:
+                raise ValueError("arena_forecast_cycle_id_missing")
+            run_rows = _build_aire_model_run_rows(forecast)
+            expected_count = len(run_rows)
+            recorded_count = lease_store.record_model_runs(cycle_id, run_rows)
+            telemetry_status = "recorded" if recorded_count == expected_count else "partial"
+        except Exception as telemetry_exc:
+            telemetry_reason = type(telemetry_exc).__name__
+
         return {
             "job_status": "issued",
             "cycle_id": forecast.get("cycle_id"),
@@ -58,6 +79,10 @@ def run_once(now: datetime | None = None) -> dict:
             "arima_status": arima.get("status"),
             "arima_reason": arima.get("reason"),
             "arima_diagnostics": arima.get("diagnostics"),
+            "aire_telemetry_status": telemetry_status,
+            "aire_telemetry_reason": telemetry_reason,
+            "aire_telemetry_recorded_count": recorded_count,
+            "aire_telemetry_expected_count": expected_count,
         }
     finally:
         lease_store.release_lease(ARENA_JOB_LEASE_KEY, owner_token)

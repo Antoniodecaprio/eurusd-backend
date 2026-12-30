@@ -31,7 +31,7 @@ const CURRENCY_DERIVED_ROUTES: Record<string, string> = {
 const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description: string }[] = [
   { name: 'Overview', label: 'Overview', icon: LayoutDashboard, description: 'System and market conditions' },
   { name: 'Forecast', label: 'Forecast', icon: Activity, description: 'Probabilistic price paths and decision evidence' },
-  { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Provider OHLC and technical context' },
+  { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Currency-derived EUR/USD candles and technical studies' },
   { name: 'Intelligence', label: 'Intelligence', icon: BrainCircuit, description: 'Currency strength and autonomous model health' },
   { name: 'Research', label: 'Research', icon: FlaskConical, description: 'Forecast Arena, validation and model scores' },
   { name: 'Macro', label: 'Macro', icon: Globe2, description: 'Economic releases, rates and source-stamped macro context' },

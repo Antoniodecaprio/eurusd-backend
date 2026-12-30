@@ -52,7 +52,7 @@ from v6.bybit_stream import (
 from v6.runtime_guard import (
     HEAVY, HeavyGateRejected, HeavyRouteGateMiddleware, PROCESS_STARTED_AT,
     DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB, memory_limit, rss_mb,
-    uptime_seconds, boot_log_line,
+    release_process_memory, uptime_seconds, boot_log_line,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))

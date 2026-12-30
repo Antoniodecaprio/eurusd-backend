@@ -118,9 +118,10 @@ class AIREOperationsTests(unittest.TestCase):
 
     def test_model_health_does_not_call_skipped_or_unavailable_run_healthy(self):
         store = object.__new__(AIREStore)
+        now = datetime.now(timezone.utc).isoformat()
         rows = [
-            {"model_id": "ARIMA", "status": "skipped", "completed_at": "3"},
-            {"model_id": "MSM", "status": "succeeded", "completed_at": "3"},
+            {"model_id": "ARIMA", "status": "skipped", "completed_at": now},
+            {"model_id": "MSM", "status": "succeeded", "completed_at": now},
         ]
         with patch.object(store, "_request", return_value=rows):
             health = store.model_health()
@@ -128,14 +129,27 @@ class AIREOperationsTests(unittest.TestCase):
         self.assertEqual(models["ARIMA"]["health"], "degraded")
         self.assertEqual(models["MSM"]["health"], "healthy")
 
+    def test_model_health_marks_old_successful_execution_stale(self):
+        store = object.__new__(AIREStore)
+        old = (datetime.now(timezone.utc) - timedelta(hours=13)).isoformat()
+        with patch.object(store, "_request", return_value=[
+            {"model_id": "ARIMA", "status": "succeeded", "completed_at": old}
+        ]):
+            health = store.model_health()
+        arima = health["models"][0]
+        self.assertEqual(arima["health"], "stale")
+        self.assertEqual(arima["reason"], "model_execution_stale_over_12h")
+        self.assertGreater(arima["execution_age_hours"], 12)
+
     def test_model_health_counts_only_latest_consecutive_failure_streak(self):
         store = object.__new__(AIREStore)
+        now = datetime.now(timezone.utc)
         rows = [
-            {"model_id": "ARIMA", "status": "failed", "completed_at": "3"},
-            {"model_id": "ARIMA", "status": "failed", "completed_at": "2"},
-            {"model_id": "ARIMA", "status": "succeeded", "completed_at": "1"},
-            {"model_id": "MSM", "status": "succeeded", "completed_at": "3"},
-            {"model_id": "MSM", "status": "failed", "completed_at": "2"},
+            {"model_id": "ARIMA", "status": "failed", "completed_at": (now - timedelta(minutes=5)).isoformat()},
+            {"model_id": "ARIMA", "status": "failed", "completed_at": (now - timedelta(hours=1)).isoformat()},
+            {"model_id": "ARIMA", "status": "succeeded", "completed_at": (now - timedelta(hours=2)).isoformat()},
+            {"model_id": "MSM", "status": "succeeded", "completed_at": now.isoformat()},
+            {"model_id": "MSM", "status": "failed", "completed_at": (now - timedelta(hours=1)).isoformat()},
         ]
         with patch.object(store, "_request", return_value=rows):
             health = store.model_health()

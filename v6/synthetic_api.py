@@ -229,7 +229,7 @@ def synthetic_fx_candles(
 def synthetic_fx_chart_analysis(
     route: str = Query("GBP"),
     timeframe: str = Query("H1"),
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(5000, ge=1, le=5000),
     provider: str = "currency_derived",
     x_v6_synthetic_key: str | None = Header(None),
 ):
@@ -274,36 +274,133 @@ def synthetic_fx_chart_analysis(
         if selected_route not in route_formulas:
             raise HTTPException(status_code=400, detail="Currency-derived routes are GBP, JPY or CHF.")
         try:
-            archived_rows = load_synthetic_candles(selected_route, tf, limit=limit, model_eligible_only=False)
+            archived_rows = load_synthetic_candles(
+                selected_route, tf, limit=limit, model_eligible_only=False
+            )
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"currency_derived_chart_archive_unavailable:{type(exc).__name__}") from exc
-        completed_candles = [
+            archived_rows = []
+            archive_error = type(exc).__name__
+        else:
+            archive_error = None
+        biquote_candles = [
             {**row, "is_complete": True, "is_forming": False}
             for row in archived_rows if row.get("complete") is True
         ]
-        formula = route_formulas[selected_route]
-        provider_name = "Currency-derived cross-rate"
-        provider_family = "currency_derived_cross_rate"
-        provider_instrument = f"EUR/USD via {selected_route}"
-        instrument_type = "synthetic EUR/USD cross-rate midpoint OHLC"
-        source_semantics = {
-            "price": f"Currency-derived EUR/USD midpoint OHLC reconstructed through {selected_route}: {formula}.",
-            "route": selected_route, "route_formula": formula,
-            "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
-            "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
-            "volume": "No consolidated spot-FX traded volume is available.",
-            "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent confirmation.",
-            "completion": "Only archive rows explicitly marked complete are returned.",
-        }
-        quality = {
-            "archived_candle_count": len(archived_rows),
-            "completed_candle_count": len(completed_candles),
-            "model_eligible_candle_count": sum(row.get("model_eligible") is True for row in completed_candles),
-            "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
-            "archive_snapshot_ids": sorted({str(row.get("archive_snapshot_id")) for row in completed_candles if row.get("archive_snapshot_id")}),
-        }
-        source_provider = "BiQuote component-pair reconstruction"
-        source_independence_status = "not_verified_by_route_diversity"
+
+        # The BiQuote REST history seed is capped at 1,000 ticks per component
+        # and has no older-page cursor. It cannot supply thousands of historical
+        # candles. When its archive is shallower than requested, build a separate
+        # historical chart series from aligned Dukascopy component BID candles.
+        if len(biquote_candles) < limit:
+            try:
+                from .dukascopy_data import fetch_currency_derived_candles
+                raw = fetch_currency_derived_candles(
+                    selected_route, tf, limit=limit,
+                )
+                records = _direct_candle_records(raw)
+                completed_candles = [
+                    {
+                        **record,
+                        "is_complete": True,
+                        "is_forming": False,
+                        "model_eligible": False,
+                        "forecast_feature_eligible": False,
+                        "history_quality": "historical_component_ohlc_reference_only",
+                    }
+                    for record in records
+                ]
+                source_fetched_at = raw.attrs.get("source_fetched_at_utc")
+                cache_status = raw.attrs.get("cache_status", "unknown")
+                cache_age = raw.attrs.get("cache_age_seconds")
+                provider_name = "Currency-derived cross-rate (Dukascopy components)"
+                provider_family = "currency_derived_dukascopy"
+                provider_instrument = f"EUR/USD via {selected_route}"
+                instrument_type = "historical component-derived EUR/USD OHLC envelope"
+                formula = route_formulas[selected_route]
+                source_semantics = {
+                    "price": f"Historical EUR/USD cross-rate reconstructed from aligned Dukascopy component BID candles: {formula}.",
+                    "route": selected_route,
+                    "route_formula": formula,
+                    "component_source": "Dukascopy historical BID OHLC candles",
+                    "price_basis": "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint",
+                    "high_low_semantics": "High/low are conservative component-bar envelopes, not synchronized tick-level cross extrema.",
+                    "volume": "No consolidated spot-FX traded volume is available.",
+                    "source_independence": "Derived route and direct Dukascopy EUR/USD share the Dukascopy upstream; route agreement is not independent confirmation.",
+                    "forecast_eligibility": "Chart/reference history only; not promoted to forecast-model inputs.",
+                }
+                quality = {
+                    "completed_candle_count": len(completed_candles),
+                    "requested_candle_count": limit,
+                    "history_completeness": raw.attrs.get("history_completeness"),
+                    "lookback_days": raw.attrs.get("lookback_days"),
+                    "component_candle_counts": raw.attrs.get("component_candle_counts"),
+                    "matched_component_candle_count": raw.attrs.get("matched_component_candle_count"),
+                    "history_depth_source": "dukascopy_component_bid_ohlc",
+                    "biquote_archived_completed_candles_available": len(biquote_candles),
+                    "biquote_archive_error": archive_error,
+                    "model_eligible_candle_count": 0,
+                    "forecast_eligible": False,
+                }
+                source_provider = "Dukascopy component BID OHLC reconstruction"
+                source_independence_status = "shared_dukascopy_upstream_not_independent"
+            except Exception as exc:
+                if len(biquote_candles) < 30:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"currency_derived_history_unavailable:{type(exc).__name__}",
+                    ) from exc
+                completed_candles = biquote_candles
+                provider_name = "Currency-derived cross-rate (BiQuote archive)"
+                provider_family = "currency_derived_cross_rate"
+                provider_instrument = f"EUR/USD via {selected_route}"
+                instrument_type = "synthetic EUR/USD cross-rate midpoint OHLC"
+                formula = route_formulas[selected_route]
+                source_semantics = {
+                    "price": f"BiQuote component-pair bid/ask midpoint reconstruction through {selected_route}: {formula}.",
+                    "route": selected_route,
+                    "route_formula": formula,
+                    "component_source": "BiQuote component-pair bid/ask quotes captured by the V6 synthetic FX service.",
+                    "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
+                    "volume": "No consolidated spot-FX traded volume is available.",
+                    "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent confirmation.",
+                    "completion": "Only archive rows explicitly marked complete are returned.",
+                }
+                quality = {
+                    "archived_candle_count": len(archived_rows),
+                    "completed_candle_count": len(completed_candles),
+                    "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
+                    "history_depth_source": "biquote_live_archive_partial_fallback",
+                    "history_completeness": "partial",
+                    "model_eligible_candle_count": sum(row.get("model_eligible") is True for row in completed_candles),
+                }
+                source_provider = "BiQuote component-pair reconstruction"
+                source_independence_status = "not_verified_by_route_diversity"
+        else:
+            completed_candles = biquote_candles
+            formula = route_formulas[selected_route]
+            provider_name = "Currency-derived cross-rate (BiQuote archive)"
+            provider_family = "currency_derived_cross_rate"
+            provider_instrument = f"EUR/USD via {selected_route}"
+            instrument_type = "synthetic EUR/USD cross-rate midpoint OHLC"
+            source_semantics = {
+                "price": f"BiQuote component-pair bid/ask midpoint reconstruction through {selected_route}: {formula}.",
+                "route": selected_route, "route_formula": formula,
+                "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
+                "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
+                "volume": "No consolidated spot-FX traded volume is available.",
+                "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent confirmation.",
+                "completion": "Only archive rows explicitly marked complete are returned.",
+            }
+            quality = {
+                "archived_candle_count": len(archived_rows),
+                "completed_candle_count": len(completed_candles),
+                "model_eligible_candle_count": sum(row.get("model_eligible") is True for row in completed_candles),
+                "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
+                "history_depth_source": "biquote_live_archive",
+                "archive_snapshot_ids": sorted({str(row.get("archive_snapshot_id")) for row in completed_candles if row.get("archive_snapshot_id")}),
+            }
+            source_provider = "BiQuote component-pair reconstruction"
+            source_independence_status = "not_verified_by_route_diversity"
     else:
         try:
             if selected_provider == "twelve_data":
@@ -322,48 +419,39 @@ def synthetic_fx_chart_analysis(
                     "price": "Provider-supplied EUR/USD OHLC candles from Twelve Data.",
                     "price_basis": "provider OHLC; not executable broker bid/ask",
                     "volume": "Spot FX traded volume is not supplied; any activity field is not centralized traded volume.",
-                    "session_boundary": "Provider candle boundaries; daily session convention is provider-defined.",
+                    "session_boundary": "Provider candle boundaries; provider-defined daily session convention.",
                 }
             else:
-                from .dukascopy_data import fetch_candles as fetch_dukascopy_candles
-                raw = fetch_dukascopy_candles(tf)
+                from .dukascopy_data import fetch_historical_candles
+                raw = fetch_historical_candles(tf, limit=limit)
                 provider_name = "Dukascopy"
                 provider_family = "dukascopy"
                 source_semantics = {
-                    "price": "EUR/USD midpoint OHLC aggregated from same-timestamp Dukascopy bid/ask ticks.",
-                    "price_basis": "midpoint formed per tick from (bid + ask) / 2; not executable bid or ask candles.",
-                    "bid_ask": "Underlying historical bid/ask ticks are used to construct midpoint candles; per-candle median spread is retained.",
-                    "activity": "QuoteUpdates counts tick observations; it is not traded volume.",
-                    "history": "Bounded recent history only; not a full-depth historical archive or live quote stream.",
+                    "price": "Provider-supplied EUR/USD historical BID OHLC candles from Dukascopy.",
+                    "price_basis": "dukascopy_bid_ohlc_not_midpoint_or_executable_ask",
+                    "volume": "Provider activity is not treated as consolidated spot-FX traded volume.",
+                    "history": "Deep historical OHLC retrieval sized to the requested chart candle count.",
                 }
             source_fetched_at = raw.attrs.get("source_fetched_at_utc") or raw.attrs.get("retrieved_at_utc")
             cache_status = raw.attrs.get("cache_status", "unknown")
             cache_age = raw.attrs.get("cache_age_seconds")
             records = _direct_candle_records(raw)
-            for index, record in enumerate(records):
+            for record in records:
                 record["is_complete"] = True
                 record["is_forming"] = False
                 if selected_provider == "dukascopy":
-                    stamp = pd.Timestamp(record["time"])
-                    try:
-                        source_row = raw.loc[stamp]
-                        if isinstance(source_row, pd.DataFrame):
-                            source_row = source_row.iloc[-1]
-                        record["median_spread"] = float(source_row["MedianSpread"])
-                        record["quote_updates"] = int(source_row["QuoteUpdates"])
-                    except (KeyError, TypeError, ValueError):
-                        pass
+                    record["price_side"] = "bid"
             completed_candles = records[-limit:]
             quality = {
                 "completed_candle_count": len(completed_candles),
+                "requested_candle_count": limit,
                 "source_timeframe": tf,
                 "cache_status": cache_status,
                 "cache_age_seconds": cache_age,
                 "history_completeness": raw.attrs.get("history_completeness", "provider_response"),
                 "lookback_days": raw.attrs.get("lookback_days"),
-                "tick_count": raw.attrs.get("tick_count"),
-                "quote_updates_semantics": raw.attrs.get("activity_measure_definition"),
                 "traded_volume_available": raw.attrs.get("traded_volume_available", False),
+                "price_side": "bid" if selected_provider == "dukascopy" else None,
             }
             source_provider = provider_name
             source_independence_status = "provider_specific_not_compared"

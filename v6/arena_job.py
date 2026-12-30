@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .aire.store import AIREStore
 from .forecast_arena import ArenaStore, arena_history, run_forecast_cycle, settle_matured
-from .market_data import fetch_timeframe
+from .market_cache import fetch_timeframe
 
 
 ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"

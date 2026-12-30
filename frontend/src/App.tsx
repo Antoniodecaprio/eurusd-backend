@@ -1,70 +1,566 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Activity, AlertTriangle, BarChart3, BrainCircuit, CandlestickChart, Clock3, RefreshCw, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
+  BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Download,
+  ExternalLink, FlaskConical, Gauge, LayoutDashboard, RefreshCw,
+  ShieldCheck, Wifi, WifiOff,
+} from 'lucide-react';
+import {
+  CandlestickSeries, ColorType, createChart, LineSeries, LineStyle,
+  type UTCTimestamp,
+} from 'lightweight-charts';
 
+type Tab = 'Overview' | 'Forecast' | 'Charts' | 'Intelligence' | 'Research';
 type Json = Record<string, any>;
-type ApiState = 'loading' | 'online' | 'degraded' | 'offline';
+type SafeResult = { data: Json | null; error: string | null };
+type PromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+};
+type Candle = { time: string; open: number; high: number; low: number; close: number; is_forming?: boolean; is_complete?: boolean };
+type IndicatorPoint = { time: string; ema20?: number | null; ema50?: number | null; ema200?: number | null };
+type ForecastPoint = { timestamp: string; median_price: number; lower_90?: number; upper_90?: number };
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'https://eurusd-v6-staging-keiu.onrender.com').replace(/\/$/, '');
+const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description: string }[] = [
+  { name: 'Overview', label: 'Overview', icon: LayoutDashboard, description: 'System and market conditions' },
+  { name: 'Forecast', label: 'Forecast', icon: Activity, description: 'Probabilistic price paths and decision evidence' },
+  { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Provider OHLC and technical context' },
+  { name: 'Intelligence', label: 'Intelligence', icon: BrainCircuit, description: 'Currency strength and autonomous model health' },
+  { name: 'Research', label: 'Research', icon: FlaskConical, description: 'Forecast Arena, validation and model scores' },
+];
 
-async function getJson(path: string): Promise<Json> {
-  const response = await fetch(`${API_BASE}${path}`, { headers: { Accept: 'application/json' } });
-  if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
-  return response.json();
+async function requestJson(path: string): Promise<Json> {
+  const response = await fetch(API_BASE + path, { headers: { Accept: 'application/json' } });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = payload?.detail;
+    const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
+    throw new Error(message);
+  }
+  return payload;
 }
 
-function Metric({ label, value, detail }: { label: string; value: string; detail?: string }) {
-  return <div className="metric"><span>{label}</span><strong>{value}</strong>{detail && <small>{detail}</small>}</div>;
+async function safeRequest(path: string): Promise<SafeResult> {
+  try { return { data: await requestJson(path), error: null }; }
+  catch (error) { return { data: null, error: error instanceof Error ? error.message : 'Request failed' }; }
 }
 
-export default function App() {
-  const [api, setApi] = useState<ApiState>('loading');
-  const [health, setHealth] = useState<Json | null>(null);
-  const [status, setStatus] = useState<Json | null>(null);
-  const [quality, setQuality] = useState<Json | null>(null);
-  const [error, setError] = useState('');
-  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState('Overview');
+function pct(value: unknown, digits = 1): string {
+  const number = Number(value);
+  return Number.isFinite(number) ? (number * 100).toFixed(digits) + '%' : '—';
+}
+function price(value: unknown): string {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(5) : '—';
+}
+function numberText(value: unknown, digits = 1): string {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(digits) : '—';
+}
+function pips(value: unknown): string {
+  const number = Number(value);
+  return Number.isFinite(number) ? (number > 0 ? '+' : '') + number.toFixed(1) + ' pips' : '—';
+}
+function ageText(value: unknown): string {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  if (seconds < 90) return Math.round(seconds) + ' sec';
+  if (seconds < 5400) return Math.round(seconds / 60) + ' min';
+  return (seconds / 3600).toFixed(1) + ' hr';
+}
+function localTime(value: unknown): string {
+  if (!value) return '—';
+  const date = new Date(String(value));
+  return Number.isNaN(date.getTime()) ? String(value) : new Intl.DateTimeFormat('en-UG', {
+    timeZone: 'Africa/Kampala', dateStyle: 'medium', timeStyle: 'short',
+  }).format(date) + ' EAT';
+}
+function labelize(value: unknown): string {
+  return String(value ?? '—').replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+function chartTime(value: string): UTCTimestamp {
+  return Math.floor(new Date(value).getTime() / 1000) as UTCTimestamp;
+}
+function metricCount(value: Json | null | undefined): string {
+  if (!value) return '—';
+  const count = value.effective_independent_count ?? value.independent_count ?? value.scored_count ?? value.n ?? value.count;
+  return Number.isFinite(Number(count)) ? String(count) : '—';
+}
 
-  const refresh = useCallback(async () => {
-    setBusy(true); setError('');
+function MetricCard({ label, value, note, tone = 'normal' }: { label: string; value: string; note?: string; tone?: 'normal' | 'good' | 'warn' | 'bad' }) {
+  return <article className={'metric-card ' + tone}><span className="metric-label">{label}</span><strong>{value}</strong>{note && <small>{note}</small>}</article>;
+}
+function SectionHeading({ title, note, action }: { title: string; note?: string; action?: React.ReactNode }) {
+  return <div className="section-heading"><div><h2>{title}</h2>{note && <p>{note}</p>}</div>{action}</div>;
+}
+function StatusTag({ value }: { value: unknown }) {
+  const text = String(value ?? 'unknown').toLowerCase();
+  const tone = ['ready', 'available', 'online', 'operational', 'success', 'healthy'].includes(text) ? 'good'
+    : ['stale', 'degraded', 'partial', 'warming', 'market_closed', 'awaiting_data'].includes(text) ? 'warn'
+    : ['failed', 'error', 'offline', 'unavailable', 'stalled'].includes(text) ? 'bad' : 'neutral';
+  return <span className={'status-tag ' + tone}>{labelize(value)}</span>;
+}
+function Panel({ title, note, children, className = '' }: { title?: string; note?: string; children: React.ReactNode; className?: string }) {
+  return <section className={'panel ' + className}>{(title || note) && <div className="panel-title"><div>{title && <h3>{title}</h3>}{note && <p>{note}</p>}</div></div>}{children}</section>;
+}
+function Problem({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  return <div className="problem"><AlertTriangle size={18}/><div><strong>Data could not be loaded</strong><p>{message}</p><small>Check the V6 API connection and the Cloudflare site's allowed CORS origin.</small></div>{onRetry && <button className="button secondary" onClick={onRetry}>Retry</button>}</div>;
+}
+function Loading({ text = 'Loading live V6 data…' }: { text?: string }) {
+  return <div className="loading-state"><span className="loader"/><span>{text}</span></div>;
+}
+function Empty({ title, body }: { title: string; body: string }) {
+  return <div className="empty-state"><Gauge size={22}/><strong>{title}</strong><p>{body}</p></div>;
+}
+function JsonDetails({ title, value }: { title: string; value: unknown }) {
+  if (value === undefined || value === null) return null;
+  return <details className="json-details"><summary>{title}</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>;
+}
+
+function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 = true, showEma50 = true, showEma200 = false, referencePrice }: {
+  candles?: Candle[]; indicators?: IndicatorPoint[]; forecast?: ForecastPoint[];
+  showEma20?: boolean; showEma50?: boolean; showEma200?: boolean; referencePrice?: number;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!host.current) return;
+    const chart = createChart(host.current, {
+      autoSize: true,
+      layout: { background: { type: ColorType.Solid, color: '#0c141d' }, textColor: '#95a9b9', fontFamily: 'DM Mono, monospace', fontSize: 11 },
+      grid: { vertLines: { color: '#192633' }, horzLines: { color: '#192633' } },
+      rightPriceScale: { borderColor: '#263746', scaleMargins: { top: 0.12, bottom: 0.12 } },
+      timeScale: { borderColor: '#263746', timeVisible: true, secondsVisible: false, rightOffset: 3 },
+      crosshair: { vertLine: { color: '#5b7488', width: 1, style: LineStyle.Dashed }, horzLine: { color: '#5b7488', width: 1, style: LineStyle.Dashed } },
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+    });
+    if (candles.length) {
+      const candleSeries = chart.addSeries(CandlestickSeries, {
+        upColor: '#2fc49b', downColor: '#ed7278', borderUpColor: '#2fc49b',
+        borderDownColor: '#ed7278', wickUpColor: '#2fc49b', wickDownColor: '#ed7278',
+      });
+      const rows = candles.filter((item) => item.is_complete !== false && item.time && [item.open, item.high, item.low, item.close].every((n) => Number.isFinite(Number(n))))
+        .map((item) => ({ time: chartTime(item.time), open: Number(item.open), high: Number(item.high), low: Number(item.low), close: Number(item.close) }))
+        .sort((a, b) => Number(a.time) - Number(b.time));
+      candleSeries.setData(rows as any);
+      if (Number.isFinite(referencePrice)) candleSeries.createPriceLine({
+        price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true, title: 'Reference',
+      });
+      const addEma = (key: 'ema20' | 'ema50' | 'ema200', color: string, visible: boolean) => {
+        if (!visible) return;
+        const series = chart.addSeries(LineSeries, { color, lineWidth: 1, title: key.toUpperCase(), lastValueVisible: false, priceLineVisible: false });
+        series.setData(indicators.filter((point) => Number.isFinite(Number(point[key]))).map((point) => ({
+          time: chartTime(point.time), value: Number(point[key]),
+        })).sort((a, b) => Number(a.time) - Number(b.time)) as any);
+      };
+      addEma('ema20', '#e6b85c', showEma20);
+      addEma('ema50', '#6b9df1', showEma50);
+      addEma('ema200', '#bd8ae8', showEma200);
+    }
+    if (forecast.length) {
+      const medianSeries = chart.addSeries(LineSeries, { color: '#67d6b5', lineWidth: 3, title: 'Median path', lastValueVisible: true, priceLineVisible: false });
+      medianSeries.setData(forecast.filter((item) => Number.isFinite(item.median_price)).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.median_price) })) as any);
+      const lower = chart.addSeries(LineSeries, { color: '#527f8b', lineWidth: 1, lineStyle: LineStyle.Dashed, title: '90% lower', lastValueVisible: false, priceLineVisible: false });
+      const upper = chart.addSeries(LineSeries, { color: '#527f8b', lineWidth: 1, lineStyle: LineStyle.Dashed, title: '90% upper', lastValueVisible: false, priceLineVisible: false });
+      lower.setData(forecast.filter((item) => Number.isFinite(Number(item.lower_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.lower_90) })) as any);
+      upper.setData(forecast.filter((item) => Number.isFinite(Number(item.upper_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.upper_90) })) as any);
+      if (Number.isFinite(referencePrice)) medianSeries.createPriceLine({
+        price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true, title: 'Origin',
+      });
+    }
+    chart.timeScale().fitContent();
+    return () => chart.remove();
+  }, [candles, indicators, forecast, showEma20, showEma50, showEma200, referencePrice]);
+  return <div className="chart-shell"><div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/><div className="chart-credit">Interactive chart by <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">TradingView Lightweight Charts</a></div></div>;
+}
+
+function App() {
+  const [activeTab, setActiveTab] = useState<Tab>('Overview');
+  const [data, setData] = useState<Partial<Record<Tab, Json>>>({});
+  const [errors, setErrors] = useState<Partial<Record<Tab, string>>>({});
+  const [loadingTab, setLoadingTab] = useState<Tab | null>(null);
+  const [updatedAt, setUpdatedAt] = useState<Partial<Record<Tab, Date>>>({});
+  const [forecastTf, setForecastTf] = useState('H1');
+  const [forecastHorizon, setForecastHorizon] = useState('72');
+  const [chartTf, setChartTf] = useState('H1');
+  const [chartProvider, setChartProvider] = useState('twelve_data');
+  const [showEma20, setShowEma20] = useState(true);
+  const [showEma50, setShowEma50] = useState(true);
+  const [showEma200, setShowEma200] = useState(false);
+  const [validation, setValidation] = useState<Json | null>(null);
+  const [validationError, setValidationError] = useState('');
+  const [validationLoading, setValidationLoading] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<PromptEvent | null>(null);
+  const [installHint, setInstallHint] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(false);
+
+  async function loadTab(tab: Tab, force = false) {
+    if (!force && data[tab]) return;
+    setLoadingTab(tab);
+    setErrors((previous) => ({ ...previous, [tab]: '' }));
     try {
-      const [h, s, q] = await Promise.all([
-        getJson('/health'), getJson('/v6/status'), getJson('/v6/market-quality'),
-      ]);
-      setHealth(h); setStatus(s); setQuality(q); setApi(q.overall_status === 'ready' ? 'online' : 'degraded');
-      setUpdatedAt(new Date());
-    } catch (e) {
-      setApi('offline'); setError(e instanceof Error ? e.message : 'API request failed');
-    } finally { setBusy(false); }
+      let result: Json = {};
+      if (tab === 'Overview') {
+        const [health, status, quality, aire] = await Promise.all([
+          safeRequest('/health'), safeRequest('/v6/status'),
+          safeRequest('/v6/market-quality'), safeRequest('/v6/aire/health'),
+        ]);
+        result = { health: health.data, status: status.data, quality: quality.data, aire: aire.data,
+          errors: { health: health.error, status: status.error, quality: quality.error, aire: aire.error } };
+        if (![health, status, quality, aire].some((item) => item.data)) throw new Error([health, status, quality, aire].map((item) => item.error).filter(Boolean).join(' · ') || 'No V6 service response');
+      } else if (tab === 'Forecast') {
+        const path = '/v6/forecast-path?timeframe=' + encodeURIComponent(forecastTf) +
+          '&horizon_bars=' + encodeURIComponent(forecastHorizon) + '&simulations=1000';
+        const fetched = await safeRequest(path);
+        if (!fetched.data) throw new Error(fetched.error || 'Forecast path unavailable');
+        result = fetched.data;
+      } else if (tab === 'Charts') {
+        const query = '?provider=' + encodeURIComponent(chartProvider) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=300';
+        const [candles, analysis] = await Promise.all([
+          safeRequest('/v6/chart-candles' + query), safeRequest('/v6/chart-analysis' + query),
+        ]);
+        result = { candles: candles.data, analysis: analysis.data, errors: { candles: candles.error, analysis: analysis.error } };
+        if (!candles.data && !analysis.data) throw new Error([candles.error, analysis.error].filter(Boolean).join(' · ') || 'Chart data unavailable');
+      } else if (tab === 'Intelligence') {
+        const [currency, aire] = await Promise.all([
+          safeRequest('/v6/research/currency-forecast?timeframe=H1&horizon_bars=72'),
+          safeRequest('/v6/aire/health'),
+        ]);
+        result = { currency: currency.data, aire: aire.data, errors: { currency: currency.error, aire: aire.error } };
+        if (!currency.data && !aire.data) throw new Error([currency.error, aire.error].filter(Boolean).join(' · ') || 'Intelligence data unavailable');
+      } else if (tab === 'Research') {
+        const [history, leaderboard] = await Promise.all([
+          safeRequest('/v6/arena/history?days=56&limit=250'),
+          safeRequest('/v6/arena/leaderboard?days=56&limit=1000'),
+        ]);
+        result = { history: history.data, leaderboard: leaderboard.data, errors: { history: history.error, leaderboard: leaderboard.error } };
+        if (!history.data && !leaderboard.data) throw new Error([history.error, leaderboard.error].filter(Boolean).join(' · ') || 'Research records unavailable');
+      }
+      setData((previous) => ({ ...previous, [tab]: result }));
+      setUpdatedAt((previous) => ({ ...previous, [tab]: new Date() }));
+    } catch (error) {
+      setErrors((previous) => ({ ...previous, [tab]: error instanceof Error ? error.message : 'Request failed' }));
+    } finally {
+      setLoadingTab(null);
+    }
+  }
+
+  function openTab(tab: Tab) {
+    setActiveTab(tab);
+    if (!data[tab]) void loadTab(tab);
+  }
+  function refreshActive() { void loadTab(activeTab, true); }
+
+  useEffect(() => { void loadTab('Overview'); }, []);
+  useEffect(() => {
+    const capture = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as PromptEvent);
+    };
+    const installed = () => { setIsStandalone(true); setInstallPrompt(null); };
+    setIsStandalone(window.matchMedia('(display-mode: standalone)').matches || (navigator as any).standalone === true);
+    window.addEventListener('beforeinstallprompt', capture);
+    window.addEventListener('appinstalled', installed);
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => { void navigator.serviceWorker.register('/sw.js').catch(() => undefined); }, { once: true });
+    }
+    return () => {
+      window.removeEventListener('beforeinstallprompt', capture);
+      window.removeEventListener('appinstalled', installed);
+    };
   }, []);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  async function installApp() {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === 'accepted') setInstallPrompt(null);
+      return;
+    }
+    setInstallHint((value) => !value);
+  }
 
-  const timeframes = quality?.timeframes || {};
-  const nav = [
-    { name: 'Overview', icon: BarChart3 }, { name: 'Forecast', icon: Activity },
-    { name: 'Chart', icon: CandlestickChart }, { name: 'Intelligence', icon: BrainCircuit },
-    { name: 'Research', icon: ShieldCheck },
-  ];
+  async function runValidation() {
+    setValidationLoading(true);
+    setValidationError('');
+    try {
+      const result = await requestJson('/v6/forecast-validation?timeframe=H1&max_origins=60');
+      setValidation(result);
+    } catch (error) {
+      setValidationError(error instanceof Error ? error.message : 'Validation request failed');
+    } finally {
+      setValidationLoading(false);
+    }
+  }
 
-  return <main className="shell">
+  const overview = data.Overview;
+  const forecast = data.Forecast;
+  const chart = data.Charts;
+  const intelligence = data.Intelligence;
+  const research = data.Research;
+  const apiHealth = overview?.health?.status;
+  const apiTone = apiHealth === 'ok' || apiHealth === 'healthy' ? 'good' : errors.Overview ? 'bad' : 'neutral';
+  const currentLabel = NAV.find((item) => item.name === activeTab)?.description || '';
+  const lastUpdated = updatedAt[activeTab];
+  const mobileIos = /iphone|ipad|ipod/i.test(navigator.userAgent) && !(window.matchMedia('(display-mode: standalone)').matches);
+
+  const qualityRows = overview?.quality?.timeframes || {};
+  const forecastRows: ForecastPoint[] = forecast?.forecast_path || [];
+  const candles: Candle[] = chart?.candles?.candles || [];
+  const analysis = chart?.analysis || {};
+  const currency = intelligence?.currency || {};
+  const aire = intelligence?.aire || overview?.aire || {};
+  const ranking = research?.leaderboard?.ranking || [];
+  const modelRows = aire?.model_health?.models || [];
+
+  return <div className="app-frame">
     <header className="topbar">
-      <a className="brand" href="#"><span className="brand-mark">€</span><span>EUR/USD <b>V6</b><small>RESEARCH TERMINAL</small></span></a>
-      <div className="top-actions"><span className={`status-pill ${api}`}><i />{api === 'online' ? 'API ONLINE' : api === 'loading' ? 'CONNECTING' : api === 'degraded' ? 'DATA DEGRADED' : 'API OFFLINE'}</span><button className="icon-button" onClick={() => void refresh()} disabled={busy} aria-label="Refresh data"><RefreshCw size={16} className={busy ? 'spin' : ''} /></button></div>
+      <a className="brand" href="#" onClick={(event) => { event.preventDefault(); openTab('Overview'); }}>
+        <span className="brand-symbol">€</span>
+        <span className="brand-copy"><strong>EUR/USD <b>V6</b></strong><small>QUANT RESEARCH TERMINAL</small></span>
+      </a>
+      <div className="header-center"><span className="pair-chip">EUR / USD</span><span className="environment-chip">STAGING · RESEARCH ONLY</span></div>
+      <div className="header-actions">
+        <span className={'api-indicator ' + apiTone}><i/>{apiTone === 'good' ? 'API ONLINE' : apiTone === 'bad' ? 'API ISSUE' : 'API CHECK'}</span>
+        {!isStandalone && <button className="button install-button" onClick={() => void installApp()}><Download size={15}/><span>Install</span></button>}
+        <button className="icon-button" onClick={refreshActive} disabled={loadingTab === activeTab} aria-label="Refresh current workspace"><RefreshCw size={17} className={loadingTab === activeTab ? 'spin' : ''}/></button>
+      </div>
     </header>
-    <div className="workspace">
-      <aside className="sidebar"><div className="side-label">WORKSPACE</div>{nav.map(item => <button key={item.name} className={`nav-item ${tab === item.name ? 'selected' : ''}`} onClick={() => setTab(item.name)}><item.icon size={17}/>{item.name}{item.name !== 'Overview' && <span className="soon">MODULE</span>}</button>)}<div className="sidebar-foot"><span className="live-dot"/> Research mode only<br/><small>Broker execution disabled</small></div></aside>
-      <section className="content">
-        <div className="page-heading"><div><div className="eyebrow">EUR/USD / V6 / {tab.toUpperCase()}</div><h1>{tab === 'Overview' ? 'Market overview' : tab}</h1><p>Forecast research, market-data quality and model intelligence.</p></div><div className="asof"><Clock3 size={14}/>{updatedAt ? `Updated ${updatedAt.toLocaleTimeString()}` : 'Awaiting data'}</div></div>
-        {tab !== 'Overview' && <div className="notice"><AlertTriangle size={17}/><span>This module is being connected to the V6 API. The current release exposes live API and market-data diagnostics without inventing forecast values.</span></div>}
-        {error && <div className="error-banner"><AlertTriangle size={17}/><span>Could not refresh V6 data: {error}. The backend may be waking up or the Cloudflare Pages origin may not yet be allowlisted in Render CORS_ORIGINS.</span><button onClick={() => void refresh()}>Retry</button></div>}
-        <div className="section-title"><h2>System status</h2><span>LIVE API CHECKS</span></div>
-        <div className="metrics-grid"><Metric label="API SERVICE" value={health?.status?.toUpperCase() || '—'} detail={health?.version || 'Waiting for response'}/><Metric label="ENVIRONMENT" value={status?.environment?.toUpperCase() || '—'} detail={status?.mode || '—'}/><Metric label="TRADING EXECUTION" value={status?.live_trading_enabled === false ? 'DISABLED' : '—'} detail="Research-only safeguards"/><Metric label="FORECAST ARENA" value={status?.forecast_arena_enabled ? 'ENABLED' : '—'} detail={status?.forecast_arena_horizon_hours ? `${status.forecast_arena_horizon_hours}h horizon` : '—'}/></div>
-        <div className="section-title"><h2>Market-data quality</h2><span>{quality?.overall_status?.toUpperCase() || 'WAITING'}</span></div>
-        <div className="table-wrap"><table><thead><tr><th>TIMEFRAME</th><th>STATUS</th><th>PROVIDER</th><th>LAST COMPLETED BAR</th><th>AGE</th><th>QUALITY</th></tr></thead><tbody>{['M15','H1','H4','D1'].map(tf => { const item = timeframes[tf] || {}; const q = item.ready === true && item.stale === false ? 'READY' : item.stale ? 'STALE' : item.ready === false ? 'CHECK' : '—'; return <tr key={tf}><td className="tf">{tf}</td><td><span className={`table-status ${item.status || 'unknown'}`}>{item.status || '—'}</span></td><td>{item.source || '—'}</td><td>{item.last_candle_close_utc ? new Date(item.last_candle_close_utc).toLocaleString() : '—'}</td><td>{Number.isFinite(item.age_seconds) ? `${Math.round(item.age_seconds / 60)}m` : '—'}</td><td><span className={`quality ${q.toLowerCase()}`}>{q}</span></td></tr>; })}</tbody></table></div>
-        <div className="bottom-grid"><div className="panel"><div className="panel-head"><h3>Data-source policy</h3><span className="tag">V6 CONFIG</span></div><p>Twelve Data is preferred when configured. Dukascopy supplies historical M15/H1 fallback data; H4 can be derived from H1. Yahoo Finance and certified synthetic-cross routes are conditional fallbacks.</p><small>Provider availability and freshness are reported by the API; this interface does not label stale snapshots as live.</small></div><div className="panel"><div className="panel-head"><h3>Research safeguards</h3><ShieldCheck size={17}/></div><ul><li>Broker execution is disabled.</li><li>Forecast outputs are research candidates, not trade instructions.</li><li>Market-data readiness is shown separately from model availability.</li></ul></div></div>
-        <footer><span>EUR/USD V6 · STAGING</span><span>{API_BASE}</span></footer>
-      </section>
+
+    {installHint && <div className="install-hint"><div><strong>Install EUR/USD V6</strong><p>{mobileIos ? 'In Safari, tap Share, then Add to Home Screen.' : 'Use your browser menu and choose Install app or Add to Home Screen.'}</p></div><button className="icon-button" onClick={() => setInstallHint(false)} aria-label="Close install instructions">×</button></div>}
+
+    <div className="app-layout">
+      <aside className="desktop-sidebar">
+        <div className="sidebar-kicker">WORKSPACE</div>
+        <nav aria-label="Primary navigation">
+          {NAV.map((item) => {
+            const Icon = item.icon;
+            return <button key={item.name} className={'side-link ' + (activeTab === item.name ? 'active' : '')} onClick={() => openTab(item.name)}>
+              <Icon size={18}/><span>{item.label}</span>{activeTab === item.name && <i/>}
+            </button>;
+          })}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="research-badge"><ShieldCheck size={16}/><span><strong>Research mode</strong><small>Broker execution disabled</small></span></div>
+          <div className="sidebar-version">V6 WEB · BUILD 0.2</div>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <div className="page-heading">
+          <div><div className="breadcrumb">EUR/USD <span>/</span> V6 <span>/</span> {activeTab.toUpperCase()}</div><h1>{activeTab === 'Overview' ? 'Market overview' : activeTab}</h1><p>{currentLabel}</p></div>
+          <div className="page-meta"><span><Clock3 size={14}/>{lastUpdated ? localTime(lastUpdated) : 'Not refreshed yet'}</span><button className="button secondary refresh-label" onClick={refreshActive} disabled={loadingTab === activeTab}><RefreshCw size={14}/>Refresh data</button></div>
+        </div>
+
+        {loadingTab === activeTab && <Loading text={activeTab === 'Forecast' ? 'Running the V6 path simulation…' : 'Retrieving V6 service data…'}/>}
+        {errors[activeTab] && <Problem message={errors[activeTab] || ''} onRetry={refreshActive}/>}
+
+        {activeTab === 'Overview' && <section className="workspace-view">
+          <div className="intro-strip"><div className="intro-icon"><Activity size={19}/></div><div><strong>Decision workspace</strong><p>Market readiness, forecasts and model evidence are separated. A healthy API does not automatically mean a tradeable forecast.</p></div><StatusTag value={overview?.quality?.overall_status || 'awaiting data'}/></div>
+          <SectionHeading title="System state" note="Live V6 backend checks"/>
+          <div className="metric-grid four">
+            <MetricCard label="API SERVICE" value={apiHealth ? labelize(apiHealth) : '—'} note={overview?.health?.version ? 'Version ' + overview.health.version : 'Awaiting health response'} tone={apiTone === 'good' ? 'good' : 'normal'}/>
+            <MetricCard label="ENVIRONMENT" value={labelize(overview?.status?.environment)} note={labelize(overview?.status?.mode || '—')}/>
+            <MetricCard label="FORECAST ARENA" value={overview?.status?.forecast_arena_enabled ? 'Enabled' : '—'} note={overview?.status?.aire_runtime_enabled ? 'AIRE runtime enabled' : 'Runtime status unavailable'}/>
+            <MetricCard label="BROKER EXECUTION" value="Disabled" note="Research and manual review only" tone="warn"/>
+          </div>
+          <SectionHeading title="Market-data readiness" note="Four supported horizons, each reported independently" action={<span className="micro-label">SOURCE QUALITY ≠ FORECAST ACCURACY</span>}/>
+          {overview?.quality && <div className="timeframe-grid">{['M15', 'H1', 'H4', 'D1'].map((tf) => {
+            const item = qualityRows[tf] || {};
+            return <article className="timeframe-card" key={tf}>
+              <div className="timeframe-top"><strong>{tf}</strong><StatusTag value={item.status || 'unknown'}/></div>
+              <div className="timeframe-price">{item.last_candle_close_utc ? localTime(item.last_candle_close_utc) : 'No completed bar'}</div>
+              <div className="timeframe-details"><span>Source</span><b>{item.source || '—'}</b></div>
+              <div className="timeframe-details"><span>Bar age</span><b>{ageText(item.age_seconds)}</b></div>
+              <div className="timeframe-details"><span>Completed candles</span><b>{item.candle_count ?? '—'}</b></div>
+              {item.stale_cache_fallback && <p className="warning-inline">Stale provider snapshot fallback</p>}
+              {Array.isArray(item.reasons) && item.reasons.length > 0 && <p className="quality-reason">{item.reasons.slice(0, 2).join(' · ')}</p>}
+            </article>;
+          })}</div>}
+          {!overview?.quality && !loadingTab && <Empty title="Market quality unavailable" body="The API did not return its per-timeframe diagnostics."/>}
+          <div className="two-column">
+            <Panel title="Data-source policy" note="Observed V6 configuration">
+              <p className="body-copy">{overview?.status?.market_data_provider || 'Provider policy will appear when the backend responds.'}</p>
+              <div className="source-list">
+                {Object.entries(overview?.status?.market_data_sources || {}).slice(0, 4).map(([key, value]: [string, any]) =>
+                  <div className="source-row" key={key}><span>{labelize(key)}</span><StatusTag value={value?.configured === true || value?.adapter_enabled === true ? 'available' : value?.configured === false ? 'not configured' : value?.role || 'configured'}/></div>)}
+              </div>
+            </Panel>
+            <Panel title="Autonomous research health" note="AIRE scheduler and model telemetry">
+              <div className="health-line"><span>Scheduler</span><StatusTag value={aire?.scheduler_status || 'not checked'}/></div>
+              <div className="health-line"><span>Model registry</span><StatusTag value={aire?.model_health?.status || 'not checked'}/></div>
+              <div className="health-line"><span>Latest Arena cycle</span><b>{localTime(aire?.scheduler_last_arena_cycle_issued_at)}</b></div>
+              <div className="health-line"><span>Latest reflection</span><b>{localTime(aire?.scheduler_last_reflection_generated_at)}</b></div>
+              {aire?.scheduler_reason && <p className="quality-reason">{aire.scheduler_reason}</p>}
+              <button className="text-action" onClick={() => openTab('Intelligence')}>Open intelligence diagnostics <ExternalLink size={13}/></button>
+            </Panel>
+          </div>
+          <div className="disclaimer"><ShieldCheck size={16}/><span>V6 is a research system. Market prices are research-feed references, not broker-executable bid/ask quotes. Forecast probabilities and technical indicators must not be treated as validated trading probabilities.</span></div>
+        </section>}
+
+        {activeTab === 'Forecast' && <section className="workspace-view">
+          <div className="control-bar"><div className="control-group"><label htmlFor="forecast-tf">TIMEFRAME</label><select id="forecast-tf" value={forecastTf} onChange={(event) => setForecastTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="forecast-horizon">HORIZON</label><select id="forecast-horizon" value={forecastHorizon} onChange={(event) => setForecastHorizon(event.target.value)}><option value="24">24 bars</option><option value="48">48 bars</option><option value="72">72 bars</option><option value="120">120 bars</option></select></div><button className="button primary" onClick={() => void loadTab('Forecast', true)} disabled={loadingTab === 'Forecast'}><Activity size={15}/>Generate forecast</button></div>
+          {!forecast && !loadingTab && <Empty title="No forecast loaded" body="Generate a timestamped V6 path. It uses the latest completed research-feed close and a conditional simulation, not a live broker quote."/>}
+          {forecast && <><div className="forecast-banner"><div><span className="eyebrow">SELECTED MODEL</span><strong>{labelize(forecast.selected_model || 'unknown')}</strong><small>{forecast.timeframe} · {forecast.simulation?.count || '—'} simulations · Origin {localTime(forecast.forecast_origin)}</small></div><div className="forecast-signal"><span>EXPERIMENTAL RESEARCH SIGNAL</span><b className={String(forecast.trade_plan?.signal || 'HOLD').toLowerCase()}>{forecast.trade_plan?.signal || 'UNAVAILABLE'}</b><small>{forecast.trade_plan?.status === 'trade_signal' ? 'Manual review only' : labelize(forecast.trade_plan?.status || 'not available')}</small></div></div>
+            <div className="metric-grid four">
+              <MetricCard label="REFERENCE PRICE" value={price(forecast.reference_price)} note="Latest completed research-feed close"/>
+              <MetricCard label="TERMINAL MEDIAN MOVE" value={pips(forecast.path_dynamics?.terminal_median_change_pips)} note="Median simulated path"/>
+              <MetricCard label="TERMINAL P(UP)" value={pct(forecast.terminal_directional_probability?.up)} note="Conditional simulation probability"/>
+              <MetricCard label="90% TERMINAL RANGE" value={price(forecastRows[forecastRows.length - 1]?.lower_90) + ' – ' + price(forecastRows[forecastRows.length - 1]?.upper_90)} note="Empirical simulation interval"/>
+            </div>
+            <Panel title="Timestamped forecast path" note="Median simulated price and empirical 90% interval">
+              {forecastRows.length ? <MarketChart forecast={forecastRows} referencePrice={Number(forecast.reference_price)}/> : <Empty title="Forecast path missing" body="The API response did not contain timestamped path rows."/>}
+              <div className="chart-legend"><span><i className="legend-median"/>Median simulated path</span><span><i className="legend-band"/>90% empirical interval</span><span><i className="legend-origin"/>Forecast origin</span></div>
+            </Panel>
+            <div className="two-column">
+              <Panel title="Decision evidence" note="Experimental, account-agnostic and non-executable">
+                <div className="health-line"><span>Signal gate</span><StatusTag value={forecast.decision_diagnostics?.signal_gate_status || 'unavailable'}/></div>
+                <div className="health-line"><span>Calibration gate</span><StatusTag value={forecast.decision_diagnostics?.calibration_gate_passed ? 'passed' : 'not passed'}/></div>
+                <div className="health-line"><span>Execution</span><StatusTag value="disabled"/></div>
+                <div className="health-line"><span>Stop distance</span><b>{numberText(forecast.trade_plan?.stop_distance_pips)} pips</b></div>
+                <div className="health-line"><span>Target distance</span><b>{numberText(forecast.trade_plan?.target_distance_pips)} pips</b></div>
+                <div className="health-line"><span>Factor model</span><StatusTag value={forecast.factor_forecast_status?.status || 'unavailable'}/></div>
+                {forecast.trade_plan?.signal_block_reason && <p className="quality-reason">Signal block: {labelize(forecast.trade_plan.signal_block_reason)}</p>}
+                <p className="body-copy">A displayed BUY/SELL candidate is not a validated edge. Check its probability, target-before-stop estimate, spread assumptions and matured out-of-sample record before acting.</p>
+              </Panel>
+              <Panel title="Technical context" note="Descriptive indicators, not probability votes">
+                <div className="health-line"><span>Trend</span><b>{labelize(forecast.technical_context?.trend?.state)}</b></div>
+                <div className="health-line"><span>ADX (14)</span><b>{numberText(forecast.technical_context?.trend?.adx_14)}</b></div>
+                <div className="health-line"><span>RSI (14)</span><b>{numberText(forecast.technical_context?.momentum?.rsi_14)}</b></div>
+                <div className="health-line"><span>ATR (14)</span><b>{numberText(forecast.technical_context?.volatility?.atr_14_pips)} pips</b></div>
+                <div className="health-line"><span>Reversal risk</span><StatusTag value={forecast.technical_context?.reversal_risk_state || 'unavailable'}/></div>
+              </Panel>
+            </div>
+            <div className="disclaimer"><AlertTriangle size={16}/><span>Calibration state: {labelize(forecast.calibration_status || 'unverified')}. This conditional simulation has not established that its probabilities are calibrated or profitable out of sample.</span></div>
+            <JsonDetails title="Full forecast diagnostics and model-selection evidence" value={{ fit_diagnostics: forecast.fit_diagnostics, decision_diagnostics: forecast.decision_diagnostics, factor_forecast_status: forecast.factor_forecast_status, data: forecast.data, simulation: forecast.simulation }}/>
+          </>}
+        </section>}
+
+        {activeTab === 'Charts' && <section className="workspace-view">
+          <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-provider">DATA PROVIDER</label><select id="chart-provider" value={chartProvider} onChange={(event) => setChartProvider(event.target.value)}><option value="twelve_data">Twelve Data</option><option value="bybit">Bybit</option></select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
+          {chart?.candles && <div className="chart-source-strip"><span>Selected source: <b>{chart.candles.provider || labelize(chartProvider)}</b></span><span>{chart.candles.candle_count ?? candles.length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span>{chart.candles.latest_candle_is_forming && <span className="forming-note">Forming candle excluded from indicators</span>}</div>}
+          {!chart && !loadingTab && <Empty title="Chart workspace" body="Choose a timeframe and provider, then load a chart. The selected provider is reported explicitly; this screen does not silently blend sources."/>}
+          {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom and inspect candle values with the crosshair">
+              {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={analysis.indicator_series || []} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
+              <div className="indicator-controls"><span className="micro-label">OVERLAYS</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label></div>
+              <div className="chart-legend"><span><i className="legend-up"/>Bullish candle</span><span><i className="legend-down"/>Bearish candle</span></div>
+            </Panel>
+            {analysis && <><SectionHeading title="Technical analysis" note="Causal indicators calculated from completed OHLC candles"/>
+              <div className="metric-grid four">
+                <MetricCard label="DIRECTIONAL BIAS" value={labelize(analysis.directional_bias)} note={analysis.trend?.ema_alignment ? 'EMA alignment: ' + labelize(analysis.trend.ema_alignment) : 'Descriptive only'}/>
+                <MetricCard label="RSI (14)" value={numberText(analysis.momentum?.rsi14)} note="Momentum oscillator"/>
+                <MetricCard label="ADX (14)" value={numberText(analysis.trend_strength?.adx14)} note={labelize(analysis.trend_strength?.classification)}/>
+                <MetricCard label="ATR (14)" value={numberText(Number(analysis.volatility?.atr14) * 10000)} note="Pips · range measure"/>
+              </div>
+              <div className="two-column">
+                <Panel title="Trend and momentum" note="Latest completed candle">
+                  <div className="health-line"><span>EMA 20</span><b>{price(analysis.trend?.ema20)}</b></div><div className="health-line"><span>EMA 50</span><b>{price(analysis.trend?.ema50)}</b></div><div className="health-line"><span>EMA 200</span><b>{price(analysis.trend?.ema200)}</b></div>
+                  <div className="health-line"><span>MACD histogram</span><b>{numberText(analysis.momentum?.macd_histogram, 6)}</b></div><div className="health-line"><span>+DI / −DI</span><b>{numberText(analysis.trend_strength?.plus_di14)} / {numberText(analysis.trend_strength?.minus_di14)}</b></div>
+                </Panel>
+                <Panel title="Market structure" note="Confirmed swing levels">
+                  <div className="level-group"><strong>Nearest support</strong><div>{(analysis.structure?.nearest_supports || []).map((item: any, index: number) => <span key={index} className="level-chip">{price(typeof item === 'object' ? item.price : item)}</span>)}</div></div>
+                  <div className="level-group"><strong>Nearest resistance</strong><div>{(analysis.structure?.nearest_resistances || []).map((item: any, index: number) => <span key={index} className="level-chip">{price(typeof item === 'object' ? item.price : item)}</span>)}</div></div>
+                  <small className="muted">Confirmed swings only: {analysis.structure?.confirmed_swings_only ? 'yes' : 'not reported'}</small>
+                </Panel>
+              </div>
+              <div className="source-note"><InfoIcon/> {chart.candles?.source_semantics?.price || 'Provider-defined OHLC data.'} Volume is not assumed to represent centralized FX traded volume.</div>
+              <JsonDetails title="Full indicator, Fibonacci, pivot and volume-study output" value={analysis}/>
+            </>}
+            {chart.errors?.analysis && <div className="inline-warning"><AlertTriangle size={15}/>{chart.errors.analysis}</div>}
+          </>}
+        </section>}
+
+        {activeTab === 'Intelligence' && <section className="workspace-view">
+          <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>
+          {!intelligence && !loadingTab && <Empty title="Intelligence data not loaded" body="Open or refresh this workspace to retrieve the persisted currency forecast and AIRE diagnostics."/>}
+          {intelligence && <><SectionHeading title="Currency-derived forecast" note="Persisted forecast from the scheduled model fit"/>
+            {currency.status === 'warming' || currency.forecast_available === false ? <div className="empty-state"><Clock3 size={22}/><strong>Forecast not available yet</strong><p>{currency.reason || 'No persisted currency forecast is currently available.'}</p></div> :
+              currency.status === 'available' ? <><div className="metric-grid four">
+                <MetricCard label="PROBABILITY UP" value={pct(currency.probability_up)} note="Model probability; calibration not confirmed"/>
+                <MetricCard label="MEDIAN PRICE" value={price(currency.median)} note="Currency-derived model"/>
+                <MetricCard label="90% INTERVAL" value={price(currency.interval_90?.lower) + ' – ' + price(currency.interval_90?.upper)} note="Predictive interval"/>
+                <MetricCard label="REFERENCE PRICE" value={price(currency.reference_price)} note="Latest aligned market close"/>
+              </div>
+              <div className="two-column">
+                <Panel title="Model validation evidence" note={labelize(currency.diagnostics?.model_family)}>
+                  <div className="health-line"><span>Training observations</span><b>{currency.diagnostics?.training_observations ?? '—'}</b></div>
+                  <div className="health-line"><span>Validation origins</span><b>{currency.diagnostics?.validation_origin_count ?? '—'}</b></div>
+                  <div className="health-line"><span>Random-walk RMSE</span><b>{numberText(currency.diagnostics?.random_walk_baseline_rmse, 6)}</b></div>
+                  <div className="health-line"><span>Ensemble promotion</span><StatusTag value={currency.diagnostics?.promotion_state || 'not reported'}/></div>
+                  <div className="health-line"><span>Probability calibrated</span><StatusTag value={currency.diagnostics?.probability_calibrated ? 'yes' : 'no'}/></div>
+                </Panel>
+                <Panel title="Forecast provenance" note="Freshness and underlying data lineage">
+                  <div className="health-line"><span>Issued at</span><b>{localTime(currency.issued_at || currency.as_of)}</b></div>
+                  <div className="health-line"><span>Cache age</span><b>{ageText(currency.cache?.age_seconds)}</b></div>
+                  <div className="health-line"><span>Stale flag</span><StatusTag value={currency.stale ? 'stale' : 'not stale'}/></div>
+                  <div className="health-line"><span>Distribution method</span><b>{labelize(currency.diagnostics?.distribution_method)}</b></div>
+                </Panel>
+              </div></> : <div className="empty-state"><AlertTriangle size={22}/><strong>Currency forecast unavailable</strong><p>{currency.reason || intelligence.errors?.currency || 'No cached forecast was returned.'}</p></div>}
+            <SectionHeading title="AIRE operations" note="Observed model registry and scheduler evidence"/>
+            <div className="metric-grid four">
+              <MetricCard label="SCHEDULER" value={labelize(aire?.scheduler_status)} note={aire?.autonomous_scheduler_enabled ? 'Operational evidence present' : 'Not certified operational'} tone={aire?.scheduler_status === 'operational' ? 'good' : 'warn'}/>
+              <MetricCard label="MODEL REGISTRY" value={labelize(aire?.model_health?.status)} note={(aire?.model_health?.model_count ?? '—') + ' registered models'}/>
+              <MetricCard label="DEGRADED MODELS" value={String(aire?.model_health?.degraded_count ?? '—')} note="Reported by AIRE"/>
+              <MetricCard label="AWAITING DATA" value={String(aire?.model_health?.awaiting_data_count ?? '—')} note="Reported by AIRE"/>
+            </div>
+            {modelRows.length > 0 && <Panel title="Registered model health" note="Model-level telemetry from the latest observed cycle">
+              <div className="model-list">{modelRows.map((row: any, index: number) => <div className="model-row" key={row.model_id || row.name || index}><div><strong>{labelize(row.name || row.model_id || row.model)}</strong><small>{row.latest?.cycle_id ? 'Cycle ' + row.latest.cycle_id : row.reason || 'No latest cycle information'}</small></div><StatusTag value={row.health || row.status || 'unknown'}/></div>)}</div>
+            </Panel>}
+            {aire?.scheduler_reason && <div className="inline-warning"><AlertTriangle size={15}/>{aire.scheduler_reason}</div>}
+            <JsonDetails title="Currency feature importance and source metadata" value={{ feature_importance: currency.diagnostics?.feature_importance, currency_strength: currency.diagnostics?.currency_strength, pair_sources: currency.diagnostics?.pair_sources, slow_reference_feature_policy: currency.diagnostics?.slow_reference_feature_policy }}/>
+            <JsonDetails title="AIRE scheduler and model-health diagnostics" value={aire}/>
+          </>}
+          <div className="disclaimer"><AlertTriangle size={16}/><span>The currency model reports that its probability is not calibrated. Cross-pair returns are correlated exposures, not independent votes. Macroeconomic series are not automatically treated as point-in-time data.</span></div>
+        </section>}
+
+        {activeTab === 'Research' && <section className="workspace-view">
+          <div className="intro-strip"><div className="intro-icon amber"><FlaskConical size={19}/></div><div><strong>Forecast Arena</strong><p>Model rankings are based on matured forecast outcomes. Overlapping forecasts must not be counted as independent evidence.</p></div><StatusTag value={research?.leaderboard?.champion_status || 'not loaded'}/></div>
+          {!research && !loadingTab && <Empty title="Research records not loaded" body="Load the Forecast Arena history and leaderboard to compare scored model forecasts."/>}
+          {research && <><SectionHeading title="Model leaderboard" note={'Window: ' + (research.leaderboard?.window_days ?? '—') + ' days · Records: ' + (research.leaderboard?.records_in_window ?? research.history?.count ?? '—')}/>
+            {ranking.length > 0 ? <div className="ranking-list">{ranking.map((row: any, index: number) => <article className="ranking-row" key={row.model || index}>
+              <div className="rank-number">{row.rank || index + 1}</div><div className="rank-name"><strong>{labelize(row.model)}</strong><small>{row.status || 'Scored candidate'} · n={metricCount(row)}</small></div>
+              <div className="rank-score"><span>Brier score</span><b>{numberText(row.brier_score, 4)}</b></div><div className="rank-score"><span>MAE pips</span><b>{numberText(row.mae_pips, 1)}</b></div><StatusTag value={row.status || 'reported'}/>
+            </article>)}</div> : <Empty title="No ranked specialist models yet" body="The Arena may have no matured outcomes in this window. Insufficient evidence is not a model failure and must not be presented as a winner."/>}
+            <div className="two-column">
+              <Panel title="Reference benchmarks" note="Benchmarks are kept separate from specialist model rankings">
+                {Object.entries(research.leaderboard?.benchmark_leaderboard || {}).length ? Object.entries(research.leaderboard.benchmark_leaderboard).map(([key, value]: [string, any]) => <div className="health-line" key={key}><span>{labelize(key)} · Brier</span><b>{numberText(value?.brier_score, 4)}</b></div>) : <p className="body-copy">Benchmark metrics are not available in this result window.</p>}
+                <p className="tiny-note">{research.leaderboard?.benchmark_policy || 'Reference models are not a promotion gate.'}</p>
+              </Panel>
+              <Panel title="Promotion standard" note="Evidence required before calling a champion">
+                <div className="promotion-number">30+</div><p className="body-copy">Effectively independent matured outcomes are required before declaring a champion. Brier score is primary; MAE, QLIKE, calibration and interval coverage are safeguards.</p>
+                <StatusTag value={research.leaderboard?.champion_status || 'provisional'}/>
+              </Panel>
+            </div>
+            <SectionHeading title="Chronological validation" note="Explicitly requested on-demand test against the baseline" action={<button className="button secondary" onClick={() => void runValidation()} disabled={validationLoading}><RefreshCw size={14} className={validationLoading ? 'spin' : ''}/>Run H1 validation</button>}/>
+            {validationLoading && <Loading text="Running chronological walk-forward validation…"/>}
+            {validationError && <Problem message={validationError} onRetry={() => void runValidation()}/>}
+            {validation && <JsonDetails title="Walk-forward validation result" value={validation}/>}
+            <SectionHeading title="Recent forecast vintages" note="Immutable issued records and matured scoring state"/>
+            {(research.history?.records || []).length > 0 ? <div className="history-list">{research.history.records.slice(0, 12).map((record: any, index: number) => <div className="history-row" key={record.id || record.cycle_id || index}>
+              <div><strong>{localTime(record.issued_at || record.created_at)}</strong><small>{record.cycle_id || record.id || 'Forecast vintage'}</small></div><StatusTag value={record.outcome_status || record.status || (record.matured ? 'matured' : 'pending')}/><span>{record.payload?.selected_model || record.forecast?.selected_model || 'Arena forecast'}</span>
+            </div>)}</div> : <Empty title="No Arena vintages returned" body={research.errors?.history || 'There are no records in this query window, or persistence is unavailable.'}/>}
+          </>}
+          <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The Arena avoids treating overlapping 72-bar outcomes as independent evidence. A lower score alone does not establish statistical significance or future profitability.</span></div>
+        </section>}
+
+        <footer className="app-footer"><span>EUR/USD V6 · CLOUDFARE FRONTEND</span><span>{API_BASE}</span><span>Prices in research-feed terms · Kampala time (EAT)</span></footer>
+      </main>
     </div>
-  </main>;
+
+    <nav className="mobile-nav" aria-label="Primary navigation">
+      {NAV.map((item) => {
+        const Icon = item.icon;
+        return <button key={item.name} className={'mobile-nav-item ' + (activeTab === item.name ? 'active' : '')} onClick={() => openTab(item.name)} aria-current={activeTab === item.name ? 'page' : undefined}>
+          <Icon size={19}/><span>{item.name === 'Intelligence' ? 'Intel' : item.label}</span>
+        </button>;
+      })}
+    </nav>
+  </div>;
 }
+
+function InfoIcon() { return <ShieldCheck size={15} aria-hidden="true"/>; }
+
+export default App;

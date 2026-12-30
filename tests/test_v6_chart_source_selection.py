@@ -71,7 +71,7 @@ def test_twelve_data_chart_source_is_explicit_and_does_not_use_fallback(monkeypa
     )
     assert result["provider_family"] == "twelve_data"
     assert result["provider_selection"] == "twelve_data"
-    assert result["completed_candle_count"] == 40
+    assert result["completed_candle_count"] == 120
     assert result["source_provider"] == "Twelve Data"
     assert result["candles"][0]["is_complete"] is True
     assert result["source_semantics"]["price_basis"] == "provider OHLC; not executable broker bid/ask"

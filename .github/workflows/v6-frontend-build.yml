@@ -48,80 +48,86 @@ jobs:
           fi
           printf '%s' "$V6_SYNTHETIC_API_KEY" | npx wrangler secret put V6_SYNTHETIC_API_KEY
           npx wrangler deploy
-      - name: Smoke-test published currency-derived chart routes
+      - name: Wait for matching V6 backend and smoke-test chart data sources
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_cloudflare)) && github.ref == 'refs/heads/v6-development'
         env:
           V6_WORKER_URL: https://eurusd-v6.lugyaantonio.workers.dev
         run: |
           set -euo pipefail
-          capture_status="$(curl --fail --silent --show-error --retry 4 --retry-all-errors --retry-delay 5 --max-time 40 "https://eurusd-v6-staging-keiu.onrender.com/v6/synthetic-fx/status")"
-          printf '%s' "$capture_status" | jq -c '{
-            status: .status,
-            capture: (.capture | {
-              status,
-              live_data_status,
-              route_observations,
-              historical_route_observations,
-              candle_buckets_finalized_count,
-              candle_buckets_without_candidate_count,
-              candle_buckets_coverage_rejected_count,
-              candle_buckets_archive_failure_count,
-              synthetic_candle_snapshots_saved_or_confirmed,
-              last_candle_quality,
-              last_candle_finalization,
-              last_archive_error,
-              last_error
-            })
-          }' | tee capture-diagnostics.json
+
+          # Render deploys independently from this Worker workflow. Wait until the
+          # backend exposes the new provider-selection contract before testing it.
+          ready=0
+          for attempt in $(seq 1 36); do
+            response="$(curl --silent --show-error --max-time 30 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=currency_derived&route=GBP&timeframe=H1&limit=100" || true)"
+            if [ -n "$response" ] && printf '%s' "$response" | jq -e '
+              .status == "available" and
+              .provider_selection == "currency_derived" and
+              .provider_family == "currency_derived_cross_rate" and
+              .price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" and
+              (.candles | type == "array" and length > 0) and
+              (.candles[-1].is_complete == true) and
+              (.trading_enabled == false)
+            ' >/dev/null 2>&1; then
+              ready=1
+              echo "V6 backend provider-selection contract is live (attempt $attempt/36)."
+              break
+            fi
+            echo "Waiting for Render backend rollout (attempt $attempt/36)."
+            sleep 10
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::Render backend did not expose the new chart provider-selection contract within six minutes."
+            printf '%s\n' "${response:-no response}" | head -c 2000
+            exit 1
+          fi
+
+          # Currency-derived archive routes must return complete archived bars.
           for route in GBP JPY CHF; do
-            url="$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=200"
-            response=""
-            verified=0
-            for attempt in $(seq 1 12); do
-              response="$(curl --silent --show-error --max-time 30 "$url" || true)"
-              if [ -n "$response" ] && printf '%s' "$response" | jq -e --arg route "$route" '
+            response="$(curl --silent --show-error --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=currency_derived&route=$route&timeframe=H1&limit=200")"
+            printf '%s' "$response" | jq -e --arg route "$route" '
+              .status == "available" and
+              .provider_selection == "currency_derived" and
+              .provider_family == "currency_derived_cross_rate" and
+              .route == $route and
+              (.candles | type == "array" and length > 0) and
+              (.candles[-1].is_complete == true) and
+              (.trading_enabled == false)
+            ' >/dev/null
+            echo "Verified $route H1 currency-derived chart candles."
+          done
+
+          # Provider selection must remain source-specific. A provider may return
+          # an explicit 503 when its upstream is unavailable; it must never return
+          # candles silently substituted from another source.
+          for spec in "twelve_data:twelve_data" "dukascopy:dukascopy"; do
+            provider="${spec%%:*}"
+            expected="${spec##*:}"
+            body_file="$(mktemp)"
+            http_code="$(curl --silent --show-error --max-time 60 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=100" || true)"
+            if [ "$http_code" = "200" ]; then
+              jq -e --arg expected "$expected" '
                 .status == "available" and
-                .provider_family == "currency_derived_cross_rate" and
-                .route == $route and
-                .price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" and
+                .provider_selection == $expected and
+                .provider_family == $expected and
                 (.candles | type == "array" and length > 0) and
                 (.candles[-1].is_complete == true) and
                 (.trading_enabled == false)
-              ' >/dev/null; then
-                verified=1
-                break
-              fi
-              summary="$(printf '%s' "${response:-{}}" | jq -c '{
-                status: (.status // null),
-                route: (.route // null),
-                candle_count: (.candle_count // null),
-                completed_candle_count: (.completed_candle_count // null),
-                archived_candle_count: (.archived_candle_count // null),
-                latest_candle_time: (.latest_candle_time // null)
-              }' 2>/dev/null || echo '{"status":"no_response"}')"
-              echo "Waiting for deployed backend/archive data for $route H1 (attempt $attempt/12): $summary"
-              sleep 10
-            done
-            summary="$(printf '%s' "${response:-{}}" | jq -c '{
-              status: (.status // null),
-              provider_family: (.provider_family // null),
-              route: (.route // null),
-              route_formula: (.route_formula // null),
-              price_basis: (.price_basis // null),
-              candle_count: (.candle_count // null),
-              completed_candle_count: (.completed_candle_count // null),
-              archived_candle_count: (.archived_candle_count // null),
-              latest_candle_time: (.latest_candle_time // null),
-              root_keys: keys
-            }' 2>/dev/null || echo '{"status":"no_response"}')"
-            echo "$route H1 response metadata: $summary"
-            if [ "$verified" -ne 1 ]; then
-              echo "::error::The $route H1 chart did not return certified archived currency-derived candles within the deployment verification window."
+              ' "$body_file" >/dev/null
+              echo "Verified $provider source returns its own completed candles."
+            elif [ "$http_code" = "503" ] && jq -e --arg provider "$provider" '
+              (.detail | type == "string") and
+              (.detail | startswith($provider + "_chart_data_unavailable:"))
+            ' "$body_file" >/dev/null; then
+              echo "::warning::$provider is explicitly unavailable from its upstream right now; no fallback candles were substituted."
+            else
+              echo "::error::$provider returned an unexpected response (HTTP $http_code)."
+              cat "$body_file"
               exit 1
             fi
-            count="$(printf '%s' "$response" | jq -r '.completed_candle_count // .candle_count // 0')"
-            echo "Verified $route H1 currency-derived candles: $count complete archived candles"
+            rm -f "$body_file"
           done
+
       - name: Upload static build for manual Cloudflare deployment
         uses: actions/upload-artifact@v4
         with:

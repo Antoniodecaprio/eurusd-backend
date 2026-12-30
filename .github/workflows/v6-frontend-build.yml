@@ -45,6 +45,26 @@ jobs:
           fi
           printf '%s' "$V6_SYNTHETIC_API_KEY" | npx wrangler secret put V6_SYNTHETIC_API_KEY
           npx wrangler deploy
+      - name: Smoke-test published currency-derived chart routes
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_cloudflare)) && github.ref == 'refs/heads/v6-development'
+        env:
+          V6_WORKER_URL: https://eurusd-v6.lugyaantonio.workers.dev
+        run: |
+          set -euo pipefail
+          for route in GBP JPY CHF; do
+            response="$(curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10")"
+            printf '%s' "$response" | jq -e --arg route "$route" '
+              .status == "available" and
+              .provider_family == "currency_derived_cross_rate" and
+              .route == $route and
+              .price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" and
+              (.candles | type == "array" and length > 0) and
+              (.candles[-1].is_complete == true) and
+              (.trading_enabled == false)
+            ' >/dev/null
+            count="$(printf '%s' "$response" | jq -r '.candle_count')"
+            echo "Verified $route H1 currency-derived candles: $count complete archived candles"
+          done
       - name: Upload static build for manual Cloudflare deployment
         uses: actions/upload-artifact@v4
         with:

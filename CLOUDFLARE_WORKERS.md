@@ -20,7 +20,7 @@ Use these settings:
 |---|---|
 | Worker project name | eurusd-v6 |
 | Git repository | Antoniodecaprio/eurusd-backend |
-| Production branch during staging | v6-cloudflare-frontend |
+| Production branch during staging | v6-development |
 | Root directory (Advanced) | frontend |
 | Build command | npm run build |
 | Deploy command | npx wrangler deploy |
@@ -49,9 +49,9 @@ For manual upload, download the artifact from the successful V6 frontend build A
 The V6 API reads allowed browser origins from Render's CORS_ORIGINS environment variable. Once Cloudflare has assigned the Worker a workers.dev hostname:
 
 1. Copy the exact HTTPS origin, for example https://eurusd-v6.<your-account-subdomain>.workers.dev.
-2. Add that origin to the existing CORS_ORIGINS value on the V6 staging Render service.
+2. Keep that origin in the existing CORS_ORIGINS value on the V6 staging Render service for the remaining browser-to-Render workspaces.
 3. Preserve all existing allowed origins; do not replace the variable blindly.
-4. Redeploy the V6 staging API and test browser requests from the deployed Worker origin.
+4. Redeploy the V6 staging API and test browser requests from the deployed Worker origin. The currency-derived chart path itself is same-origin through the Worker.
 
 If a custom domain is attached later, add its exact HTTPS origin too. Do not use a wildcard origin as a shortcut.
 

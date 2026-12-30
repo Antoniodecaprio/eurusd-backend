@@ -11,6 +11,10 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
+from .bybit_market_data import fetch_candles as fetch_bybit_candles
+from .data_quality import normalise_candles, resample_completed
+from .twelvedata import fetch_candles as fetch_twelvedata_candles
+
 
 class TechnicalFeatureError(ValueError):
     """Invalid or insufficient OHLC input."""
@@ -427,61 +431,180 @@ def build_chart_analysis(candles: pd.DataFrame, *, include_indicator_series: boo
 
 
 @chart_router.get("/v6/chart-analysis")
+def _bybit_completed_frame(payload: dict[str, Any]) -> pd.DataFrame:
+    """Convert only completed Bybit EURUSDUSDT bars into the chart-analysis frame."""
+    rows = [
+        dict(row) for row in (payload.get("candles") or [])
+        if isinstance(row, dict) and row.get("is_complete") is True and not row.get("is_forming")
+    ]
+    if not rows:
+        raise TechnicalFeatureError("bybit_returned_no_completed_candles")
+    frame = pd.DataFrame(rows)
+    if "time" not in frame:
+        raise TechnicalFeatureError("bybit_candle_timestamps_missing")
+    frame["time"] = pd.to_datetime(frame["time"], utc=True, errors="coerce")
+    frame = frame.dropna(subset=["time"]).set_index("time").sort_index()
+    frame = frame.loc[~frame.index.duplicated(keep="last")]
+    for column in ("open", "high", "low", "close"):
+        if column not in frame:
+            raise TechnicalFeatureError(f"bybit_{column}_missing")
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    if "volume" in frame:
+        frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce")
+    return frame.replace([np.inf, -np.inf], np.nan).dropna(subset=["open", "high", "low", "close"])
+
+
+@chart_router.get("/v6/chart-analysis")
 def get_chart_analysis(
+    provider: str = Query("twelve_data"),
     timeframe: str = Query("H1"),
     limit: int = Query(500, ge=100, le=2000),
     start_time: str | None = Query(None),
     end_time: str | None = Query(None),
     include_indicator_series: bool = Query(True),
 ):
-    """Bounded, optionally time-ranged chart history and technical analysis."""
-    from .market_cache import fetch_timeframe
+    """Return chart studies computed from the exact provider selected by the chart."""
     from .probabilistic_forecast import BAR_MINUTES
-    tf=timeframe.upper()
+
+    selected_provider = provider.strip().lower()
+    if selected_provider not in {"twelve_data", "bybit"}:
+        raise HTTPException(status_code=400, detail="Use provider=twelve_data or provider=bybit")
+    tf = timeframe.upper()
     if tf not in BAR_MINUTES:
         raise HTTPException(status_code=422, detail="unsupported_timeframe")
     try:
-        start=pd.Timestamp(start_time) if start_time else None
-        end=pd.Timestamp(end_time) if end_time else None
+        start = pd.Timestamp(start_time) if start_time else None
+        end = pd.Timestamp(end_time) if end_time else None
         if start is not None:
-            start=start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+            start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
         if end is not None:
-            end=end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
+            end = end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC")
         if start is not None and end is not None and start >= end:
             raise TechnicalFeatureError("start_time_must_precede_end_time")
-        candles,metadata=fetch_timeframe(tf,minimum_candles=min(limit,5000))
-        quality=metadata.get("quality",{})
-        stale=bool(quality.get("stale") or metadata.get("stale_cache_fallback"))
-        market_closed=str(quality.get("market_session_status","")).lower() in {"closed","market_closed"}
-        if quality.get("ready") is False and not stale and not market_closed:
-            raise TechnicalFeatureError("market_data_quality_gate_failed")
-        available_start=candles.index[0].isoformat() if len(candles) else None
-        available_end=candles.index[-1].isoformat() if len(candles) else None
+
+        now = pd.Timestamp.now(tz="UTC")
+        if selected_provider == "bybit":
+            provider_payload = fetch_bybit_candles(tf, limit=min(limit, 1000))
+            candles = _bybit_completed_frame(provider_payload)
+            quality = {
+                "ready": len(candles) >= 60,
+                "stale": False,
+                "candle_count": len(candles),
+                "last_candle_close_utc": provider_payload.get("last_completed_candle_time"),
+                "source_response_age_seconds": provider_payload.get("source_response_age_seconds"),
+                "freshness_semantics": "Bybit REST response age; not a continuous tick-age measurement",
+            }
+            metadata = {
+                "source": "Bybit EURUSDUSDT linear perpetual",
+                "quality": quality,
+                "retrieved_at_utc": provider_payload.get("retrieved_at_utc"),
+                "last_completed_candle_close_utc": provider_payload.get("last_completed_candle_time"),
+                "limitations": [
+                    "USDT-settled perpetual derivative; not OTC spot EUR/USD.",
+                    "Derivative contract volume is not consolidated spot-FX traded volume.",
+                    "Funding and basis can cause divergence from OTC spot EUR/USD.",
+                ],
+            }
+            provider_metadata = {
+                "provider": "Bybit",
+                "provider_family": "bybit_linear",
+                "provider_instrument": provider_payload.get("provider_instrument", "EURUSDUSDT"),
+                "instrument_type": "USDT-settled FX perpetual derivative",
+                "source_semantics": provider_payload.get("source_semantics", {}),
+            }
+            stale = False
+            market_closed = False
+            candles_limit = min(limit, 1000)
+        else:
+            source_tf = "H1" if tf == "H4" else tf
+            outputsize = min(5000, limit * (4 if tf == "H4" else 1) + 4)
+            raw = fetch_twelvedata_candles(source_tf, outputsize=outputsize, allow_stale=False)
+            source_fetched_at = raw.attrs.get("source_fetched_at_utc") or raw.attrs.get("retrieved_at_utc")
+            completed_source, source_quality = normalise_candles(
+                raw, source_tf, "Twelve Data", now=now, minimum_candles=1,
+            )
+            if tf == "H4":
+                derived = resample_completed(completed_source, "H1", "H4", now=now)
+                candles, quality_obj = normalise_candles(
+                    derived, "H4", "Twelve Data H1-to-H4 aggregation",
+                    now=now, minimum_candles=1,
+                )
+            else:
+                candles, quality_obj = completed_source, source_quality
+            quality = quality_obj.as_dict()
+            metadata = {
+                "source": "Twelve Data",
+                "quality": quality,
+                "retrieved_at_utc": raw.attrs.get("retrieved_at_utc"),
+                "last_completed_candle_close_utc": quality.get("last_candle_close_utc"),
+                "source_fetched_at_utc": source_fetched_at,
+                "stale_cache_fallback": False,
+                "limitations": [
+                    "Provider OHLC research prices are not executable broker bid/ask quotes.",
+                    "OTC spot FX has no consolidated exchange volume.",
+                ],
+            }
+            provider_metadata = {
+                "provider": "Twelve Data",
+                "provider_family": "twelve_data",
+                "provider_instrument": "EUR/USD",
+                "instrument_type": "OTC FX research price series",
+                "source_semantics": {
+                    "price": "Twelve Data EUR/USD provider OHLC",
+                    "not_executable_broker_quote": True,
+                    "volume": "OTC FX volume unavailable or provider-specific; not consolidated traded volume",
+                },
+            }
+            stale = bool(quality.get("stale") or metadata.get("stale_cache_fallback"))
+            market_closed = str(quality.get("market_session_status", "")).lower() in {"closed", "market_closed"}
+            if quality.get("ready") is False and not stale and not market_closed:
+                raise TechnicalFeatureError("market_data_quality_gate_failed")
+            candles_limit = limit
+
+        available_start = candles.index[0].isoformat() if len(candles) else None
+        available_end = candles.index[-1].isoformat() if len(candles) else None
         if start is not None:
-            candles=candles.loc[candles.index >= start]
+            candles = candles.loc[candles.index >= start]
         if end is not None:
-            candles=candles.loc[candles.index <= end]
-        candles=candles.tail(limit)
-        result=build_chart_analysis(candles,include_indicator_series=include_indicator_series)
-        result["timeframe"]=tf
-        result["status"]="stale" if stale else "market_closed" if market_closed else "ready"
-        result["history_window"]={
-            "requested_start_utc":start.isoformat() if start is not None else None,
-            "requested_end_utc":end.isoformat() if end is not None else None,
-            "available_start_utc":available_start,"available_end_utc":available_end,
-            "returned_candles":len(candles),"limit":limit,
-            "pagination_note":"The provider adapter currently exposes a bounded recent history window; older history requires a dedicated historical-page adapter.",
+            candles = candles.loc[candles.index <= end]
+        candles = candles.tail(candles_limit)
+        result = build_chart_analysis(candles, include_indicator_series=include_indicator_series)
+        result["timeframe"] = tf
+        result["provider"] = provider_metadata["provider"]
+        result["provider_family"] = provider_metadata["provider_family"]
+        result["provider_instrument"] = provider_metadata["provider_instrument"]
+        result["instrument_type"] = provider_metadata["instrument_type"]
+        result["source_semantics"] = provider_metadata["source_semantics"]
+        result["price_basis"] = (
+            "bybit_eurusdusdt_completed_candle_last_trade_not_otc_spot"
+            if selected_provider == "bybit"
+            else "twelve_data_completed_provider_ohlc_not_executable_bid_ask"
+        )
+        result["status"] = "stale" if stale else "market_closed" if market_closed else "ready"
+        result["history_window"] = {
+            "requested_start_utc": start.isoformat() if start is not None else None,
+            "requested_end_utc": end.isoformat() if end is not None else None,
+            "available_start_utc": available_start,
+            "available_end_utc": available_end,
+            "returned_candles": len(candles),
+            "limit": limit,
+            "pagination_note": "The selected provider exposes a bounded recent history window; older history requires a dedicated historical-page adapter.",
         }
-        result["data"]={
-            "source":metadata.get("source"),"quality":quality,
-            "retrieved_at_utc":metadata.get("retrieved_at_utc"),
-            "last_completed_candle_close_utc":metadata.get("last_completed_candle_close_utc"),
-            "stale_cache_fallback":metadata.get("stale_cache_fallback",False),
-            "freshness_status":"stale" if stale else "market_closed" if market_closed else "current",
-            "limitations":metadata.get("limitations",[]),
+        result["data"] = {
+            "source": metadata.get("source"),
+            "quality": quality,
+            "retrieved_at_utc": metadata.get("retrieved_at_utc"),
+            "last_completed_candle_close_utc": metadata.get("last_completed_candle_close_utc"),
+            "stale_cache_fallback": metadata.get("stale_cache_fallback", False),
+            "freshness_status": "stale" if stale else "market_closed" if market_closed else "provider_snapshot",
+            "source_response_age_seconds": quality.get("source_response_age_seconds"),
+            "limitations": metadata.get("limitations", []),
         }
+        result["trading_enabled"] = False
         return result
-    except (TechnicalFeatureError, ValueError) as exc:
-        raise HTTPException(status_code=422,detail={"status":"chart_analysis_unavailable","reason":str(exc)}) from exc
+    except TechnicalFeatureError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502,detail=f"chart_analysis_failed:{type(exc).__name__}") from exc
+        raise HTTPException(status_code=502, detail=f"Chart analysis unavailable: {type(exc).__name__}") from exc

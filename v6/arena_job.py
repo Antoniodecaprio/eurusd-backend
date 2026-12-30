@@ -30,7 +30,7 @@ def run_once(now: datetime | None = None) -> dict:
         return {"job_status": "skipped_existing_lease", "reason": "another_arena_cycle_holds_the_lease"}
 
     try:
-        candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        candles, metadata = fetch_timeframe("H1", minimum_candles=400, fresh=True)
         settlement = settle_matured(candles)
         recent = arena_history(days=2, limit=20)
         latest = max((r["issued_at"] for r in recent["records"]), default=None)

@@ -1499,6 +1499,11 @@ def backtest_arima_rolling_origin(
                 ),
                 "arima_90_interval_covered": bool(lower <= actual <= upper),
                 "arima_90_interval_width_pips": float((upper - lower) * 10000.0),
+                "arima_90_interval_score_pips": float(
+                    (upper - lower) * 10000.0
+                    + 20.0 * max(0.0, (lower - actual) * 10000.0)
+                    + 20.0 * max(0.0, (actual - upper) * 10000.0)
+                ),
                 "random_walk_forecast": spot,
                 "random_walk_absolute_error": abs(spot - actual),
                 "random_walk_squared_error": (spot - actual) ** 2,
@@ -1580,12 +1585,7 @@ def backtest_arima_rolling_origin(
         row["arima_90_interval_width_pips"] for row in rows
     ]))
     arima_metrics["interval_90_mean_score_pips"] = float(np.mean([
-        row["arima_90_interval_width_pips"]
-        + 20.0 * max(0.0, row["arima_90_interval_width_pips"] * 0.0
-                     + (row["reference_price"] - row["actual_price"]) * 10000.0)
-        if row["actual_price"] < row["reference_price"] else
-        row["arima_90_interval_width_pips"]
-        for row in rows
+        row["arima_90_interval_score_pips"] for row in rows
     ]))
     arima_metrics["brier_score"] = float(np.mean([
         row["arima_brier_score"] for row in rows

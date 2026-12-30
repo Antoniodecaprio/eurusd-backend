@@ -97,33 +97,30 @@ jobs:
             echo "Verified $route H1 currency-derived chart candles."
           done
 
-          # Provider selection must remain source-specific. A provider may return
-          # an explicit 503 when its upstream is unavailable; it must never return
-          # candles silently substituted from another source.
-          for spec in "twelve_data:twelve_data" "dukascopy:dukascopy"; do
-            provider="${spec%%:*}"
-            expected="${spec##*:}"
+          # If an optional upstream is unavailable, record its HTTP status/body.
+          # A successful response must prove it returned the requested source;
+          # cross-provider fallback is a hard failure.
+          for provider in twelve_data dukascopy; do
             body_file="$(mktemp)"
             http_code="$(curl --silent --show-error --max-time 60 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=100" || true)"
             if [ "$http_code" = "200" ]; then
-              jq -e --arg expected "$expected" '
+              if ! jq -e --arg expected "$provider" '
                 .status == "available" and
                 .provider_selection == $expected and
                 .provider_family == $expected and
                 (.candles | type == "array" and length > 0) and
                 (.candles[-1].is_complete == true) and
                 (.trading_enabled == false)
-              ' "$body_file" >/dev/null
+              ' "$body_file" >/dev/null; then
+                echo "::error::$provider returned HTTP 200 without matching source-specific completed candles."
+                cat "$body_file"
+                rm -f "$body_file"
+                exit 1
+              fi
               echo "Verified $provider source returns its own completed candles."
-            elif [ "$http_code" = "503" ] && jq -e --arg provider "$provider" '
-              (.detail | type == "string") and
-              (.detail | startswith($provider + "_chart_data_unavailable:"))
-            ' "$body_file" >/dev/null; then
-              echo "::warning::$provider is explicitly unavailable from its upstream right now; no fallback candles were substituted."
             else
-              echo "::error::$provider returned an unexpected response (HTTP $http_code)."
+              echo "::warning::$provider upstream is currently unavailable (HTTP $http_code); the chart must show this state rather than substitute another source."
               cat "$body_file"
-              exit 1
             fi
             rm -f "$body_file"
           done

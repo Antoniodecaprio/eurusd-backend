@@ -11,6 +11,7 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
         self.lease_store = Mock()
         self.lease_store.acquire_lease.return_value = True
+        self.lease_store.record_model_runs.return_value = 7
 
     def test_arena_job_skips_duplicate_cycle_but_still_settles(self):
         latest = (self.now - timedelta(hours=2)).isoformat()

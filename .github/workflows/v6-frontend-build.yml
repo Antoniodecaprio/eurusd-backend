@@ -133,7 +133,14 @@ jobs:
             body_file="$(mktemp)"
             route_arg=""
             if [ "$provider" = "currency_derived" ]; then route_arg="&route=GBP"; fi
-            http_code="$(curl --silent --show-error --max-time 90 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=5000$route_arg" || true)"
+            http_code="000"
+            for attempt in 1 2 3; do
+              http_code="$(curl --silent --show-error --max-time 120 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=5000$route_arg" || true)"
+              if [ "$http_code" = "200" ]; then break; fi
+              if [ "$http_code" != "502" ]; then break; fi
+              echo "Retrying $provider deep-history request after transient backend HTTP 502 (attempt $attempt/3)."
+              sleep 15
+            done
             if [ "$http_code" != "200" ]; then
               echo "::error::$provider deep-history request returned HTTP $http_code."
               cat "$body_file"

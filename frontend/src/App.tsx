@@ -509,17 +509,6 @@ function App() {
   const barsPerTradingDay: Record<string, number> = { M15: 96, H1: 24, H4: 6, D1: 1 };
   const tradingDaysInRange: Record<string, number> = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 };
   const chartVisibleBars = chartRange === 'ALL' ? null : (barsPerTradingDay[chartTf] || 24) * (tradingDaysInRange[chartRange] || 5);
-  const structureLevels = useMemo(() => {
-    const supportResistance = structureRows.slice(0, 6).map((item: any) => ({ price: Number(item.price), title: item.position === 'resistance' ? 'Resistance' : item.position === 'support' ? 'Support' : 'Structure', color: item.position === 'resistance' ? '#b9787d' : '#4b9e8a' }));
-    const pivots = Object.entries(analysis.structure?.previous_bar_pivots || {}).filter(([key]) => ['pivot', 'r1', 's1'].includes(key)).map(([key, value]) => ({ price: Number(value), title: 'Pivot ' + key.toUpperCase(), color: '#b18bcb' }));
-    const fibonacci = (analysis.structure?.fibonacci?.retracements || []).filter((item: any) => [0.382, 0.5, 0.618].includes(Number(item.ratio))).map((item: any) => ({ price: Number(item.price), title: 'Fib ' + Number(item.ratio).toFixed(3), color: '#7e91c6' }));
-    return [...supportResistance, ...pivots, ...fibonacci].filter((item: any) => Number.isFinite(item.price));
-  }, [analysis]);
-  const rsiStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.rsi14 as number | null })), [indicatorRows]);
-  const macdStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.macdHistogram as number | null })), [indicatorRows]);
-  const adxStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.adx14 as number | null })), [indicatorRows]);
-  const stochasticStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.stochasticK as number | null })), [indicatorRows]);
-  const cciStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.cci20 as number | null })), [indicatorRows]);
 
   return <div className="app-frame">
     <header className="topbar">

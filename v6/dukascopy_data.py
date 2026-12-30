@@ -307,7 +307,7 @@ def _resolve_native_instrument(instrument: str) -> tuple[Any, bool]:
         pass
     # The provider code is EUR-USD. Validate only when the package catalogue
     # exposes a matching canonical instrument key.
-    return provider_code, False
+    return pair, False
 
 def _fetch_native_bid_candles(
     duka: Any,

@@ -142,6 +142,8 @@ class SyntheticApiSecurityTests(unittest.TestCase):
         self.assertEqual(result["route"], "GBP")
         self.assertEqual(result["route_formula"], "EUR/GBP × GBP/USD")
         self.assertEqual(result["completed_candle_count"], 240)
+        self.assertEqual(result["latest_candle_time"], rows[-2]["time"])
+        self.assertEqual(result["oldest_candle_time"], rows[0]["time"])
         self.assertEqual(result["archived_candle_count"], 241)
         self.assertEqual(result["model_eligible_candle_count"], 180)
         self.assertTrue(all(row["is_complete"] for row in result["candles"]))

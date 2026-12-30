@@ -700,7 +700,7 @@ def arima_rolling_backtest(
             "candle_count": int(len(prices)),
             "first_completed_candle": pd.Timestamp(valid_times[0]).isoformat() if len(valid_times) else None,
             "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
-            "evaluation_design": "expanding_training_window; non-overlapping 72-bar origins; identical origin and target pairs for ARIMA and random walk",
+            "evaluation_design": f"expanding_training_window; non-overlapping {int(horizon_bars)}-bar origins; identical origin and target pairs for ARIMA and random walk",
         }
         result["trading_enabled"] = False
         return result

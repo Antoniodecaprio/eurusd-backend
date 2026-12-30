@@ -257,7 +257,7 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertAlmostEqual(loaded[0]["close"], 1.0802)
 
 
-    def test_series_snapshot_lookup_uses_literal_postgrest_eq_value(self):
+    def test_series_snapshot_lookup_uses_quoted_postgrest_in_value(self):
         from v6.intelligence.store import IntelligenceStore
 
         store = IntelligenceStore.__new__(IntelligenceStore)
@@ -269,7 +269,7 @@ class SyntheticArchiveTests(unittest.TestCase):
                 offset=0,
             )
         params = request.call_args.kwargs["params"]
-        self.assertEqual(params["series_id"], "eq.SYNTHETIC_EURUSD:GBP:H1")
+        self.assertEqual(params["series_id"], 'in.("SYNTHETIC_EURUSD:GBP:H1")')
         self.assertEqual(params["select"], "*")
         self.assertEqual(params["limit"], "100")
         self.assertEqual(params["offset"], "0")

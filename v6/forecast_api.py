@@ -671,26 +671,35 @@ def msm_rolling_backtest(
 def arima_rolling_backtest(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
     horizon_bars: int = Query(72, ge=1, le=240),
-    origins: int = Query(3, ge=2, le=8),
+    origins: int = Query(4, ge=2, le=6),
 ):
-    """Opt-in ARIMA vs random-walk rolling-origin research; never changes live forecasts."""
+    """Run chronological ARIMA-versus-zero-drift random-walk validation; research only."""
     tf = timeframe.strip().upper()
     if tf not in {"M15", "H1", "H4", "D1"}:
         raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1")
     try:
-        candles, metadata = fetch_timeframe(tf, minimum_candles=900)
+        candles, metadata = fetch_timeframe(tf, minimum_candles=1100)
         frame = candles.copy().sort_index()
-        prices = pd.to_numeric(frame["close"], errors="coerce").to_numpy(dtype=float)
-        prices = prices[np.isfinite(prices) & (prices > 0)]
+        raw_prices = pd.to_numeric(frame["close"], errors="coerce")
+        valid_mask = np.isfinite(raw_prices.to_numpy(dtype=float)) & (raw_prices.to_numpy(dtype=float) > 0)
+        prices = raw_prices.to_numpy(dtype=float)[valid_mask]
+        valid_times = frame.index[valid_mask]
         result = backtest_arima_rolling_origin(
             prices, horizon_bars=horizon_bars, max_origins=origins,
             min_train=600, step_bars=horizon_bars,
         )
+        for row in result.get("observations", []):
+            origin_index = int(row["origin_index"])
+            target_index = origin_index + int(horizon_bars) - 1
+            row["origin_time"] = pd.Timestamp(valid_times[origin_index - 1]).isoformat()
+            row["target_time"] = pd.Timestamp(valid_times[target_index]).isoformat()
         result["data"] = {
             "source": metadata.get("source"),
             "timeframe": tf,
             "candle_count": int(len(prices)),
+            "first_completed_candle": pd.Timestamp(valid_times[0]).isoformat() if len(valid_times) else None,
             "last_completed_candle": metadata.get("quality", {}).get("last_candle_close_utc"),
+            "evaluation_design": "expanding_training_window; non-overlapping 72-bar origins; identical origin and target pairs for ARIMA and random walk",
         }
         result["trading_enabled"] = False
         return result

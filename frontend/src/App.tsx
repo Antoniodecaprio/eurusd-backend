@@ -23,6 +23,11 @@ type IndicatorPoint = { time: string; [key: string]: string | number | null | un
 type ForecastPoint = { timestamp: string; median_price: number; lower_50?: number; upper_50?: number; lower_90?: number; upper_90?: number };
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'https://eurusd-v6-staging-keiu.onrender.com').replace(/\/$/, '');
+const CURRENCY_DERIVED_ROUTES: Record<string, string> = {
+  GBP: 'EUR/GBP × GBP/USD',
+  JPY: 'EUR/JPY ÷ USD/JPY',
+  CHF: 'EUR/CHF ÷ USD/CHF',
+};
 const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description: string }[] = [
   { name: 'Overview', label: 'Overview', icon: LayoutDashboard, description: 'System and market conditions' },
   { name: 'Forecast', label: 'Forecast', icon: Activity, description: 'Probabilistic price paths and decision evidence' },
@@ -41,7 +46,8 @@ function tabFromHash(): Tab {
 }
 
 async function requestJson(path: string): Promise<Json> {
-  const response = await fetch(API_BASE + path, { headers: { Accept: 'application/json' } });
+  const requestUrl = path.startsWith('/api/') ? path : API_BASE + path;
+  const response = await fetch(requestUrl, { headers: { Accept: 'application/json' } });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = payload?.detail;
@@ -355,7 +361,7 @@ function App() {
   const [forecastTf, setForecastTf] = useState('H1');
   const [forecastHorizon, setForecastHorizon] = useState('72');
   const [chartTf, setChartTf] = useState('H1');
-  const [chartProvider, setChartProvider] = useState('twelve_data');
+  const [chartRoute, setChartRoute] = useState('GBP');
   const [chartRange, setChartRange] = useState('1W');
   const [showEma20, setShowEma20] = useState(true);
   const [showEma50, setShowEma50] = useState(true);
@@ -400,9 +406,9 @@ function App() {
         if (!fetched.data) throw new Error(fetched.error || 'Forecast path unavailable');
         result = fetched.data;
       } else if (tab === 'Charts') {
-        const query = '?provider=' + encodeURIComponent(chartProvider) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
-        const fetched = await safeRequest('/v6/chart-analysis' + query);
-        if (!fetched.data) throw new Error(fetched.error || 'Provider-aligned chart analysis unavailable');
+        const query = '?route=' + encodeURIComponent(chartRoute) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
+        const fetched = await safeRequest('/api/v6/synthetic-fx/chart-analysis' + query);
+        if (!fetched.data) throw new Error(fetched.error || 'Currency-derived chart analysis unavailable');
         // Keep both slots on the same immutable response while the view uses its
         // candle and analysis subcontracts. This prevents a second provider fetch.
         result = { candles: fetched.data, analysis: fetched.data, errors: { candles: null, analysis: null } };
@@ -750,11 +756,11 @@ function App() {
         </section>}
 
         {activeTab === 'Charts' && <section className="workspace-view">
-          <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-provider">DATA PROVIDER</label><select id="chart-provider" value={chartProvider} onChange={(event) => setChartProvider(event.target.value)}><option value="twelve_data">Twelve Data</option><option value="bybit">Bybit</option></select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
-          {chart?.candles && <div className="chart-source-strip"><span>Selected source: <b>{chart.candles.provider || labelize(chartProvider)}</b></span><span>{chart.candles.completed_candle_count ?? chart.candles.candle_count ?? candles.filter((c) => c.is_complete !== false).length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span><span>Snapshot: {localTime(chart.candles.retrieved_at_utc)}</span>{chart.candles.source_cache_age_seconds !== null && chart.candles.source_cache_age_seconds !== undefined && <span>Cache age: {ageText(chart.candles.source_cache_age_seconds)}</span>}{chart.candles.latest_candle_is_forming && <span className="forming-note">Forming candle visible; excluded from studies</span>}</div>}
-          {chart?.candles?.provider_family === 'bybit_linear' && <div className="inline-warning"><AlertTriangle size={15}/>Bybit EURUSDUSDT is a USDT-settled perpetual derivative, not OTC spot EUR/USD. Funding and contract basis can differ from OTC spot; its volume is derivative contract volume, not consolidated FX volume.</div>}
-          {!chart && !loadingTab && <Empty title="Chart workspace" body="Choose a timeframe and provider, then load a chart. The selected provider is reported explicitly; this screen does not silently blend sources."/>}
-          {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom, pinch and inspect provider candles with the crosshair">
+          <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-route">CURRENCY-DERIVED ROUTE</label><select id="chart-route" value={chartRoute} onChange={(event) => setChartRoute(event.target.value)}>{Object.entries(CURRENCY_DERIVED_ROUTES).map(([route, formula]) => <option key={route} value={route}>{route} · {formula}</option>)}</select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
+          {chart?.candles && <div className="chart-source-strip"><span>Currency-derived route: <b>{chart.candles.route || chartRoute}</b></span><span>{chart.candles.route_formula || CURRENCY_DERIVED_ROUTES[chartRoute]}</span><span>{chart.candles.completed_candle_count ?? chart.candles.candle_count ?? candles.length} completed bars</span><span>{chart.candles.model_eligible_candle_count ?? 0} model-eligible bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span><span>Archive read: {localTime(chart.candles.retrieved_at_utc)}</span></div>}
+          {chart?.candles && <div className="inline-warning">These are reconstructed EUR/USD midpoint candles from the existing currency-derived archive, not broker Bid/Ask quotes. The GBP, JPY and CHF routes share the same BiQuote feed, so their agreement is not independent confirmation. Trading and execution remain disabled.</div>}
+          {!chart && !loadingTab && <Empty title="Currency-derived chart workspace" body="Choose a timeframe and currency-cross reconstruction route, then load the archived derived EUR/USD candles. No TradingView market data or provider fallback is used in this chart."/>}
+          {chart && <><Panel title="EUR/USD currency-derived price chart" note="Pan, zoom, pinch and inspect the archived cross-rate candles with the crosshair">
               <div className="chart-range-toolbar"><span>VISIBLE WINDOW</span><div>{['1D', '1W', '1M', '3M', 'ALL'].map((range) => <button key={range} className={chartRange === range ? 'active' : ''} onClick={() => setChartRange(range)}>{range}</button>)}</div></div>
               {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={indicatorRows} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200} showBollinger={showBollinger} showKeltner={showKeltner} showDonchian={showDonchian} showSar={showSar} showSma={showSma} showWma={showWma} showIchimoku={showIchimoku} showVwap={showVwap} levels={structureLevels} visibleBars={chartVisibleBars}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
               {chart.analysis && <div className="indicator-controls"><span className="micro-label">TREND</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label><span className="micro-label">CHANNELS</span><label><input type="checkbox" checked={showBollinger} onChange={(event) => setShowBollinger(event.target.checked)}/> Bollinger</label><label><input type="checkbox" checked={showKeltner} onChange={(event) => setShowKeltner(event.target.checked)}/> Keltner</label><label><input type="checkbox" checked={showDonchian} onChange={(event) => setShowDonchian(event.target.checked)}/> Donchian</label><label><input type="checkbox" checked={showSar} onChange={(event) => setShowSar(event.target.checked)}/> Parabolic SAR</label><label><input type="checkbox" checked={showSma} onChange={(event) => setShowSma(event.target.checked)}/> SMA 20/50</label><label><input type="checkbox" checked={showWma} onChange={(event) => setShowWma(event.target.checked)}/> WMA 20</label><label><input type="checkbox" checked={showIchimoku} onChange={(event) => setShowIchimoku(event.target.checked)}/> Ichimoku (unshifted spans)</label><label><input type="checkbox" checked={showVwap} onChange={(event) => setShowVwap(event.target.checked)}/> Rolling VWAP (if volume)</label></div>}

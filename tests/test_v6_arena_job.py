@@ -88,6 +88,26 @@ class ForecastArenaJobTests(unittest.TestCase):
             datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc),
         )
 
+    def test_arena_scheduler_retries_quickly_when_heavy_slot_is_busy(self):
+        from v6.runtime_guard import HeavyGateRejected
+        from v6_app import _run_due_forecast_arena_cycle
+
+        with patch("v6_app.HEAVY.reserve", side_effect=HeavyGateRejected("heavy_slot_occupied")):
+            retry = _run_due_forecast_arena_cycle()
+
+        self.assertEqual(retry, 30.0)
+
+    def test_arena_scheduler_waits_longer_for_memory_pressure(self):
+        from v6.runtime_guard import HeavyGateRejected
+        from v6_app import _run_due_forecast_arena_cycle
+
+        with patch("v6_app.HEAVY.reserve", side_effect=HeavyGateRejected(
+            "memory_reservation_exceeds_available_budget", status="memory_pressure"
+        )):
+            retry = _run_due_forecast_arena_cycle()
+
+        self.assertEqual(retry, 60.0)
+
     def test_arena_scheduler_reports_arima_operational_only_after_available_fit(self):
         from v6_app import _run_due_forecast_arena_cycle, _forecast_arena_scheduler_snapshot
 

@@ -444,7 +444,7 @@ class ChartAnalysisEndpointTests(unittest.TestCase):
 
 class HonestRangePolicyTests(unittest.TestCase):
     def test_directional_gate_is_closed_until_confirmatory_evidence_exists(self):
-        response = ForecastPathApiTests().run_endpoint({"V6_VOL_MODEL": "seasonal_garch"})
+        response = ForecastPathSwitchTests().run_endpoint({"V6_VOL_MODEL": "seasonal_garch"})
         gate = response["decision_diagnostics"]["directional_validation_gate"]
         self.assertEqual(gate["status"], "not_evaluated")
         self.assertEqual(gate["reference_model"], "zero_return_no_change")
@@ -454,7 +454,7 @@ class HonestRangePolicyTests(unittest.TestCase):
         self.assertIsNone(response["trade_plan"]["selected"])
 
     def test_simulated_ranges_are_not_mislabelled_as_calibrated(self):
-        response = ForecastPathApiTests().run_endpoint({"V6_VOL_MODEL": ""})
+        response = ForecastPathSwitchTests().run_endpoint({"V6_VOL_MODEL": ""})
         calibration = response["range_calibration"]
         self.assertEqual(calibration["status"], "uncalibrated")
         self.assertIsNone(calibration["empirical_out_of_sample_coverage"])

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
-  BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Download,
+  BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Database, Download,
   ExternalLink, FlaskConical, Gauge, LayoutDashboard, RefreshCw,
   ShieldCheck, Wifi, WifiOff, Cpu, Globe2, Network, Workflow,
 } from 'lucide-react';

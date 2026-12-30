@@ -150,9 +150,13 @@ class IntelligenceStore:
             if include_observations
             else "snapshot_id,series_id,provider,retrieved_at,observation_count,first_observation_at,last_observation_at"
         )
+        # PostgREST's eq operator compares the supplied value literally.
+        # Double quotes are not stripped for eq filters and would become part of
+        # the series_id, silently returning no snapshots for IDs such as
+        # SYNTHETIC_EURUSD:GBP:H1. requests encodes the parameter value safely.
         return self._request("GET", "v6_source_series_snapshots", params={
             "select": fields,
-            "series_id": f'eq."{series_id.replace(chr(34), chr(92) + chr(34))}"',
+            "series_id": f"eq.{series_id}",
             "order": "retrieved_at.desc",
             "limit": str(max(1, min(int(limit), 100))),
             "offset": str(max(0, int(offset))),

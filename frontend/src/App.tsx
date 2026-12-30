@@ -377,6 +377,9 @@ function App() {
   const [validation, setValidation] = useState<Json | null>(null);
   const [validationError, setValidationError] = useState('');
   const [validationLoading, setValidationLoading] = useState(false);
+  const [arimaValidation, setArimaValidation] = useState<Json | null>(null);
+  const [arimaValidationError, setArimaValidationError] = useState('');
+  const [arimaValidationLoading, setArimaValidationLoading] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<PromptEvent | null>(null);
   const [installHint, setInstallHint] = useState(false);
   const [isStandalone, setIsStandalone] = useState(false);
@@ -537,6 +540,19 @@ function App() {
       setValidationError(error instanceof Error ? error.message : 'Validation request failed');
     } finally {
       setValidationLoading(false);
+    }
+  }
+
+  async function runArimaValidation() {
+    setArimaValidationLoading(true);
+    setArimaValidationError('');
+    try {
+      const result = await requestJson('/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=72&origins=4');
+      setArimaValidation(result);
+    } catch (error) {
+      setArimaValidationError(error instanceof Error ? error.message : 'ARIMA walk-forward request failed');
+    } finally {
+      setArimaValidationLoading(false);
     }
   }
 
@@ -921,6 +937,35 @@ function App() {
             {validationLoading && <Loading text="Running chronological walk-forward validation…"/>}
             {validationError && <Problem message={validationError} onRetry={() => void runValidation()}/>}
             {validation && <JsonDetails title="Walk-forward validation result" value={validation}/>}
+            <SectionHeading title="ARIMA vs random-walk test" note="Four chronological, non-overlapping 72-bar H1 forecast origins; each model sees only data available at its origin." action={<button className="button secondary" onClick={() => void runArimaValidation()} disabled={arimaValidationLoading}><RefreshCw size={14} className={arimaValidationLoading ? 'spin' : ''}/>Run ARIMA test</button>}/>
+            {arimaValidationLoading && <Loading text="Fitting ARIMA at four historical forecast origins on Render…"/>}
+            {arimaValidationError && <Problem message={arimaValidationError} onRetry={() => void runArimaValidation()}/>}
+            {arimaValidation && <>
+              <div className="intro-strip"><div className="intro-icon amber"><Activity size={18}/></div><div><strong>{arimaValidation.successful_origins ?? 0} of {arimaValidation.requested_origins ?? 0} origins scored</strong><p>{arimaValidation.data?.source || 'Provider source not reported'} · {arimaValidation.data?.timeframe || 'H1'} · target: {arimaValidation.target || '72 bars ahead'} · data through {localTime(arimaValidation.data?.last_completed_candle)}</p></div><StatusTag value={arimaValidation.status || 'unknown'}/></div>
+              <div className="metric-grid four">
+                <MetricCard label="ARIMA MAE" value={numberText(arimaValidation.arima?.mae_pips, 1) + ' pips'} note="Point forecast error"/>
+                <MetricCard label="RANDOM-WALK MAE" value={numberText(arimaValidation.random_walk_baseline?.mae_pips, 1) + ' pips'} note="Zero-drift spot forecast"/>
+                <MetricCard label="MAE SKILL VS RW" value={pct(arimaValidation.arima_mae_skill_vs_random_walk)} note="Positive means ARIMA lower MAE" tone={Number(arimaValidation.arima_mae_skill_vs_random_walk) > 0 ? 'good' : 'warn'}/>
+                <MetricCard label="DIRECTIONAL ACCURACY" value={pct(arimaValidation.arima?.directional_accuracy)} note="Median direction vs realized move"/>
+                <MetricCard label="DIRECTION BIAS" value={pct(arimaValidation.arima?.directional_bias)} note="Predicted-up rate minus observed-up rate"/>
+                <MetricCard label="BALANCED ACCURACY" value={pct(arimaValidation.arima?.balanced_directional_accuracy)} note="Average up/down recall"/>
+                <MetricCard label="BRIER SCORE" value={numberText(arimaValidation.arima?.brier_score, 4)} note={'Random-walk 50% baseline: ' + numberText(arimaValidation.random_walk_baseline?.brier_score, 4)}/>
+                <MetricCard label="LOG LOSS" value={numberText(arimaValidation.arima?.log_loss, 4)} note={'Random-walk baseline: ' + numberText(arimaValidation.random_walk_baseline?.log_loss, 4)}/>
+                <MetricCard label="90% COVERAGE" value={pct(arimaValidation.arima?.interval_90_coverage)} note="Target nominal coverage 90%"/>
+                <MetricCard label="90% INTERVAL SCORE" value={numberText(arimaValidation.arima?.interval_90_mean_score_pips, 1) + ' pips'} note="Lower is better; penalizes misses"/>
+                <MetricCard label="MEAN SIGNED ERROR" value={numberText(arimaValidation.arima?.mean_signed_error_pips, 1) + ' pips'} note="Positive = forecast too high"/>
+                <MetricCard label="BRIER SKILL VS RW" value={pct(arimaValidation.arima_brier_skill_vs_random_walk)} note="Positive means better probability score" tone={Number(arimaValidation.arima_brier_skill_vs_random_walk) > 0 ? 'good' : 'warn'}/>
+              </div>
+              <Panel title="Chronological origin results" note="Each row is one forecast origin and its later realized target; prices are research-feed closes, not executable quotes.">
+                {(arimaValidation.observations || []).length > 0 ? <div className="history-list">{arimaValidation.observations.map((row: any, index: number) => <div className="history-row" key={row.origin_index ?? index}>
+                  <div><strong>{localTime(row.origin_time)}</strong><small>Target {localTime(row.target_time)} · training n={row.training_observations}</small></div>
+                  <StatusTag value={row.arima_direction_correct ? 'direction correct' : 'direction wrong'}/>
+                  <span>p(up) {pct(row.arima_probability_up)} · ARIMA {price(row.arima_median)} · RW {price(row.random_walk_forecast)} · actual {price(row.actual_price)}</span>
+                </div>)}</div> : <Empty title="No scored origins" body="The endpoint returned no successful ARIMA fits."/>}
+              </Panel>
+              <JsonDetails title="Full ARIMA validation diagnostics and origin-level scores" value={arimaValidation}/>
+              <div className="disclaimer"><ShieldCheck size={16}/><span>Direction bias is predicted-up frequency minus observed-up frequency: positive values indicate bullish over-calling. Random walk is scored as a 50% directional probability for Brier/log loss and is not assigned a fake directional hit rate. Four origins are an initial diagnostic sample, not enough to certify predictive superiority or calibrate a production trading signal.</span></div>
+            </>}
             <SectionHeading title="Recent forecast vintages" note="Immutable issued records and matured scoring state"/>
             {(research.history?.records || []).length > 0 ? <div className="history-list">{research.history.records.slice(0, 12).map((record: any, index: number) => <div className="history-row" key={record.id || record.cycle_id || index}>
               <div><strong>{localTime(record.issued_at || record.created_at)}</strong><small>{record.cycle_id || record.id || 'Forecast vintage'}</small></div><StatusTag value={record.outcome_status || record.status || (record.matured ? 'matured' : 'pending')}/><span>{record.payload?.selected_model || record.forecast?.selected_model || 'Arena forecast'}</span>

@@ -1,7 +1,7 @@
 {
   "name": "eurusd-v6-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
@@ -11,7 +11,8 @@
   "dependencies": {
     "react": "latest",
     "react-dom": "latest",
-    "lucide-react": "latest"
+    "lucide-react": "latest",
+    "lightweight-charts": "5.4.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "latest",

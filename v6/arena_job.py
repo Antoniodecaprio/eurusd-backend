@@ -33,15 +33,38 @@ def run_once(now: datetime | None = None) -> dict:
         candles, metadata = fetch_timeframe("H1", minimum_candles=400, fresh=True)
         settlement = settle_matured(candles)
         recent = arena_history(days=2, limit=20)
-        latest = max((r["issued_at"] for r in recent["records"]), default=None)
-        if latest:
+        latest_record = max(
+            recent["records"], key=lambda record: record["issued_at"], default=None
+        )
+        latest = latest_record.get("issued_at") if latest_record else None
+        if latest_record and latest:
             parsed = datetime.fromisoformat(latest.replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            if current - parsed.astimezone(timezone.utc) < timedelta(hours=6):
+            latest_cycle_id = (
+                latest_record.get("id")
+                or latest_record.get("cycle_id")
+                or (latest_record.get("payload") or {}).get("cycle_id")
+            )
+            health = lease_store.model_health()
+            arima_health = next(
+                (item for item in health.get("models", []) if item.get("model_id") == "ARIMA"),
+                None,
+            )
+            arima_latest = (arima_health or {}).get("latest") or {}
+            arima_is_current_and_healthy = bool(
+                arima_health
+                and arima_health.get("health") == "healthy"
+                and arima_latest.get("cycle_id") == latest_cycle_id
+            )
+            if (
+                current - parsed.astimezone(timezone.utc) < timedelta(hours=6)
+                and arima_is_current_and_healthy
+            ):
                 return {
                     "job_status": "settled_only_no_new_cycle_due",
                     "latest_issued_at": latest,
+                    "latest_cycle_id": latest_cycle_id,
                     "settlement": settlement,
                     "storage_mode": ArenaStore().storage_mode,
                 }

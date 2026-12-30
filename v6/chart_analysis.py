@@ -317,7 +317,27 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
             "support_resistance_method": rich_structure.get("support_resistance_method"),
         })
         latest_indicators = canonical.get("indicators_latest") or {}
+        # Use one canonical calculation for plotted series and headline metrics.
+        # The legacy calculation used different warm-up rules, so metric cards
+        # could disagree with the final plotted indicator value.
+        result["trend"].update({
+            "ema20": latest_indicators.get("ema_20"),
+            "ema50": latest_indicators.get("ema_50"),
+            "ema200": latest_indicators.get("ema_200"),
+        })
+        result["momentum"].update({
+            "rsi14": latest_indicators.get("rsi_14"),
+            "macd": latest_indicators.get("macd"),
+            "macd_signal": latest_indicators.get("macd_signal"),
+            "macd_histogram": latest_indicators.get("macd_histogram"),
+        })
+        result["trend_strength"].update({
+            "adx14": latest_indicators.get("adx_14"),
+            "plus_di14": latest_indicators.get("plus_di_14"),
+            "minus_di14": latest_indicators.get("minus_di_14"),
+        })
         result["volatility"].update({
+            "atr14": latest_indicators.get("atr_14"),
             "atr14_pips": (
                 float(latest_indicators["atr_14"]) / 0.0001
                 if latest_indicators.get("atr_14") is not None else None

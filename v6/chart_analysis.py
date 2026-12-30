@@ -193,7 +193,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         "forming_candle_time": forming.get("time") if isinstance(forming, dict) else None,
         "last_completed_close": latest,
         "indicator_series": indicator_series,
-        "indicator_series_cap": 500,
+        "indicator_series_cap": min(5000, len(rich_rows)),
         "directional_bias": bias,
         "trend": {
             "ema20": e20, "ema50": e50, "ema200": e200,
@@ -298,7 +298,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         rich_structure = canonical.get("structure") or {}
         result["indicator_schema_version"] = "2.0"
         result["indicator_series"] = rich_rows
-        result["indicator_series_cap"] = 500
+        result["indicator_series_cap"] = 0
         result["indicators_latest"] = canonical.get("indicators_latest") or {}
         result["structure"].update({
             "market_structure": rich_structure.get("market_structure"),

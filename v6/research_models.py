@@ -865,6 +865,7 @@ def diagnose_arima_order_stability(prices: Any, selected_order: tuple[int, int, 
 ARIMA_CANDIDATE_PQ = ((0, 0), (0, 1), (1, 0), (1, 1), (2, 0))
 ARIMA_MAXITER = 40
 ARIMA_BASELINE_RETRY_MAXITER = 120
+ARIMA_PRICE_SCALE = 10000.0  # fit log prices in basis-point units for better optimizer conditioning
 
 
 def _arima_fit_is_usable(fitted: Any) -> bool:
@@ -1137,7 +1138,10 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
     x = _valid_log_prices(prices)
     if int(horizon_bars) < 1 or int(horizon_bars) > 1000:
         raise ValueError("arima_invalid_horizon")
-    sample = x[-1800:]
+    # EUR/USD log-price changes are around 1e-4. Scaling the log-price
+    # level to basis-point units improves likelihood optimizer conditioning;
+    # every forecast moment and residual is converted back before reporting.
+    sample = x[-1800:] * ARIMA_PRICE_SCALE
     try:
         from statsmodels.tsa.arima.model import ARIMA
         from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
@@ -1211,8 +1215,13 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         for weight, (candidate_aicc, candidate_order, candidate_trend, candidate_fit) in zip(raw_weights, eligible):
             try:
                 prediction = candidate_fit.get_forecast(steps=int(horizon_bars))
-                candidate_mean = float(np.asarray(prediction.predicted_mean)[-1])
-                candidate_variance = float(np.asarray(prediction.var_pred_mean, dtype=float)[-1])
+                candidate_mean = (
+                    float(np.asarray(prediction.predicted_mean)[-1]) / ARIMA_PRICE_SCALE
+                )
+                candidate_variance = (
+                    float(np.asarray(prediction.var_pred_mean, dtype=float)[-1])
+                    / (ARIMA_PRICE_SCALE ** 2)
+                )
                 if (np.isfinite(candidate_mean) and np.isfinite(candidate_variance)
                         and candidate_variance > 1e-14):
                     forecast_components.append({
@@ -1240,7 +1249,7 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
         if not np.isfinite(mean) or not np.isfinite(variance) or variance <= 1e-14:
             raise ValueError("arima_nonfinite_forecast")
 
-        residuals = np.asarray(fitted.resid, dtype=float)
+        residuals = np.asarray(fitted.resid, dtype=float) / ARIMA_PRICE_SCALE
         residuals = residuals[np.isfinite(residuals)]
         # Independent GARCH(1,1)-t volatility challenger. It does not replace
         # ARIMA's forecast; its distribution is exposed for later rolling-origin
@@ -1347,6 +1356,8 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "candidate_search_profile": "bounded_aicc_grid_with_random_walk_baseline_and_optimizer_retry_v5",
             "candidate_maxiter": ARIMA_MAXITER,
             "baseline_retry_maxiter": ARIMA_BASELINE_RETRY_MAXITER,
+            "input_price_scale": ARIMA_PRICE_SCALE,
+            "input_price_scale_units": "log_price_basis_points",
             "selected_trend": selected_trend,
             "drift_candidate_count": int(sum(spec[3] == "t" for spec in candidate_specs)),
             "candidate_fit_summaries": candidate_summaries,

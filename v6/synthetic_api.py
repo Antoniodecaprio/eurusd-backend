@@ -311,6 +311,8 @@ def synthetic_fx_chart_analysis(
     result.update({
         "route": selected_route,
         "route_formula": formula,
+        "latest_candle_time": latest.get("time") if latest else None,
+        "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
         "source_provider": "BiQuote public SignalR bid/ask stream plus recent-history seed",
         "source_independence_status": "not_verified_by_route_diversity",
         "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",

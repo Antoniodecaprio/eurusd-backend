@@ -543,6 +543,8 @@ class ResearchModelTests(unittest.TestCase):
         self.assertEqual(diagnostics["candidate_orders_searched"], len(diagnostics["candidate_orders"]))
         self.assertEqual(diagnostics["candidate_search_profile"], "bounded_aicc_grid_with_random_walk_baseline_and_optimizer_retry_v5")
         self.assertEqual(diagnostics["candidate_maxiter"], 40)
+        self.assertEqual(diagnostics["input_price_scale"], 10000.0)
+        self.assertEqual(diagnostics["input_price_scale_units"], "log_price_basis_points")
         self.assertEqual(len(diagnostics["candidate_fit_summaries"]), diagnostics["candidate_orders_searched"])
         if diagnostics["order"][1] == 1:
             self.assertIn(diagnostics["selected_trend"], {"n", "t"})

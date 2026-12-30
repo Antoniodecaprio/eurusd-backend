@@ -30,6 +30,8 @@ Use these settings:
 
 Keep the project name consistent with the name field in frontend/wrangler.jsonc. Do not leave the Worker name as eurusd-backend; that is the repository name, not the frontend deployment name.
 
+Set VITE_API_BASE_URL in the production Build variables to https://eurusd-v6-staging-keiu.onrender.com. When Worker Preview settings are configured, set the same variable in Preview build variables so preview bundles also call the V6 staging API. It is a public URL, not a secret.
+
 Cloudflare Workers Builds uses the Build command to compile the Vite app, then the Deploy command to publish the Worker and static assets. The Preview command creates branch previews; it is not a production deployment. Keep the preview-build option enabled while testing this branch.
 
 ## Alternative static-file upload

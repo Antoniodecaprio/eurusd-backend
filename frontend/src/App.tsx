@@ -946,6 +946,7 @@ function App() {
                 <MetricCard label="ARIMA MAE" value={numberText(arimaValidation.arima?.mae_pips, 1) + ' pips'} note="Point forecast error"/>
                 <MetricCard label="RANDOM-WALK MAE" value={numberText(arimaValidation.random_walk_baseline?.mae_pips, 1) + ' pips'} note="Zero-drift spot forecast"/>
                 <MetricCard label="MAE SKILL VS RW" value={pct(arimaValidation.arima_mae_skill_vs_random_walk)} note="Positive means ARIMA lower MAE" tone={Number(arimaValidation.arima_mae_skill_vs_random_walk) > 0 ? 'good' : 'warn'}/>
+                <MetricCard label="ARIMA RMSE" value={numberText(Number(arimaValidation.arima?.rmse) * 10000, 1) + ' pips'} note={'Random walk: ' + numberText(Number(arimaValidation.random_walk_baseline?.rmse) * 10000, 1) + ' pips'}/>
                 <MetricCard label="DIRECTIONAL ACCURACY" value={pct(arimaValidation.arima?.directional_accuracy)} note="Median direction vs realized move"/>
                 <MetricCard label="DIRECTION BIAS" value={pct(arimaValidation.arima?.directional_bias)} note="Predicted-up rate minus observed-up rate"/>
                 <MetricCard label="BALANCED ACCURACY" value={pct(arimaValidation.arima?.balanced_directional_accuracy)} note="Average up/down recall"/>
@@ -955,6 +956,7 @@ function App() {
                 <MetricCard label="90% INTERVAL SCORE" value={numberText(arimaValidation.arima?.interval_90_mean_score_pips, 1) + ' pips'} note="Lower is better; penalizes misses"/>
                 <MetricCard label="MEAN SIGNED ERROR" value={numberText(arimaValidation.arima?.mean_signed_error_pips, 1) + ' pips'} note="Positive = forecast too high"/>
                 <MetricCard label="BRIER SKILL VS RW" value={pct(arimaValidation.arima_brier_skill_vs_random_walk)} note="Positive means better probability score" tone={Number(arimaValidation.arima_brier_skill_vs_random_walk) > 0 ? 'good' : 'warn'}/>
+                <MetricCard label="LOG-LOSS SKILL VS RW" value={pct(arimaValidation.arima_log_loss_skill_vs_random_walk)} note="Positive means better probability score" tone={Number(arimaValidation.arima_log_loss_skill_vs_random_walk) > 0 ? 'good' : 'warn'}/>
               </div>
               <Panel title="Chronological origin results" note="Each row is one forecast origin and its later realized target; prices are research-feed closes, not executable quotes.">
                 {(arimaValidation.observations || []).length > 0 ? <div className="history-list">{arimaValidation.observations.map((row: any, index: number) => <div className="history-row" key={row.origin_index ?? index}>

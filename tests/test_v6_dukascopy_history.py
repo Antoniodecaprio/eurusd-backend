@@ -13,6 +13,12 @@ def test_5000_bar_history_window_accounts_for_forex_weekends():
     h1_start, _ = provider._history_window("H1", 5000, now)
     assert (now.replace(hour=0, minute=0) - m15_start).days >= 80
     assert (now.replace(hour=0, minute=0) - h1_start).days >= 300
+    h4_start, _ = provider._history_window("H4", 5000, now)
+    d1_start, _ = provider._history_window("D1", 5000, now)
+    assert (now.replace(hour=0, minute=0) - h4_start).days >= 1200
+    assert (now.replace(hour=0, minute=0) - d1_start).days >= 7000
+    assert provider._TIME_UNIT_NAMES["H4"] == ("HOUR", 4)
+    assert provider._TIME_UNIT_NAMES["D1"] == ("DAY", 1)
 
 
 def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():

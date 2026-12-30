@@ -367,6 +367,7 @@ def synthetic_fx_chart_analysis(
                 }
                 quality = {
                     "archived_candle_count": len(archived_rows),
+                    "requested_candle_count": limit,
                     "completed_candle_count": len(completed_candles),
                     "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
                     "history_depth_source": "biquote_live_archive_partial_fallback",
@@ -393,6 +394,7 @@ def synthetic_fx_chart_analysis(
             }
             quality = {
                 "archived_candle_count": len(archived_rows),
+                "requested_candle_count": limit,
                 "completed_candle_count": len(completed_candles),
                 "model_eligible_candle_count": sum(row.get("model_eligible") is True for row in completed_candles),
                 "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),

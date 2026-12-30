@@ -8,6 +8,25 @@ from v6.forecast_api import _aire_fx_open_hours
 
 
 class V6RuntimeGuardTests(unittest.TestCase):
+    def test_release_process_memory_collects_and_trims_native_heap(self):
+        from unittest.mock import Mock, patch
+        from v6.runtime_guard import release_process_memory
+
+        libc = Mock()
+        libc.malloc_trim.return_value = 1
+        with (
+            patch("v6.runtime_guard.gc.collect", return_value=5) as collect,
+            patch("v6.runtime_guard.ctypes.CDLL", return_value=libc),
+            patch("v6.runtime_guard.rss_mb", return_value=182.5),
+        ):
+            result = release_process_memory()
+
+        collect.assert_called_once_with()
+        libc.malloc_trim.assert_called_once_with(0)
+        self.assertEqual(result["gc_collected"], 5)
+        self.assertTrue(result["malloc_trimmed"])
+        self.assertEqual(result["rss_mb_after"], 182.5)
+
     def test_memory_estimate_scales_with_simulations_and_horizon(self):
         default = estimate_forecast_path_mb(5000, 72)
         wider = estimate_forecast_path_mb(20000, 72)

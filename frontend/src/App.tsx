@@ -30,6 +30,11 @@ const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description
   { name: 'Research', label: 'Research', icon: FlaskConical, description: 'Forecast Arena, validation and model scores' },
 ];
 
+function tabFromHash(): Tab {
+  const candidate = window.location.hash.replace(/^#/, '').toLowerCase();
+  return NAV.find((item) => item.name.toLowerCase() === candidate)?.name || 'Overview';
+}
+
 async function requestJson(path: string): Promise<Json> {
   const response = await fetch(API_BASE + path, { headers: { Accept: 'application/json' } });
   const payload = await response.json().catch(() => ({}));
@@ -178,7 +183,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<Tab>('Overview');
+  const [activeTab, setActiveTab] = useState<Tab>(() => tabFromHash());
   const [data, setData] = useState<Partial<Record<Tab, Json>>>({});
   const [errors, setErrors] = useState<Partial<Record<Tab, string>>>({});
   const [loadingTab, setLoadingTab] = useState<Tab | null>(null);
@@ -249,12 +254,26 @@ function App() {
   }
 
   function openTab(tab: Tab) {
+    if (window.location.hash !== '#' + tab.toLowerCase()) {
+      window.location.hash = tab.toLowerCase();
+    }
     setActiveTab(tab);
-    if (!data[tab]) void loadTab(tab);
   }
   function refreshActive() { void loadTab(activeTab, true); }
 
-  useEffect(() => { void loadTab('Overview'); }, []);
+  useEffect(() => {
+    if (!window.location.hash) window.history.replaceState(null, '', '#overview');
+    const syncTabFromUrl = () => setActiveTab(tabFromHash());
+    window.addEventListener('hashchange', syncTabFromUrl);
+    window.addEventListener('popstate', syncTabFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncTabFromUrl);
+      window.removeEventListener('popstate', syncTabFromUrl);
+    };
+  }, []);
+  useEffect(() => {
+    if (!data[activeTab]) void loadTab(activeTab);
+  }, [activeTab]);
   useEffect(() => {
     const capture = (event: Event) => {
       event.preventDefault();
@@ -555,7 +574,7 @@ function App() {
       {NAV.map((item) => {
         const Icon = item.icon;
         return <button key={item.name} className={'mobile-nav-item ' + (activeTab === item.name ? 'active' : '')} onClick={() => openTab(item.name)} aria-current={activeTab === item.name ? 'page' : undefined}>
-          <Icon size={19}/><span>{item.name === 'Intelligence' ? 'Intel' : item.label}</span>
+          <Icon size={19}/><span>{item.label}</span>
         </button>;
       })}
     </nav>

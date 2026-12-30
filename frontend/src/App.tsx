@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
   BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Download,
@@ -91,7 +91,7 @@ function metricCount(value: Json | null | undefined): string {
 function MetricCard({ label, value, note, tone = 'normal' }: { label: string; value: string; note?: string; tone?: 'normal' | 'good' | 'warn' | 'bad' }) {
   return <article className={'metric-card ' + tone}><span className="metric-label">{label}</span><strong>{value}</strong>{note && <small>{note}</small>}</article>;
 }
-function SectionHeading({ title, note, action }: { title: string; note?: string; action?: React.ReactNode }) {
+function SectionHeading({ title, note, action }: { title: string; note?: string; action?: ReactNode }) {
   return <div className="section-heading"><div><h2>{title}</h2>{note && <p>{note}</p>}</div>{action}</div>;
 }
 function StatusTag({ value }: { value: unknown }) {
@@ -101,7 +101,7 @@ function StatusTag({ value }: { value: unknown }) {
     : ['failed', 'error', 'offline', 'unavailable', 'stalled'].includes(text) ? 'bad' : 'neutral';
   return <span className={'status-tag ' + tone}>{labelize(value)}</span>;
 }
-function Panel({ title, note, children, className = '' }: { title?: string; note?: string; children: React.ReactNode; className?: string }) {
+function Panel({ title, note, children, className = '' }: { title?: string; note?: string; children: ReactNode; className?: string }) {
   return <section className={'panel ' + className}>{(title || note) && <div className="panel-title"><div>{title && <h3>{title}</h3>}{note && <p>{note}</p>}</div></div>}{children}</section>;
 }
 function Problem({ message, onRetry }: { message: string; onRetry?: () => void }) {
@@ -151,7 +151,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       const addEma = (key: 'ema20' | 'ema50' | 'ema200', color: string, visible: boolean) => {
         if (!visible) return;
         const series = chart.addSeries(LineSeries, { color, lineWidth: 1, title: key.toUpperCase(), lastValueVisible: false, priceLineVisible: false });
-        series.setData(indicators.filter((point) => Number.isFinite(Number(point[key]))).map((point) => ({
+        series.setData(indicators.filter((point) => point[key] !== null && point[key] !== undefined && Number.isFinite(Number(point[key]))).map((point) => ({
           time: chartTime(point.time), value: Number(point[key]),
         })).sort((a, b) => Number(a.time) - Number(b.time)) as any);
       };
@@ -161,11 +161,11 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
     }
     if (forecast.length) {
       const medianSeries = chart.addSeries(LineSeries, { color: '#67d6b5', lineWidth: 3, title: 'Median path', lastValueVisible: true, priceLineVisible: false });
-      medianSeries.setData(forecast.filter((item) => Number.isFinite(item.median_price)).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.median_price) })) as any);
+      medianSeries.setData(forecast.filter((item) => item.timestamp && Number.isFinite(item.median_price)).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.median_price) })) as any);
       const lower = chart.addSeries(LineSeries, { color: '#527f8b', lineWidth: 1, lineStyle: LineStyle.Dashed, title: '90% lower', lastValueVisible: false, priceLineVisible: false });
       const upper = chart.addSeries(LineSeries, { color: '#527f8b', lineWidth: 1, lineStyle: LineStyle.Dashed, title: '90% upper', lastValueVisible: false, priceLineVisible: false });
-      lower.setData(forecast.filter((item) => Number.isFinite(Number(item.lower_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.lower_90) })) as any);
-      upper.setData(forecast.filter((item) => Number.isFinite(Number(item.upper_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.upper_90) })) as any);
+      lower.setData(forecast.filter((item) => item.lower_90 !== null && item.lower_90 !== undefined && Number.isFinite(Number(item.lower_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.lower_90) })) as any);
+      upper.setData(forecast.filter((item) => item.upper_90 !== null && item.upper_90 !== undefined && Number.isFinite(Number(item.upper_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.upper_90) })) as any);
       if (Number.isFinite(referencePrice)) medianSeries.createPriceLine({
         price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
         axisLabelVisible: true, title: 'Origin',

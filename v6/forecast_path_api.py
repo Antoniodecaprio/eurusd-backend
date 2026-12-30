@@ -531,10 +531,26 @@ def timestamped_forecast_path(
 
             terminal = summary["path"][-1]
             plans = trade_data["plans"] if trade_data else {}
-            signal, selected_candidate, signal_reason = _select_trade_signal(
+            # Path and barrier conditions are research diagnostics only. They are
+            # not statistical evidence that the directional model beats no-change.
+            candidate_signal, candidate_selected, candidate_reason = _select_trade_signal(
                 float(terminal["probability_up"]), recent_up, plans,
             )
-            signal_gate_status = "trade_signal_enabled_experimental"
+            signal = "HOLD"
+            selected_candidate = None
+            signal_reason = "directional_edge_not_statistically_validated_vs_no_change"
+            signal_gate_status = "directional_validation_required"
+            directional_validation_gate = {
+                "status": "not_evaluated",
+                "reference_model": "zero_return_no_change",
+                "promotion_eligible": False,
+                "directional_call_allowed": False,
+                "minimum_development_origins": 100,
+                "required_positive_chronological_windows": 2,
+                "required_bootstrap_lower_95": "strictly_positive_for_all_horizon_scaled_block_lengths",
+                "confirmatory_holdout": "required_and_not_released",
+                "reason": "No frozen, matched, chronological validation report with a passing final holdout is attached to this live forecast.",
+            }
             candidate_diagnostics = {}
             for direction, candidate in plans.items():
                 rule = candidate["decision_rule"]
@@ -562,25 +578,32 @@ def timestamped_forecast_path(
                 "persistence_buy_gate_passed": None if recent_up is None else bool(recent_up >= 0.52),
                 "persistence_sell_gate_passed": None if recent_up is None else bool(recent_up <= 0.48),
                 "candidate_diagnostics": candidate_diagnostics,
-                "selected_direction": signal if signal in {"BUY", "SELL"} else None,
+                "selected_direction": None,
+                "directional_validation_gate": directional_validation_gate,
+                "directional_call_allowed": False,
+                "unvalidated_simulation_candidate": {
+                    "signal": candidate_signal,
+                    "selected": candidate_selected,
+                    "reason": candidate_reason,
+                },
                 "calibration_gate_passed": False,
-                "calibration_gate_required_for_trade_signal": False,
+                "calibration_gate_required_for_directional_call": True,
                 "signal_gate_status": signal_gate_status,
-                "signal_block_reason": None if signal in {"BUY", "SELL"} else signal_reason,
+                "signal_block_reason": signal_reason,
                 "execution_enabled": False,
-                "execution_mode": "manual_only",
+                "execution_mode": "disabled",
             }
             if trade_data:
                 trade_plan = {
-                    "signal": signal,
-                    "status": "trade_signal" if signal in {"BUY", "SELL"} else (
-                        "provisional_research_candidate" if any(
-                            item["status"] == "candidate" for item in plans.values()
-                        ) else "no_trade"
-                    ),
-                    "availability": "available", "signal_gate_status": signal_gate_status,
-                    "signal_block_reason": None if signal in {"BUY", "SELL"} else signal_reason,
-                    "selected": selected_candidate, "candidates": plans,
+                    "signal": "HOLD",
+                    "status": "directional_edge_unvalidated",
+                    "availability": "available",
+                    "signal_gate_status": signal_gate_status,
+                    "signal_block_reason": signal_reason,
+                    "selected": None,
+                    "candidates": plans,
+                    "candidate_interpretation": "Unvalidated path/barrier hypotheses only; not directional calls or trade instructions.",
+                    "directional_validation_gate": directional_validation_gate,
                     "entry_zone_reference": trade_data["entry_zone"],
                     "entry_zone_half_width_pips": trade_data["entry_buffer_pips"],
                     "entry_note": "Manual trade reference only; verify your broker bid/ask, spread and slippage before placing an order. The app does not execute orders.",
@@ -696,17 +719,26 @@ def timestamped_forecast_path(
                         "Indicators are descriptive research inputs, not independently calibrated probabilities.",
                     ],
                 },
-                "calibration_status": "unverified_until_chronological_walk_forward_path_and_first_touch_scoring",
+                "calibration_status": "model_conditional_uncalibrated",
+                "range_calibration": {
+                    "status": "uncalibrated",
+                    "method": "empirical_quantiles_of_conditional_simulated_paths",
+                    "nominal_levels": [0.50, 0.90],
+                    "empirical_out_of_sample_coverage": None,
+                    "empirical_out_of_sample_mean_width_pips": None,
+                    "minimum_calibration_residuals_before_reporting": 30,
+                    "note": "The displayed 50% and 90% bands describe the fitted simulation distribution only; they must not be presented as empirically calibrated coverage.",
+                },
                 "future_ohlc_method": "paired_empirical_upper_lower_wick_excursions_scaled_by_latest_completed_atr",
                 "data": {
                     "source": metadata.get("source"), "quality": quality,
                     "last_completed_candle": quality.get("last_candle_close_utc"),
                     "limitations": metadata.get("limitations", []), "cache": metadata.get("cache"),
                 },
-                "trading_enabled": True,
-                "signal_mode": "experimental_account_agnostic_manual_decision",
+                "trading_enabled": False,
+                "signal_mode": "range_first_directional_call_withheld_until_oos_significance_gate",
                 "execution_enabled": False,
-                "execution_mode": "manual_only",
+                "execution_mode": "disabled",
             }
             response = _json_safe(response, counter)
             response["data_integrity"] = {

@@ -114,10 +114,15 @@ class ForecastPathSwitchTests(unittest.TestCase):
         self.assertEqual(response["simulation"]["method"],
                          "seasonal_garch11_filtered_historical_simulation_zero_drift")
         self.assertEqual(len(response["forecast_path"]), 12)
-        self.assertTrue(response["trading_enabled"])
+        self.assertFalse(response["trading_enabled"])
         self.assertFalse(response["execution_enabled"])
-        self.assertIn(response["trade_plan"]["signal"], {"BUY", "SELL", "HOLD"})
-        self.assertEqual(response["execution_mode"], "manual_only")
+        self.assertEqual(response["trade_plan"]["signal"], "HOLD")
+        self.assertEqual(response["trade_plan"]["status"], "directional_edge_unvalidated")
+        self.assertFalse(response["decision_diagnostics"]["directional_validation_gate"]["promotion_eligible"])
+        self.assertFalse(response["decision_diagnostics"]["directional_call_allowed"])
+        self.assertIn(response["decision_diagnostics"]["unvalidated_simulation_candidate"]["signal"], {"BUY", "SELL", "HOLD"})
+        self.assertEqual(response["execution_mode"], "disabled")
+        self.assertEqual(response["range_calibration"]["status"], "uncalibrated")
 
     def test_optional_simulation_path_sample_is_bounded_and_timestamped(self):
         response=self.run_endpoint({"V6_VOL_MODEL":""},include_simulation_sample=True)
@@ -435,3 +440,23 @@ class ChartAnalysisEndpointTests(unittest.TestCase):
     def test_chart_endpoint_rejects_unsupported_timeframe(self):
         with self.assertRaises(HTTPException):
             get_chart_analysis("M1",100,None,None,False)
+
+
+class HonestRangePolicyTests(unittest.TestCase):
+    def test_directional_gate_is_closed_until_confirmatory_evidence_exists(self):
+        response = ForecastPathSwitchTests().run_endpoint({"V6_VOL_MODEL": "seasonal_garch"})
+        gate = response["decision_diagnostics"]["directional_validation_gate"]
+        self.assertEqual(gate["status"], "not_evaluated")
+        self.assertEqual(gate["reference_model"], "zero_return_no_change")
+        self.assertFalse(gate["directional_call_allowed"])
+        self.assertFalse(gate["promotion_eligible"])
+        self.assertEqual(response["trade_plan"]["signal"], "HOLD")
+        self.assertIsNone(response["trade_plan"]["selected"])
+
+    def test_simulated_ranges_are_not_mislabelled_as_calibrated(self):
+        response = ForecastPathSwitchTests().run_endpoint({"V6_VOL_MODEL": ""})
+        calibration = response["range_calibration"]
+        self.assertEqual(calibration["status"], "uncalibrated")
+        self.assertIsNone(calibration["empirical_out_of_sample_coverage"])
+        self.assertEqual(calibration["minimum_calibration_residuals_before_reporting"], 30)
+        self.assertFalse(response["trading_enabled"])

@@ -240,7 +240,7 @@ def synthetic_fx_chart_analysis(
     supported = {
         "currency_derived": {"M15", "H1", "H4", "D1"},
         "twelve_data": {"M15", "H1", "H4", "D1"},
-        "dukascopy": {"M15", "H1"},
+        "dukascopy": {"M15", "H1", "H4", "D1"},
     }
     if selected_provider not in supported:
         raise HTTPException(status_code=400, detail="provider must be currency_derived, twelve_data or dukascopy")

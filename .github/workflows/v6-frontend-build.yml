@@ -1,7 +1,7 @@
 name: V6 frontend build
 on:
   push:
-    branches: [v6-cloudflare-frontend, v6-development]
+    branches: [v6-development]
     paths:
       - "frontend/**"
       - ".github/workflows/v6-frontend-build.yml"
@@ -23,8 +23,10 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
       - run: npm run build
+      - name: Validate Wrangler Worker and Static Assets configuration
+        run: npx wrangler deploy --dry-run
       - name: Deploy production Worker to Cloudflare
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/v6-cloudflare-frontend' || github.ref == 'refs/heads/v6-development')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v6-development'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

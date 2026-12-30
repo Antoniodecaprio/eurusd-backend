@@ -460,7 +460,7 @@ def get_chart_analysis(
     start_time: str | None = Query(None),
     end_time: str | None = Query(None),
     include_indicator_series: bool = Query(True),
-    provider: str = Query("twelve_data"),
+    provider: str = "twelve_data",
 ):
     """Return chart studies computed from the exact provider selected by the chart."""
     from .probabilistic_forecast import BAR_MINUTES

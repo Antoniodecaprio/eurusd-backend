@@ -3,7 +3,7 @@ import { Activity, AlertTriangle, BarChart3, BrainCircuit, CandlestickChart, Clo
 
 type Json = Record<string, any>;
 type ApiState = 'loading' | 'online' | 'degraded' | 'offline';
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'https://eurusd-v6-staging-keiu.onrender.com').replace(/\\/$/, '');
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'https://eurusd-v6-staging-keiu.onrender.com').replace(/\/$/, '');
 
 async function getJson(path: string): Promise<Json> {
   const response = await fetch(`${API_BASE}${path}`, { headers: { Accept: 'application/json' } });

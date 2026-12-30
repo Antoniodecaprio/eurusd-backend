@@ -394,6 +394,20 @@ class HistoricalBarrierGapTests(unittest.TestCase):
 
 
 class ChartAnalysisEndpointTests(unittest.TestCase):
+    class FakeQuality:
+        def __init__(self, values):
+            self.values = values
+        def as_dict(self):
+            return dict(self.values)
+
+    def _patch_provider(self, quality):
+        raw = self.frame.copy()
+        raw.attrs['retrieved_at_utc'] = '2026-12-29T15:00:00+00:00'
+        return (
+            patch('v6.technical_context.fetch_twelvedata_candles', return_value=raw),
+            patch('v6.technical_context.normalise_candles', return_value=(self.frame, self.FakeQuality(quality))),
+        )
+
     def setUp(self):
         index=pd.date_range("2026-01-05",periods=180,freq="h",tz="UTC")
         rng=np.random.default_rng(120)
@@ -405,29 +419,25 @@ class ChartAnalysisEndpointTests(unittest.TestCase):
         },index=index)
 
     def test_chart_endpoint_returns_versioned_candles_and_provenance(self):
-        metadata={"source":"test_feed","quality":{"ready":True,"stale":False},
-                  "retrieved_at_utc":"2026-12-29T15:00:00+00:00"}
-        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+        fetch_patch, quality_patch = self._patch_provider({"ready":True,"stale":False})
+        with fetch_patch, quality_patch:
             result=get_chart_analysis("H1",100,None,None,False)
         self.assertEqual(result["schema_version"],"1.0")
         self.assertEqual(result["status"],"ready")
         self.assertEqual(result["candle_count"],100)
         self.assertNotIn("indicator_series",result)
-        self.assertEqual(result["data"]["source"],"test_feed")
+        self.assertEqual(result["data"]["source"],"Twelve Data")
 
     def test_chart_endpoint_labels_market_closed_history(self):
-        metadata={"source":"test_feed","quality":{
-            "ready":False,"stale":False,"market_session_status":"MARKET_CLOSED",
-        }}
-        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+        fetch_patch, quality_patch = self._patch_provider({"ready":False,"stale":False,"market_session_status":"MARKET_CLOSED"})
+        with fetch_patch, quality_patch:
             result=get_chart_analysis("H1",100,None,None,False)
         self.assertEqual(result["status"],"market_closed")
         self.assertEqual(result["data"]["freshness_status"],"market_closed")
 
     def test_chart_endpoint_labels_stale_history_instead_of_calling_it_live(self):
-        metadata={"source":"test_feed","quality":{"ready":False,"stale":True},
-                  "stale_cache_fallback":True}
-        with patch("v6.market_cache.fetch_timeframe",return_value=(self.frame,metadata)):
+        fetch_patch, quality_patch = self._patch_provider({"ready":False,"stale":True})
+        with fetch_patch, quality_patch:
             result=get_chart_analysis("H1",100,None,None,False)
         self.assertEqual(result["status"],"stale")
         self.assertEqual(result["data"]["freshness_status"],"stale")

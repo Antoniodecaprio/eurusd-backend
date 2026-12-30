@@ -20,7 +20,7 @@ type PromptEvent = Event & {
 };
 type Candle = { time: string; open: number; high: number; low: number; close: number; is_forming?: boolean; is_complete?: boolean };
 type IndicatorPoint = { time: string; [key: string]: string | number | null | undefined };
-type ForecastPoint = { timestamp: string; median_price: number; lower_90?: number; upper_90?: number };
+type ForecastPoint = { timestamp: string; median_price: number; lower_50?: number; upper_50?: number; lower_90?: number; upper_90?: number };
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'https://eurusd-v6-staging-keiu.onrender.com').replace(/\/$/, '');
 const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description: string }[] = [
@@ -57,14 +57,17 @@ async function safeRequest(path: string): Promise<SafeResult> {
 }
 
 function pct(value: unknown, digits = 1): string {
+  if (value === null || value === undefined || value === '') return '—';
   const number = Number(value);
   return Number.isFinite(number) ? (number * 100).toFixed(digits) + '%' : '—';
 }
 function price(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—';
   const number = Number(value);
   return Number.isFinite(number) ? number.toFixed(5) : '—';
 }
 function numberText(value: unknown, digits = 1): string {
+  if (value === null || value === undefined || value === '') return '—';
   const number = Number(value);
   return Number.isFinite(number) ? number.toFixed(digits) : '—';
 }
@@ -255,6 +258,8 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
         addStudyLine('spanB', 'Ichimoku Span B (unshifted)', '#bd8d56', true, LineStyle.Dotted);
       }
     }
+    let rangeSvg: SVGSVGElement | null = null;
+    let updateRangeFan = () => {};
     if (forecast.length) {
       const medianSeries = chart.addSeries(LineSeries, { color: '#67d6b5', lineWidth: 3, title: 'Median path', lastValueVisible: true, priceLineVisible: false });
       medianSeries.setData(forecast.filter((item) => item.timestamp && Number.isFinite(item.median_price)).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.median_price) })) as any);
@@ -262,6 +267,48 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       const upper = chart.addSeries(LineSeries, { color: '#527f8b', lineWidth: 1, lineStyle: LineStyle.Dashed, title: '90% upper', lastValueVisible: false, priceLineVisible: false });
       lower.setData(forecast.filter((item) => item.lower_90 !== null && item.lower_90 !== undefined && Number.isFinite(Number(item.lower_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.lower_90) })) as any);
       upper.setData(forecast.filter((item) => item.upper_90 !== null && item.upper_90 !== undefined && Number.isFinite(Number(item.upper_90))).map((item) => ({ time: chartTime(item.timestamp), value: Number(item.upper_90) })) as any);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      Object.assign(svg.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', pointerEvents: 'none', zIndex: '2', overflow: 'hidden' });
+      host.current?.appendChild(svg);
+      rangeSvg = svg;
+      const buildBand = (lowerKey: 'lower_50' | 'lower_90', upperKey: 'upper_50' | 'upper_90', opacity: string) => {
+        const rows = forecast.filter((item) => item.timestamp &&
+          item[lowerKey] !== null && item[lowerKey] !== undefined &&
+          item[upperKey] !== null && item[upperKey] !== undefined &&
+          Number.isFinite(Number(item[lowerKey])) && Number.isFinite(Number(item[upperKey])));
+        if (rows.length < 2) return null;
+        const upperPoints = rows.map((item) => {
+          const x = chart.timeScale().timeToCoordinate(chartTime(item.timestamp));
+          const y = chart.priceScale('right').priceToCoordinate(Number(item[upperKey]));
+          return x === null || y === null ? null : [x, y] as [number, number];
+        });
+        const lowerPoints = [...rows].reverse().map((item) => {
+          const x = chart.timeScale().timeToCoordinate(chartTime(item.timestamp));
+          const y = chart.priceScale('right').priceToCoordinate(Number(item[lowerKey]));
+          return x === null || y === null ? null : [x, y] as [number, number];
+        });
+        if (upperPoints.some((point) => point === null) || lowerPoints.some((point) => point === null)) return null;
+        const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+        const coordinates = [...upperPoints, ...lowerPoints].map((point) => String(point![0]) + ',' + String(point![1])).join(' ');
+        polygon.setAttribute('points', coordinates);
+        polygon.setAttribute('fill', 'rgba(92, 167, 161, ' + opacity + ')');
+        polygon.setAttribute('stroke', 'none');
+        return polygon;
+      };
+      updateRangeFan = () => {
+        if (!rangeSvg) return;
+        const width = host.current?.clientWidth || 0;
+        const height = host.current?.clientHeight || 0;
+        rangeSvg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+        rangeSvg.setAttribute('width', String(width));
+        rangeSvg.setAttribute('height', String(height));
+        rangeSvg.replaceChildren();
+        const outer = buildBand('lower_90', 'upper_90', '0.10');
+        const inner = buildBand('lower_50', 'upper_50', '0.20');
+        if (outer) rangeSvg.appendChild(outer);
+        if (inner) rangeSvg.appendChild(inner);
+      };
       if (Number.isFinite(referencePrice)) medianSeries.createPriceLine({
         price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
         axisLabelVisible: true, title: 'Origin',
@@ -273,8 +320,18 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       const to = Math.max(0, count - 1);
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, to - visibleBars + 1), to });
     }
+    if (rangeSvg) {
+      updateRangeFan();
+      chart.timeScale().subscribeVisibleTimeRangeChange(updateRangeFan);
+    }
+    const resizeObserver = typeof ResizeObserver !== 'undefined' && rangeSvg
+      ? new ResizeObserver(() => updateRangeFan()) : null;
+    if (resizeObserver && host.current) resizeObserver.observe(host.current);
     return () => {
       unsubscribeCrosshair?.();
+      if (rangeSvg) chart.timeScale().unsubscribeVisibleTimeRangeChange(updateRangeFan);
+      resizeObserver?.disconnect();
+      rangeSvg?.remove();
       chart.remove();
     };
   }, [candles, indicators, forecast, showEma20, showEma50, showEma200, showBollinger, showKeltner, showDonchian, showSar, showSma, showWma, showIchimoku, showVwap, referencePrice, levels, visibleBars]);
@@ -653,27 +710,31 @@ function App() {
         {activeTab === 'Forecast' && <section className="workspace-view">
           <div className="control-bar"><div className="control-group"><label htmlFor="forecast-tf">TIMEFRAME</label><select id="forecast-tf" value={forecastTf} onChange={(event) => setForecastTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="forecast-horizon">HORIZON</label><select id="forecast-horizon" value={forecastHorizon} onChange={(event) => setForecastHorizon(event.target.value)}><option value="24">24 bars</option><option value="48">48 bars</option><option value="72">72 bars</option><option value="120">120 bars</option></select></div><button className="button primary" onClick={() => void loadTab('Forecast', true)} disabled={loadingTab === 'Forecast'}><Activity size={15}/>Generate forecast</button></div>
           {!forecast && !loadingTab && <Empty title="No forecast loaded" body="Generate a timestamped V6 path. It uses the latest completed research-feed close and a conditional simulation, not a live broker quote."/>}
-          {forecast && <><div className="forecast-banner"><div><span className="eyebrow">SELECTED MODEL</span><strong>{labelize(forecast.selected_model || 'unknown')}</strong><small>{forecast.timeframe} · {forecast.simulation?.count || '—'} simulations · Origin {localTime(forecast.forecast_origin)}</small></div><div className="forecast-signal"><span>EXPERIMENTAL RESEARCH SIGNAL</span><b className={String(forecast.trade_plan?.signal || 'HOLD').toLowerCase()}>{forecast.trade_plan?.signal || 'UNAVAILABLE'}</b><small>{forecast.trade_plan?.status === 'trade_signal' ? 'Manual review only' : labelize(forecast.trade_plan?.status || 'not available')}</small></div></div>
+          {forecast && <><div className="forecast-banner range-first-banner"><div><span className="eyebrow">CONDITIONAL DISTRIBUTION MODEL</span><strong>{labelize(forecast.selected_model || 'unknown')}</strong><small>{forecast.timeframe} · {forecast.simulation?.count || '—'} paths · Origin {localTime(forecast.forecast_origin)}</small></div><div className="direction-withheld"><span>DIRECTIONAL CALL</span><strong>WITHHELD</strong><small>Until out-of-sample evidence beats no-change and passes confirmatory validation.</small></div></div>
             <div className="metric-grid four">
-              <MetricCard label="REFERENCE PRICE" value={price(forecast.reference_price)} note="Latest completed research-feed close"/>
-              <MetricCard label="TERMINAL MEDIAN MOVE" value={pips(forecast.path_dynamics?.terminal_median_change_pips)} note="Median simulated path"/>
-              <MetricCard label="TERMINAL P(UP)" value={pct(forecast.terminal_directional_probability?.up)} note="Conditional simulation probability"/>
-              <MetricCard label="90% TERMINAL RANGE" value={price(forecastRows[forecastRows.length - 1]?.lower_90) + ' – ' + price(forecastRows[forecastRows.length - 1]?.upper_90)} note="Empirical simulation interval"/>
+              <MetricCard label="REFERENCE PRICE" value={price(forecast.reference_price)} note="Completed research-feed close"/>
+              <MetricCard label="TERMINAL MEDIAN" value={price(forecastRows[forecastRows.length - 1]?.median_price)} note="Conditional median, not a direction call"/>
+              <MetricCard label="50% SIMULATED RANGE" value={price(forecastRows[forecastRows.length - 1]?.lower_50) + ' – ' + price(forecastRows[forecastRows.length - 1]?.upper_50)} note="Nominal simulation quantiles · uncalibrated"/>
+              <MetricCard label="90% SIMULATED RANGE" value={price(forecastRows[forecastRows.length - 1]?.lower_90) + ' – ' + price(forecastRows[forecastRows.length - 1]?.upper_90)} note="Nominal simulation quantiles · uncalibrated"/>
             </div>
-            <Panel title="Timestamped forecast path" note="Median simulated price and empirical 90% interval">
+            <Panel title="Forecast distribution fan" note="Median with 50% and 90% model-conditional simulated ranges">
               {forecastRows.length ? <MarketChart forecast={forecastRows} referencePrice={Number(forecast.reference_price)}/> : <Empty title="Forecast path missing" body="The API response did not contain timestamped path rows."/>}
-              <div className="chart-legend"><span><i className="legend-median"/>Median simulated path</span><span><i className="legend-band"/>90% empirical interval</span><span><i className="legend-origin"/>Forecast origin</span></div>
+              <div className="chart-legend"><span><i className="legend-median"/>Median simulated path</span><span><i className="legend-band range-90"/>90% outer range</span><span><i className="legend-band range-50"/>50% inner range</span><span><i className="legend-origin"/>Forecast origin</span></div>
+              <p className="tiny-note">These are conditional simulation quantiles, not measured 50%/90% coverage guarantees. Walk-forward range calibration is pending.</p>
             </Panel>
             <div className="two-column">
-              <Panel title="Decision evidence" note="Experimental, account-agnostic and non-executable">
-                <div className="health-line"><span>Signal gate</span><StatusTag value={forecast.decision_diagnostics?.signal_gate_status || 'unavailable'}/></div>
-                <div className="health-line"><span>Calibration gate</span><StatusTag value={forecast.decision_diagnostics?.calibration_gate_passed ? 'passed' : 'not passed'}/></div>
+              <Panel title="Range and directional validation" note="The primary output is a range; directional calls require independent evidence">
+                <div className="health-line"><span>Directional gate</span><StatusTag value={forecast.decision_diagnostics?.directional_validation_gate?.status || 'not attached'}/></div>
+                <div className="health-line"><span>Reference model</span><b>{labelize(forecast.decision_diagnostics?.directional_validation_gate?.reference_model || 'zero return / no change')}</b></div>
+                <div className="health-line"><span>Directional call allowed</span><StatusTag value={forecast.decision_diagnostics?.directional_validation_gate?.directional_call_allowed ? 'allowed' : 'withheld'}/></div>
+                <div className="health-line"><span>Range calibration</span><StatusTag value={forecast.range_calibration?.status || 'uncalibrated'}/></div>
+                <div className="health-line"><span>50% empirical coverage</span><b>{pct(forecast.range_calibration?.empirical_50_coverage)}</b></div>
+                <div className="health-line"><span>90% empirical coverage</span><b>{pct(forecast.range_calibration?.empirical_90_coverage)}</b></div>
+                <div className="health-line"><span>Conditional P(UP)</span><b>{pct(forecast.terminal_directional_probability?.up)}</b></div>
                 <div className="health-line"><span>Execution</span><StatusTag value="disabled"/></div>
-                <div className="health-line"><span>Stop distance</span><b>{numberText(forecast.trade_plan?.stop_distance_pips)} pips</b></div>
-                <div className="health-line"><span>Target distance</span><b>{numberText(forecast.trade_plan?.target_distance_pips)} pips</b></div>
-                <div className="health-line"><span>Factor model</span><StatusTag value={forecast.factor_forecast_status?.status || 'unavailable'}/></div>
-                {forecast.trade_plan?.signal_block_reason && <p className="quality-reason">Signal block: {labelize(forecast.trade_plan.signal_block_reason)}</p>}
-                <p className="body-copy">A displayed BUY/SELL candidate is not a validated edge. Check its probability, target-before-stop estimate, spread assumptions and matured out-of-sample record before acting.</p>
+                <div className="health-line"><span>Factor scenarios</span><StatusTag value={forecast.factor_forecast_status?.status || 'unavailable'}/></div>
+                <p className="body-copy">P(UP) is conditional on the fitted model and is not an empirically validated probability of a profitable move. A directional view remains withheld until out-of-sample skill over no-change passes the statistical and confirmatory gates.</p>
+                <JsonDetails title="Directional gate and raw simulation diagnostics" value={{ directional_validation_gate: forecast.decision_diagnostics?.directional_validation_gate, unvalidated_simulation_candidate: forecast.decision_diagnostics?.unvalidated_simulation_candidate, range_calibration: forecast.range_calibration, stage_timings_ms: forecast.stage_timings_ms }}/>
               </Panel>
               <Panel title="Technical context" note="Descriptive indicators, not probability votes">
                 <div className="health-line"><span>Trend</span><b>{labelize(forecast.technical_context?.trend?.state)}</b></div>

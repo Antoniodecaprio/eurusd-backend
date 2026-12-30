@@ -26,7 +26,7 @@ def run_once(now: datetime | None = None) -> dict:
 
     lease_store = AIREStore()
     owner_token = uuid4().hex
-    if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=1800):
+    if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=600):
         return {"job_status": "skipped_existing_lease", "reason": "another_arena_cycle_holds_the_lease"}
 
     try:

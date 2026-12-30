@@ -128,7 +128,7 @@ jobs:
           # Deep-history regression: both the direct Dukascopy chart and the
           # currency-derived component route must expose at least 4,500 of the
           # requested 5,000 H1 bars, with the actual source family visible.
-          for spec in "dukascopy:dukascopy" "currency_derived:currency_derived"; do
+          for spec in "twelve_data:twelve_data" "dukascopy:dukascopy" "currency_derived:currency_derived"; do
             provider="${spec%%:*}"
             body_file="$(mktemp)"
             route_arg=""

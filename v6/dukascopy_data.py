@@ -342,8 +342,10 @@ def _history_window(timeframe: str, limit: int, now: datetime) -> tuple[datetime
     # holidays and provider gaps, plus a small boundary buffer.
     calendar_days = max(14, int((limit * interval_minutes / 1440.0) * 1.45) + 7)
     calendar_days = min(calendar_days, 3650)
-    end = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    start = end - timedelta(days=calendar_days)
+    end = now
+    start = (end - timedelta(days=calendar_days)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
     return start, end
 
 

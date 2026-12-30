@@ -380,25 +380,76 @@ def load_synthetic_candles(
     model_eligible_only: bool = False,
     store: IntelligenceStore | None = None,
 ) -> list[dict[str, Any]]:
+    """Load the newest candle revisions without allowing quality downgrades.
+
+    A candle may have many immutable snapshots for the same bucket. A later
+    partial or unverified revision must not replace an earlier coverage-certified
+    candle. The requested limit is a candle limit, not a snapshot limit, so page
+    through the archive until enough usable buckets have been found or the
+    bounded snapshot scan is exhausted.
+    """
     route = str(route_name).strip().upper()
     tf = str(timeframe).strip().upper()
     series_id = f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}"
-    snapshots = _load_series_snapshots(series_id, limit=limit, store=store)
-    by_time: dict[str, dict[str, Any]] = {}
-    for snapshot in reversed(snapshots):
-        for row in snapshot.get("observations") or []:
-            stamp = str(row.get("time") or "")
-            if not stamp:
-                continue
-            existing = by_time.get(stamp)
-            candidate = dict(row)
-            candidate["archive_snapshot_id"] = snapshot.get("snapshot_id")
-            candidate["archive_provider"] = snapshot.get("provider")
-            # Snapshots are traversed oldest-to-newest; later immutable
-            # revisions replace earlier partial versions of the same bucket.
-            by_time[stamp] = candidate
-    rows = [by_time[key] for key in sorted(by_time)]
+    requested = max(1, min(int(limit), 5000))
+    page_size = 100
+    max_snapshots = 5000
+    target = store or IntelligenceStore(request_timeout=8.0)
+    by_time: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    offset = 0
+
+    def revision_rank(row: dict[str, Any], snapshot: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            row.get("complete") is True,
+            row.get("model_eligible") is True,
+            row.get("availability_timestamps_verified") is True,
+            row.get("quality_status") in {
+                "coverage_certified",
+                "coverage_certified_reference_only",
+            },
+            str(snapshot.get("retrieved_at") or ""),
+            str(snapshot.get("snapshot_id") or ""),
+        )
+
+    while offset < max_snapshots:
+        page = target.recent_source_series_by_id(
+            series_id,
+            limit=min(page_size, max_snapshots - offset),
+            include_observations=True,
+            offset=offset,
+        )
+        if not page:
+            break
+        for snapshot in page:
+            for row in snapshot.get("observations") or []:
+                stamp = str(row.get("time") or "")
+                if not stamp:
+                    continue
+                candidate = dict(row)
+                candidate["archive_snapshot_id"] = snapshot.get("snapshot_id")
+                candidate["archive_provider"] = snapshot.get("provider")
+                rank = revision_rank(candidate, snapshot)
+                existing = by_time.get(stamp)
+                # Prefer a certified version over a later rejected/partial
+                # revision. Among equally qualified versions, use the latest
+                # immutable snapshot.
+                if existing is None or rank > existing[0]:
+                    by_time[stamp] = (rank, candidate)
+
+        offset += len(page)
+        current_rows = [item[1] for item in by_time.values()]
+        usable_count = sum(
+            row.get("model_eligible") is True
+            if model_eligible_only
+            else row.get("complete") is True
+            for row in current_rows
+        )
+        if usable_count >= requested:
+            break
+        if len(page) < page_size:
+            break
+
+    rows = [by_time[key][1] for key in sorted(by_time)]
     if model_eligible_only:
         rows = [row for row in rows if row.get("model_eligible") is True]
-    requested = max(1, min(int(limit), 5000))
     return rows[-requested:]

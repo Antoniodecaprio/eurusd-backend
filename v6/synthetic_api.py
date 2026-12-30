@@ -459,7 +459,7 @@ def synthetic_fx_chart_analysis(
             logger_name = type(exc).__name__
             raise HTTPException(
                 status_code=503,
-                detail=f"{selected_provider}_chart_data_unavailable:{logger_name}",
+                detail=f"{selected_provider}_chart_data_unavailable:{logger_name}:{' '.join(str(exc).split())[:180]}",
             ) from exc
 
     latest = completed_candles[-1] if completed_candles else None

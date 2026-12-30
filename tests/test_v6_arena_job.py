@@ -15,11 +15,18 @@ class ForecastArenaJobTests(unittest.TestCase):
 
     def test_arena_job_skips_duplicate_cycle_but_still_settles(self):
         latest = (self.now - timedelta(hours=2)).isoformat()
+        self.lease_store.model_health.return_value = {
+            "models": [{
+                "model_id": "ARIMA",
+                "health": "healthy",
+                "latest": {"cycle_id": "cycle-existing"},
+            }]
+        }
         with (
             patch("v6.arena_job.AIREStore", return_value=self.lease_store),
             patch("v6.arena_job.fetch_timeframe", return_value=([], {"source": "test"})) as fetch,
             patch("v6.arena_job.settle_matured", return_value={"settled": 2}) as settle,
-            patch("v6.arena_job.arena_history", return_value={"records": [{"issued_at": latest}]}),
+            patch("v6.arena_job.arena_history", return_value={"records": [{"id": "cycle-existing", "issued_at": latest}]}),
             patch("v6.arena_job.ArenaStore") as arena_store,
             patch("v6.arena_job.run_forecast_cycle") as run_cycle,
         ):
@@ -119,6 +126,33 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.assertIsNone(retry)
         self.assertEqual(state["status"], "degraded")
         self.assertIn("arima_no_converged_candidate", state["reason"])
+
+    def test_arena_job_retries_recent_cycle_when_arima_telemetry_is_degraded(self):
+        latest = (self.now - timedelta(hours=1)).isoformat()
+        self.lease_store.model_health.return_value = {
+            "models": [{
+                "model_id": "ARIMA",
+                "health": "degraded",
+                "latest": {"cycle_id": "cycle-recent"},
+            }]
+        }
+        forecast = {
+            "cycle_id": "cycle-retry",
+            "standalone_models": {"ARIMA": {"status": "available"}},
+        }
+        with (
+            patch("v6.arena_job.AIREStore", return_value=self.lease_store),
+            patch("v6.arena_job.fetch_timeframe", return_value=([1, 2, 3], {"source": "test"})),
+            patch("v6.arena_job.settle_matured", return_value={"settled": 0}),
+            patch("v6.arena_job.arena_history", return_value={"records": [{"id": "cycle-recent", "issued_at": latest}]}),
+            patch("v6.arena_job.run_forecast_cycle", return_value={"forecast": forecast, "storage_mode": "supabase"}),
+            patch("v6.forecast_api._build_aire_model_run_rows", return_value=[{"model_id": "ARIMA"}]),
+        ):
+            self.lease_store.record_model_runs.return_value = 1
+            result = arena_job.run_once(self.now)
+
+        self.assertEqual(result["job_status"], "issued")
+        self.assertEqual(result["cycle_id"], "cycle-retry")
 
     def test_arena_job_does_not_fetch_when_database_lease_is_held(self):
         self.lease_store.acquire_lease.return_value = False

@@ -288,25 +288,32 @@ def _run_due_forecast_arena_cycle() -> float | None:
 
         if job_status == "issued":
             arima_status = str(result.get("arima_status") or "unavailable")
-            if arima_status == "available":
+            telemetry_status = str(result.get("aire_telemetry_status") or "degraded")
+            if arima_status == "available" and telemetry_status == "recorded":
                 _set_forecast_arena_scheduler_state(
                     status="operational",
                     reason=None,
-                    next_action="The latest Arena cycle completed and ARIMA returned a forecast.",
+                    next_action="The latest Arena cycle completed, ARIMA returned a forecast, and all model-health records were persisted.",
                     last_success_at=datetime.now(timezone.utc).isoformat(),
                     last_cycle_id=result.get("cycle_id"),
                     last_arima_status=arima_status,
                     last_arima_reason=None,
+                    last_aire_telemetry_status=telemetry_status,
                 )
             else:
-                reason = str(result.get("arima_reason") or "arima_forecast_unavailable")[:240]
+                reason = (
+                    str(result.get("arima_reason") or "arima_forecast_unavailable")
+                    if arima_status != "available"
+                    else str(result.get("aire_telemetry_reason") or "aire_model_health_telemetry_not_fully_persisted")
+                )[:240]
                 _set_forecast_arena_scheduler_state(
                     status="degraded",
-                    reason=f"ARIMA did not return an available forecast: {reason}",
-                    next_action="Inspect ARIMA candidate-fit diagnostics; the scheduler will retry at the next six-hour boundary.",
+                    reason=f"ARIMA/AIRE cycle not fully healthy: {reason}",
+                    next_action="Inspect ARIMA candidate-fit diagnostics and verify all AIRE model-run records were persisted; the scheduler will retry at the next six-hour boundary.",
                     last_cycle_id=result.get("cycle_id"),
                     last_arima_status=arima_status,
                     last_arima_reason=reason,
+                    last_aire_telemetry_status=telemetry_status,
                 )
             return None
 

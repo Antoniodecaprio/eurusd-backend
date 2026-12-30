@@ -95,13 +95,19 @@ if __name__ == "__main__":
 class UnifiedChartContractTests(unittest.TestCase):
     def setUp(self):
         self.payload = ChartAnalysisTests()._payload(count=260)
+        self.payload.update({
+            "candle_count": 260,
+            "latest_candle": self.payload["candles"][-1],
+            "latest_completed_candle": self.payload["candles"][-2],
+            "latest_candle_is_forming": True,
+        })
 
     def test_series_are_timestamp_aligned_and_include_full_indicator_families(self):
         result = analyse_chart_candles(self.payload)
         rows = result["indicator_series"]
         self.assertEqual(result["indicator_schema_version"], "2.0")
         self.assertEqual(len(rows), result["completed_candle_count"])
-        self.assertEqual(rows[0]["time"], result["as_of_candle"] if len(rows) == 1 else rows[0]["time"])
+        self.assertEqual(rows[0]["time"], result["candles"][0]["time"])
         for key in (
             "ema20", "ema50", "ema200", "sma20", "sma50", "wma20",
             "bollinger_upper", "bollinger_middle", "bollinger_lower",

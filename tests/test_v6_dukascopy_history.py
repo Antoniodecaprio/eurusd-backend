@@ -39,6 +39,8 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
         return [candle]
 
     duka.fetch_candles = fetch_candles
+    monkeypatch = __import__("pytest").MonkeyPatch()
+    monkeypatch.setitem(sys.modules, "dukascopy_python.instruments", SimpleNamespace(I_EUR_USD="EUR-USD"))
     frame = provider._fetch_native_bid_candles(
         duka, "EUR/USD", "H1", limit=5000,
         start=start, end=datetime(2026, 12, 30, tzinfo=timezone.utc),
@@ -47,7 +49,8 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc():
     assert frame.iloc[0]["Open"] == 1.08
     assert calls[0]["instrument"] == "EUR-USD"
     assert calls[0]["offer_side"] == "bid"
-    assert calls[0]["validate_instrument_name"] is False
+    assert calls[0]["validate_instrument_name"] is True
+    monkeypatch.undo()
     assert calls[0]["version"] == 1
 
 

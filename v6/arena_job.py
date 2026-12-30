@@ -46,17 +46,20 @@ def run_once(now: datetime | None = None) -> dict:
                 or latest_record.get("cycle_id")
                 or (latest_record.get("payload") or {}).get("cycle_id")
             )
-            health = lease_store.model_health()
-            arima_health = next(
-                (item for item in health.get("models", []) if item.get("model_id") == "ARIMA"),
-                None,
-            )
-            arima_latest = (arima_health or {}).get("latest") or {}
-            arima_is_current_and_healthy = bool(
-                arima_health
-                and arima_health.get("health") == "healthy"
-                and arima_latest.get("cycle_id") == latest_cycle_id
-            )
+            if current - parsed.astimezone(timezone.utc) < timedelta(hours=6):
+                health = lease_store.model_health()
+                arima_health = next(
+                    (item for item in health.get("models", []) if item.get("model_id") == "ARIMA"),
+                    None,
+                )
+                arima_latest = (arima_health or {}).get("latest") or {}
+                arima_is_current_and_healthy = bool(
+                    arima_health
+                    and arima_health.get("health") == "healthy"
+                    and arima_latest.get("cycle_id") == latest_cycle_id
+                )
+            else:
+                arima_is_current_and_healthy = False
             if (
                 current - parsed.astimezone(timezone.utc) < timedelta(hours=6)
                 and arima_is_current_and_healthy

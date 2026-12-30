@@ -53,9 +53,12 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         "source_semantics": payload.get("source_semantics", {}),
         "quality": payload.get("quality", {}),
         "price_basis": (
-            "bybit_eurusdusdt_last_trade_derivative_not_otc_spot"
-            if payload.get("provider_family") == "bybit_linear"
-            else "provider_completed_ohlc_not_executable_bid_ask"
+            payload.get("source_semantics", {}).get("price_basis")
+            or (
+                "bybit_eurusdusdt_last_trade_derivative_not_otc_spot"
+                if payload.get("provider_family") == "bybit_linear"
+                else "provider_completed_ohlc_not_executable_bid_ask"
+            )
         ),
         "trading_enabled": False,
     }
@@ -298,7 +301,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
         rich_structure = canonical.get("structure") or {}
         result["indicator_schema_version"] = "2.0"
         result["indicator_series"] = rich_rows
-        result["indicator_series_cap"] = 0
+        result["indicator_series_cap"] = min(5000, len(rich_rows))
         result["indicators_latest"] = canonical.get("indicators_latest") or {}
         result["structure"].update({
             "market_structure": rich_structure.get("market_structure"),
@@ -327,7 +330,7 @@ def analyse_chart_candles(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         result["indicator_schema_version"] = "1.0"
         result["indicators_latest"] = {}
-        result["indicator_series_cap"] = 500
+        result["indicator_series_cap"] = min(5000, len(indicator_series))
 
     result["data"] = {
         "retrieved_at_utc": payload.get("retrieved_at_utc"),

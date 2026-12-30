@@ -280,12 +280,12 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
         if (rows.length < 2) return null;
         const upperPoints = rows.map((item) => {
           const x = chart.timeScale().timeToCoordinate(chartTime(item.timestamp));
-          const y = chart.priceScale('right').priceToCoordinate(Number(item[upperKey]));
+          const y = medianSeries.priceToCoordinate(Number(item[upperKey]));
           return x === null || y === null ? null : [x, y] as [number, number];
         });
         const lowerPoints = [...rows].reverse().map((item) => {
           const x = chart.timeScale().timeToCoordinate(chartTime(item.timestamp));
-          const y = chart.priceScale('right').priceToCoordinate(Number(item[lowerKey]));
+          const y = medianSeries.priceToCoordinate(Number(item[lowerKey]));
           return x === null || y === null ? null : [x, y] as [number, number];
         });
         if (upperPoints.some((point) => point === null) || lowerPoints.some((point) => point === null)) return null;

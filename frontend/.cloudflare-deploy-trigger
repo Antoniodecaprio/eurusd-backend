@@ -1,0 +1,3 @@
+Deployment trigger for Cloudflare Workers Git integration.
+
+This file has no application/runtime effect. It exists only to create a fresh push event on the configured production branch.

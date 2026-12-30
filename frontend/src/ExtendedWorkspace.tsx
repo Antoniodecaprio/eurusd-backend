@@ -1,5 +1,5 @@
 import {
-  AlertTriangle, BarChart3, Clock3, Cpu, Globe2, Network, Play, Workflow,
+  Activity, AlertTriangle, BarChart3, Clock3, Cpu, Database, Globe2, Network, Play, Workflow,
 } from 'lucide-react';
 
 type WorkspaceTab = 'Macro' | 'Synthetic' | 'Models' | 'Operations';
@@ -106,7 +106,12 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
     const checks = [
       { key: 'adaptive', title: 'Adaptive accuracy validation', note: 'Nested rolling validation on completed H1 candles', path: '/v6/adaptive-accuracy?timeframe=H1&minimum_training_candles=400&max_origins=20' },
       { key: 'benchmarks', title: 'Mathematical benchmark suite', note: '72-bar point, probability and volatility benchmark; GARCH disabled for this interactive run', path: '/v6/research/mathematical-benchmarks?minimum_training_candles=800&max_origins=30&origin_step_bars=12&include_garch=false' },
-      { key: 'walkforward', title: 'Walk-forward model validation', note: 'Chronological model validation; bounded origin count', path: '/v6/walk-forward-model-validation?timeframe=H1&max_origins=30' },
+      { key: 'walkforward', title: 'Walk-forward model validation', note: 'Random walk, drift and OU on matched chronological origins', path: '/v6/walk-forward-model-validation?timeframe=H1&minimum_training_candles=300&max_origins=30' },
+      { key: 'tar', title: 'TAR / SETAR challenger validation', note: 'Threshold autoregression against random walk, MSM and ARIMA', path: '/v6/walk-forward-tar-validation?timeframe=H1&horizon_bars=24&minimum_training_candles=600&max_origins=8&origin_step_bars=24&simulation_count=1000&bootstrap_replicates=500' },
+      { key: 'arima', title: 'ARIMA rolling-origin backtest', note: 'ARIMA compared with the random-walk baseline; two origins', path: '/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=24&origins=2' },
+      { key: 'msm', title: 'Markov-switching rolling backtest', note: 'Full asynchronous workload; two 24-bar origins', path: '/v6/research/msm-rolling-backtest?horizon_bars=24&origins=2' },
+      { key: 'outcomes', title: 'First-passage outcome probabilities', note: 'Selected-model conditional target-before-adverse probabilities', path: '/v6/outcome-probabilities?timeframe=H1&horizon_bars=24&target_pips=10&adverse_pips=10&simulations=2000' },
+      { key: 'pathbacktest', title: 'Timestamped path backtest', note: 'Historical path and OHLC trade-plan evaluation with explicit round-trip cost', path: '/v6/walk-forward-path-backtest?timeframe=H1&horizon_bars=24&simulations=100&minimum_training_candles=240&max_origins=10&round_trip_cost_pips=1.2' },
     ];
     return <section className="workspace-view extended-workspace">
       <div className="intro-strip"><div className="intro-icon amber"><Cpu size={19}/></div><div><strong>V6 Model Lab</strong><p>Run evidence-generating tests on demand. A model is not promoted merely because it returns a result or beats one metric.</p></div><Tag value={aire.model_health?.status || 'registry not checked'}/></div>
@@ -119,7 +124,7 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
       <Panel title="Research runs" note="User-triggered checks; duration depends on provider freshness and available compute">
         <div className="extended-run-grid">{checks.map((check) => <article className="extended-run" key={check.key}>
           <div className="extended-run-icon"><BarChart3 size={17}/></div><div className="extended-run-copy"><strong>{check.title}</strong><p>{check.note}</p></div>
-          <button className="button primary" disabled={loadingKey === check.key} onClick={() => onRun(check.key, check.path)}><Play size={14}/>{loadingKey === check.key ? 'Running…' : 'Run test'}</button>
+          <button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun(check.key, check.path)}><Play size={14}/>{loadingKey === check.key ? 'Running…' : loadingKey ? 'Wait for current run' : 'Run test'}</button>
           {runErrors[check.key] && <div className="inline-warning"><AlertTriangle size={14}/>{runErrors[check.key]}</div>}
           {runs[check.key] && <Details title="Latest result and diagnostics" value={runs[check.key]}/>}
         </article>)}</div>
@@ -157,6 +162,12 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
         <div className="health-line"><span>Memory limit source</span><b>{process.memory_limit_source || '—'}</b></div><div className="health-line"><span>Service uptime</span><b>{fmt(process.uptime_seconds, 0)} sec</b></div>
       </Panel>
     </div>
+    <Panel title="Live diagnostics on demand" note="Read-only evidence calls; these query upstream market providers">
+      <div className="extended-run-grid">
+        <article className="extended-run"><div className="extended-run-icon"><Database size={17}/></div><div className="extended-run-copy"><strong>Provider evidence comparison</strong><p>Compare source-stamped provider observations and timings for H1.</p></div><button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun('providerEvidence', '/v6/provider-evidence?timeframe=H1')}>{loadingKey === 'providerEvidence' ? 'Loading…' : 'Fetch evidence'}</button>{runErrors.providerEvidence && <div className="inline-warning">{runErrors.providerEvidence}</div>}{runs.providerEvidence && <Details title="Provider evidence result" value={runs.providerEvidence}/>}</article>
+        <article className="extended-run"><div className="extended-run-icon"><Activity size={17}/></div><div className="extended-run-copy"><strong>Full H1 market snapshot</strong><p>Completed OHLC, provider quality and freshness metadata.</p></div><button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun('marketSnapshot', '/v6/market-snapshot?timeframe=H1')}>{loadingKey === 'marketSnapshot' ? 'Loading…' : 'Fetch snapshot'}</button>{runErrors.marketSnapshot && <div className="inline-warning">{runErrors.marketSnapshot}</div>}{runs.marketSnapshot && <Details title="Market snapshot result" value={runs.marketSnapshot}/>}</article>
+      </div>
+    </Panel>
     <Panel title="AIRE architecture and governance" note="Registered subsystems and operational constraints">
       <div className="health-line"><span>Scheduler state</span><Tag value={architecture.scheduler_status || architecture.scheduler_state || 'unknown'}/></div>
       <div className="health-line"><span>Scheduler cadence</span><b>{architecture.scheduler_cadence || architecture.cadence?.description || '—'}</b></div>

@@ -78,7 +78,7 @@ class V6ArenaOperationalTests(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 409)
         self.assertEqual(caught.exception.headers["Retry-After"], "30")
         self.assertEqual(caught.exception.detail["reason"], "arena_cycle_lease_already_held")
-        self.assertEqual(store.acquire_lease.call_args.kwargs["lease_seconds"], 1800)
+        self.assertEqual(store.acquire_lease.call_args.kwargs["lease_seconds"], 600)
 
     def test_model_health_includes_last_successful_execution(self):
         store = AIREStore.__new__(AIREStore)

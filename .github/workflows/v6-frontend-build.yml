@@ -125,6 +125,33 @@ jobs:
             rm -f "$body_file"
           done
 
+          # Deep-history regression: both the direct Dukascopy chart and the
+          # currency-derived component route must expose at least 4,500 of the
+          # requested 5,000 H1 bars, with the actual source family visible.
+          for spec in "dukascopy:dukascopy" "currency_derived:currency_derived"; do
+            provider="${spec%%:*}"
+            body_file="$(mktemp)"
+            route_arg=""
+            if [ "$provider" = "currency_derived" ]; then route_arg="&route=GBP"; fi
+            http_code="$(curl --silent --show-error --max-time 90 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=5000$route_arg" || true)"
+            if [ "$http_code" != "200" ]; then
+              echo "::error::$provider deep-history request returned HTTP $http_code."
+              cat "$body_file"
+              rm -f "$body_file"
+              exit 1
+            fi
+            jq -e --arg provider "$provider" '
+              .status == "available" and
+              .provider_selection == $provider and
+              (.completed_candle_count >= 4500) and
+              (.quality.requested_candle_count == 5000) and
+              (.indicator_series | type == "array" and length >= 4500) and
+              (.trading_enabled == false)
+            ' "$body_file" >/dev/null
+            echo "Verified $provider deep history: at least 4,500 completed H1 candles and aligned indicator rows."
+            rm -f "$body_file"
+          done
+
       - name: Upload static build for manual Cloudflare deployment
         uses: actions/upload-artifact@v4
         with:

@@ -301,7 +301,7 @@ def _fetch_native_bid_candles(
         offer_side=duka.OfferSide.BID,
         start=start,
         end=end,
-        version=2,
+        version=1,
         validate_instrument_name=False,
         create_session=lambda: _duka_session(duka),
     )

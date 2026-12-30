@@ -244,7 +244,11 @@ def _run_due_forecast_arena_cycle() -> float | None:
             last_attempt_at=datetime.now(timezone.utc).isoformat(),
         )
         with HEAVY.reserve("forecast-arena-six-hour-cycle", 220.0):
-            result = run_once()
+            try:
+                result = run_once()
+            finally:
+                memory_cleanup = release_process_memory()
+                logger.info("Forecast Arena post-cycle memory cleanup: %s", memory_cleanup)
 
         job_status = str(result.get("job_status", "unknown"))
         if job_status == "skipped_existing_lease":

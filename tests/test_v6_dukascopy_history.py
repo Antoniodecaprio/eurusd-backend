@@ -25,6 +25,7 @@ def test_native_bid_candle_adapter_preserves_exact_provider_ohlc(monkeypatch):
     start = datetime(2026, 12, 29, tzinfo=timezone.utc)
     session = SimpleNamespace(send=lambda request, **kwargs: "sent")
     duka = SimpleNamespace(
+        __path__=[],
         TimeUnit=SimpleNamespace(HOUR="hour", MINUTE="minute"),
         OfferSide=SimpleNamespace(BID="bid"),
         create_session=lambda retries=1: session,

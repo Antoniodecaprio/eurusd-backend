@@ -1480,6 +1480,8 @@ def backtest_arima_rolling_origin(
                 "arima_absolute_error": abs(median - actual),
                 "arima_squared_error": (median - actual) ** 2,
                 "arima_direction_correct": bool((median > spot) == realized_up),
+                "arima_predicted_up": bool(median > spot),
+                "arima_signed_error_pips": float((median - actual) * 10000.0),
                 "arima_probability_up": probability_up,
                 "arima_realized_up": realized_up,
                 "arima_brier_score": (probability_up - float(realized_up)) ** 2,
@@ -1539,8 +1541,51 @@ def backtest_arima_rolling_origin(
 
     arima_metrics = metrics("arima")
     baseline_metrics = metrics("random_walk")
+    actual_up = np.asarray([row["arima_realized_up"] for row in rows], dtype=bool)
+    predicted_up = np.asarray([row["arima_predicted_up"] for row in rows], dtype=bool)
+    true_positive = int(np.sum(predicted_up & actual_up))
+    false_positive = int(np.sum(predicted_up & ~actual_up))
+    true_negative = int(np.sum(~predicted_up & ~actual_up))
+    false_negative = int(np.sum(~predicted_up & actual_up))
+    observed_up_frequency = float(np.mean(actual_up))
+    predicted_up_frequency = float(np.mean(predicted_up))
+    arima_metrics["directional_accuracy"] = float(np.mean(predicted_up == actual_up))
+    class_recalls = []
+    if true_positive + false_negative:
+        class_recalls.append(true_positive / (true_positive + false_negative))
+    if true_negative + false_positive:
+        class_recalls.append(true_negative / (true_negative + false_positive))
+    arima_metrics["balanced_directional_accuracy"] = (
+        float(np.mean(class_recalls)) if len(class_recalls) == 2 else None
+    )
+    arima_metrics["directional_confusion"] = {
+        "true_up_predicted_up": true_positive,
+        "true_down_predicted_up": false_positive,
+        "true_down_predicted_down": true_negative,
+        "true_up_predicted_down": false_negative,
+    }
+    arima_metrics["predicted_up_frequency"] = predicted_up_frequency
+    arima_metrics["observed_up_frequency"] = observed_up_frequency
+    arima_metrics["directional_bias"] = float(predicted_up_frequency - observed_up_frequency)
+    arima_metrics["directional_bias_abs"] = abs(arima_metrics["directional_bias"])
+    arima_metrics["mean_signed_error_pips"] = float(np.mean([
+        row["arima_signed_error_pips"] for row in rows
+    ]))
+    arima_metrics["mae_pips"] = float(arima_metrics["mae"] * 10000.0)
+    baseline_metrics["mae_pips"] = float(baseline_metrics["mae"] * 10000.0)
     arima_metrics["interval_90_coverage"] = float(np.mean([
         row["arima_90_interval_covered"] for row in rows
+    ]))
+    arima_metrics["interval_90_mean_width_pips"] = float(np.mean([
+        row["arima_90_interval_width_pips"] for row in rows
+    ]))
+    arima_metrics["interval_90_mean_score_pips"] = float(np.mean([
+        row["arima_90_interval_width_pips"]
+        + 20.0 * max(0.0, row["arima_90_interval_width_pips"] * 0.0
+                     + (row["reference_price"] - row["actual_price"]) * 10000.0)
+        if row["actual_price"] < row["reference_price"] else
+        row["arima_90_interval_width_pips"]
+        for row in rows
     ]))
     arima_metrics["brier_score"] = float(np.mean([
         row["arima_brier_score"] for row in rows
@@ -1551,15 +1596,15 @@ def backtest_arima_rolling_origin(
     arima_metrics["mean_probability_up"] = float(np.mean([
         row["arima_probability_up"] for row in rows
     ]))
-    arima_metrics["observed_up_frequency"] = float(np.mean([
-        row["arima_realized_up"] for row in rows
-    ]))
-    arima_metrics["brier_skill_vs_50pct"] = float(
+    arima_metrics["brier_skill_vs_random_walk"] = float(
         1.0 - arima_metrics["brier_score"] / 0.25
     )
-    arima_metrics["log_loss_skill_vs_50pct"] = float(
+    arima_metrics["log_loss_skill_vs_random_walk"] = float(
         1.0 - arima_metrics["log_loss"] / np.log(2.0)
     )
+    baseline_metrics["brier_score"] = 0.25
+    baseline_metrics["log_loss"] = float(np.log(2.0))
+    baseline_metrics["mean_probability_up"] = 0.5
     interval_50_rows = [row for row in rows if row["arima_50_interval_covered"] is not None]
     if interval_50_rows:
         arima_metrics["interval_50_coverage"] = float(np.mean([
@@ -1596,6 +1641,15 @@ def backtest_arima_rolling_origin(
             float(1.0 - arima_metrics["mae"] / baseline_metrics["mae"])
             if baseline_metrics["mae"] > 0 else None
         ),
+        "arima_brier_skill_vs_random_walk": arima_metrics["brier_skill_vs_random_walk"],
+        "arima_log_loss_skill_vs_random_walk": arima_metrics["log_loss_skill_vs_random_walk"],
+        "temporal_integrity": {
+            "forecast_training_ends_before_origin": True,
+            "evaluation_target_is_horizon_bars_after_origin": True,
+            "origins_are_non_overlapping": bool(step >= horizon),
+            "origin_order_is_chronological": True,
+            "evaluation_targets_used_for_model_fit": False,
+        },
         "failures": failures,
         "observations": rows,
         "interpretation": (

@@ -1,0 +1,43 @@
+name: V6 frontend build
+on:
+  push:
+    branches: [v6-cloudflare-frontend]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/v6-frontend-build.yml"
+  pull_request:
+    branches: [v6-development]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/v6-frontend-build.yml"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Deploy production Worker to Cloudflare
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v6-cloudflare-frontend'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::warning::Cloudflare deployment skipped: configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in repository Actions secrets. The static artifact will still be uploaded."
+            exit 0
+          fi
+          npx wrangler deploy
+      - name: Upload static build for manual Cloudflare deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-v6-static-dist
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 7

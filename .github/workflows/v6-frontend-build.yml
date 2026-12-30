@@ -23,3 +23,10 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
       - run: npm run build
+      - name: Upload static build for manual Cloudflare deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurusd-v6-static-dist
+          path: frontend/dist/
+          if-no-files-found: error
+          retention-days: 7

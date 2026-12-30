@@ -279,7 +279,8 @@ def reset_cache_for_tests() -> None:
 _HISTORY_CACHE: dict[tuple[str, str, int], tuple[float, pd.DataFrame]] = {}
 _HISTORY_CACHE_LOCK = Lock()
 _HISTORY_CACHE_TTL = 600.0
-_TIME_UNIT_NAMES = {"M15": ("MINUTE", 15), "H1": ("HOUR", 1)}
+_TIME_UNIT_NAMES = {"M15": ("MINUTE", 15), "H1": ("HOUR", 1), "H4": ("HOUR", 4), "D1": ("DAY", 1)}
+_HISTORY_INTERVALS = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1), "H4": pd.Timedelta(hours=4), "D1": pd.Timedelta(days=1)}
 
 
 def _fetch_native_bid_candles(
@@ -327,7 +328,7 @@ def _fetch_native_bid_candles(
                             index=pd.DatetimeIndex([], tz="UTC"))
     frame = pd.DataFrame(rows).set_index("time").sort_index()
     frame = frame.loc[~frame.index.duplicated(keep="last")]
-    interval_delta = _INTERVALS[timeframe]
+    interval_delta = _HISTORY_INTERVALS[timeframe]
     # Never expose the current unfinished provider candle as completed history.
     frame = frame.loc[frame.index + interval_delta <= pd.Timestamp(end)]
     frame = frame.rename(columns={
@@ -337,11 +338,11 @@ def _fetch_native_bid_candles(
 
 
 def _history_window(timeframe: str, limit: int, now: datetime) -> tuple[datetime, datetime]:
-    interval_minutes = 15 if timeframe == "M15" else 60
+    interval_minutes = {"M15": 15, "H1": 60, "H4": 240, "D1": 1440}[timeframe]
     # FX is a five-day market. Add a 45% calendar allowance for weekends,
     # holidays and provider gaps, plus a small boundary buffer.
     calendar_days = max(14, int((limit * interval_minutes / 1440.0) * 1.45) + 7)
-    calendar_days = min(calendar_days, 3650)
+    calendar_days = min(calendar_days, 8000)
     end = now
     start = (end - timedelta(days=calendar_days)).replace(
         hour=0, minute=0, second=0, microsecond=0
@@ -352,7 +353,7 @@ def _history_window(timeframe: str, limit: int, now: datetime) -> tuple[datetime
 def fetch_historical_candles(timeframe: str, *, limit: int = 5000) -> pd.DataFrame:
     """Fetch deep Dukascopy BID OHLC history sized to the requested candle count."""
     tf = str(timeframe).strip().upper()
-    if tf not in _RULES:
+    if tf not in _TIME_UNIT_NAMES:
         raise ValueError(f"Unsupported Dukascopy timeframe: {timeframe}")
     requested = max(1, min(int(limit), 5000))
     key = ("EUR/USD", tf, requested)
@@ -432,7 +433,7 @@ def fetch_currency_derived_candles(
     }
     if selected_route not in routes:
         raise ValueError("Currency-derived routes are GBP, JPY or CHF")
-    if tf not in _RULES:
+    if tf not in _TIME_UNIT_NAMES:
         raise ValueError(f"Unsupported Dukascopy-derived timeframe: {timeframe}")
     requested = max(1, min(int(limit), 5000))
     key = (selected_route, tf, requested)

@@ -134,9 +134,12 @@ def _log_v6_memory_profile(stage: str) -> None:
     if not _MEM_PROFILE_ENABLED:
         return
     packages = ("numpy", "pandas", "scipy", "statsmodels", "sklearn", "numba", "arch", "yfinance")
+    # Startup imports can still be populating sys.modules on sibling threads.
+    # Iterate over an atomic snapshot so a concurrent import cannot abort app startup.
+    module_names = tuple(sys.modules.copy())
     loaded = {
         package: sum(
-            1 for name in sys.modules
+            1 for name in module_names
             if name == package or name.startswith(package + ".")
         )
         for package in packages

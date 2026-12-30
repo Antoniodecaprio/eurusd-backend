@@ -118,6 +118,7 @@ class ForecastArenaJobTests(unittest.TestCase):
                 "cycle_id": "cycle-arima-healthy",
                 "arima_status": "available",
                 "arima_reason": None,
+                "aire_telemetry_status": "recorded",
             }),
         ):
             retry = _run_due_forecast_arena_cycle()

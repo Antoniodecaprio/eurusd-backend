@@ -256,12 +256,34 @@ def _run_due_forecast_arena_cycle() -> float | None:
             return 300.0
 
         if job_status == "settled_only_no_new_cycle_due":
-            _set_forecast_arena_scheduler_state(
-                status="operational",
-                reason="Matured outcomes were settled; the latest six-hour Arena cycle is still current.",
-                next_action="The scheduler will check again at the next six-hour UTC boundary.",
-                last_success_at=datetime.now(timezone.utc).isoformat(),
+            from v6.aire.store import AIREStore
+
+            health = AIREStore().model_health()
+            arima_health = next(
+                (item for item in health.get("models", []) if item.get("model_id") == "ARIMA"),
+                None,
             )
+            if arima_health and arima_health.get("health") == "healthy":
+                _set_forecast_arena_scheduler_state(
+                    status="operational",
+                    reason="Matured outcomes were settled; the latest six-hour Arena cycle and ARIMA execution are healthy.",
+                    next_action="The scheduler will check again at the next six-hour UTC boundary.",
+                    last_success_at=datetime.now(timezone.utc).isoformat(),
+                    last_arima_status="healthy",
+                    last_arima_reason=None,
+                )
+            else:
+                reason = (
+                    (arima_health or {}).get("reason")
+                    or "no_successful_arima_execution_recorded"
+                )
+                _set_forecast_arena_scheduler_state(
+                    status="degraded",
+                    reason=f"Latest Arena cycle is current, but ARIMA is not healthy: {reason}"[:300],
+                    next_action="Inspect the latest ARIMA execution record; the scheduler will check again at the next six-hour UTC boundary.",
+                    last_arima_status=(arima_health or {}).get("health", "unknown"),
+                    last_arima_reason=reason,
+                )
             return None
 
         if job_status == "issued":

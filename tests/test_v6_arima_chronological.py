@@ -5,8 +5,8 @@ from v6 import research_models
 
 def test_arima_rolling_backtest_reports_direction_bias_and_random_walk_scores(monkeypatch):
     prices = np.linspace(1.10, 1.20, 420)
-    prices[415] = prices[414] - 0.0002
-    prices[419] = prices[418] + 0.0002
+    prices[415] = prices[411] - 0.0002
+    prices[419] = prices[415] + 0.0002
 
     def fake_fit(train, horizon):
         spot = float(train[-1])

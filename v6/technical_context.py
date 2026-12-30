@@ -430,7 +430,6 @@ def build_chart_analysis(candles: pd.DataFrame, *, include_indicator_series: boo
     return result
 
 
-@chart_router.get("/v6/chart-analysis")
 def _bybit_completed_frame(payload: dict[str, Any]) -> pd.DataFrame:
     """Convert only completed Bybit EURUSDUSDT bars into the chart-analysis frame."""
     rows = [

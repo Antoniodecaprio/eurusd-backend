@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from v6.synthetic_archive import (
     load_synthetic_candles,
@@ -254,6 +255,24 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(len(loaded), 1)
         self.assertTrue(loaded[0]["complete"])
         self.assertAlmostEqual(loaded[0]["close"], 1.0802)
+
+
+    def test_series_snapshot_lookup_uses_literal_postgrest_eq_value(self):
+        from v6.intelligence.store import IntelligenceStore
+
+        store = IntelligenceStore.__new__(IntelligenceStore)
+        with patch.object(store, "_request", return_value=[]) as request:
+            store.recent_source_series_by_id(
+                "SYNTHETIC_EURUSD:GBP:H1",
+                limit=100,
+                include_observations=True,
+                offset=0,
+            )
+        params = request.call_args.kwargs["params"]
+        self.assertEqual(params["series_id"], "eq.SYNTHETIC_EURUSD:GBP:H1")
+        self.assertEqual(params["select"], "*")
+        self.assertEqual(params["limit"], "100")
+        self.assertEqual(params["offset"], "0")
 
 
 if __name__ == "__main__":

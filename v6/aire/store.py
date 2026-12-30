@@ -77,7 +77,11 @@ class AIREStore:
                     break
                 failures += 1
             last_success = next((row for row in history if row.get("status") == "succeeded"), None)
-            health = "failed" if failures >= 3 else ("degraded" if failures else "healthy")
+            latest_succeeded = latest.get("status") == "succeeded"
+            health = (
+                "failed" if failures >= 3
+                else ("healthy" if latest_succeeded and failures == 0 else "degraded")
+            )
             models.append({
                 "model_id": name, "latest": latest,
                 "consecutive_failures": failures,

@@ -9,7 +9,7 @@ const ALLOWED_ROUTES = new Set(["GBP", "JPY", "CHF"]);
 const ALLOWED_TIMEFRAMES: Record<string, Set<string>> = {
   currency_derived: new Set(["M15", "H1", "H4", "D1"]),
   twelve_data: new Set(["M15", "H1", "H4", "D1"]),
-  dukascopy: new Set(["M15", "H1"]),
+  dukascopy: new Set(["M15", "H1", "H4", "D1"]),
 };
 
 function json(body: Record<string, unknown>, status: number): Response {

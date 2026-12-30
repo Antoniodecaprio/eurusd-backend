@@ -1,0 +1,27 @@
+name: V6 frontend build
+on:
+  push:
+    branches: [v6-cloudflare-frontend]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/v6-frontend-build.yml"
+  pull_request:
+    branches: [v6-development]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/v6-frontend-build.yml"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm install --no-audit --no-fund
+      - run: npm run build

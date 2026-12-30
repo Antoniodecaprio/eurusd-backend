@@ -95,6 +95,7 @@ function RangeCalibrationTable({ value }: { value: Record<string, any> }) {
   const rows = keys.filter((key) => levels[key]).map((key) => {
     const item = levels[key];
     const raw = item.raw_simulation || {};
+    const baseline = item.zero_return_no_change_range || {};
     const adjusted = item.prequential_aci || {};
     const pinball = [adjusted.mean_lower_pinball_pips, adjusted.mean_upper_pinball_pips]
       .map(Number).filter((n) => Number.isFinite(n));
@@ -104,6 +105,8 @@ function RangeCalibrationTable({ value }: { value: Record<string, any> }) {
       rawN: raw.n ?? '—',
       rawCoverage: Number.isFinite(Number(raw.coverage)) ? pctText(Number(raw.coverage)) : '—',
       rawWidth: Number.isFinite(Number(raw.mean_width_pips)) ? fmt(raw.mean_width_pips, 1) : '—',
+      baselineCoverage: Number.isFinite(Number(baseline.coverage)) ? pctText(Number(baseline.coverage)) : '—',
+      baselineWidth: Number.isFinite(Number(baseline.mean_width_pips)) ? fmt(baseline.mean_width_pips, 1) : '—',
       adjustedN: adjusted.n ?? 0,
       adjustedCoverage: Number.isFinite(Number(adjusted.coverage)) ? pctText(Number(adjusted.coverage)) : '—',
       adjustedWidth: Number.isFinite(Number(adjusted.mean_width_pips)) ? fmt(adjusted.mean_width_pips, 1) : '—',
@@ -115,10 +118,11 @@ function RangeCalibrationTable({ value }: { value: Record<string, any> }) {
   return <div className="range-validation-block">
     <div className="result-section-head"><strong>Range calibration · chronological outer forecasts</strong><span>Minimum matured residuals: {value.minimum_matured_residuals ?? 30} · learning rate: {fmt(value.learning_rate, 3)}</span></div>
     <div className="result-table-wrap"><table className="result-table range-table">
-      <thead><tr><th>Range</th><th>Raw n</th><th>Raw coverage</th><th>Raw width (pips)</th><th>Adjusted n</th><th>Adjusted coverage</th><th>Adjusted width (pips)</th><th>Pinball (pips)</th></tr></thead>
+      <thead><tr><th>Range</th><th>Raw coverage</th><th>Raw width (pips)</th><th>No-change coverage</th><th>No-change width (pips)</th><th>ACI n</th><th>ACI coverage</th><th>ACI width (pips)</th><th>Pinball (pips)</th></tr></thead>
       <tbody>{rows.map((row) => <tr key={row.level}>
-        <td><strong>{row.level}</strong><small>Target {pctText(row.nominal)}</small></td>
-        <td>{row.rawN}</td><td>{row.rawCoverage}</td><td>{row.rawWidth}</td>
+        <td><strong>{row.level}</strong><small>Target {pctText(row.nominal)} · raw n={row.rawN}</small></td>
+        <td>{row.rawCoverage}</td><td>{row.rawWidth}</td>
+        <td>{row.baselineCoverage}</td><td>{row.baselineWidth}</td>
         <td>{row.adjustedN}</td><td>{row.adjustedCoverage}</td><td>{row.adjustedWidth}</td><td>{row.adjustedPinball}</td>
       </tr>)}</tbody>
     </table></div>

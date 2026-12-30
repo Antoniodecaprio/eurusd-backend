@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
@@ -61,6 +62,57 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.assertEqual(result["arima_diagnostics"], {"order": [1, 1, 0]})
         run_cycle.assert_called_once()
         self.lease_store.release_lease.assert_called_once()
+
+    def test_arena_scheduler_uses_next_six_hour_utc_boundary(self):
+        from v6_app import _next_forecast_arena_run
+
+        self.assertEqual(
+            _next_forecast_arena_run(datetime(2026, 12, 30, 17, 35, tzinfo=timezone.utc)),
+            datetime(2026, 12, 30, 18, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            _next_forecast_arena_run(datetime(2026, 12, 30, 23, 10, tzinfo=timezone.utc)),
+            datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc),
+        )
+
+    def test_arena_scheduler_reports_arima_operational_only_after_available_fit(self):
+        from v6_app import _run_due_forecast_arena_cycle, _forecast_arena_scheduler_snapshot
+
+        with (
+            patch("v6_app.HEAVY.reserve", return_value=nullcontext()),
+            patch("v6.arena_job.run_once", return_value={
+                "job_status": "issued",
+                "cycle_id": "cycle-arima-healthy",
+                "arima_status": "available",
+                "arima_reason": None,
+            }),
+        ):
+            retry = _run_due_forecast_arena_cycle()
+
+        state = _forecast_arena_scheduler_snapshot()
+        self.assertIsNone(retry)
+        self.assertEqual(state["status"], "operational")
+        self.assertEqual(state["last_cycle_id"], "cycle-arima-healthy")
+        self.assertEqual(state["last_arima_status"], "available")
+
+    def test_arena_scheduler_keeps_degraded_status_when_arima_fit_fails(self):
+        from v6_app import _run_due_forecast_arena_cycle, _forecast_arena_scheduler_snapshot
+
+        with (
+            patch("v6_app.HEAVY.reserve", return_value=nullcontext()),
+            patch("v6.arena_job.run_once", return_value={
+                "job_status": "issued",
+                "cycle_id": "cycle-arima-failed",
+                "arima_status": "unavailable",
+                "arima_reason": "arima_no_converged_candidate",
+            }),
+        ):
+            retry = _run_due_forecast_arena_cycle()
+
+        state = _forecast_arena_scheduler_snapshot()
+        self.assertIsNone(retry)
+        self.assertEqual(state["status"], "degraded")
+        self.assertIn("arima_no_converged_candidate", state["reason"])
 
     def test_arena_job_does_not_fetch_when_database_lease_is_held(self):
         self.lease_store.acquire_lease.return_value = False

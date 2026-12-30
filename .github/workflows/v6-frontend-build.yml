@@ -4,6 +4,8 @@ on:
     branches: [v6-development]
     paths:
       - "frontend/**"
+      - "v6/synthetic_archive.py"
+      - "v6/synthetic_api.py"
       - ".github/workflows/v6-frontend-build.yml"
   pull_request:
     branches: [v6-development]

@@ -63,7 +63,7 @@ jobs:
             if [ -n "$response" ] && printf '%s' "$response" | jq -e '
               .status == "available" and
               .provider_selection == "currency_derived" and
-              .provider_family as $family | ($family == "currency_derived_cross_rate" or $family == "currency_derived_dukascopy") and
+              (.provider_family == "currency_derived_cross_rate" or .provider_family == "currency_derived_dukascopy") and
               (.price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" or .price_basis == "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint") and
               (.candles | type == "array" and length > 0) and
               (.candles[-1].is_complete == true) and

@@ -209,3 +209,30 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .chart-hover-change{margin-left:auto;font:700 9px 'DM Mono',monospace}
 .chart-hover-change.up{color:#7ed7b7}.chart-hover-change.down{color:#ec8990}
 @media(max-width:560px){.chart-hover-strip{gap:8px}.chart-hover-time{width:100%;min-width:0}.chart-hover-change{margin-left:0}}
+
+.research-result{display:grid;gap:12px;margin-top:9px}
+.result-section{display:grid;gap:9px;padding:11px;border:1px solid #263744;border-radius:8px;background:#0b151f}
+.result-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.result-section-head strong{color:#dce8ef;font-size:11px}
+.result-section-head span{color:#8297a8;font:9px 'DM Mono',monospace;text-align:right}
+.result-table-wrap{width:100%;overflow-x:auto;border:1px solid #263744;border-radius:7px}
+.result-table{width:100%;border-collapse:collapse;min-width:680px;background:#0c1721}
+.result-table th{padding:8px 9px;background:#13222d;color:#8196a7;font:700 8px 'DM Mono',monospace;text-align:right;white-space:nowrap}
+.result-table th:first-child,.result-table td:first-child{text-align:left}
+.result-table td{padding:9px;border-top:1px solid #20303d;color:#b7c8d3;font:9px 'DM Mono',monospace;text-align:right;white-space:nowrap}
+.result-table td strong{display:block;color:#e1ebf0;font:700 9px 'DM Mono',monospace}
+.result-table td small{display:block;margin-top:4px;color:#718697;font:8px 'DM Mono',monospace}
+.result-table.compact{min-width:420px}
+.skill-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.skill-row span{padding:6px 8px;border:1px solid #263744;border-radius:6px;background:#101d28;color:#92a8b8;font:8px 'DM Mono',monospace}
+.reliability-table{display:grid;gap:7px}
+.reliability-table>strong{color:#c9d8e1;font-size:9px}
+.probability-result-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.probability-result{display:grid;gap:7px;padding:11px;border:1px solid #263744;border-radius:8px;background:#0c1721}
+.probability-result span{color:#90a5b4;font-size:9px}
+.probability-result strong{color:#e3edf2;font:700 19px 'DM Mono',monospace}
+.probability-result.buy strong{color:#83dfbd}.probability-result.sell strong{color:#ee9096}.probability-result.hold strong{color:#c0ced8}
+.probability-track{height:5px;overflow:hidden;border-radius:99px;background:#253541}
+.probability-track i{display:block;height:100%;border-radius:99px;background:#6bc8a7}
+.probability-result.sell .probability-track i{background:#da7e86}.probability-result.hold .probability-track i{background:#71879a}
+@media(max-width:640px){.probability-result-grid{grid-template-columns:1fr}.result-section-head{align-items:flex-start;flex-direction:column}.skill-row{gap:5px}}

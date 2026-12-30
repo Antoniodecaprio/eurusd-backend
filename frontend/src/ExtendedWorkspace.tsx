@@ -39,6 +39,152 @@ function SourceRows({ value }: { value: Record<string, any> }) {
   return <div className="source-list">{rows.map(([name, status]) => <div className="source-row" key={name}><span>{name.replace(/_/g, ' ')}</span><Tag value={status}/></div>)}</div>;
 }
 
+
+type ScoreEntry = { name: string; metrics: Record<string, any>; sample?: number; status?: string };
+function readMetric(metrics: Record<string, any>, keys: string[], scale = 1) {
+  for (const key of keys) {
+    const value = metrics?.[key];
+    if (value !== undefined && value !== null && Number.isFinite(Number(value))) return Number(value) * scale;
+  }
+  return null;
+}
+function pctText(value: number | null) {
+  return value === null ? '—' : (value * 100).toFixed(1) + '%';
+}
+function ScoreTable({ entries, priceScale = 1 }: { entries: ScoreEntry[]; priceScale?: number }) {
+  if (!entries.length) return <p className="tiny-note">No scored model rows were returned.</p>;
+  return <div className="result-table-wrap"><table className="result-table">
+    <thead><tr><th>Model</th><th>n</th><th>MAE (pips)</th><th>RMSE (pips)</th><th>Brier</th><th>Log loss</th><th>90% cover</th><th>Direction</th></tr></thead>
+    <tbody>{entries.map((entry) => {
+      const m = entry.metrics || {};
+      const mae = readMetric(m, ['mae_pips', 'mae_return_pips']) ?? readMetric(m, ['mae'], priceScale);
+      const rmse = readMetric(m, ['rmse_pips', 'rmse_return_pips']) ?? readMetric(m, ['rmse'], priceScale);
+      const coverage = readMetric(m, ['coverage_90', 'interval_90_coverage']);
+      const direction = readMetric(m, ['directional_accuracy']);
+      const sample = entry.sample ?? m.n ?? m.scored_count ?? m.effective_independent_count ?? m.evaluated_origins ?? '—';
+      return <tr key={entry.name}>
+        <td><strong>{entry.name.replace(/_/g, ' ')}</strong>{entry.status && <small>{entry.status.replace(/_/g, ' ')}</small>}</td>
+        <td>{sample}</td><td>{fmt(mae, 2)}</td><td>{fmt(rmse, 2)}</td>
+        <td>{fmt(readMetric(m, ['brier_score']), 4)}</td><td>{fmt(readMetric(m, ['log_loss']), 4)}</td>
+        <td>{pctText(coverage)}</td><td>{pctText(direction)}</td>
+      </tr>;
+    })}</tbody>
+  </table></div>;
+}
+function ReliabilityTable({ bins }: { bins: any[] }) {
+  if (!Array.isArray(bins) || !bins.length) return null;
+  return <div className="reliability-table"><strong>Probability reliability by bin</strong>
+    <div className="result-table-wrap"><table className="result-table compact">
+      <thead><tr><th>Forecast bin</th><th>Mean probability</th><th>Observed frequency</th><th>n</th></tr></thead>
+      <tbody>{bins.map((bin, index) => <tr key={index}>
+        <td>{fmt(bin.lower * 100, 0)}–{fmt(bin.upper * 100, 0)}%</td>
+        <td>{pctText(Number.isFinite(Number(bin.mean_probability)) ? Number(bin.mean_probability) : null)}</td>
+        <td>{pctText(Number.isFinite(Number(bin.observed_frequency)) ? Number(bin.observed_frequency) : null)}</td>
+        <td>{bin.n ?? '—'}</td>
+      </tr>)}</tbody>
+    </table></div>
+  </div>;
+}
+function ResearchResults({ kind, result }: { kind: string; result: Record<string, any> }) {
+  if (!result) return null;
+  if (['queued', 'computing'].includes(String(result.status))) return <div className="inline-warning">Research job {result.status}. {result.reason || 'The V6 queue is still processing this request.'} <Details title="Queue state and workload" value={{ job: result.job, queue: result.queue, workload: result.workload }}/></div>;
+  if (kind === 'outcomes') {
+    const p = result.probabilities || {};
+    const values = [
+      { name: 'BUY first passage', value: Number(p.buy), tone: 'buy' },
+      { name: 'SELL first passage', value: Number(p.sell), tone: 'sell' },
+      { name: 'HOLD / neither barrier', value: Number(p.hold), tone: 'hold' },
+    ];
+    return <div className="research-result">
+      <div className="probability-result-grid">{values.map((item) => <div className={'probability-result ' + item.tone} key={item.name}>
+        <span>{item.name}</span><strong>{Number.isFinite(item.value) ? pctText(item.value) : '—'}</strong>
+        <div className="probability-track"><i style={{ width: (Number.isFinite(item.value) ? Math.max(0, Math.min(1, item.value)) * 100 : 0) + '%' }}/></div>
+      </div>)}</div>
+      <p className="tiny-note">{result.calibration_status || 'Model-conditional'} · {result.simulations ?? '—'} simulations. Sampling error excludes model and parameter uncertainty.</p>
+      <Details title="Barrier definitions, standard errors and limitations" value={{ event_definition: result.event_definition, monte_carlo_sampling_error: result.monte_carlo_sampling_error, limitations: result.limitations }}/>
+    </div>;
+  }
+  if (kind === 'adaptive') {
+    const horizons = result.horizons || {};
+    return <div className="research-result">
+      {Object.entries(horizons).map(([horizon, raw]: [string, any]) => {
+        const adaptive = raw.adaptive_model || {};
+        const baseline = raw.random_walk_baseline || {};
+        const entries = [
+          { name: 'Adaptive · ' + horizon + ' bars', metrics: adaptive },
+          { name: 'Zero-return random walk · ' + horizon + ' bars', metrics: baseline },
+        ];
+        const skill = raw.skill_vs_random_walk || {};
+        return <section className="result-section" key={horizon}>
+          <div className="result-section-head"><strong>Horizon: {horizon} bars</strong><span>{raw.outer_origins_scored ?? adaptive.n ?? '—'} scored outer origins · {raw.tuning_failures ?? 0} tuning failures</span></div>
+          <ScoreTable entries={entries}/>
+          <div className="skill-row"><span>MAE skill {pctText(skill.mae_skill)}</span><span>RMSE skill {pctText(skill.rmse_skill)}</span><span>Brier skill {pctText(skill.brier_skill)}</span></div>
+          <ReliabilityTable bins={raw.probability_calibration?.reliability_bins}/>
+          <Details title="Configuration selection and calibration methods" value={{ selected_configuration_counts: raw.selected_configuration_counts, calibration: raw.probability_calibration }}/>
+        </section>;
+      })}
+      <Details title="Validation design, source and timings" value={{ validation_design: result.validation_design, training_policy: result.training_policy, candidate_grid: result.candidate_grid, data: result.data, timings_ms: result.timings_ms }}/>
+    </div>;
+  }
+  if (kind === 'benchmarks') {
+    const models = result.models || {};
+    const entries = Object.entries(models).map(([name, raw]: [string, any]) => ({
+      name,
+      metrics: raw.metrics || raw.versus_zero_return_ewma?.candidate || {},
+      sample: raw.metrics?.n,
+      status: raw.versus_zero_return_ewma?.promotion_eligible === true ? 'promotion gate passed' : 'research only',
+    }));
+    return <div className="research-result">
+      <div className="result-section-head"><strong>H1 · {result.horizon_bars ?? 72}-bar mathematical benchmark</strong><span>{result.origin_count_available ?? '—'} origins available</span></div>
+      <ScoreTable entries={entries}/>
+      <div className="skill-row"><span>Training candles: {result.origins?.minimum_training_candles ?? '—'}</span><span>Final holdout released: {result.origins?.final_holdout_released ? 'yes' : 'no'}</span><span>Overlap: {result.origins?.target_windows_overlap ? 'yes' : 'no'}</span></div>
+      <Details title="Zero-return and historical-prevalence reference metrics" value={{ zero_return_baseline: result.zero_return_baseline, historical_prevalence_baseline: result.historical_prevalence_baseline }}/>
+      <Details title="Bootstrap, promotion gates and holdout policy" value={result.methodology}/>
+    </div>;
+  }
+  if (kind === 'walkforward') {
+    const horizons = result.horizons || {};
+    return <div className="research-result">
+      {Object.entries(horizons).map(([horizon, raw]: [string, any]) => {
+        const models = raw.models || {};
+        const entries = Object.entries(models).map(([name, metrics]: [string, any]) => ({ name, metrics: metrics || {} }));
+        return <section className="result-section" key={horizon}>
+          <div className="result-section-head"><strong>{horizon}-bar walk-forward</strong><span>{raw.origins_attempted ?? '—'} origins attempted</span></div>
+          <ScoreTable entries={entries}/>
+          <div className="skill-row"><span>OU availability: {pctText(raw.ou_operational_availability?.availability_rate)}</span><span>OU common origins: {raw.ou_vs_random_walk_common_origins?.common_origin_count ?? '—'}</span><span>OU rejections: {Object.values(raw.ou_rejections || {}).reduce((sum: number, value: any) => sum + Number(value || 0), 0)}</span></div>
+          <Details title="Volatility forecast QLIKE and paired OU/RW comparison" value={{ volatility_validation: raw.volatility_validation, drift_vs_random_walk_common_origins: raw.drift_vs_random_walk_common_origins, ou_vs_random_walk_common_origins: raw.ou_vs_random_walk_common_origins, ou_rejections: raw.ou_rejections }}/>
+        </section>;
+      })}
+      <Details title="Walk-forward methodology and data source" value={{ validation_method: result.validation_method, training_window: result.training_window, first_timestamp: result.first_timestamp, last_timestamp: result.last_timestamp, data: result.data, limitations: result.limitations }}/>
+    </div>;
+  }
+  if (kind === 'arima') {
+    const entries = [
+      { name: 'ARIMA', metrics: result.arima || {}, sample: result.successful_origins },
+      { name: 'Random walk', metrics: result.random_walk_baseline || {}, sample: result.successful_origins },
+    ];
+    return <div className="research-result">
+      <div className="result-section-head"><strong>{result.horizon_bars ?? '—'}-bar ARIMA comparison</strong><span>{result.successful_origins ?? 0}/{result.requested_origins ?? 0} origins scored</span></div>
+      <ScoreTable entries={entries} priceScale={10000}/>
+      <div className="skill-row"><span>ARIMA MAE skill vs RW: {pctText(result.arima_mae_skill_vs_random_walk)}</span><span>90% interval width: {fmt(result.arima?.interval_90_mean_width_pips, 1)} pips</span><span>Failed origins: {result.failed_origins ?? '—'}</span></div>
+      <Details title="Interval and volatility challenger" value={{ garch_volatility_challenger: result.garch_volatility_challenger, failures: result.failures, interpretation: result.interpretation }}/>
+    </div>;
+  }
+  if (kind === 'msm') {
+    const entries = [
+      { name: 'Markov switching', metrics: result.msm || {}, sample: result.successful_origins },
+      { name: 'Random walk', metrics: result.random_walk_baseline || {}, sample: result.successful_origins },
+    ];
+    return <div className="research-result">
+      <div className="result-section-head"><strong>{result.horizon_bars ?? '—'}-bar regime-switching comparison</strong><span>{result.successful_origins ?? 0}/{result.requested_origins ?? 0} origins scored</span></div>
+      <ScoreTable entries={entries} priceScale={10000}/>
+      <div className="skill-row"><span>MSM MAE skill vs RW: {pctText(result.msm_mae_skill_vs_random_walk)}</span><span>90% interval coverage: {pctText(result.msm?.interval_90_coverage)}</span><span>Failed origins: {result.failed_origins ?? '—'}</span></div>
+      <Details title="Regime stability and fitting runtime" value={{ regime_stability: result.regime_stability, runtime: result.runtime, workload: result.workload, failures: result.failures }}/>
+    </div>;
+  }
+  return <div className="research-result"><div className="result-section-head"><strong>{result.status || 'Research result'}</strong><span>{result.successful_origins ?? result.origins_scored ?? result.n ?? '—'} scored observations</span></div><Details title="Full result and diagnostics" value={result}/></div>;
+}
+
 export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingKey, onRun }: Props) {
   if (tab === 'Macro') {
     const macro = data.macro || {};
@@ -144,7 +290,8 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
           <div className="extended-run-icon"><BarChart3 size={17}/></div><div className="extended-run-copy"><strong>{check.title}</strong><p>{check.note}</p></div>
           <button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun(check.key, check.path)}><Play size={14}/>{loadingKey === check.key ? 'Running…' : loadingKey ? 'Wait for current run' : 'Run test'}</button>
           {runErrors[check.key] && <div className="inline-warning"><AlertTriangle size={14}/>{runErrors[check.key]}</div>}
-          {runs[check.key] && <Details title="Latest result and diagnostics" value={runs[check.key]}/>}
+          {runs[check.key] && <ResearchResults kind={check.key} result={runs[check.key]}/>}
+          {runs[check.key] && <Details title="Raw API response and full diagnostics" value={runs[check.key]}/>}
         </article>)}</div>
       </Panel>
       <div className="two-column">

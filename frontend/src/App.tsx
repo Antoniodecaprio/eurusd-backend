@@ -31,7 +31,7 @@ const CURRENCY_DERIVED_ROUTES: Record<string, string> = {
 const NAV: { name: Tab; label: string; icon: typeof LayoutDashboard; description: string }[] = [
   { name: 'Overview', label: 'Overview', icon: LayoutDashboard, description: 'System and market conditions' },
   { name: 'Forecast', label: 'Forecast', icon: Activity, description: 'Probabilistic price paths and decision evidence' },
-  { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Currency-derived EUR/USD candles and technical studies' },
+  { name: 'Charts', label: 'Charts', icon: CandlestickChart, description: 'Switch between currency-derived, Twelve Data and Dukascopy EUR/USD candles' },
   { name: 'Intelligence', label: 'Intelligence', icon: BrainCircuit, description: 'Currency strength and autonomous model health' },
   { name: 'Research', label: 'Research', icon: FlaskConical, description: 'Forecast Arena, validation and model scores' },
   { name: 'Macro', label: 'Macro', icon: Globe2, description: 'Economic releases, rates and source-stamped macro context' },
@@ -348,7 +348,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       {hoverBar && <span className={'chart-hover-change ' + (hoverBar.close >= hoverBar.open ? 'up' : 'down')}>{hoverBar.close >= hoverBar.open ? '+' : ''}{((hoverBar.close - hoverBar.open) / 0.0001).toFixed(1)} pips</span>}
     </div>}
     <div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/>
-    <div className="chart-credit">V6 market data &amp; analysis · Render API · Chart engine: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Lightweight Charts</a></div>
+    <div className="chart-credit">V6 custom chart workspace · selected-source candles and V6-calculated studies</div>
   </div>;
 }
 
@@ -361,6 +361,7 @@ function App() {
   const [forecastTf, setForecastTf] = useState('H1');
   const [forecastHorizon, setForecastHorizon] = useState('72');
   const [chartTf, setChartTf] = useState('H1');
+  const [chartProvider, setChartProvider] = useState('currency_derived');
   const [chartRoute, setChartRoute] = useState('GBP');
   const [chartRange, setChartRange] = useState('1W');
   const [showEma20, setShowEma20] = useState(true);
@@ -409,9 +410,9 @@ function App() {
         if (!fetched.data) throw new Error(fetched.error || 'Forecast path unavailable');
         result = fetched.data;
       } else if (tab === 'Charts') {
-        const query = '?route=' + encodeURIComponent(chartRoute) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
+        const query = '?provider=' + encodeURIComponent(chartProvider) + '&route=' + encodeURIComponent(chartRoute) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
         const fetched = await safeRequest('/api/v6/synthetic-fx/chart-analysis' + query);
-        if (!fetched.data) throw new Error(fetched.error || 'Currency-derived chart analysis unavailable');
+        if (!fetched.data) throw new Error(fetched.error || labelize(chartProvider) + ' chart analysis unavailable');
         // Keep both slots on the same immutable response while the view uses its
         // candle and analysis subcontracts. This prevents a second provider fetch.
         result = { candles: fetched.data, analysis: fetched.data, errors: { candles: null, analysis: null } };
@@ -772,9 +773,16 @@ function App() {
         </section>}
 
         {activeTab === 'Charts' && <section className="workspace-view">
-          <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-route">CURRENCY-DERIVED ROUTE</label><select id="chart-route" value={chartRoute} onChange={(event) => setChartRoute(event.target.value)}>{Object.entries(CURRENCY_DERIVED_ROUTES).map(([route, formula]) => <option key={route} value={route}>{route} · {formula}</option>)}</select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
-          {chart?.candles && <div className="chart-source-strip"><span>Currency-derived route: <b>{chart.candles.route || chartRoute}</b></span><span>{chart.candles.route_formula || CURRENCY_DERIVED_ROUTES[chartRoute]}</span><span>{chart.candles.completed_candle_count ?? chart.candles.candle_count ?? candles.length} completed bars</span><span>{chart.candles.model_eligible_candle_count ?? 0} model-eligible bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span><span>Latest candle: {chart.candles.latest_candle_time ? localTime(chart.candles.latest_candle_time) : '—'}</span><span>Archive read: {localTime(chart.candles.retrieved_at_utc)}</span></div>}
-          {chart?.candles && <div className="inline-warning">These are reconstructed EUR/USD midpoint candles from the existing currency-derived archive, not broker Bid/Ask quotes. The GBP, JPY and CHF routes share the same BiQuote feed, so their agreement is not independent confirmation. Trading and execution remain disabled.</div>}
+          <div className="control-bar">
+            <div className="control-group"><label htmlFor="chart-source">DATA SOURCE</label><select id="chart-source" value={chartProvider} onChange={(event) => setChartProvider(event.target.value)}><option value="currency_derived">Currency-derived candles</option><option value="twelve_data">Twelve Data</option><option value="dukascopy">Dukascopy</option></select></div>
+            <div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option disabled={chartProvider === 'dukascopy'}>H4</option><option disabled={chartProvider === 'dukascopy'}>D1</option></select></div>
+            {chartProvider === 'currency_derived' && <div className="control-group"><label htmlFor="chart-route">DERIVED ROUTE</label><select id="chart-route" value={chartRoute} onChange={(event) => setChartRoute(event.target.value)}>{Object.entries(CURRENCY_DERIVED_ROUTES).map(([route, formula]) => <option key={route} value={route}>{route} · {formula}</option>)}</select></div>}
+            <button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button>
+          </div>
+          {chart?.candles && <div className="chart-source-strip"><span>ACTIVE SOURCE: <b>{chart.candles.provider || chart.candles.source_provider || labelize(chartProvider)}</b></span>{chartProvider === 'currency_derived' && <><span>Route: {chart.candles.route || chartRoute}</span><span>{chart.candles.route_formula || CURRENCY_DERIVED_ROUTES[chartRoute]}</span></>}<span>{chart.candles.completed_candle_count ?? chart.candles.candle_count ?? candles.length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span><span>Latest candle: {chart.candles.latest_candle_time ? localTime(chart.candles.latest_candle_time) : '—'}</span><span>Retrieved: {localTime(chart.candles.retrieved_at_utc)}</span><span>Cache: {labelize(chart.candles.source_cache_status || 'not reported')}</span></div>}
+          {chart?.candles && chartProvider === 'currency_derived' && <div className="inline-warning">These are reconstructed EUR/USD midpoint candles from the currency-derived archive, not broker Bid/Ask quotes. GBP, JPY and CHF routes share the same BiQuote component feed, so route agreement is not independent confirmation. Trading and execution remain disabled.</div>}
+          {chart?.candles && chartProvider === 'twelve_data' && <div className="inline-warning">Twelve Data provider OHLC is displayed exactly as a separate source. These are research candles, not executable broker Bid/Ask quotes. No fallback source is mixed into this chart.</div>}
+          {chart?.candles && chartProvider === 'dukascopy' && <div className="inline-warning">Dukascopy historical midpoint candles are formed from same-timestamp Bid/Ask ticks. Quote-update counts are not traded volume. Historical tick retrieval is not a live executable quote stream.</div>}
           {!chart && !loadingTab && <Empty title="Currency-derived chart workspace" body="Choose a timeframe and currency-cross reconstruction route, then load the archived derived EUR/USD candles. No TradingView market data or provider fallback is used in this chart."/>}
           {chart && <><Panel title="EUR/USD currency-derived price chart" note="Pan, zoom, pinch and inspect the archived cross-rate candles with the crosshair">
               <div className="chart-range-toolbar"><span>VISIBLE WINDOW</span><div>{['1D', '1W', '1M', '3M', 'ALL'].map((range) => <button key={range} className={chartRange === range ? 'active' : ''} onClick={() => setChartRange(range)}>{range}</button>)}</div></div>

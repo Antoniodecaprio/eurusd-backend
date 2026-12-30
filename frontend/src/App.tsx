@@ -328,13 +328,14 @@ function App() {
     try {
       let result: Json = {};
       if (tab === 'Overview') {
-        const [health, status, quality, aire] = await Promise.all([
+        const [health, status, quality, aire, snapshot] = await Promise.all([
           safeRequest('/health'), safeRequest('/v6/status'),
           safeRequest('/v6/market-quality'), safeRequest('/v6/aire/health'),
+          safeRequest('/v6/market-snapshot-lite?timeframes=H1&limit=2'),
         ]);
-        result = { health: health.data, status: status.data, quality: quality.data, aire: aire.data,
-          errors: { health: health.error, status: status.error, quality: quality.error, aire: aire.error } };
-        if (![health, status, quality, aire].some((item) => item.data)) throw new Error([health, status, quality, aire].map((item) => item.error).filter(Boolean).join(' · ') || 'No V6 service response');
+        result = { health: health.data, status: status.data, quality: quality.data, aire: aire.data, latestMarket: snapshot.data,
+          errors: { health: health.error, status: status.error, quality: quality.error, aire: aire.error, latestMarket: snapshot.error } };
+        if (![health, status, quality, aire, snapshot].some((item) => item.data)) throw new Error([health, status, quality, aire, snapshot].map((item) => item.error).filter(Boolean).join(' · ') || 'No V6 service response');
       } else if (tab === 'Forecast') {
         const path = '/v6/forecast-path?timeframe=' + encodeURIComponent(forecastTf) +
           '&horizon_bars=' + encodeURIComponent(forecastHorizon) + '&simulations=1000';
@@ -593,6 +594,28 @@ function App() {
             <MetricCard label="FORECAST ARENA" value={overview?.status?.forecast_arena_enabled ? 'Enabled' : '—'} note={overview?.status?.aire_runtime_enabled ? 'AIRE runtime enabled' : 'Runtime status unavailable'}/>
             <MetricCard label="BROKER EXECUTION" value="Disabled" note="Research and manual review only" tone="warn"/>
           </div>
+          <Panel title="Latest H1 research-feed observation" note="Completed provider candle close · not a broker bid/ask quote">
+            {(() => {
+              const snapshot = overview?.latestMarket || {};
+              const item = snapshot.timeframes?.H1 || {};
+              const metadata = item.metadata || {};
+              const quality = metadata.quality || {};
+              const rows = item.candles || [];
+              const latest = rows.filter((candle: any) => candle && candle.time && Number.isFinite(Number(candle.close))).slice(-1)[0];
+              const stale = Boolean(metadata.stale_cache_fallback || quality.stale || quality.source_cache_fallback);
+              return latest ? <div className="latest-market-observation">
+                <div className="latest-market-price"><span>EUR / USD</span><strong>{price(latest.close)}</strong><small>{labelize(item.status || 'unknown')} · H1 completed close</small></div>
+                <div className="latest-market-meta">
+                  <div><small>PROVIDER</small><b>{metadata.source || 'Unknown source'}</b></div>
+                  <div><small>BAR TIME</small><b>{localTime(latest.time)}</b></div>
+                  <div><small>BAR AGE</small><b>{ageText(quality.age_seconds)}</b></div>
+                  <div><small>RETRIEVED</small><b>{localTime(metadata.retrieved_at_utc || snapshot.retrieved_at_utc)}</b></div>
+                  <div><small>FEED QUALITY</small><StatusTag value={stale ? 'stale fallback' : quality.ready === true ? 'ready' : item.status || 'unknown'}/></div>
+                  <div><small>LAST CANDLE RANGE</small><b>{price(latest.low)} – {price(latest.high)}</b></div>
+                </div>
+              </div> : <div className="empty-state"><Clock3 size={20}/><strong>H1 reference observation unavailable</strong><p>{item.error || overview?.errors?.latestMarket || 'No completed H1 research-feed candle was returned.'}</p></div>;
+            })()}
+          </Panel>
           <SectionHeading title="Market-data readiness" note="Four supported horizons, each reported independently" action={<span className="micro-label">SOURCE QUALITY ≠ FORECAST ACCURACY</span>}/>
           {overview?.quality && <div className="timeframe-grid">{['M15', 'H1', 'H4', 'D1'].map((tf) => {
             const item = qualityRows[tf] || {};

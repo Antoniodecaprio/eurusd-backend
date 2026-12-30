@@ -236,3 +236,14 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .probability-track i{display:block;height:100%;border-radius:99px;background:#6bc8a7}
 .probability-result.sell .probability-track i{background:#da7e86}.probability-result.hold .probability-track i{background:#71879a}
 @media(max-width:640px){.probability-result-grid{grid-template-columns:1fr}.result-section-head{align-items:flex-start;flex-direction:column}.skill-row{gap:5px}}
+
+.latest-market-observation{display:grid;grid-template-columns:minmax(170px,.8fr) minmax(0,2fr);gap:18px;align-items:center}
+.latest-market-price{display:grid;gap:7px;padding:12px 14px;border:1px solid #263b47;border-radius:9px;background:linear-gradient(135deg,#10231f,#101a27)}
+.latest-market-price>span{color:#8fa7b7;font:700 9px 'DM Mono',monospace;letter-spacing:.1em}
+.latest-market-price>strong{color:#e3f1f0;font:700 29px 'DM Mono',monospace;letter-spacing:-.04em}
+.latest-market-price>small{color:#83cbb2;font:9px 'DM Mono',monospace}
+.latest-market-meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.latest-market-meta>div{display:grid;gap:5px;min-width:0}
+.latest-market-meta small{color:#768e9f;font:700 8px 'DM Mono',monospace;letter-spacing:.06em}
+.latest-market-meta b{overflow-wrap:anywhere;color:#c2d1da;font:10px 'DM Mono',monospace}
+@media(max-width:760px){.latest-market-observation{grid-template-columns:1fr}.latest-market-meta{grid-template-columns:repeat(2,minmax(0,1fr))}.latest-market-price>strong{font-size:25px}}

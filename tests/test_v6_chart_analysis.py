@@ -122,6 +122,18 @@ class UnifiedChartContractTests(unittest.TestCase):
         self.assertEqual(rows[-1]["time"], result["as_of_candle"])
         self.assertEqual(result["data_quality"]["canonical_chart_candle_count"], len(rows))
 
+    def test_five_thousand_completed_candles_keep_full_indicator_series(self):
+        payload = ChartAnalysisTests()._payload(count=5000)
+        payload["candles"] = payload["candles"][:-1]
+        payload["forming_candle"] = None
+        payload["latest_candle_is_forming"] = False
+        result = analyse_chart_candles(payload)
+        self.assertEqual(result["completed_candle_count"], 5000)
+        self.assertEqual(len(result["indicator_series"]), 5000)
+        self.assertEqual(result["indicator_series_cap"], 5000)
+        self.assertIsNotNone(result["indicator_series"][-1]["rsi14"])
+        self.assertIsNotNone(result["indicator_series"][-1]["macd_histogram"])
+
     def test_forming_candle_is_returned_for_display_but_not_in_indicator_series(self):
         result = analyse_chart_candles(self.payload)
         self.assertTrue(result["latest_candle_is_forming"])

@@ -138,9 +138,9 @@ function JsonDetails({ title, value }: { title: string; value: unknown }) {
 }
 
 
-function StudyChart({ title, values, color, lower, upper }: {
+function StudyChart({ title, values, color, lower, upper, visibleBars = null }: {
   title: string; values: Array<{ time: string; value: number | null | undefined }>;
-  color: string; lower?: number; upper?: number;
+  color: string; lower?: number; upper?: number; visibleBars?: number | null;
 }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -156,12 +156,21 @@ function StudyChart({ title, values, color, lower, upper }: {
       handleScale: { mouseWheel: true, pinch: true },
     });
     const series = chart.addSeries(LineSeries, { color, lineWidth: 2, lastValueVisible: true, priceLineVisible: false });
-    series.setData(values.filter((item) => item.time && item.value !== null && item.value !== undefined && Number.isFinite(Number(item.value))).map((item) => ({ time: chartTime(item.time), value: Number(item.value) })).sort((a, b) => Number(a.time) - Number(b.time)) as any);
+    const rows = values.filter((item) => item.time && item.value !== null && item.value !== undefined && Number.isFinite(Number(item.value)))
+      .map((item) => ({ time: chartTime(item.time), value: Number(item.value) }))
+      .sort((a, b) => Number(a.time) - Number(b.time));
+    series.setData(rows as any);
     if (lower !== undefined) series.createPriceLine({ price: lower, color: '#8b7770', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: String(lower) });
     if (upper !== undefined) series.createPriceLine({ price: upper, color: '#8b7770', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: String(upper) });
     chart.timeScale().fitContent();
+    if (visibleBars && visibleBars > 0 && rows.length) {
+      chart.timeScale().setVisibleLogicalRange({
+        from: Math.max(0, rows.length - visibleBars),
+        to: rows.length - 1,
+      });
+    }
     return () => chart.remove();
-  }, [values, color, lower, upper]);
+  }, [values, color, lower, upper, visibleBars]);
   return <section className="study-panel"><div className="study-title">{title}<span>V6 calculated · completed candles</span></div><div ref={host} className="study-chart-host"/></section>;
 }
 
@@ -786,7 +795,7 @@ function App() {
               <div className="chart-range-toolbar"><span>VISIBLE WINDOW</span><div>{['1D', '1W', '1M', '3M', 'ALL'].map((range) => <button key={range} className={chartRange === range ? 'active' : ''} onClick={() => setChartRange(range)}>{range}</button>)}</div></div>
               {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={indicatorRows} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200} showBollinger={showBollinger} showKeltner={showKeltner} showDonchian={showDonchian} showSar={showSar} showSma={showSma} showWma={showWma} showIchimoku={showIchimoku} showVwap={showVwap} levels={structureLevels} visibleBars={chartVisibleBars}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
               {chart.analysis && <div className="indicator-controls"><span className="micro-label">TREND</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label><span className="micro-label">CHANNELS</span><label><input type="checkbox" checked={showBollinger} onChange={(event) => setShowBollinger(event.target.checked)}/> Bollinger</label><label><input type="checkbox" checked={showKeltner} onChange={(event) => setShowKeltner(event.target.checked)}/> Keltner</label><label><input type="checkbox" checked={showDonchian} onChange={(event) => setShowDonchian(event.target.checked)}/> Donchian</label><label><input type="checkbox" checked={showSar} onChange={(event) => setShowSar(event.target.checked)}/> Parabolic SAR</label><label><input type="checkbox" checked={showSma} onChange={(event) => setShowSma(event.target.checked)}/> SMA 20/50</label><label><input type="checkbox" checked={showWma} onChange={(event) => setShowWma(event.target.checked)}/> WMA 20</label><label><input type="checkbox" checked={showIchimoku} onChange={(event) => setShowIchimoku(event.target.checked)}/> Ichimoku (unshifted spans)</label><label><input type="checkbox" checked={showVwap} onChange={(event) => setShowVwap(event.target.checked)}/> Rolling VWAP (if volume)</label></div>}
-              {chart.analysis && <div className="study-grid"><StudyChart title="RSI · 14" values={rsiStudy} color="#b78ee8" lower={30} upper={70}/><StudyChart title="MACD histogram" values={macdStudy} color="#68a7d5"/><StudyChart title="ADX · 14" values={adxStudy} color="#d5ad68" lower={20} upper={25}/><StudyChart title="Stochastic · 14" values={stochasticStudy} color="#75c5bc" lower={20} upper={80}/><StudyChart title="CCI · 20" values={cciStudy} color="#d18b72" lower={-100} upper={100}/></div>}
+              {chart.analysis && <div className="study-grid"><StudyChart title="RSI · 14" values={rsiStudy} color="#b78ee8" lower={30} upper={70} visibleBars={chartVisibleBars}/><StudyChart title="MACD histogram" values={macdStudy} color="#68a7d5" visibleBars={chartVisibleBars}/><StudyChart title="ADX · 14" values={adxStudy} color="#d5ad68" lower={20} upper={25} visibleBars={chartVisibleBars}/><StudyChart title="Stochastic · 14" values={stochasticStudy} color="#75c5bc" lower={20} upper={80} visibleBars={chartVisibleBars}/><StudyChart title="CCI · 20" values={cciStudy} color="#d18b72" lower={-100} upper={100} visibleBars={chartVisibleBars}/></div>}
               <div className="chart-legend"><span><i className="legend-up"/>Bullish candle</span><span><i className="legend-down"/>Bearish candle</span></div>
             </Panel>
             {chart.analysis && <><SectionHeading title="Technical analysis" note="Causal indicators calculated from completed OHLC candles"/>

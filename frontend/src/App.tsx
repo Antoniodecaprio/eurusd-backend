@@ -310,7 +310,7 @@ function App() {
         result = { history: history.data, leaderboard: leaderboard.data, errors: { history: history.error, leaderboard: leaderboard.error } };
         if (!history.data && !leaderboard.data) throw new Error([history.error, leaderboard.error].filter(Boolean).join(' · ') || 'Research records unavailable');
       } else if (tab === 'Macro') {
-        const [macro, market] = await Promise.all([safeRequest('/v6/macro-context?days=7'), safeRequest('/v6/market-snapshot-lite?timeframe=H1')]);
+        const [macro, market] = await Promise.all([safeRequest('/v6/macro-context?days=7'), safeRequest('/v6/market-snapshot-lite?timeframes=H1')]);
         result = { macro: macro.data, market: market.data, errors: { macro: macro.error, market: market.error } };
         if (!macro.data && !market.data) throw new Error([macro.error, market.error].filter(Boolean).join(' · ') || 'Macro context unavailable');
       } else if (tab === 'Synthetic') {

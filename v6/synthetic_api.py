@@ -278,6 +278,8 @@ def synthetic_fx_chart_analysis(
         "completed_candle_count": len(completed_candles),
         "latest_candle": latest,
         "latest_completed_candle": latest,
+        "latest_candle_time": latest.get("time") if latest else None,
+        "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
         "forming_candle": None,
         "latest_candle_is_forming": False,
         "retrieved_at_utc": retrieved_at,

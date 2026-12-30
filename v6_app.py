@@ -171,6 +171,22 @@ def _log_v6_memory_profile_once(stage: str) -> None:
 _currency_scheduler_started = False
 _currency_scheduler_lock = threading.Lock()
 
+_arena_scheduler_started = False
+_arena_scheduler_lock = threading.Lock()
+_arena_scheduler_state_lock = threading.Lock()
+_arena_scheduler_state: dict[str, Any] = {
+    "status": "initializing",
+    "reason": "Forecast Arena scheduler has not completed startup.",
+    "next_action": "Check the V6 Render staging startup log.",
+    "last_attempt_at": None,
+    "last_success_at": None,
+    "last_cycle_id": None,
+    "next_run_at": None,
+    "control_plane": "V6 Render staging process",
+    "cadence": "Every six hours at UTC boundaries while awake; catches up on the next Render Free instance wake.",
+}
+scheduler_state.init("forecast_arena", **_arena_scheduler_state)
+
 _aire_scheduler_started = False
 _aire_scheduler_lock = threading.Lock()
 _aire_scheduler_state_lock = threading.Lock()
@@ -193,6 +209,142 @@ scheduler_state.init(
     last_attempt_at=None, last_success_at=None, next_run_at=None,
     control_plane="V6 Render staging process", cadence="Hourly at :02 while the instance is awake.",
 )
+
+
+def _forecast_arena_scheduler_snapshot() -> dict[str, Any]:
+    scheduler_state.init("forecast_arena", **_arena_scheduler_state)
+    return scheduler_state.snapshot("forecast_arena")
+
+
+def _set_forecast_arena_scheduler_state(**updates: Any) -> None:
+    with _arena_scheduler_state_lock:
+        _arena_scheduler_state.update(updates)
+    scheduler_state.update("forecast_arena", **updates)
+
+
+def _next_forecast_arena_run(now: datetime) -> datetime:
+    """Return the next six-hour UTC boundary."""
+    current = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    next_hour = ((current.hour // 6) + 1) * 6
+    next_run = current.replace(minute=0, second=0, microsecond=0)
+    if next_hour >= 24:
+        return next_run.replace(hour=0) + timedelta(days=1)
+    return next_run.replace(hour=next_hour)
+
+
+def _run_due_forecast_arena_cycle() -> float | None:
+    """Run one guarded Arena cycle and report ARIMA execution status."""
+    try:
+        from v6.arena_job import run_once
+
+        _set_forecast_arena_scheduler_state(
+            status="synchronizing",
+            reason="Forecast Arena is fetching completed H1 candles and evaluating due model runs.",
+            next_action="Wait for the guarded six-hour model cycle to finish.",
+            last_attempt_at=datetime.now(timezone.utc).isoformat(),
+        )
+        with HEAVY.reserve("forecast-arena-six-hour-cycle", 220.0):
+            result = run_once()
+
+        job_status = str(result.get("job_status", "unknown"))
+        if job_status == "skipped_existing_lease":
+            _set_forecast_arena_scheduler_state(
+                status="synchronizing",
+                reason="Another Arena runner holds the database lease.",
+                next_action="Retry after the active Arena cycle releases its lease.",
+            )
+            return 300.0
+
+        if job_status == "settled_only_no_new_cycle_due":
+            _set_forecast_arena_scheduler_state(
+                status="operational",
+                reason="Matured outcomes were settled; the latest six-hour Arena cycle is still current.",
+                next_action="The scheduler will check again at the next six-hour UTC boundary.",
+                last_success_at=datetime.now(timezone.utc).isoformat(),
+            )
+            return None
+
+        if job_status == "issued":
+            arima_status = str(result.get("arima_status") or "unavailable")
+            if arima_status == "available":
+                _set_forecast_arena_scheduler_state(
+                    status="operational",
+                    reason=None,
+                    next_action="The latest Arena cycle completed and ARIMA returned a forecast.",
+                    last_success_at=datetime.now(timezone.utc).isoformat(),
+                    last_cycle_id=result.get("cycle_id"),
+                    last_arima_status=arima_status,
+                    last_arima_reason=None,
+                )
+            else:
+                reason = str(result.get("arima_reason") or "arima_forecast_unavailable")[:240]
+                _set_forecast_arena_scheduler_state(
+                    status="degraded",
+                    reason=f"ARIMA did not return an available forecast: {reason}",
+                    next_action="Inspect ARIMA candidate-fit diagnostics; the scheduler will retry at the next six-hour boundary.",
+                    last_cycle_id=result.get("cycle_id"),
+                    last_arima_status=arima_status,
+                    last_arima_reason=reason,
+                )
+            return None
+
+        reason = f"forecast_arena_unexpected_job_status:{job_status}"
+        _set_forecast_arena_scheduler_state(
+            status="degraded",
+            reason=reason,
+            next_action="Inspect the Arena job result and Render logs; retrying in 15 minutes.",
+        )
+        return 900.0
+    except HeavyGateRejected as rejection:
+        reason = f"heavy_gate_{rejection.payload.get('status', 'rejected')}"
+        _set_forecast_arena_scheduler_state(
+            status="synchronizing",
+            reason=reason,
+            next_action="Another heavy task is active or memory is tight; retrying in five minutes.",
+        )
+        logger.warning("Forecast Arena cycle deferred: %s", reason)
+        return 300.0
+    except Exception as exc:
+        reason = f"forecast_arena_scheduler_error:{type(exc).__name__}"
+        _set_forecast_arena_scheduler_state(
+            status="degraded",
+            reason=reason,
+            next_action="Inspect Render logs and Supabase connectivity; retrying in 15 minutes.",
+        )
+        logger.exception("Forecast Arena scheduler failed")
+        return 900.0
+
+
+def _forecast_arena_scheduler(_sleep=time.sleep, _max_loops: int | None = None) -> None:
+    """Run the six-hour Arena cycle on the existing V6 process, without a paid cron service."""
+    _sleep(_scheduler_startup_delay_seconds())
+    loops = 0
+    while True:
+        retry_seconds = _run_due_forecast_arena_cycle()
+        now = datetime.now(timezone.utc)
+        next_run = now + timedelta(seconds=retry_seconds) if retry_seconds else _next_forecast_arena_run(now)
+        _set_forecast_arena_scheduler_state(
+            next_run_at=next_run.isoformat(),
+            last_heartbeat_at=now.isoformat(),
+        )
+        loops += 1
+        if _max_loops is not None and loops >= _max_loops:
+            return
+        _sleep(max(1.0, (next_run - now).total_seconds()))
+
+
+def _start_forecast_arena_scheduler() -> None:
+    global _arena_scheduler_started
+    with _arena_scheduler_lock:
+        if _arena_scheduler_started:
+            return
+        _arena_scheduler_started = True
+    thread = threading.Thread(
+        target=_forecast_arena_scheduler,
+        name="v6-forecast-arena-six-hour-scheduler",
+        daemon=True,
+    )
+    thread.start()
 
 
 def _parse_utc_timestamp(value: Any) -> datetime | None:
@@ -513,6 +665,7 @@ def start_background_currency_scheduler() -> None:
     _log_v6_memory_profile("module_import_done")
     _start_currency_forecast_scheduler()
     _start_aire_reflection_scheduler()
+    _start_forecast_arena_scheduler()
     start_capture_service()
     start_bybit_stream()
     _log_v6_memory_profile("startup_done")
@@ -641,6 +794,7 @@ def status():
         "aire_scheduler_configuration_source": "V6 Render staging process; daily 02:30 UTC while awake with catch-up on the next instance wake",
         "aire_scheduler_details": _aire_scheduler_snapshot(),
         "currency_forecast_scheduler": scheduler_state.snapshot("currency_forecast"),
+        "forecast_arena_scheduler": _forecast_arena_scheduler_snapshot(),
         "synthetic_fx_capture": _safe_synthetic_capture_status(
             get_synthetic_capture_service().status()
         ),
@@ -675,6 +829,9 @@ def aire_architecture():
         "architecture_version": AIRE_VERSION,
         "status": "architecture_registered_render_process_scheduler_managed",
         "scheduler_control_plane": "Render V6 staging process",
+        "forecast_arena_scheduler_state": _forecast_arena_scheduler_snapshot()["status"],
+        "forecast_arena_scheduler_details": _forecast_arena_scheduler_snapshot(),
+        "forecast_arena_scheduler_cadence": "Every six hours at UTC boundaries while awake; catches up on the next Render Free instance wake.",
         "scheduler_state": _aire_scheduler_snapshot()["status"],
         "scheduler_status": _aire_scheduler_snapshot()["status"],
         "scheduler_reason": _aire_scheduler_snapshot()["reason"],

@@ -67,7 +67,7 @@ def test_twelve_data_chart_source_is_explicit_and_does_not_use_fallback(monkeypa
     frame = _ohlc_frame(120)
     monkeypatch.setattr("v6.twelvedata.fetch_candles", lambda *args, **kwargs: frame.copy(deep=True))
     result = synthetic_api.synthetic_fx_chart_analysis(
-        route="GBP", timeframe="H1", limit=100, provider="twelve_data",
+        route="GBP", timeframe="H1", limit=120, provider="twelve_data",
     )
     assert result["provider_family"] == "twelve_data"
     assert result["provider_selection"] == "twelve_data"

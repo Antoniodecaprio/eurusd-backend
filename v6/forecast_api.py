@@ -875,7 +875,7 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
         try:
             from .aire.store import AIREStore
             candidate_store = AIREStore()
-            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=600):
+            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=1800):
                 raise HTTPException(
                     status_code=409,
                     detail={"status": "in_progress", "reason": "arena_cycle_lease_already_held",

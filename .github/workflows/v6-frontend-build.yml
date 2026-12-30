@@ -53,7 +53,20 @@ jobs:
           set -euo pipefail
           for route in GBP JPY CHF; do
             response="$(curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?route=$route&timeframe=H1&limit=10")"
-            printf '%s' "$response" | jq -e --arg route "$route" '
+            summary="$(printf '%s' "$response" | jq -c '{
+              status: (.status // null),
+              provider_family: (.provider_family // null),
+              route: (.route // null),
+              route_formula: (.route_formula // null),
+              price_basis: (.price_basis // null),
+              candle_count: (.candle_count // null),
+              completed_candle_count: (.completed_candle_count // null),
+              archived_candle_count: (.archived_candle_count // null),
+              latest_candle_time: (.latest_candle_time // null),
+              root_keys: keys
+            }')"
+            echo "$route H1 response metadata: $summary"
+            if ! printf '%s' "$response" | jq -e --arg route "$route" '
               .status == "available" and
               .provider_family == "currency_derived_cross_rate" and
               .route == $route and
@@ -61,8 +74,11 @@ jobs:
               (.candles | type == "array" and length > 0) and
               (.candles[-1].is_complete == true) and
               (.trading_enabled == false)
-            ' >/dev/null
-            count="$(printf '%s' "$response" | jq -r '.candle_count')"
+            ' >/dev/null; then
+              echo "::error::The $route chart endpoint returned HTTP 200 but failed the completed-candle response checks."
+              exit 1
+            fi
+            count="$(printf '%s' "$response" | jq -r '.completed_candle_count // .candle_count // 0')"
             echo "Verified $route H1 currency-derived candles: $count complete archived candles"
           done
       - name: Upload static build for manual Cloudflare deployment

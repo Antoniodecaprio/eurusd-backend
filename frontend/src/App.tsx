@@ -410,7 +410,7 @@ function App() {
         if (!fetched.data) throw new Error(fetched.error || 'Forecast path unavailable');
         result = fetched.data;
       } else if (tab === 'Charts') {
-        const query = '?provider=' + encodeURIComponent(chartProvider) + '&route=' + encodeURIComponent(chartRoute) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
+        const query = '?provider=' + encodeURIComponent(chartProvider) + '&route=' + encodeURIComponent(chartRoute) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=5000';
         const fetched = await safeRequest('/api/v6/synthetic-fx/chart-analysis' + query);
         if (!fetched.data) throw new Error(fetched.error || labelize(chartProvider) + ' chart analysis unavailable');
         // Keep both slots on the same immutable response while the view uses its

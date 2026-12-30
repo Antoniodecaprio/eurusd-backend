@@ -4,7 +4,7 @@
 
 - Cloudflare Workers Static Assets serves the React/Vite single-page frontend. It does not host the Python forecasting engine.
 - Render continues to run the FastAPI V6 backend, forecast simulations, model fitting, schedulers, and memory-intensive research workloads.
-- The browser calls the Render V6 API directly over HTTPS. No Worker API proxy is required for this initial deployment.
+- The browser calls the same-origin Cloudflare Worker for the currency-derived chart endpoint. The Worker forwards only that allowlisted read request to Render and injects the protected `V6_SYNTHETIC_API_KEY`; the key is never shipped in browser assets.
 - Supabase remains backend-only persistence. No Supabase credentials belong in browser code.
 - This is a V6 staging frontend branch. Do not change Render's service root or start command.
 
@@ -20,17 +20,19 @@ Use these settings:
 |---|---|
 | Worker project name | eurusd-v6 |
 | Git repository | Antoniodecaprio/eurusd-backend |
-| Production branch during staging | v6-cloudflare-frontend |
+| Production branch during staging | v6-development |
 | Root directory (Advanced) | frontend |
 | Build command | npm run build |
 | Deploy command | npx wrangler deploy |
 | Preview command | npx wrangler preview |
 | Preview builds | Enabled |
-| Build variable | VITE_API_BASE_URL=https://eurusd-v6-staging-keiu.onrender.com |
+| Build variable | VITE_API_BASE_URL=https://eurusd-v6-staging-keiu.onrender.com (remaining direct V6 API workspaces) |
+| Worker variable | V6_API_BASE_URL=https://eurusd-v6-staging-keiu.onrender.com |
+| Worker secret | V6_SYNTHETIC_API_KEY (must match the Render V6 service secret) |
 
 Keep the project name consistent with the name field in frontend/wrangler.jsonc. Do not leave the Worker name as eurusd-backend; that is the repository name, not the frontend deployment name.
 
-For this first staging rollout, the configured production branch of this Worker project is intentionally v6-cloudflare-frontend, because that is the branch containing the frontend and Wrangler configuration. This makes pushes to the feature branch update the staging Worker at its workers.dev hostname. Do not attach a custom domain at this stage. Once the preview is accepted and PR #46 is merged into v6-development, change the Worker's production branch to v6-development. That makes the accepted V6 branch the source of subsequent deployments.
+The frontend and Worker configuration now live on v6-development after PR #46. Set the Cloudflare Workers Builds production branch to v6-development so accepted V6 chart and frontend changes deploy from the integrated branch. Do not attach a custom domain until the staging Worker is verified.
 
 Set VITE_API_BASE_URL in the production Build variables to https://eurusd-v6-staging-keiu.onrender.com. When Worker Preview settings are configured, set the same variable in Preview build variables so preview bundles also call the V6 staging API. It is a public URL, not a secret.
 
@@ -47,9 +49,9 @@ For manual upload, download the artifact from the successful V6 frontend build A
 The V6 API reads allowed browser origins from Render's CORS_ORIGINS environment variable. Once Cloudflare has assigned the Worker a workers.dev hostname:
 
 1. Copy the exact HTTPS origin, for example https://eurusd-v6.<your-account-subdomain>.workers.dev.
-2. Add that origin to the existing CORS_ORIGINS value on the V6 staging Render service.
+2. Keep that origin in the existing CORS_ORIGINS value on the V6 staging Render service for the remaining browser-to-Render workspaces.
 3. Preserve all existing allowed origins; do not replace the variable blindly.
-4. Redeploy the V6 staging API and test browser requests from the deployed Worker origin.
+4. Redeploy the V6 staging API and test browser requests from the deployed Worker origin. The currency-derived chart path itself is same-origin through the Worker.
 
 If a custom domain is attached later, add its exact HTTPS origin too. Do not use a wildcard origin as a shortcut.
 
@@ -65,7 +67,7 @@ The Cloudflare frontend is an independent product design, not a copy of the Floo
 
 The mobile layout uses a persistent bottom tab bar with visible labels, touch-sized controls, responsive cards, readable type, safe-area padding and an installable PWA shell. The service worker caches only the frontend shell and static assets; it deliberately does not cache Render API or forecast responses.
 
-The chart labels the Bybit EURUSDUSDT market separately as a USDT-settled perpetual derivative, not OTC spot EUR/USD. Research prices are not broker-executable bid/ask quotes.
+The Charts workspace displays the existing currency-derived EUR/USD OHLC archive (GBP, JPY or CHF cross route) through the Worker proxy. It does not request TradingView market data, Twelve Data candles or Bybit candles. These are reconstructed midpoint candles from the existing BiQuote component-pair capture; they are not broker bid/ask quotes, and route agreement is not independent confirmation. The existing technical studies are calculated from completed derived candles only.
 
 ## Validation before production
 
@@ -85,3 +87,12 @@ The chart labels the Bybit EURUSDUSDT market separately as a USDT-settled perpet
 - Forecast, chart and research compute remains on Render behind its existing controls; the Workers deployment is static-asset delivery.
 - Cloudflare preview origin and production origin must both be allowlisted in Render CORS when they are used.
 - No V6 backend deployment, merge into v6-development, or Cloudflare production rollout is performed by the frontend build itself.
+
+
+## Currency-derived chart proxy secret
+
+Set the GitHub Actions repository secret `V6_SYNTHETIC_API_KEY` to the same value configured as `V6_SYNTHETIC_API_KEY` on the Render V6 staging service. The workflow writes it to the Worker as a Cloudflare secret immediately before deployment. Do not add this value to a Vite build variable, frontend source file, or committed `.dev.vars` file.
+
+The Worker exposes only the read-only `/api/v6/synthetic-fx/chart-analysis` route, validates the route/timeframe/limit, and forwards the request to Render with the secret header. The endpoint is intended for the public chart UI; this shared server credential protects the backend origin but is not per-user authentication.
+
+The derived chart route selector is GBP, JPY or CHF. The DIRECT route is excluded because it is the separate direct EUR/USD reference candle path, not a cross-currency-derived series. Only candles explicitly marked complete enter the chart and its indicator calculations. Model eligibility is displayed as metadata and does not silently filter the candles displayed on the chart.

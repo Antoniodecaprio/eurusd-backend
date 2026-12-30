@@ -1,6 +1,8 @@
 """Read-only API for synthetic FX capture, archive review and forecast challenges."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Header, HTTPException, Query
 import hmac
 import os
@@ -221,6 +223,112 @@ def synthetic_fx_candles(
         ),
         "trading_enabled": False,
     }
+
+
+@router.get("/v6/synthetic-fx/chart-analysis")
+def synthetic_fx_chart_analysis(
+    route: str = Query("GBP"),
+    timeframe: str = Query("H1"),
+    limit: int = Query(500, ge=1, le=2000),
+    x_v6_synthetic_key: str | None = Header(None),
+):
+    """Return archived currency-derived EUR/USD candles and their causal chart studies."""
+    _assert_synthetic_research_access(x_v6_synthetic_key)
+    selected_route = route.strip().upper()
+    route_formulas = {
+        "GBP": "EUR/GBP × GBP/USD",
+        "JPY": "EUR/JPY ÷ USD/JPY",
+        "CHF": "EUR/CHF ÷ USD/CHF",
+    }
+    if selected_route not in route_formulas:
+        raise HTTPException(status_code=400, detail="Currency-derived chart routes are GBP, JPY or CHF; DIRECT is a separate reference series.")
+    tf = timeframe.strip().upper()
+    if tf not in {"M15", "H1", "H4", "D1"}:
+        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1.")
+    try:
+        archived_rows = load_synthetic_candles(selected_route, tf, limit=limit, model_eligible_only=False)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"currency_derived_chart_archive_unavailable:{type(exc).__name__}") from exc
+
+    # Only explicitly finalized archive rows are chart candles. Incomplete
+    # buckets are excluded rather than filled from another price source.
+    completed_candles = []
+    for row in archived_rows:
+        if row.get("complete") is not True:
+            continue
+        completed_candles.append({
+            **row,
+            "is_complete": True,
+            "is_forming": False,
+        })
+
+    formula = route_formulas[selected_route]
+    model_eligible_count = sum(row.get("model_eligible") is True for row in completed_candles)
+    latest = completed_candles[-1] if completed_candles else None
+    retrieved_at = datetime.now(timezone.utc).isoformat()
+    payload = {
+        "status": "available" if completed_candles else "warming",
+        "provider": "Currency-derived cross-rate",
+        "provider_family": "currency_derived_cross_rate",
+        "provider_instrument": f"EUR/USD via {selected_route}",
+        "instrument_type": "synthetic EUR/USD cross-rate midpoint OHLC",
+        "timeframe": tf,
+        "candles": completed_candles,
+        "candle_count": len(completed_candles),
+        "completed_candle_count": len(completed_candles),
+        "latest_candle": latest,
+        "latest_completed_candle": latest,
+        "latest_candle_time": latest.get("time") if latest else None,
+        "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
+        "forming_candle": None,
+        "latest_candle_is_forming": False,
+        "retrieved_at_utc": retrieved_at,
+        "source_fetched_at_utc": None,
+        "source_cache_status": "immutable_archive_snapshot",
+        "source_cache_age_seconds": None,
+        "quality": {
+            "status": "available" if completed_candles else "warming",
+            "archived_candle_count": len(archived_rows),
+            "completed_candle_count": len(completed_candles),
+            "model_eligible_candle_count": model_eligible_count,
+            "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
+            "archive_snapshot_ids": sorted({str(row.get("archive_snapshot_id")) for row in completed_candles if row.get("archive_snapshot_id")}),
+        },
+        "source_semantics": {
+            "price": f"Currency-derived EUR/USD midpoint OHLC reconstructed through {selected_route}: {formula}.",
+            "route": selected_route,
+            "route_formula": formula,
+            "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
+            "price_basis": "cross-rate midpoint; not a broker bid/ask quote or executable fill",
+            "volume": "No consolidated spot-FX traded volume is available for these reconstructed candles.",
+            "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent market confirmation.",
+            "completion": "Only archive rows explicitly marked complete are returned; incomplete buckets are excluded.",
+            "time": "UTC-aligned archive candle-open timestamp; frontend renders timestamps in Africa/Kampala.",
+        },
+    }
+    from .chart_analysis import analyse_chart_candles
+    result = analyse_chart_candles(payload)
+    result.update({
+        "route": selected_route,
+        "route_formula": formula,
+        "latest_candle_time": latest.get("time") if latest else None,
+        "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
+        "source_provider": "BiQuote public SignalR bid/ask stream plus recent-history seed",
+        "source_independence_status": "not_verified_by_route_diversity",
+        "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
+        "archived_candle_count": len(archived_rows),
+        "model_eligible_candle_count": model_eligible_count,
+        "trading_enabled": False,
+        "execution_mode": "disabled",
+    })
+    result.setdefault("data", {}).update({
+        "route": selected_route,
+        "route_formula": formula,
+        "source_provider": "BiQuote component-pair reconstruction",
+        "source_independence_status": "not_verified_by_route_diversity",
+        "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
+    })
+    return result
 
 
 @router.get("/v6/synthetic-fx/compare")

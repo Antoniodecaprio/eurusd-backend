@@ -7,6 +7,7 @@ from v6.synthetic_api import (
     _assert_synthetic_research_access,
     _safe_capture_status,
     synthetic_fx_candles,
+    synthetic_fx_chart_analysis,
     synthetic_fx_live,
 )
 
@@ -105,6 +106,61 @@ class SyntheticApiSecurityTests(unittest.TestCase):
         self.assertEqual(
             safe["last_route_diagnostics"]["GBP"]["component_skew_ms"], 100
         )
+
+
+    def test_currency_derived_chart_returns_completed_cross_rate_candles_and_studies(self):
+        import pandas as pd
+
+        rows = []
+        start = pd.Timestamp("2026-12-01T00:00:00Z")
+        price = 1.08
+        for index in range(240):
+            close = price + 0.00002 * index + 0.00008 * ((index % 7) - 3)
+            rows.append({
+                "time": (start + pd.Timedelta(hours=index)).isoformat().replace("+00:00", "Z"),
+                "open": close - 0.00003,
+                "high": close + 0.00010,
+                "low": close - 0.00010,
+                "close": close,
+                "complete": True,
+                "model_eligible": index % 4 != 0,
+                "archive_snapshot_id": "snapshot-test",
+            })
+        rows.append({
+            "time": (start + pd.Timedelta(hours=240)).isoformat().replace("+00:00", "Z"),
+            "open": 1.085, "high": 1.086, "low": 1.084, "close": 1.0855,
+            "complete": False, "model_eligible": False,
+        })
+        with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
+            with patch("v6.synthetic_api.load_synthetic_candles", return_value=rows):
+                result = synthetic_fx_chart_analysis(
+                    route="GBP", timeframe="H1", limit=500,
+                    x_v6_synthetic_key="test-secret",
+                )
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["provider_family"], "currency_derived_cross_rate")
+        self.assertEqual(result["route"], "GBP")
+        self.assertEqual(result["route_formula"], "EUR/GBP × GBP/USD")
+        self.assertEqual(result["completed_candle_count"], 240)
+        self.assertEqual(result["latest_candle_time"], rows[-2]["time"])
+        self.assertEqual(result["oldest_candle_time"], rows[0]["time"])
+        self.assertEqual(result["archived_candle_count"], 241)
+        self.assertEqual(result["model_eligible_candle_count"], 180)
+        self.assertTrue(all(row["is_complete"] for row in result["candles"]))
+        self.assertEqual(result["candles"][-1]["time"], rows[-2]["time"])
+        self.assertEqual(result["indicator_schema_version"], "2.0")
+        self.assertEqual(result["indicator_series"][-1]["time"], result["as_of_candle"])
+        self.assertFalse(result["trading_enabled"])
+        self.assertEqual(result["price_basis"], "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask")
+
+    def test_currency_derived_chart_rejects_direct_reference_route(self):
+        with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
+            with self.assertRaises(HTTPException) as raised:
+                synthetic_fx_chart_analysis(
+                    route="DIRECT", timeframe="H1", limit=100,
+                    x_v6_synthetic_key="test-secret",
+                )
+        self.assertEqual(raised.exception.status_code, 400)
 
 
 if __name__ == "__main__":

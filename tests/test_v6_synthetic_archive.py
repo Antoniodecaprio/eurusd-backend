@@ -191,6 +191,70 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertAlmostEqual(loaded[0]["close"], 1.0802)
         self.assertTrue(loaded[0]["model_eligible"])
 
+    def test_later_uncertified_revision_cannot_downgrade_certified_bucket(self):
+        stamp = "2026-12-21T10:00:00Z"
+        certified = {
+            "time": stamp, "open": 1.0800, "high": 1.0810,
+            "low": 1.0790, "close": 1.0802,
+            "complete": True, "model_eligible": True,
+            "availability_timestamps_verified": True,
+            "quality_status": "coverage_certified",
+        }
+        saved = persist_synthetic_candles("GBP", "H1", [certified], store=self.store)
+        self.store.rows[saved["snapshot_id"]]["retrieved_at"] = "2026-12-21T10:01:00+00:00"
+        later_partial = {
+            "time": stamp, "open": 1.0800, "high": 1.0820,
+            "low": 1.0780, "close": 1.0815,
+            "complete": False, "model_eligible": False,
+            "availability_timestamps_verified": False,
+            "quality_status": "rejected",
+            "quality_reasons": ["component_receipt_timestamps_unverified"],
+        }
+        partial_saved = persist_synthetic_candles(
+            "GBP", "H1", [later_partial], store=self.store
+        )
+        self.store.rows[partial_saved["snapshot_id"]]["retrieved_at"] = "2026-12-21T10:02:00+00:00"
+
+        loaded = load_synthetic_candles("GBP", "H1", limit=1, store=self.store)
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(loaded[0]["complete"])
+        self.assertTrue(loaded[0]["model_eligible"])
+        self.assertAlmostEqual(loaded[0]["close"], 1.0802)
+
+    def test_loader_pages_past_more_than_one_hundred_partial_revisions_to_find_certified_candle(self):
+        stamp = "2026-12-21T10:00:00Z"
+        certified = {
+            "time": stamp, "open": 1.0800, "high": 1.0810,
+            "low": 1.0790, "close": 1.0802,
+            "complete": True, "model_eligible": True,
+            "availability_timestamps_verified": True,
+            "quality_status": "coverage_certified",
+        }
+        saved = persist_synthetic_candles("JPY", "H1", [certified], store=self.store)
+        self.store.rows[saved["snapshot_id"]]["retrieved_at"] = "2026-12-21T00:00:00+00:00"
+
+        for index in range(110):
+            close = 1.0801 + index * 0.000001
+            partial = {
+                "time": stamp, "open": 1.0800,
+                "high": close + 0.0001, "low": 1.0790, "close": close,
+                "complete": False, "model_eligible": False,
+                "availability_timestamps_verified": False,
+                "quality_status": "rejected",
+            }
+            saved_partial = persist_synthetic_candles(
+                "JPY", "H1", [partial], store=self.store
+            )
+            retrieved = datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc) + timedelta(seconds=index)
+            self.store.rows[saved_partial["snapshot_id"]]["retrieved_at"] = (
+                retrieved.isoformat()
+            )
+
+        loaded = load_synthetic_candles("JPY", "H1", limit=1, store=self.store)
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(loaded[0]["complete"])
+        self.assertAlmostEqual(loaded[0]["close"], 1.0802)
+
 
 if __name__ == "__main__":
     unittest.main()

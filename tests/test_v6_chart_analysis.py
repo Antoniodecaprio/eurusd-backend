@@ -122,6 +122,18 @@ class UnifiedChartContractTests(unittest.TestCase):
         self.assertEqual(rows[-1]["time"], result["as_of_candle"])
         self.assertEqual(result["data_quality"]["canonical_chart_candle_count"], len(rows))
 
+    def test_headline_metrics_match_the_last_plotted_canonical_indicator_values(self):
+        result = analyse_chart_candles(ChartAnalysisTests()._payload(count=500))
+        latest = result["indicators_latest"]
+        last_row = result["indicator_series"][-1]
+        self.assertAlmostEqual(result["trend"]["ema20"], last_row["ema20"], places=12)
+        self.assertAlmostEqual(result["trend"]["ema50"], last_row["ema50"], places=12)
+        self.assertAlmostEqual(result["momentum"]["rsi14"], last_row["rsi14"], places=10)
+        self.assertAlmostEqual(result["momentum"]["macd_histogram"], last_row["macd_histogram"], places=12)
+        self.assertAlmostEqual(result["trend_strength"]["adx14"], last_row["adx14"], places=10)
+        self.assertAlmostEqual(result["volatility"]["atr14"], last_row["atr14"], places=12)
+        self.assertAlmostEqual(result["trend"]["ema20"], latest["ema_20"], places=12)
+        self.assertAlmostEqual(result["momentum"]["rsi14"], latest["rsi_14"], places=10)
     def test_five_thousand_completed_candles_keep_full_indicator_series(self):
         payload = ChartAnalysisTests()._payload(count=5000)
         payload["candles"] = payload["candles"][:-1]

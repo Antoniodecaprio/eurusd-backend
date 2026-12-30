@@ -230,7 +230,7 @@ def synthetic_fx_chart_analysis(
     route: str = Query("GBP"),
     timeframe: str = Query("H1"),
     limit: int = Query(500, ge=1, le=2000),
-    provider: str = Query("currency_derived"),
+    provider: str = "currency_derived",
     x_v6_synthetic_key: str | None = Header(None),
 ):
     """Return chart candles from exactly one user-selected V6 source."""
@@ -290,7 +290,7 @@ def synthetic_fx_chart_analysis(
             "price": f"Currency-derived EUR/USD midpoint OHLC reconstructed through {selected_route}: {formula}.",
             "route": selected_route, "route_formula": formula,
             "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
-            "price_basis": "cross-rate midpoint; not a broker bid/ask quote or executable fill",
+            "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
             "volume": "No consolidated spot-FX traded volume is available.",
             "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent confirmation.",
             "completion": "Only archive rows explicitly marked complete are returned.",
@@ -409,7 +409,7 @@ def synthetic_fx_chart_analysis(
         "route_formula": formula,
         "latest_candle_time": latest.get("time") if latest else None,
         "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
-        "source_provider": source_provider,
+        "source_provider": ("BiQuote public SignalR bid/ask stream plus recent-history seed" if selected_provider == "currency_derived" else source_provider),
         "source_independence_status": source_independence_status,
         "price_basis": source_semantics.get("price_basis"),
         "archived_candle_count": quality.get("archived_candle_count", len(completed_candles)),

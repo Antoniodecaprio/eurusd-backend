@@ -29,6 +29,7 @@ function Details({ title, value }: { title: string; value: unknown }) {
   return <details className="json-details"><summary>{title}</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>;
 }
 function fmt(value: unknown, digits = 1) {
+  if (value === null || value === undefined || value === '') return '—';
   const n = Number(value);
   return Number.isFinite(n) ? n.toFixed(digits) : '—';
 }
@@ -43,34 +44,51 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
     const macro = data.macro || {};
     const market = data.market || {};
     const sourceHealth = macro.source_health || {};
-    const events = macro.calendar?.events || macro.events || macro.calendar_events || [];
+    const calendar = macro.calendar || {};
+    const events = calendar.events || [];
     const fred = macro.fred || {};
-    const cpi = macro.bls || macro.official_cpi || {};
+    const cpi = macro.cpi || {};
+    const headline = cpi.headline || {};
+    const core = cpi.core || {};
+    const latestRelease = cpi.latest_release || {};
+    const derivedFactors = fred.derived_factors || {};
     return <section className="workspace-view extended-workspace">
       <div className="intro-strip"><div className="intro-icon"><Globe2 size={19}/></div><div><strong>Macro &amp; event intelligence</strong><p>Source-stamped economic context. Macro availability is separate from demonstrated predictive value.</p></div><Tag value={macro.status || 'awaiting source data'}/></div>
       <div className="metric-grid four">
-        <Metric label="CALENDAR FEED" value={sourceHealth.calendar || '—'} note="Scheduled macro events"/>
-        <Metric label="OFFICIAL CPI" value={sourceHealth.official_cpi || cpi.status || '—'} note="US Bureau of Labor Statistics"/>
-        <Metric label="FRED CONTEXT" value={sourceHealth.fred || fred.status || '—'} note="Federal Reserve Bank of St. Louis"/>
-        <Metric label="MARKET SNAPSHOT" value={market.overall_status || '—'} note="V6 H1 research-feed context"/>
+        <Metric label="CALENDAR EVENT RISK" value={calendar.event_risk || 'UNKNOWN'} note={(calendar.upcoming_high_impact_count ?? 0) + ' high · ' + (calendar.upcoming_medium_impact_count ?? 0) + ' medium impact'}/>
+        <Metric label="OFFICIAL CPI" value={cpi.status || sourceHealth.official_cpi || '—'} note="US Bureau of Labor Statistics"/>
+        <Metric label="FRED CONTEXT" value={fred.status || sourceHealth.fred || '—'} note="Federal Reserve Bank of St. Louis"/>
+        <Metric label="FORECAST INTEGRATION" value={macro.forecast_integration?.status || '—'} note="Not a validated forecasting input"/>
       </div>
       <div className="two-column">
         <Panel title="Economic calendar" note="Upcoming and recent events returned by the connected calendar source">
-          {Array.isArray(events) && events.length ? <div className="extended-event-list">{events.slice(0, 12).map((event: any, index: number) => <article className="extended-event" key={event.id || event.timestamp || index}><div><strong>{event.title || event.name || event.event || 'Economic release'}</strong><small>{event.datetime || event.date || event.time || event.release_time || 'Time not supplied by source'}</small></div><Tag value={event.impact || event.importance || event.status || 'scheduled'}/></article>)}</div> : <div className="empty-state"><Clock3 size={21}/><strong>No calendar events in the returned payload</strong><p>The source may be unavailable or expose a different event schema. Inspect the response below.</p></div>}
+          {Array.isArray(events) && events.length ? <div className="extended-event-list">{events.slice(0, 12).map((event: any, index: number) => <article className="extended-event" key={event.id || event.timestamp || index}><div><strong>{event.title || event.name || event.event || 'Economic release'}</strong><small>{event.datetime_utc || event.datetime || event.date || event.time || event.release_time || 'Time not supplied by source'}</small></div><Tag value={event.impact || event.importance || event.status || 'scheduled'}/></article>)}</div> : <div className="empty-state"><Clock3 size={21}/><strong>No calendar events in the returned payload</strong><p>The source may be unavailable or expose a different event schema. Inspect the response below.</p></div>}
         </Panel>
         <Panel title="Macro source health" note="Each provider is evaluated independently"><SourceRows value={sourceHealth}/><p className="tiny-note">Unavailable inputs are not silently replaced with invented values.</p></Panel>
       </div>
       <div className="two-column">
         <Panel title="Official inflation data" note="BLS release and observation metadata">
           <div className="health-line"><span>Source status</span><Tag value={cpi.status || 'not returned'}/></div>
-          <div className="health-line"><span>Latest observation</span><b>{cpi.latest_observation || cpi.latest_period || cpi.period || '—'}</b></div>
-          <div className="health-line"><span>Release date</span><b>{cpi.release_date || cpi.next_release || '—'}</b></div><Details title="BLS payload and release schedule" value={cpi}/>
+          <div className="health-line"><span>Latest CPI period</span><b>{headline.latest_period || latestRelease.reference_period || '—'}</b></div>
+          <div className="health-line"><span>Headline MoM / YoY</span><b>{fmt(headline.mom_percent, 2)}% / {fmt(headline.yoy_percent, 2)}%</b></div>
+          <div className="health-line"><span>Core MoM / YoY</span><b>{fmt(core.mom_percent, 2)}% / {fmt(core.yoy_percent, 2)}%</b></div>
+          <div className="health-line"><span>Official release time</span><b>{latestRelease.release_timestamp_local || 'Not matched to official release schedule'}</b></div>
+          <div className="health-line"><span>Consensus / surprise</span><Tag value={latestRelease.reliable_surprise ? 'verified' : 'unavailable'}/></div>
+          <p className="tiny-note">V6 does not claim a reliable CPI surprise without point-in-time consensus and original first-release actual vintages.</p>
+          <Details title="BLS release schedule, revision policy and calendar reconciliation" value={cpi}/>
         </Panel>
         <Panel title="FRED and other macro inputs" note="Series, timestamps and source diagnostics">
-          <div className="health-line"><span>FRED status</span><Tag value={fred.status || 'not returned'}/></div><Details title="FRED context" value={fred}/><Details title="Other macro inputs" value={macro.other_macro_inputs}/>
+          <div className="health-line"><span>FRED status</span><Tag value={fred.status || 'not returned'}/></div>
+          {Object.entries(derivedFactors).map(([name, factor]: [string, any]) => <div className="health-line" key={name}><span>{name.replace(/_/g, ' ')}</span><b>{factor.spread_percentage_points !== undefined && factor.spread_percentage_points !== null ? fmt(factor.spread_percentage_points, 2) + ' pp' : factor.status || '—'}</b></div>)}
+          <Details title="FRED series, observation windows and provenance" value={fred}/><Details title="Other runtime macro inputs" value={macro.other_macro_inputs}/>
         </Panel>
       </div>
-      <Panel title="Market context alongside macro" note="A separate market observation, not a causal macro attribution"><Details title="H1 market snapshot and provenance" value={market}/><Details title="Complete macro response" value={macro}/></Panel>
+      <Panel title="Event coverage and market context" note="Market observations are kept separate from scheduled macro events">
+        <div className="health-line"><span>Calendar coverage verified</span><Tag value={calendar.coverage_verified ? 'verified' : 'not verified'}/></div>
+        <div className="health-line"><span>Coverage window</span><b>{calendar.coverage_start_utc || '—'} to {calendar.coverage_end_utc || '—'}</b></div>
+        <div className="health-line"><span>Macro forecast role</span><Tag value={macro.forecast_integration?.status || 'context only'}/></div>
+        <Details title="H1 market snapshot and provenance" value={market}/><Details title="Complete macro response and limitations" value={macro}/>
+      </Panel>
     </section>;
   }
 

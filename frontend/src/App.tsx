@@ -156,12 +156,13 @@ function StudyChart({ title, values, color, lower, upper }: {
   return <section className="study-panel"><div className="study-title">{title}<span>V6 calculated · completed candles</span></div><div ref={host} className="study-chart-host"/></section>;
 }
 
-function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 = true, showEma50 = true, showEma200 = false, showBollinger = false, showKeltner = false, showDonchian = false, showSar = false, showSma = false, showWma = false, showIchimoku = false, referencePrice, levels = [] }: {
+function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 = true, showEma50 = true, showEma200 = false, showBollinger = false, showKeltner = false, showDonchian = false, showSar = false, showSma = false, showWma = false, showIchimoku = false, showVwap = false, referencePrice, levels = [], visibleBars = null }: {
   candles?: Candle[]; indicators?: IndicatorPoint[]; forecast?: ForecastPoint[];
   showEma20?: boolean; showEma50?: boolean; showEma200?: boolean;
   showBollinger?: boolean; showKeltner?: boolean; showDonchian?: boolean; showSar?: boolean;
-  showSma?: boolean; showWma?: boolean; showIchimoku?: boolean;
+  showSma?: boolean; showWma?: boolean; showIchimoku?: boolean; showVwap?: boolean;
   referencePrice?: number; levels?: Array<{ price: number; title: string; color: string }>;
+  visibleBars?: number | null;
 }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -220,6 +221,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
         addStudyLine('donLower', 'Donchian low', '#6d9fbd', true);
       }
       addStudyLine('sar', 'Parabolic SAR', '#e4d27c', showSar, LineStyle.Dotted);
+      addStudyLine('rollingVwap24', 'Rolling VWAP 24', '#72c2ad', showVwap, LineStyle.Dotted);
       if (showSma) {
         addStudyLine('sma20', 'SMA 20', '#8ec5b0', true);
         addStudyLine('sma50', 'SMA 50', '#4d9b82', true);
@@ -245,8 +247,13 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       });
     }
     chart.timeScale().fitContent();
+    if (visibleBars && visibleBars > 0) {
+      const count = candles.length ? candles.filter((item) => item.is_complete !== false).length : forecast.length;
+      const to = Math.max(0, count - 1);
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, to - visibleBars + 1), to });
+    }
     return () => chart.remove();
-  }, [candles, indicators, forecast, showEma20, showEma50, showEma200, showBollinger, showKeltner, showDonchian, showSar, showSma, showWma, showIchimoku, referencePrice, levels]);
+  }, [candles, indicators, forecast, showEma20, showEma50, showEma200, showBollinger, showKeltner, showDonchian, showSar, showSma, showWma, showIchimoku, showVwap, referencePrice, levels, visibleBars]);
   return <div className="chart-shell"><div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/><div className="chart-credit">V6 market data &amp; analysis · Render API · Chart engine: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Lightweight Charts</a></div></div>;
 }
 
@@ -260,6 +267,7 @@ function App() {
   const [forecastHorizon, setForecastHorizon] = useState('72');
   const [chartTf, setChartTf] = useState('H1');
   const [chartProvider, setChartProvider] = useState('twelve_data');
+  const [chartRange, setChartRange] = useState('1W');
   const [showEma20, setShowEma20] = useState(true);
   const [showEma50, setShowEma50] = useState(true);
   const [showEma200, setShowEma200] = useState(false);
@@ -270,6 +278,7 @@ function App() {
   const [showSma, setShowSma] = useState(false);
   const [showWma, setShowWma] = useState(false);
   const [showIchimoku, setShowIchimoku] = useState(false);
+  const [showVwap, setShowVwap] = useState(false);
   const [validation, setValidation] = useState<Json | null>(null);
   const [validationError, setValidationError] = useState('');
   const [validationLoading, setValidationLoading] = useState(false);
@@ -301,13 +310,12 @@ function App() {
         if (!fetched.data) throw new Error(fetched.error || 'Forecast path unavailable');
         result = fetched.data;
       } else if (tab === 'Charts') {
-        const query = '?provider=' + encodeURIComponent(chartProvider) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=300';
-        const candles = await safeRequest('/v6/chart-candles' + query);
-        const analysis = chartProvider === 'twelve_data'
-          ? await safeRequest('/v6/chart-analysis' + query)
-          : { data: null, error: 'V6 technical analysis currently follows the configured spot research feed, not the selected Bybit derivative feed. Overlays are withheld to prevent mixing two different price series.' };
-        result = { candles: candles.data, analysis: analysis.data, errors: { candles: candles.error, analysis: analysis.error } };
-        if (!candles.data) throw new Error(candles.error || 'Selected provider chart data unavailable');
+        const query = '?provider=' + encodeURIComponent(chartProvider) + '&timeframe=' + encodeURIComponent(chartTf) + '&limit=500';
+        const fetched = await safeRequest('/v6/chart-analysis' + query);
+        if (!fetched.data) throw new Error(fetched.error || 'Provider-aligned chart analysis unavailable');
+        // Keep both slots on the same immutable response while the view uses its
+        // candle and analysis subcontracts. This prevents a second provider fetch.
+        result = { candles: fetched.data, analysis: fetched.data, errors: { candles: null, analysis: null } };
       } else if (tab === 'Intelligence') {
         const [currency, aire, memory, focus] = await Promise.all([
           safeRequest('/v6/research/currency-forecast?timeframe=H1&horizon_bars=72'),
@@ -403,7 +411,18 @@ function App() {
     setModelRunLoading(key);
     setModelRunErrors((previous) => ({ ...previous, [key]: '' }));
     try {
-      const result = await requestJson(path);
+      let result = await requestJson(path);
+      if (key === 'msm') {
+        let attempts = 0;
+        while (['queued', 'computing'].includes(String(result.status)) && attempts < 24) {
+          attempts += 1;
+          await new Promise((resolve) => window.setTimeout(resolve, 5000));
+          result = await requestJson(path);
+        }
+        if (['queued', 'computing'].includes(String(result.status))) {
+          setModelRunErrors((previous) => ({ ...previous, [key]: 'The background job is still ' + result.status + ' after two minutes. The latest queue status is preserved below; run again to refresh it.' }));
+        }
+      }
       setModelRuns((previous) => ({ ...previous, [key]: result }));
     } catch (error) {
       setModelRunErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : 'Research request failed' }));
@@ -444,25 +463,52 @@ function App() {
   const aire = intelligence?.aire || overview?.aire || {};
   const ranking = research?.leaderboard?.ranking || [];
   const modelRows = aire?.model_health?.models || [];
-  const analysisBars: Candle[] = analysis.candles?.length ? analysis.candles : candles;
+  const analysisBars: Candle[] = candles;
   const indicatorRows: IndicatorPoint[] = useMemo(() => {
-    const source = analysis.indicator_series || {};
-    const map = (key: string, index: number) => Array.isArray(source[key]) ? source[key][index] ?? null : null;
-    return analysisBars.map((bar, index) => ({
-      time: bar.time,
-      ema20: map('ema_20', index), ema50: map('ema_50', index), ema200: map('ema_200', index),
-      bbUpper: map('bollinger_upper_20_2', index), bbMiddle: map('bollinger_middle_20', index), bbLower: map('bollinger_lower_20_2', index),
-      kelUpper: map('keltner_upper_20_2atr', index), kelMiddle: map('keltner_middle_20', index), kelLower: map('keltner_lower_20_2atr', index),
-      donUpper: map('donchian_upper_20', index), donLower: map('donchian_lower_20', index), sar: map('parabolic_sar', index),
-      sma20: map('sma_20', index), sma50: map('sma_50', index), wma20: map('wma_20', index),
-      tenkan: map('ichimoku_tenkan_9', index), kijun: map('ichimoku_kijun_26', index), spanA: map('ichimoku_span_a_unshifted', index), spanB: map('ichimoku_span_b_unshifted', index),
-      stochasticK: map('stochastic_k_14', index), stochasticD: map('stochastic_d_3', index), cci20: map('cci_20', index),
-      rsi14: map('rsi_14', index), macd: map('macd', index), macdSignal: map('macd_signal', index), macdHistogram: map('macd_histogram', index),
-      adx14: map('adx_14', index), atr14: map('atr_14', index),
+    const rows = Array.isArray(analysis.indicator_series) ? analysis.indicator_series : [];
+    return rows.filter((point: any) => point && typeof point.time === 'string').map((point: any) => ({
+      time: point.time,
+      ema20: point.ema20, ema50: point.ema50, ema200: point.ema200,
+      bbUpper: point.bollinger_upper, bbMiddle: point.bollinger_middle, bbLower: point.bollinger_lower,
+      kelUpper: point.keltner_upper, kelMiddle: point.keltner_middle, kelLower: point.keltner_lower,
+      donUpper: point.donchian_upper, donLower: point.donchian_lower, sar: point.parabolic_sar,
+      sma20: point.sma20, sma50: point.sma50, wma20: point.wma20,
+      tenkan: point.ichimoku_tenkan, kijun: point.ichimoku_kijun,
+      spanA: point.ichimoku_span_a_unshifted, spanB: point.ichimoku_span_b_unshifted,
+      stochasticK: point.stochastic_k14, stochasticD: point.stochastic_d3, cci20: point.cci20,
+      rsi14: point.rsi14, macd: point.macd, macdSignal: point.macd_signal, macdHistogram: point.macd_histogram,
+      adx14: point.adx14, plusDi14: point.plus_di14, minusDi14: point.minus_di14,
+      atr14: point.atr14, rollingVwap24: point.rolling_vwap24,
     }));
-  }, [analysis, analysisBars]);
-  const latestStudies = analysis.indicators_latest || {};
+  }, [analysis]);
+  const latestStudies = analysis;
   const structureRows = analysis.structure?.support_resistance_levels || [];
+  const structureLevels = useMemo(() => {
+    const fallbackLevels = [
+      ...(analysis.structure?.nearest_supports || []).map((item: any) => ({ ...item, position: 'support' })),
+      ...(analysis.structure?.nearest_resistances || []).map((item: any) => ({ ...item, position: 'resistance' })),
+    ];
+    const availableLevels = structureRows.length ? structureRows : fallbackLevels;
+    const supportResistance = availableLevels.slice(0, 6).map((item: any) => ({
+      price: Number(item.price), title: item.position === 'resistance' ? 'Resistance' : item.position === 'support' ? 'Support' : 'Structure',
+      color: item.position === 'resistance' ? '#b9787d' : '#4b9e8a',
+    }));
+    const pivots = Object.entries(analysis.structure?.previous_bar_pivots || {})
+      .filter(([key]) => ['pivot', 'r1', 's1'].includes(key))
+      .map(([key, value]) => ({ price: Number(value), title: 'Pivot ' + key.toUpperCase(), color: '#b18bcb' }));
+    const fibonacci = (analysis.structure?.fibonacci?.retracements || [])
+      .filter((item: any) => [0.382, 0.5, 0.618].includes(Number(item.ratio)))
+      .map((item: any) => ({ price: Number(item.price), title: 'Fib ' + Number(item.ratio).toFixed(3), color: '#7e91c6' }));
+    return [...supportResistance, ...pivots, ...fibonacci].filter((item: any) => Number.isFinite(item.price));
+  }, [analysis]);
+  const rsiStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.rsi14 as number | null })), [indicatorRows]);
+  const macdStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.macdHistogram as number | null })), [indicatorRows]);
+  const adxStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.adx14 as number | null })), [indicatorRows]);
+  const stochasticStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.stochasticK as number | null })), [indicatorRows]);
+  const cciStudy = useMemo(() => indicatorRows.map((row) => ({ time: row.time, value: row.cci20 as number | null })), [indicatorRows]);
+  const barsPerTradingDay: Record<string, number> = { M15: 96, H1: 24, H4: 6, D1: 1 };
+  const tradingDaysInRange: Record<string, number> = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 };
+  const chartVisibleBars = chartRange === 'ALL' ? null : (barsPerTradingDay[chartTf] || 24) * (tradingDaysInRange[chartRange] || 5);
   const structureLevels = useMemo(() => {
     const supportResistance = structureRows.slice(0, 6).map((item: any) => ({ price: Number(item.price), title: item.position === 'resistance' ? 'Resistance' : item.position === 'support' ? 'Support' : 'Structure', color: item.position === 'resistance' ? '#b9787d' : '#4b9e8a' }));
     const pivots = Object.entries(analysis.structure?.previous_bar_pivots || {}).filter(([key]) => ['pivot', 'r1', 's1'].includes(key)).map(([key, value]) => ({ price: Number(value), title: 'Pivot ' + key.toUpperCase(), color: '#b18bcb' }));
@@ -600,26 +646,30 @@ function App() {
 
         {activeTab === 'Charts' && <section className="workspace-view">
           <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-provider">DATA PROVIDER</label><select id="chart-provider" value={chartProvider} onChange={(event) => setChartProvider(event.target.value)}><option value="twelve_data">Twelve Data</option><option value="bybit">Bybit</option></select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
-          {chart?.candles && <div className="chart-source-strip"><span>Selected source: <b>{chart.candles.provider || labelize(chartProvider)}</b></span><span>{chart.candles.candle_count ?? candles.length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span>{chart.candles.latest_candle_is_forming && <span className="forming-note">Forming candle excluded from indicators</span>}</div>}
-          {chart?.candles?.provider_family === 'bybit' && <div className="inline-warning"><AlertTriangle size={15}/>Bybit EURUSDUSDT is a USDT-settled perpetual derivative referencing EUR/USD, not OTC spot FX. Its candles are intentionally kept separate from Twelve Data spot-series and are not broker-executable prices.</div>}
+          {chart?.candles && <div className="chart-source-strip"><span>Selected source: <b>{chart.candles.provider || labelize(chartProvider)}</b></span><span>{chart.candles.completed_candle_count ?? chart.candles.candle_count ?? candles.filter((c) => c.is_complete !== false).length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span><span>Snapshot: {localTime(chart.candles.retrieved_at_utc)}</span>{chart.candles.source_cache_age_seconds !== null && chart.candles.source_cache_age_seconds !== undefined && <span>Cache age: {ageText(chart.candles.source_cache_age_seconds)}</span>}{chart.candles.latest_candle_is_forming && <span className="forming-note">Forming candle visible; excluded from studies</span>}</div>}
+          {chart?.candles?.provider_family === 'bybit_linear' && <div className="inline-warning"><AlertTriangle size={15}/>Bybit EURUSDUSDT is a USDT-settled perpetual derivative, not OTC spot EUR/USD. Funding and contract basis can differ from OTC spot; its volume is derivative contract volume, not consolidated FX volume.</div>}
           {!chart && !loadingTab && <Empty title="Chart workspace" body="Choose a timeframe and provider, then load a chart. The selected provider is reported explicitly; this screen does not silently blend sources."/>}
-          {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom and inspect candle values with the crosshair">
-              {chart.candles?.candles?.length ? <MarketChart candles={analysisBars} indicators={indicatorRows} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200} showBollinger={showBollinger} showKeltner={showKeltner} showDonchian={showDonchian} showSar={showSar} showSma={showSma} showWma={showWma} showIchimoku={showIchimoku} levels={structureLevels}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
-              {chart.analysis && <div className="indicator-controls"><span className="micro-label">TREND</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label><span className="micro-label">CHANNELS</span><label><input type="checkbox" checked={showBollinger} onChange={(event) => setShowBollinger(event.target.checked)}/> Bollinger</label><label><input type="checkbox" checked={showKeltner} onChange={(event) => setShowKeltner(event.target.checked)}/> Keltner</label><label><input type="checkbox" checked={showDonchian} onChange={(event) => setShowDonchian(event.target.checked)}/> Donchian</label><label><input type="checkbox" checked={showSar} onChange={(event) => setShowSar(event.target.checked)}/> Parabolic SAR</label><label><input type="checkbox" checked={showSma} onChange={(event) => setShowSma(event.target.checked)}/> SMA 20/50</label><label><input type="checkbox" checked={showWma} onChange={(event) => setShowWma(event.target.checked)}/> WMA 20</label><label><input type="checkbox" checked={showIchimoku} onChange={(event) => setShowIchimoku(event.target.checked)}/> Ichimoku</label></div>}
+          {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom, pinch and inspect provider candles with the crosshair">
+              <div className="chart-range-toolbar"><span>VISIBLE WINDOW</span><div>{['1D', '1W', '1M', '3M', 'ALL'].map((range) => <button key={range} className={chartRange === range ? 'active' : ''} onClick={() => setChartRange(range)}>{range}</button>)}</div></div>
+              {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={indicatorRows} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200} showBollinger={showBollinger} showKeltner={showKeltner} showDonchian={showDonchian} showSar={showSar} showSma={showSma} showWma={showWma} showIchimoku={showIchimoku} showVwap={showVwap} levels={structureLevels} visibleBars={chartVisibleBars}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
+              {chart.analysis && <div className="indicator-controls"><span className="micro-label">TREND</span><label><input type="checkbox" checked={showEma20} onChange={(event) => setShowEma20(event.target.checked)}/> EMA 20</label><label><input type="checkbox" checked={showEma50} onChange={(event) => setShowEma50(event.target.checked)}/> EMA 50</label><label><input type="checkbox" checked={showEma200} onChange={(event) => setShowEma200(event.target.checked)}/> EMA 200</label><span className="micro-label">CHANNELS</span><label><input type="checkbox" checked={showBollinger} onChange={(event) => setShowBollinger(event.target.checked)}/> Bollinger</label><label><input type="checkbox" checked={showKeltner} onChange={(event) => setShowKeltner(event.target.checked)}/> Keltner</label><label><input type="checkbox" checked={showDonchian} onChange={(event) => setShowDonchian(event.target.checked)}/> Donchian</label><label><input type="checkbox" checked={showSar} onChange={(event) => setShowSar(event.target.checked)}/> Parabolic SAR</label><label><input type="checkbox" checked={showSma} onChange={(event) => setShowSma(event.target.checked)}/> SMA 20/50</label><label><input type="checkbox" checked={showWma} onChange={(event) => setShowWma(event.target.checked)}/> WMA 20</label><label><input type="checkbox" checked={showIchimoku} onChange={(event) => setShowIchimoku(event.target.checked)}/> Ichimoku (unshifted spans)</label><label><input type="checkbox" checked={showVwap} onChange={(event) => setShowVwap(event.target.checked)}/> Rolling VWAP (if volume)</label></div>}
               {chart.analysis && <div className="study-grid"><StudyChart title="RSI · 14" values={rsiStudy} color="#b78ee8" lower={30} upper={70}/><StudyChart title="MACD histogram" values={macdStudy} color="#68a7d5"/><StudyChart title="ADX · 14" values={adxStudy} color="#d5ad68" lower={20} upper={25}/><StudyChart title="Stochastic · 14" values={stochasticStudy} color="#75c5bc" lower={20} upper={80}/><StudyChart title="CCI · 20" values={cciStudy} color="#d18b72" lower={-100} upper={100}/></div>}
               <div className="chart-legend"><span><i className="legend-up"/>Bullish candle</span><span><i className="legend-down"/>Bearish candle</span></div>
             </Panel>
             {chart.analysis && <><SectionHeading title="Technical analysis" note="Causal indicators calculated from completed OHLC candles"/>
               <div className="metric-grid four">
-                <MetricCard label="TREND STATE" value={labelize(latestStudies.trend?.state)} note={labelize(latestStudies.trend?.strength || 'Descriptive only')}/>
-                <MetricCard label="RSI (14)" value={numberText(latestStudies.momentum?.rsi_14)} note="Momentum oscillator"/>
-                <MetricCard label="ADX (14)" value={numberText(latestStudies.trend?.adx_14)} note="Directional trend strength"/>
-                <MetricCard label="ATR (14)" value={numberText(latestStudies.volatility?.atr_14_pips)} note="Pips · range measure"/>
+                <MetricCard label="DIRECTIONAL BIAS" value={labelize(latestStudies.directional_bias)} note={'EMA alignment: ' + labelize(latestStudies.trend?.ema_alignment || 'not available')}/>
+                <MetricCard label="RSI (14)" value={numberText(latestStudies.momentum?.rsi14)} note="Momentum oscillator · descriptive"/>
+                <MetricCard label="ADX (14)" value={numberText(latestStudies.trend_strength?.adx14)} note={labelize(latestStudies.trend_strength?.classification || 'warming')}/>
+                <MetricCard label="ATR (14)" value={numberText(Number(latestStudies.volatility?.atr14) * 10000)} note="Pips · range measure"/>
               </div>
               <div className="two-column">
                 <Panel title="Trend and momentum" note="Latest completed candle">
-                  <div className="health-line"><span>EMA 20</span><b>{price(latestStudies.trend?.ema_20)}</b></div><div className="health-line"><span>EMA 50</span><b>{price(latestStudies.trend?.ema_50)}</b></div><div className="health-line"><span>EMA 200</span><b>{price(latestStudies.trend?.ema_200)}</b></div>
-                  <div className="health-line"><span>MACD histogram</span><b>{numberText(latestStudies.momentum?.macd_histogram, 6)}</b></div><div className="health-line"><span>+DI / −DI</span><b>{numberText(latestStudies.trend?.plus_di_14)} / {numberText(latestStudies.trend?.minus_di_14)}</b></div>
+                  <div className="health-line"><span>EMA 20</span><b>{price(latestStudies.trend?.ema20)}</b></div><div className="health-line"><span>EMA 50</span><b>{price(latestStudies.trend?.ema50)}</b></div><div className="health-line"><span>EMA 200</span><b>{price(latestStudies.trend?.ema200)}</b></div>
+                  <div className="health-line"><span>MACD histogram</span><b>{numberText(latestStudies.momentum?.macd_histogram, 6)}</b></div><div className="health-line"><span>+DI / −DI</span><b>{numberText(latestStudies.trend_strength?.plus_di14)} / {numberText(latestStudies.trend_strength?.minus_di14)}</b></div>
+                  <div className="health-line"><span>ATR stop reference</span><b>{price(latestStudies.atr_levels?.stop_loss_reference)}</b></div>
+                  <div className="health-line"><span>ATR target reference</span><b>{price(latestStudies.atr_levels?.take_profit_reference)}</b></div>
+                  <small className="muted">ATR levels are research references from the last completed close; costs and execution are excluded.</small>
                 </Panel>
                 <Panel title="Market structure" note="Confirmed swing levels">
                   <div className="level-group"><strong>Confirmed support / resistance clusters</strong><div>{structureRows.length ? structureRows.slice(0, 8).map((item: any, index: number) => <span key={index} className="level-chip">{item.position || item.kind}: {price(item.price)} · {item.touch_count ?? '—'} touches</span>) : <span className="muted">No confirmed levels returned</span>}</div></div>

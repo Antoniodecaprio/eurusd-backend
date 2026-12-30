@@ -191,3 +191,10 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .study-title span{color:#6f8596;font:8px 'DM Mono',monospace;text-align:right}
 .study-chart-host{height:130px;min-width:0}
 @media(max-width:920px){.study-grid{grid-template-columns:1fr}.study-chart-host{height:125px}}
+
+.chart-range-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-bottom:1px solid #223341;background:#0d1821}
+.chart-range-toolbar>span{color:#7e95a7;font:700 9px 'DM Mono',monospace;letter-spacing:.08em}
+.chart-range-toolbar>div{display:flex;gap:5px;flex-wrap:wrap}
+.chart-range-toolbar button{min-width:38px;padding:6px 9px;border:1px solid #2b3e4d;border-radius:6px;background:#101e29;color:#91a6b5;font:700 9px 'DM Mono',monospace;cursor:pointer}
+.chart-range-toolbar button.active{border-color:#397a6d;background:#17332d;color:#9ae5ce}
+@media(max-width:560px){.chart-range-toolbar{align-items:flex-start;flex-direction:column}.chart-range-toolbar>div{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.chart-range-toolbar button{min-width:0}}

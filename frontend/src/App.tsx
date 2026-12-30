@@ -165,6 +165,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
   visibleBars?: number | null;
 }) {
   const host = useRef<HTMLDivElement>(null);
+  const [hoverBar, setHoverBar] = useState<{ time: string; open: number; high: number; low: number; close: number } | null>(null);
   useEffect(() => {
     if (!host.current) return;
     const chart = createChart(host.current, {
@@ -177,6 +178,7 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
       handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
     });
+    let unsubscribeCrosshair: (() => void) | null = null;
     if (candles.length) {
       const candleSeries = chart.addSeries(CandlestickSeries, {
         upColor: '#2fc49b', downColor: '#ed7278', borderUpColor: '#2fc49b',
@@ -186,6 +188,25 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
         .map((item) => ({ time: chartTime(item.time), open: Number(item.open), high: Number(item.high), low: Number(item.low), close: Number(item.close) }))
         .sort((a, b) => Number(a.time) - Number(b.time));
       candleSeries.setData(rows as any);
+      if (rows.length) {
+        const latest = rows[rows.length - 1];
+        setHoverBar({ time: new Date(Number(latest.time) * 1000).toISOString(), open: latest.open, high: latest.high, low: latest.low, close: latest.close });
+      }
+      const handleCrosshair = (param: any) => {
+        if (!param?.time) { setHoverBar(null); return; }
+        const value = param.seriesData?.get(candleSeries);
+        if (!value || !Number.isFinite(Number(value.open)) || !Number.isFinite(Number(value.high)) || !Number.isFinite(Number(value.low)) || !Number.isFinite(Number(value.close))) {
+          setHoverBar(null);
+          return;
+        }
+        const timestamp = Number(param.time);
+        setHoverBar({
+          time: Number.isFinite(timestamp) ? new Date(timestamp * 1000).toISOString() : String(param.time),
+          open: Number(value.open), high: Number(value.high), low: Number(value.low), close: Number(value.close),
+        });
+      };
+      chart.subscribeCrosshairMove(handleCrosshair);
+      unsubscribeCrosshair = () => chart.unsubscribeCrosshairMove(handleCrosshair);
       if (Number.isFinite(referencePrice)) candleSeries.createPriceLine({
         price: Number(referencePrice), color: '#9aabb8', lineWidth: 1, lineStyle: LineStyle.Dashed,
         axisLabelVisible: true, title: 'Reference',
@@ -252,9 +273,20 @@ function MarketChart({ candles = [], indicators = [], forecast = [], showEma20 =
       const to = Math.max(0, count - 1);
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, to - visibleBars + 1), to });
     }
-    return () => chart.remove();
+    return () => {
+      unsubscribeCrosshair?.();
+      chart.remove();
+    };
   }, [candles, indicators, forecast, showEma20, showEma50, showEma200, showBollinger, showKeltner, showDonchian, showSar, showSma, showWma, showIchimoku, showVwap, referencePrice, levels, visibleBars]);
-  return <div className="chart-shell"><div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/><div className="chart-credit">V6 market data &amp; analysis · Render API · Chart engine: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Lightweight Charts</a></div></div>;
+  return <div className="chart-shell">
+    {candles.length > 0 && <div className="chart-hover-strip">
+      <span className="chart-hover-time">{hoverBar ? localTime(hoverBar.time) : 'Move crosshair over a candle'}</span>
+      {(['open', 'high', 'low', 'close'] as const).map((field) => <span className={'chart-hover-value ' + field} key={field}><small>{field.toUpperCase()}</small><b>{hoverBar ? price(hoverBar[field]) : '—'}</b></span>)}
+      {hoverBar && <span className={'chart-hover-change ' + (hoverBar.close >= hoverBar.open ? 'up' : 'down')}>{hoverBar.close >= hoverBar.open ? '+' : ''}{((hoverBar.close - hoverBar.open) / 0.0001).toFixed(1)} pips</span>}
+    </div>}
+    <div ref={host} className="chart-host" aria-label={candles.length ? 'Interactive EUR/USD candlestick chart' : 'Interactive EUR/USD forecast path chart'}/>
+    <div className="chart-credit">V6 market data &amp; analysis · Render API · Chart engine: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Lightweight Charts</a></div>
+  </div>;
 }
 
 function App() {

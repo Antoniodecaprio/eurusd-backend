@@ -198,3 +198,14 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .chart-range-toolbar button{min-width:38px;padding:6px 9px;border:1px solid #2b3e4d;border-radius:6px;background:#101e29;color:#91a6b5;font:700 9px 'DM Mono',monospace;cursor:pointer}
 .chart-range-toolbar button.active{border-color:#397a6d;background:#17332d;color:#9ae5ce}
 @media(max-width:560px){.chart-range-toolbar{align-items:flex-start;flex-direction:column}.chart-range-toolbar>div{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.chart-range-toolbar button{min-width:0}}
+
+.chart-hover-strip{display:flex;align-items:center;gap:14px;min-height:40px;flex-wrap:wrap;padding:7px 11px;border-bottom:1px solid #223341;background:#0b151f}
+.chart-hover-time{min-width:148px;color:#8da3b4;font:9px 'DM Mono',monospace}
+.chart-hover-value{display:flex;align-items:baseline;gap:5px}
+.chart-hover-value small{color:#73899a;font:8px 'DM Mono',monospace}
+.chart-hover-value b{color:#dce8ee;font:10px 'DM Mono',monospace}
+.chart-hover-value.high b,.chart-hover-value.close b{color:#9ce4ca}
+.chart-hover-value.low b{color:#e39ba0}
+.chart-hover-change{margin-left:auto;font:700 9px 'DM Mono',monospace}
+.chart-hover-change.up{color:#7ed7b7}.chart-hover-change.down{color:#ec8990}
+@media(max-width:560px){.chart-hover-strip{gap:8px}.chart-hover-time{width:100%;min-width:0}.chart-hover-change{margin-left:0}}

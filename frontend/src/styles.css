@@ -184,3 +184,10 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
   .mobile-nav::-webkit-scrollbar{display:none}
   .mobile-nav-item{flex:0 0 76px}
 }
+
+.study-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+.study-panel{min-width:0;overflow:hidden;border:1px solid #263744;border-radius:9px;background:#0c141d}
+.study-title{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 11px;border-bottom:1px solid #1e2d39;color:#d8e4eb;font-size:10px;font-weight:700}
+.study-title span{color:#6f8596;font:8px 'DM Mono',monospace;text-align:right}
+.study-chart-host{height:130px;min-width:0}
+@media(max-width:920px){.study-grid{grid-template-columns:1fr}.study-chart-host{height:125px}}

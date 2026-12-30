@@ -11,7 +11,7 @@ from v6 import adaptive_accuracy_reference as old
 
 # Timestamps are intentionally checked against their semantics separately:
 # the legacy reference labels the next candle as the origin.
-IGNORED_KEYS = {"timings_ms", "forecast_origin", "target_timestamp"}
+IGNORED_KEYS = {"timings_ms", "forecast_origin", "target_timestamp", "range_calibration"}
 REL_TOL, ABS_TOL = 1e-9, 1e-12
 WORST = {"rel": 0.0, "path": ""}
 

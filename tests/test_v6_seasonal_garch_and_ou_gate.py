@@ -12,7 +12,7 @@ from v6.forecast_path_api import (
     _select_trade_signal, _trade_barrier_distances,
 )
 from v6.probabilistic_forecast import fit_ou_candidate
-from v6.seasonal_garch import simulate_seasonal_garch
+from v6.seasonal_garch import simulate_seasonal_garch, _hour_buckets
 from v6.technical_context import build_chart_analysis, get_chart_analysis
 from v6.forecast_products import fit_split_conformal_interval_adjustment, apply_split_conformal_interval_adjustment, score_ohlc_barrier_outcome
 from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qlike, _sequential_probability_shrinkage
@@ -21,7 +21,8 @@ from v6.walk_forward import _metrics, _ewma_variance, _har_rv_forecast_24h, _qli
 def candles(n=3000, seed=5, busy_hours=(13, 14, 15)):
     index = pd.date_range("2026-01-05", periods=n * 2, freq="h", tz="UTC")
     index = index[index.weekday < 5][:n]
-    sigma = np.where(index.hour.isin(busy_hours), 16e-4, 4e-4)
+    local_hours = index.tz_convert("America/New_York").hour
+    sigma = np.where(local_hours.isin(busy_hours), 16e-4, 4e-4)
     close = 1.08 * np.exp(np.cumsum(np.random.default_rng(seed).normal(0, sigma)))
     opening = np.concatenate(([1.08], close[:-1]))
     return pd.DataFrame(
@@ -64,11 +65,15 @@ class SeasonalGarchTests(unittest.TestCase):
         self.assertEqual(diagnostics["standardized_residual_count"], len(self.frame) - 1)
         self.assertEqual(len(diagnostics["seasonal_bucket_counts"]), 25)
         self.assertTrue(np.isfinite([diagnostics["alpha"], diagnostics["beta"]]).all())
+        self.assertEqual(diagnostics["seasonal_time_basis"], "America/New_York_local_hour_dst_aware")
+        self.assertAlmostEqual(diagnostics["seasonal_factors_normalized_mean_square"], 1.0, places=8)
+        self.assertEqual(diagnostics["event_effects_status"], "not_modeled")
 
     def test_busy_hours_get_wider_steps(self):
         paths = simulate_seasonal_garch(self.frame, self.times, simulations=4000, seed=2)
         steps = np.std(np.diff(np.log(paths), axis=1), axis=0)
-        hours = np.array([(t - pd.Timedelta(hours=1)).hour for t in self.times[1:]])
+        starts = pd.DatetimeIndex([t - pd.Timedelta(hours=1) for t in self.times[1:]])
+        hours = starts.tz_convert("America/New_York").hour
         busy = np.isin(hours, (13, 14, 15))
         self.assertGreater(steps[busy].mean(), 2.5 * steps[~busy].mean())
 
@@ -435,3 +440,31 @@ class ChartAnalysisEndpointTests(unittest.TestCase):
     def test_chart_endpoint_rejects_unsupported_timeframe(self):
         with self.assertRaises(HTTPException):
             get_chart_analysis("M1",100,None,None,False)
+
+
+class SeasonalGarchDstTests(unittest.TestCase):
+    def test_new_york_hour_buckets_follow_spring_forward_and_fall_back(self):
+        spring = pd.DatetimeIndex([
+            "2026-03-08T06:00:00Z",
+            "2026-03-08T07:00:00Z",
+            "2026-03-08T08:00:00Z",
+        ])
+        fall = pd.DatetimeIndex([
+            "2026-11-01T05:00:00Z",
+            "2026-11-01T06:00:00Z",
+            "2026-11-01T07:00:00Z",
+        ])
+        np.testing.assert_array_equal(_hour_buckets(spring), np.asarray([3, 4]))
+        np.testing.assert_array_equal(_hour_buckets(fall), np.asarray([1, 2]))
+
+    def test_seasonal_shrinkage_keeps_bucket_variance_factors_bounded_and_normalized(self):
+        frame = candles(n=3000, seed=29)
+        _, diagnostics = simulate_seasonal_garch(
+            frame, future_bar_close_times(frame.index[-1], "H1", 8),
+            simulations=300, seed=7, return_diagnostics=True,
+        )
+        factors = np.asarray(diagnostics["seasonal_factors"], dtype=float)
+        self.assertTrue(np.isfinite(factors).all())
+        self.assertTrue((factors > 0).all())
+        self.assertLess(float(np.max(factors)), 5.0)
+        self.assertAlmostEqual(diagnostics["seasonal_factors_normalized_mean_square"], 1.0, places=8)

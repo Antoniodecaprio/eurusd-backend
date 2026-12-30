@@ -691,8 +691,9 @@ def arima_rolling_backtest(
         for row in result.get("observations", []):
             origin_index = int(row["origin_index"])
             target_index = origin_index + int(horizon_bars) - 1
-            row["origin_time"] = pd.Timestamp(valid_times[origin_index - 1]).isoformat()
-            row["target_time"] = pd.Timestamp(valid_times[target_index]).isoformat()
+            bar_delta = interval_delta(tf)
+            row["origin_time"] = (pd.Timestamp(valid_times[origin_index - 1]) + bar_delta).isoformat()
+            row["target_time"] = (pd.Timestamp(valid_times[target_index]) + bar_delta).isoformat()
         result["data"] = {
             "source": metadata.get("source"),
             "timeframe": tf,

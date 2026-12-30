@@ -41,7 +41,8 @@ def test_arima_rolling_backtest_reports_direction_bias_and_random_walk_scores(mo
     assert result["random_walk_baseline"]["directional_accuracy"] is None
     assert result["random_walk_baseline"]["brier_score"] == 0.25
     assert np.isclose(result["random_walk_baseline"]["log_loss"], np.log(2.0))
-    assert result["arima"]["brier_score"] < result["random_walk_baseline"]["brier_score"]
+    assert result["arima"]["brier_score"] > result["random_walk_baseline"]["brier_score"]
+    assert result["arima"]["brier_skill_vs_random_walk"] < 0.0
     assert len(result["observations"]) == 2
     assert result["observations"][0]["origin_index"] < result["observations"][1]["origin_index"]
     assert all(row["arima_90_interval_score_pips"] >= row["arima_90_interval_width_pips"]

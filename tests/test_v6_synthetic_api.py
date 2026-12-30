@@ -134,7 +134,7 @@ class SyntheticApiSecurityTests(unittest.TestCase):
         with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}):
             with patch("v6.synthetic_api.load_synthetic_candles", return_value=rows):
                 result = synthetic_fx_chart_analysis(
-                    route="GBP", timeframe="H1", limit=500,
+                    route="GBP", timeframe="H1", limit=240,
                     x_v6_synthetic_key="test-secret",
                 )
         self.assertEqual(result["status"], "available")

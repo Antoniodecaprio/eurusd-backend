@@ -442,6 +442,7 @@ function App() {
         {activeTab === 'Charts' && <section className="workspace-view">
           <div className="control-bar"><div className="control-group"><label htmlFor="chart-tf">TIMEFRAME</label><select id="chart-tf" value={chartTf} onChange={(event) => setChartTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="chart-provider">DATA PROVIDER</label><select id="chart-provider" value={chartProvider} onChange={(event) => setChartProvider(event.target.value)}><option value="twelve_data">Twelve Data</option><option value="bybit">Bybit</option></select></div><button className="button primary" onClick={() => void loadTab('Charts', true)} disabled={loadingTab === 'Charts'}><CandlestickChart size={15}/>Load chart</button></div>
           {chart?.candles && <div className="chart-source-strip"><span>Selected source: <b>{chart.candles.provider || labelize(chartProvider)}</b></span><span>{chart.candles.candle_count ?? candles.length} completed bars</span><span><StatusTag value={chart.candles.status || 'unknown'}/></span>{chart.candles.latest_candle_is_forming && <span className="forming-note">Forming candle excluded from indicators</span>}</div>}
+          {chart?.candles?.provider_family === 'bybit' && <div className="inline-warning"><AlertTriangle size={15}/>Bybit EURUSDUSDT is a USDT-settled perpetual derivative referencing EUR/USD, not OTC spot FX. Its candles are intentionally kept separate from Twelve Data spot-series and are not broker-executable prices.</div>}
           {!chart && !loadingTab && <Empty title="Chart workspace" body="Choose a timeframe and provider, then load a chart. The selected provider is reported explicitly; this screen does not silently blend sources."/>}
           {chart && <><Panel title="EUR/USD price chart" note="Pan, zoom and inspect candle values with the crosshair">
               {chart.candles?.candles?.length ? <MarketChart candles={candles} indicators={analysis.indicator_series || []} showEma20={showEma20} showEma50={showEma50} showEma200={showEma200}/> : <Empty title="OHLC candles unavailable" body={chart.errors?.candles || 'The selected provider returned no chart candles.'}/>}
@@ -546,7 +547,7 @@ function App() {
           <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The Arena avoids treating overlapping 72-bar outcomes as independent evidence. A lower score alone does not establish statistical significance or future profitability.</span></div>
         </section>}
 
-        <footer className="app-footer"><span>EUR/USD V6 · CLOUDFARE FRONTEND</span><span>{API_BASE}</span><span>Prices in research-feed terms · Kampala time (EAT)</span></footer>
+        <footer className="app-footer"><span>EUR/USD V6 · CLOUDFLARE FRONTEND</span><span>{API_BASE}</span><span>Prices in research-feed terms · Kampala time (EAT)</span></footer>
       </main>
     </div>
 

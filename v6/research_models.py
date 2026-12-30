@@ -15,6 +15,7 @@ from time import perf_counter
 from datetime import datetime, timezone
 
 import numpy as np
+import platform
 import pandas as pd
 import requests
 
@@ -1143,6 +1144,8 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
     # every forecast moment and residual is converted back before reporting.
     sample = x[-1800:] * ARIMA_PRICE_SCALE
     try:
+        import scipy
+        import statsmodels
         from statsmodels.tsa.arima.model import ARIMA
         from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 
@@ -1358,6 +1361,11 @@ def fit_arima(prices: Any, horizon_bars: int, *, expensive_diagnostics: bool = F
             "baseline_retry_maxiter": ARIMA_BASELINE_RETRY_MAXITER,
             "input_price_scale": ARIMA_PRICE_SCALE,
             "input_price_scale_units": "log_price_basis_points",
+            "runtime_versions": {
+                "python": platform.python_version(),
+                "statsmodels": statsmodels.__version__,
+                "scipy": scipy.__version__,
+            },
             "selected_trend": selected_trend,
             "drift_candidate_count": int(sum(spec[3] == "t" for spec in candidate_specs)),
             "candidate_fit_summaries": candidate_summaries,

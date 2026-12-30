@@ -48,9 +48,23 @@ def _ohlc_frame(count=40, *, dukascopy=False):
     return frame
 
 
+
+def _assert_source_indicators_match_chart_values(result):
+    assert len(result["indicator_series"]) == result["completed_candle_count"]
+    latest = result["indicator_series"][-1]
+    assert latest["time"] == result["as_of_candle"]
+    assert result["trend"]["ema20"] == latest["ema20"]
+    assert result["trend"]["ema50"] == latest["ema50"]
+    assert result["momentum"]["rsi14"] == latest["rsi14"]
+    assert result["momentum"]["macd_histogram"] == latest["macd_histogram"]
+    assert result["trend_strength"]["adx14"] == latest["adx14"]
+    assert result["volatility"]["atr14"] == latest["atr14"]
+    assert latest["ema20"] != latest["ema50"]
+    assert latest["atr14"] > 0
+
 def test_twelve_data_chart_source_is_explicit_and_does_not_use_fallback(monkeypatch):
     monkeypatch.setattr(synthetic_api, "_assert_synthetic_research_access", lambda token: None)
-    frame = _ohlc_frame()
+    frame = _ohlc_frame(120)
     monkeypatch.setattr("v6.twelvedata.fetch_candles", lambda *args, **kwargs: frame.copy(deep=True))
     result = synthetic_api.synthetic_fx_chart_analysis(
         route="GBP", timeframe="H1", limit=100, provider="twelve_data",
@@ -61,6 +75,7 @@ def test_twelve_data_chart_source_is_explicit_and_does_not_use_fallback(monkeypa
     assert result["source_provider"] == "Twelve Data"
     assert result["candles"][0]["is_complete"] is True
     assert result["source_semantics"]["price_basis"] == "provider OHLC; not executable broker bid/ask"
+    _assert_source_indicators_match_chart_values(result)
 
 
 def test_dukascopy_chart_source_returns_deep_bid_ohlc_history(monkeypatch):
@@ -86,6 +101,7 @@ def test_dukascopy_chart_source_returns_deep_bid_ohlc_history(monkeypatch):
     assert result["source_semantics"]["price_basis"] == "dukascopy_bid_ohlc_not_midpoint_or_executable_ask"
     assert result["quality"]["requested_candle_count"] == 5000
     assert result["quality"]["history_completeness"] == "requested_depth_returned"
+    _assert_source_indicators_match_chart_values(result)
 
 
 def test_currency_derived_uses_deep_component_history_when_biquote_archive_is_shallow(monkeypatch):
@@ -112,6 +128,7 @@ def test_currency_derived_uses_deep_component_history_when_biquote_archive_is_sh
     assert result["quality"]["model_eligible_candle_count"] == 0
     assert result["candles"][-1]["forecast_feature_eligible"] is False
     assert "conservative component-bar envelopes" in result["source_semantics"]["high_low_semantics"]
+    _assert_source_indicators_match_chart_values(result)
 
 
 def test_dukascopy_rejects_unsupported_timeframes_without_substitution(monkeypatch):

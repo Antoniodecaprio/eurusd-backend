@@ -283,6 +283,32 @@ _TIME_UNIT_NAMES = {"M15": ("MINUTE", 15), "H1": ("HOUR", 1), "H4": ("HOUR", 4),
 _HISTORY_INTERVALS = {"M15": pd.Timedelta(minutes=15), "H1": pd.Timedelta(hours=1), "H4": pd.Timedelta(hours=4), "D1": pd.Timedelta(days=1)}
 
 
+def _resolve_native_instrument(instrument: str) -> tuple[Any, bool]:
+    """Resolve a human pair to the package's canonical instrument identifier."""
+    pair = str(instrument).strip().upper().replace("-", "/")
+    provider_code = pair.replace("/", "-")
+    constant_name = "I_" + pair.replace("/", "_")
+    try:
+        import importlib
+        instruments = importlib.import_module("dukascopy_python.instruments")
+        constant = getattr(instruments, constant_name, None)
+        if constant is not None:
+            return constant, True
+        catalogue = getattr(instruments, "INSTRUMENT_CODE_TO_DATA", {})
+        if isinstance(catalogue, dict):
+            for code, metadata in catalogue.items():
+                if not isinstance(metadata, dict):
+                    continue
+                name = str(metadata.get("name", "")).upper()
+                normalized_code = str(metadata.get("code", "")).upper()
+                if name == pair or normalized_code == provider_code:
+                    return code, True
+    except Exception:
+        pass
+    # The provider code is EUR-USD. Validate only when the package catalogue
+    # exposes a matching canonical instrument key.
+    return provider_code, False
+
 def _fetch_native_bid_candles(
     duka: Any,
     instrument: str,
@@ -294,15 +320,16 @@ def _fetch_native_bid_candles(
 ) -> pd.DataFrame:
     unit_name, interval = _TIME_UNIT_NAMES[timeframe]
     time_unit = getattr(duka.TimeUnit, unit_name)
+    instrument_value, validate_instrument = _resolve_native_instrument(instrument)
     candles = duka.fetch_candles(
-        instrument=str(instrument).strip().upper().replace("/", "-"),
+        instrument=instrument_value,
         interval=interval,
         time_unit=time_unit,
         offer_side=duka.OfferSide.BID,
         start=start,
         end=end,
         version=1,
-        validate_instrument_name=False,
+        validate_instrument_name=validate_instrument,
         create_session=lambda: _duka_session(duka),
     )
     rows = []

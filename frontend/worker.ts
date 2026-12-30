@@ -50,8 +50,8 @@ export default {
     if (!ALLOWED_TIMEFRAMES[provider].has(timeframe)) {
       return json({ detail: provider + "_timeframe_must_be_" + [...ALLOWED_TIMEFRAMES[provider]].join("_") }, 400);
     }
-    if (!Number.isInteger(limit) || limit < 1 || limit > 2000) {
-      return json({ detail: "limit_must_be_an_integer_from_1_to_2000" }, 400);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 5000) {
+      return json({ detail: "limit_must_be_an_integer_from_1_to_5000" }, 400);
     }
 
     const upstream = new URL("/v6/synthetic-fx/chart-analysis", env.V6_API_BASE_URL);

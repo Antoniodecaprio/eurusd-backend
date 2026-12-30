@@ -279,3 +279,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 
 .result-table{min-width:980px}
 .result-table th,.result-table td{font-size:8px}
+
+.range-validation-block{display:grid;gap:8px;margin-top:9px;padding:10px;border:1px solid #29434a;border-radius:8px;background:#0b191d}
+.range-table{min-width:900px}
+.range-validation-block .result-section-head{align-items:flex-start}

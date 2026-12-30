@@ -89,6 +89,43 @@ function ReliabilityTable({ bins }: { bins: any[] }) {
     </table></div>
   </div>;
 }
+function RangeCalibrationTable({ value }: { value: Record<string, any> }) {
+  const levels = value?.levels || {};
+  const keys = ['50', '90'];
+  const rows = keys.filter((key) => levels[key]).map((key) => {
+    const item = levels[key];
+    const raw = item.raw_simulation || {};
+    const adjusted = item.prequential_aci || {};
+    const pinball = [adjusted.mean_lower_pinball_pips, adjusted.mean_upper_pinball_pips]
+      .map(Number).filter((n) => Number.isFinite(n));
+    return {
+      level: key + '%',
+      nominal: Number(item.nominal_coverage),
+      rawN: raw.n ?? '—',
+      rawCoverage: Number.isFinite(Number(raw.coverage)) ? pctText(Number(raw.coverage)) : '—',
+      rawWidth: Number.isFinite(Number(raw.mean_width_pips)) ? fmt(raw.mean_width_pips, 1) : '—',
+      adjustedN: adjusted.n ?? 0,
+      adjustedCoverage: Number.isFinite(Number(adjusted.coverage)) ? pctText(Number(adjusted.coverage)) : '—',
+      adjustedWidth: Number.isFinite(Number(adjusted.mean_width_pips)) ? fmt(adjusted.mean_width_pips, 1) : '—',
+      adjustedPinball: pinball.length ? fmt(pinball.reduce((sum, n) => sum + n, 0) / pinball.length, 2) : '—',
+      status: adjusted.status || 'unavailable',
+    };
+  });
+  if (!rows.length) return null;
+  return <div className="range-validation-block">
+    <div className="result-section-head"><strong>Range calibration · chronological outer forecasts</strong><span>Minimum matured residuals: {value.minimum_matured_residuals ?? 30} · learning rate: {fmt(value.learning_rate, 3)}</span></div>
+    <div className="result-table-wrap"><table className="result-table range-table">
+      <thead><tr><th>Range</th><th>Raw n</th><th>Raw coverage</th><th>Raw width (pips)</th><th>Adjusted n</th><th>Adjusted coverage</th><th>Adjusted width (pips)</th><th>Pinball (pips)</th></tr></thead>
+      <tbody>{rows.map((row) => <tr key={row.level}>
+        <td><strong>{row.level}</strong><small>Target {pctText(row.nominal)}</small></td>
+        <td>{row.rawN}</td><td>{row.rawCoverage}</td><td>{row.rawWidth}</td>
+        <td>{row.adjustedN}</td><td>{row.adjustedCoverage}</td><td>{row.adjustedWidth}</td><td>{row.adjustedPinball}</td>
+      </tr>)}</tbody>
+    </table></div>
+    <p className="tiny-note">Prequential ACI coverage is an empirical long-run marginal diagnostic under time variation, not a pointwise conditional guarantee. Adjusted rows are withheld until at least 30 prior non-overlapping forecast errors have matured.</p>
+    <Details title="Adaptive alpha history and calibration diagnostics" value={value}/>
+  </div>;
+}
 function ResearchResults({ kind, result }: { kind: string; result: Record<string, any> }) {
   if (!result) return null;
   if (['queued', 'computing'].includes(String(result.status))) return <div className="inline-warning">Research job {result.status}. {result.reason || 'The V6 queue is still processing this request.'} <Details title="Queue state and workload" value={{ job: result.job, queue: result.queue, workload: result.workload }}/></div>;
@@ -123,6 +160,7 @@ function ResearchResults({ kind, result }: { kind: string; result: Record<string
           <div className="result-section-head"><strong>Horizon: {horizon} bars</strong><span>{raw.outer_origins_scored ?? adaptive.n ?? '—'} scored outer origins · {raw.tuning_failures ?? 0} tuning failures</span></div>
           <ScoreTable entries={entries}/>
           <div className="skill-row"><span>MAE skill {pctText(skill.mae_skill)}</span><span>RMSE skill {pctText(skill.rmse_skill)}</span><span>Brier skill {pctText(skill.brier_skill)}</span></div>
+          <RangeCalibrationTable value={raw.range_calibration || {}}/>
           <ReliabilityTable bins={raw.probability_calibration?.reliability_bins}/>
           <Details title="Configuration selection and calibration methods" value={{ selected_configuration_counts: raw.selected_configuration_counts, calibration: raw.probability_calibration }}/>
         </section>;

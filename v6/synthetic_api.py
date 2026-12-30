@@ -230,48 +230,157 @@ def synthetic_fx_chart_analysis(
     route: str = Query("GBP"),
     timeframe: str = Query("H1"),
     limit: int = Query(500, ge=1, le=2000),
+    provider: str = Query("currency_derived"),
     x_v6_synthetic_key: str | None = Header(None),
 ):
-    """Return archived currency-derived EUR/USD candles and their causal chart studies."""
+    """Return chart candles from exactly one user-selected V6 source."""
     _assert_synthetic_research_access(x_v6_synthetic_key)
-    selected_route = route.strip().upper()
-    route_formulas = {
-        "GBP": "EUR/GBP × GBP/USD",
-        "JPY": "EUR/JPY ÷ USD/JPY",
-        "CHF": "EUR/CHF ÷ USD/CHF",
-    }
-    if selected_route not in route_formulas:
-        raise HTTPException(status_code=400, detail="Currency-derived chart routes are GBP, JPY or CHF; DIRECT is a separate reference series.")
+    selected_provider = provider.strip().lower()
     tf = timeframe.strip().upper()
-    if tf not in {"M15", "H1", "H4", "D1"}:
-        raise HTTPException(status_code=400, detail="Use M15, H1, H4 or D1.")
-    try:
-        archived_rows = load_synthetic_candles(selected_route, tf, limit=limit, model_eligible_only=False)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"currency_derived_chart_archive_unavailable:{type(exc).__name__}") from exc
+    supported = {
+        "currency_derived": {"M15", "H1", "H4", "D1"},
+        "twelve_data": {"M15", "H1", "H4", "D1"},
+        "dukascopy": {"M15", "H1"},
+    }
+    if selected_provider not in supported:
+        raise HTTPException(status_code=400, detail="provider must be currency_derived, twelve_data or dukascopy")
+    if tf not in supported[selected_provider]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{selected_provider} chart supports {', '.join(sorted(supported[selected_provider]))}",
+        )
 
-    # Only explicitly finalized archive rows are chart candles. Incomplete
-    # buckets are excluded rather than filled from another price source.
-    completed_candles = []
-    for row in archived_rows:
-        if row.get("complete") is not True:
-            continue
-        completed_candles.append({
-            **row,
-            "is_complete": True,
-            "is_forming": False,
-        })
-
-    formula = route_formulas[selected_route]
-    model_eligible_count = sum(row.get("model_eligible") is True for row in completed_candles)
-    latest = completed_candles[-1] if completed_candles else None
     retrieved_at = datetime.now(timezone.utc).isoformat()
+    completed_candles: list[dict] = []
+    quality: dict = {}
+    source_semantics: dict = {}
+    provider_name = ""
+    provider_family = ""
+    provider_instrument = "EUR/USD"
+    instrument_type = "EUR/USD completed OHLC"
+    source_fetched_at = None
+    cache_status = None
+    cache_age = None
+    selected_route = None
+    formula = None
+
+    if selected_provider == "currency_derived":
+        selected_route = route.strip().upper()
+        route_formulas = {
+            "GBP": "EUR/GBP × GBP/USD",
+            "JPY": "EUR/JPY ÷ USD/JPY",
+            "CHF": "EUR/CHF ÷ USD/CHF",
+        }
+        if selected_route not in route_formulas:
+            raise HTTPException(status_code=400, detail="Currency-derived routes are GBP, JPY or CHF.")
+        try:
+            archived_rows = load_synthetic_candles(selected_route, tf, limit=limit, model_eligible_only=False)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"currency_derived_chart_archive_unavailable:{type(exc).__name__}") from exc
+        completed_candles = [
+            {**row, "is_complete": True, "is_forming": False}
+            for row in archived_rows if row.get("complete") is True
+        ]
+        formula = route_formulas[selected_route]
+        provider_name = "Currency-derived cross-rate"
+        provider_family = "currency_derived_cross_rate"
+        provider_instrument = f"EUR/USD via {selected_route}"
+        instrument_type = "synthetic EUR/USD cross-rate midpoint OHLC"
+        source_semantics = {
+            "price": f"Currency-derived EUR/USD midpoint OHLC reconstructed through {selected_route}: {formula}.",
+            "route": selected_route, "route_formula": formula,
+            "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
+            "price_basis": "cross-rate midpoint; not a broker bid/ask quote or executable fill",
+            "volume": "No consolidated spot-FX traded volume is available.",
+            "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent confirmation.",
+            "completion": "Only archive rows explicitly marked complete are returned.",
+        }
+        quality = {
+            "archived_candle_count": len(archived_rows),
+            "completed_candle_count": len(completed_candles),
+            "model_eligible_candle_count": sum(row.get("model_eligible") is True for row in completed_candles),
+            "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
+            "archive_snapshot_ids": sorted({str(row.get("archive_snapshot_id")) for row in completed_candles if row.get("archive_snapshot_id")}),
+        }
+        source_provider = "BiQuote component-pair reconstruction"
+        source_independence_status = "not_verified_by_route_diversity"
+    else:
+        try:
+            if selected_provider == "twelve_data":
+                from .twelvedata import fetch_candles as fetch_twelve_data_candles
+                source_tf = "H1" if tf == "H4" else tf
+                outputsize = min(5000, limit * (4 if tf == "H4" else 1) + 8)
+                raw = fetch_twelve_data_candles(
+                    source_tf, outputsize=outputsize, allow_stale=False,
+                )
+                if tf == "H4":
+                    from .data_quality import resample_completed
+                    raw = resample_completed(raw, "H1", "H4", now=pd.Timestamp.now(tz="UTC"))
+                provider_name = "Twelve Data"
+                provider_family = "twelve_data"
+                source_semantics = {
+                    "price": "Provider-supplied EUR/USD OHLC candles from Twelve Data.",
+                    "price_basis": "provider OHLC; not executable broker bid/ask",
+                    "volume": "Spot FX traded volume is not supplied; any activity field is not centralized traded volume.",
+                    "session_boundary": "Provider candle boundaries; daily session convention is provider-defined.",
+                }
+            else:
+                from .dukascopy_data import fetch_candles as fetch_dukascopy_candles
+                raw = fetch_dukascopy_candles(tf)
+                provider_name = "Dukascopy"
+                provider_family = "dukascopy"
+                source_semantics = {
+                    "price": "EUR/USD midpoint OHLC aggregated from same-timestamp Dukascopy bid/ask ticks.",
+                    "price_basis": "midpoint formed per tick from (bid + ask) / 2; not executable bid or ask candles.",
+                    "bid_ask": "Underlying historical bid/ask ticks are used to construct midpoint candles; per-candle median spread is retained.",
+                    "activity": "QuoteUpdates counts tick observations; it is not traded volume.",
+                    "history": "Bounded recent history only; not a full-depth historical archive or live quote stream.",
+                }
+            source_fetched_at = raw.attrs.get("source_fetched_at_utc") or raw.attrs.get("retrieved_at_utc")
+            cache_status = raw.attrs.get("cache_status", "unknown")
+            cache_age = raw.attrs.get("cache_age_seconds")
+            records = _direct_candle_records(raw)
+            for index, record in enumerate(records):
+                record["is_complete"] = True
+                record["is_forming"] = False
+                if selected_provider == "dukascopy":
+                    stamp = pd.Timestamp(record["time"])
+                    try:
+                        source_row = raw.loc[stamp]
+                        if isinstance(source_row, pd.DataFrame):
+                            source_row = source_row.iloc[-1]
+                        record["median_spread"] = float(source_row["MedianSpread"])
+                        record["quote_updates"] = int(source_row["QuoteUpdates"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            completed_candles = records[-limit:]
+            quality = {
+                "completed_candle_count": len(completed_candles),
+                "source_timeframe": tf,
+                "cache_status": cache_status,
+                "cache_age_seconds": cache_age,
+                "history_completeness": raw.attrs.get("history_completeness", "provider_response"),
+                "lookback_days": raw.attrs.get("lookback_days"),
+                "tick_count": raw.attrs.get("tick_count"),
+                "quote_updates_semantics": raw.attrs.get("activity_measure_definition"),
+                "traded_volume_available": raw.attrs.get("traded_volume_available", False),
+            }
+            source_provider = provider_name
+            source_independence_status = "provider_specific_not_compared"
+        except Exception as exc:
+            logger_name = type(exc).__name__
+            raise HTTPException(
+                status_code=503,
+                detail=f"{selected_provider}_chart_data_unavailable:{logger_name}",
+            ) from exc
+
+    latest = completed_candles[-1] if completed_candles else None
     payload = {
         "status": "available" if completed_candles else "warming",
-        "provider": "Currency-derived cross-rate",
-        "provider_family": "currency_derived_cross_rate",
-        "provider_instrument": f"EUR/USD via {selected_route}",
-        "instrument_type": "synthetic EUR/USD cross-rate midpoint OHLC",
+        "provider": provider_name,
+        "provider_family": provider_family,
+        "provider_instrument": provider_instrument,
+        "instrument_type": instrument_type,
         "timeframe": tf,
         "candles": completed_candles,
         "candle_count": len(completed_candles),
@@ -283,50 +392,40 @@ def synthetic_fx_chart_analysis(
         "forming_candle": None,
         "latest_candle_is_forming": False,
         "retrieved_at_utc": retrieved_at,
-        "source_fetched_at_utc": None,
-        "source_cache_status": "immutable_archive_snapshot",
-        "source_cache_age_seconds": None,
-        "quality": {
-            "status": "available" if completed_candles else "warming",
-            "archived_candle_count": len(archived_rows),
-            "completed_candle_count": len(completed_candles),
-            "model_eligible_candle_count": model_eligible_count,
-            "incomplete_candles_excluded": len(archived_rows) - len(completed_candles),
-            "archive_snapshot_ids": sorted({str(row.get("archive_snapshot_id")) for row in completed_candles if row.get("archive_snapshot_id")}),
-        },
-        "source_semantics": {
-            "price": f"Currency-derived EUR/USD midpoint OHLC reconstructed through {selected_route}: {formula}.",
-            "route": selected_route,
-            "route_formula": formula,
-            "component_source": "BiQuote component-pair bid/ask quotes captured by the existing V6 synthetic FX service.",
-            "price_basis": "cross-rate midpoint; not a broker bid/ask quote or executable fill",
-            "volume": "No consolidated spot-FX traded volume is available for these reconstructed candles.",
-            "source_independence": "GBP, JPY and CHF routes share the BiQuote feed; route agreement is not independent market confirmation.",
-            "completion": "Only archive rows explicitly marked complete are returned; incomplete buckets are excluded.",
-            "time": "UTC-aligned archive candle-open timestamp; frontend renders timestamps in Africa/Kampala.",
-        },
+        "source_fetched_at_utc": source_fetched_at,
+        "source_cache_status": cache_status or ("immutable_archive_snapshot" if selected_provider == "currency_derived" else "unknown"),
+        "source_cache_age_seconds": cache_age,
+        "source_semantics": source_semantics,
+        "quality": quality,
+        "trading_enabled": False,
     }
     from .chart_analysis import analyse_chart_candles
     result = analyse_chart_candles(payload)
     result.update({
+        "provider": provider_name,
+        "provider_family": provider_family,
+        "provider_selection": selected_provider,
         "route": selected_route,
         "route_formula": formula,
         "latest_candle_time": latest.get("time") if latest else None,
         "oldest_candle_time": completed_candles[0].get("time") if completed_candles else None,
-        "source_provider": "BiQuote public SignalR bid/ask stream plus recent-history seed",
-        "source_independence_status": "not_verified_by_route_diversity",
-        "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
-        "archived_candle_count": len(archived_rows),
-        "model_eligible_candle_count": model_eligible_count,
+        "source_provider": source_provider,
+        "source_independence_status": source_independence_status,
+        "price_basis": source_semantics.get("price_basis"),
+        "archived_candle_count": quality.get("archived_candle_count", len(completed_candles)),
+        "model_eligible_candle_count": quality.get("model_eligible_candle_count", 0),
         "trading_enabled": False,
         "execution_mode": "disabled",
     })
     result.setdefault("data", {}).update({
+        "provider": provider_name,
+        "provider_family": provider_family,
+        "provider_selection": selected_provider,
         "route": selected_route,
         "route_formula": formula,
-        "source_provider": "BiQuote component-pair reconstruction",
-        "source_independence_status": "not_verified_by_route_diversity",
-        "price_basis": "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask",
+        "source_provider": source_provider,
+        "source_independence_status": source_independence_status,
+        "price_basis": source_semantics.get("price_basis"),
     })
     return result
 

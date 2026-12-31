@@ -945,6 +945,7 @@ def _build_reference_challengers(
     *,
     ewma_horizon_variance: float | None = None,
     ewma_diagnostics: dict[str, Any] | None = None,
+    horizon_bars: int = H1_HORIZON_BARS,
 ) -> dict[str, dict[str, Any]]:
     """Build zero-return EWMA and equal-weight mixture challengers."""
     challengers: dict[str, Any] = {}
@@ -1657,6 +1658,7 @@ def run_forecast_cycle(
             probability_calibrations["BMA"] = _calibrate_model_probability(
                 supplementary["BMA"], prior_records, "BMA",
                 as_of=weight_evidence_as_of,
+                horizon_bars=horizon_bars,
             )
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
@@ -1678,6 +1680,7 @@ def run_forecast_cycle(
             probability_calibrations["AFC"] = _calibrate_model_probability(
                 supplementary["AFC"], prior_records, "AFC",
                 as_of=weight_evidence_as_of,
+                horizon_bars=horizon_bars,
             )
         except Exception as exc:
             supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
@@ -1687,10 +1690,12 @@ def run_forecast_cycle(
         probability_calibrations["BMA"] = _calibrate_model_probability(
             supplementary["BMA"], prior_records, "BMA",
             as_of=weight_evidence_as_of,
+            horizon_bars=horizon_bars,
         )
         probability_calibrations["AFC"] = _calibrate_model_probability(
             supplementary["AFC"], prior_records, "AFC",
             as_of=weight_evidence_as_of,
+            horizon_bars=horizon_bars,
         )
         regime_weighting["BMA"] = {
             "status": "not_applied",
@@ -1998,7 +2003,7 @@ def _forecast_cdf_at_log_price(
     })
 
 def settle_matured(candles: Any) -> dict[str, Any]:
-    """Settle new vintages on their exact 72nd subsequent H1 candle.
+    """Settle 24- and 72-bar vintages at their exact subsequent H1 candle.
 
     Legacy vintages without a stored origin retain their old calendar-time rule.
     """

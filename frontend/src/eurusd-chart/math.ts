@@ -29,18 +29,23 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
   const ask = hasBidAsk ? Number(tick.ask) : undefined;
   const spread = hasBidAsk ? ask! - bid! : last.spread;
   const m = tick.mid;
-  const updateSide = (side: 'bid' | 'ask', value: number | undefined, current?: Candle['bid']) => {
+  const updateSide = (value: number | undefined, current?: Candle['bid']) => {
     if (value === undefined) return current;
     return current
       ? { ...current, high: Math.max(current.high, value), low: Math.min(current.low, value), close: value }
       : { open: value, high: value, low: value, close: value };
   };
   if (bucket === Date.parse(last.time)) {
+    const newSpread = hasBidAsk ? ask! - bid! : undefined;
+    const spreadOHLC = newSpread === undefined ? last.spreadOHLC : last.spreadOHLC
+      ? { ...last.spreadOHLC, high: Math.max(last.spreadOHLC.high, newSpread), low: Math.min(last.spreadOHLC.low, newSpread), close: newSpread }
+      : { open: newSpread, high: newSpread, low: newSpread, close: newSpread };
     return [...candles.slice(0, -1), {
       ...last,
       close: m, high: Math.max(last.high, m), low: Math.min(last.low, m),
-      bid: updateSide('bid', bid, last.bid),
-      ask: updateSide('ask', ask, last.ask),
+      bid: updateSide(bid, last.bid),
+      ask: updateSide(ask, last.ask),
+      spreadOHLC,
       ticks: (last.ticks ?? 0) + 1, spread, complete: false,
     }];
   }

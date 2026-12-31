@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
   BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Database, Download,
@@ -6,7 +6,7 @@ import {
   ShieldCheck, Wifi, WifiOff, Cpu, Globe2, Network, Workflow,
 } from 'lucide-react';
 import ExtendedWorkspace from './ExtendedWorkspace';
-import { EurUsdChart, ForecastPathChart, createV6Adapter } from './eurusd-chart';
+import { ChartAnalysisPanel, EurUsdChart, ForecastPathChart, createV6Adapter, type ChartSourceMetadata } from './eurusd-chart';
 
 const chartAdapter = createV6Adapter();
 
@@ -140,6 +140,8 @@ function App() {
   const [activeTab, setActiveTab] = useState<Tab>(() => tabFromHash());
   const [data, setData] = useState<Partial<Record<Tab, Json>>>({});
   const [chartRefreshSignal, setChartRefreshSignal] = useState(0);
+  const [chartAnalysis, setChartAnalysis] = useState<ChartSourceMetadata | null>(null);
+  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => setChartAnalysis(value), []);
   const [errors, setErrors] = useState<Partial<Record<Tab, string>>>({});
   const [loadingTab, setLoadingTab] = useState<Tab | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Partial<Record<Tab, Date>>>({});
@@ -558,7 +560,7 @@ function App() {
           </>}
         </section>}
 
-        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal}/></section>}
+        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}
 
         {activeTab === 'Intelligence' && <section className="workspace-view">
           <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>

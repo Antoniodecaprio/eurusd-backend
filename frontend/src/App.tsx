@@ -139,6 +139,7 @@ function JsonDetails({ title, value }: { title: string; value: unknown }) {
 function App() {
   const [activeTab, setActiveTab] = useState<Tab>(() => tabFromHash());
   const [data, setData] = useState<Partial<Record<Tab, Json>>>({});
+  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);
   const [errors, setErrors] = useState<Partial<Record<Tab, string>>>({});
   const [loadingTab, setLoadingTab] = useState<Tab | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Partial<Record<Tab, Date>>>({});
@@ -248,7 +249,7 @@ function App() {
     }
     setActiveTab(tab);
   }
-  function refreshActive() { if (activeTab !== 'Charts') void loadTab(activeTab, true); }
+  function refreshActive() { if (activeTab === 'Charts') setChartRefreshSignal((v) => v + 1); else void loadTab(activeTab, true); }
 
   useEffect(() => {
     if (!window.location.hash) window.history.replaceState(null, '', '#overview');
@@ -557,7 +558,7 @@ function App() {
           </>}
         </section>}
 
-        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6"/></section>}
+        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal}/></section>}
 
         {activeTab === 'Intelligence' && <section className="workspace-view">
           <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>

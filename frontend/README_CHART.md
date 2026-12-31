@@ -58,7 +58,7 @@ const myAdapter: ChartDataAdapter = {
 ## What you can do on the chart
 - Hover or tap: date, time, open, high, low, close, move, tick count, spread.
 - Drag to pan; wheel or pinch to zoom; arrow keys and + / - on a keyboard; Latest.
-- M15, H1, H4, D1; five candle sources; live ticks with bid and ask lines.
+- M15, H1, H4, D1; three V6 provider choices (currency-derived, Twelve Data and Dukascopy); live BiQuote quotes with bid and ask lines for currency-derived routes only.
 - EMA 20/50/200, Bollinger, support and resistance, sessions, RSI, MACD, ATR, ticks per candle.
 - Drawing: level, trend line, box, measure; Undo, Clear. Drawings are saved in the browser.
 - Replay slider and Step, Big chart, one-column phone layout.

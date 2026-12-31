@@ -529,7 +529,7 @@ function App() {
               <MetricCard label="90% SIMULATED RANGE" value={price(forecastRows[forecastRows.length - 1]?.lower_90) + ' – ' + price(forecastRows[forecastRows.length - 1]?.upper_90)} note="Nominal simulation quantiles · uncalibrated"/>
             </div>
             <Panel title="Forecast distribution fan" note="Median with 50% and 90% model-conditional simulated ranges">
-              {forecastRows.length ? <ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/> : <Empty title="Forecast path missing" body="The API response did not contain timestamped path rows."/>}
+              {forecastRows.length ? <ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower50: r.lower_50 ?? undefined, upper50: r.upper_50 ?? undefined, lower90: r.lower_90!, upper90: r.upper_90! }))}/> : <Empty title="Forecast path missing" body="The API response did not contain timestamped path rows."/>}
               <div className="chart-legend"><span><i className="legend-median"/>Median simulated path</span><span><i className="legend-band range-90"/>90% outer range</span><span><i className="legend-band range-50"/>50% inner range</span><span><i className="legend-origin"/>Forecast origin</span></div>
               <p className="tiny-note">These are conditional simulation quantiles, not measured 50%/90% coverage guarantees. Walk-forward range calibration is pending.</p>
             </Panel>

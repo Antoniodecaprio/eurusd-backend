@@ -1,7 +1,7 @@
 name: V6 frontend build
 on:
   push:
-    branches: [v6-development]
+    branches: [v6-development, feature/v6-custom-canvas-chart]
     paths:
       - "frontend/**"
       - "v6/synthetic_archive.py"
@@ -20,6 +20,8 @@ on:
         required: false
         type: boolean
         default: true
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,10 +30,33 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Execute the supplied App patch against the current base App
+        run: |
+          git fetch origin v6-development --depth=1
+          mkdir -p .patch-check/src
+          cp APP_PATCH.py .patch-check/APP_PATCH.py
+          git show origin/v6-development:frontend/src/App.tsx > .patch-check/src/App.tsx
+          (cd .patch-check && python3 APP_PATCH.py)
+          grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx
+          grep -q "ForecastPathChart" .patch-check/src/App.tsx
+          ! grep -q "lightweight-charts" .patch-check/src/App.tsx
+          rm -rf .patch-check
       - run: npm install --no-audit --no-fund
+      - name: Commit npm lockfile on isolated chart branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/v6-custom-canvas-chart'
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(v6): lock custom chart frontend dependencies"
+            git push origin HEAD:"$GITHUB_REF_NAME"
+          fi
       - run: npm run build
       - name: Validate Wrangler Worker and Static Assets configuration
         run: npx wrangler deploy --dry-run

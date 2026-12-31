@@ -3,7 +3,7 @@ import { formatTime } from './render';
 import type { ForecastPoint } from './types';
 import './eurusd-chart.css';
 
-/** Median path with its 90% band, for the Forecast screen. Plain SVG. */
+/** Median path with its 90% band, for the existing Forecast screen. Plain SVG. */
 export default function ForecastPathChart({ points, timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT' }: { points: ForecastPoint[]; timeZone?: string; timeZoneLabel?: string }) {
   const [hover, setHover] = useState<number | null>(null);
   if (points.length < 2) return <div className="ec ec-muted">No forecast path.</div>;

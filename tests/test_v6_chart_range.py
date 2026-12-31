@@ -10,6 +10,7 @@ from v6.chart_range import (
     journal_and_score,
     saved_range_summary,
     _interval_score,
+    _summary,
     ChartRangeStore,
 )
 
@@ -220,6 +221,34 @@ class ChartRangeTests(unittest.TestCase):
         selected = _independent(records)
         self.assertEqual(len(selected), 2)
         self.assertEqual(len(records) - len(selected), 2)
+
+    def test_track_record_uses_independent_coverage_and_interval_scores(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        records = []
+        for index, offset in enumerate((0, 6, 24, 30)):
+            origin = start + timedelta(hours=offset)
+            target = origin + timedelta(hours=24)
+            records.append({
+                "issued_at": origin.isoformat(),
+                "origin_candle_open_utc": origin.isoformat(),
+                "target_candle_open_utc": target.isoformat(),
+                "outcome": {
+                    "status": "scored",
+                    "covered_50": index in (0, 2),
+                    "covered_90": True,
+                    "interval_score_50_pips": float(index + 2),
+                    "interval_score_90_pips": float(index + 6),
+                },
+            })
+        result = _summary(records)
+        self.assertEqual(result["forecasts_scored"], 4)
+        self.assertEqual(result["forecasts_independent"], 2)
+        self.assertEqual(result["overlapping_forecasts"], 2)
+        self.assertEqual(result["coverage_50"], 1.0)
+        self.assertEqual(result["coverage_90"], 1.0)
+        self.assertEqual(result["mean_interval_score_50_pips"], 3.0)
+        self.assertEqual(result["mean_interval_score_90_pips"], 7.0)
+        self.assertNotIn("average_miss_vs_no_change_pips", result)
 
     def test_monthly_review_is_provisional_until_thirty_independent_outcomes(self):
         now = datetime.now(timezone.utc)

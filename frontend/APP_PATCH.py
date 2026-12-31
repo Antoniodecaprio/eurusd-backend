@@ -16,7 +16,7 @@ def cut(start, end, new):
 
 # 1. new Charts screen
 cut("{activeTab === 'Charts' && <section", "{activeTab === 'Intelligence' && <section",
-    "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}\n\n        ")
+    "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis} onLoading={handleChartLoading}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}\n\n        ")
 # 2. forecast screen chart
 s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\(forecast\.reference_price\)\}/>",
     "<ForecastPathChart referencePrice={Number(forecast.reference_price)} points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower50: r.lower_50 ?? undefined, upper50: r.upper_50 ?? undefined, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
@@ -30,8 +30,12 @@ s = s.replace(react_import, "import { useCallback, useEffect, useMemo, useRef, u
 state_anchor = "const [data, setData] = useState<Partial<Record<Tab, Json>>>({});"
 if state_anchor not in s:
     sys.exit('Not changed: could not find app data state')
-s = s.replace(state_anchor, state_anchor + "\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);\n  const [chartAnalysis, setChartAnalysis] = useState<ChartSourceMetadata | null>(null);\n  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => setChartAnalysis(value), []);")
+s = s.replace(state_anchor, state_anchor + "\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);\n  const [chartAnalysis, setChartAnalysis] = useState<ChartSourceMetadata | null>(null);")
 refresh_anchor = "function refreshActive() { void loadTab(activeTab, true); }"
+updated_anchor = "const [updatedAt, setUpdatedAt] = useState<Partial<Record<Tab, Date>>>({});"
+if updated_anchor not in s:
+    sys.exit('Not changed: could not find last-updated state')
+s = s.replace(updated_anchor, updated_anchor + "\n  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => { setChartAnalysis(value); if (value) setUpdatedAt((previous) => ({ ...previous, Charts: new Date() })); }, []);\n  const handleChartLoading = useCallback((loading: boolean) => setLoadingTab(loading ? 'Charts' : null), []);")
 if refresh_anchor not in s:
     sys.exit('Not changed: could not find refresh handler')
 s = s.replace(refresh_anchor, "function refreshActive() { if (activeTab === 'Charts') setChartRefreshSignal((v) => v + 1); else void loadTab(activeTab, true); }")

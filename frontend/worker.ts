@@ -39,12 +39,16 @@ export default {
       const provider = (incoming.searchParams.get("provider") || "currency_derived").toLowerCase();
       const route = (incoming.searchParams.get("route") || "GBP").toUpperCase();
       const timeframe = (incoming.searchParams.get("timeframe") || "H1").toUpperCase();
+      const historyMode = (incoming.searchParams.get("history_mode") || "biquote").toLowerCase();
       const limit = Number(incoming.searchParams.get("limit") || "5000");
       if (!["currency_derived", "twelve_data", "dukascopy"].includes(provider)) {
         return json({ detail: "provider_must_be_currency_derived_twelve_data_or_dukascopy" }, 400);
       }
       if (provider === "currency_derived" && !ALLOWED_ROUTES.has(route)) {
         return json({ detail: "route_must_be_GBP_JPY_or_CHF_for_currency_derived_data" }, 400);
+      }
+      if (provider === "currency_derived" && !["biquote", "component_history"].includes(historyMode)) {
+        return json({ detail: "history_mode_must_be_biquote_or_component_history" }, 400);
       }
       if (!ALLOWED_TIMEFRAMES.has(timeframe)) {
         return json({ detail: "timeframe_must_be_M15_H1_H4_or_D1" }, 400);
@@ -54,7 +58,10 @@ export default {
       }
       upstream = new URL("/v6/synthetic-fx/chart-analysis", env.V6_API_BASE_URL);
       upstream.searchParams.set("provider", provider);
-      if (provider === "currency_derived") upstream.searchParams.set("route", route);
+      if (provider === "currency_derived") {
+        upstream.searchParams.set("route", route);
+        upstream.searchParams.set("history_mode", historyMode);
+      }
       upstream.searchParams.set("timeframe", timeframe);
       upstream.searchParams.set("limit", String(limit));
     } else if (incoming.pathname === LIVE_PATH) {

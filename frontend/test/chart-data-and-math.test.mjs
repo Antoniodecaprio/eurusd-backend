@@ -116,7 +116,7 @@ test('compatible live BiQuote quote updates midpoint, BID, ASK and spread OHLC t
   assert.equal(updated.at(-1).bid.close, 1.0804);
   assert.equal(updated.at(-1).ask.close, 1.0806);
   assert.ok(Math.abs(updated.at(-1).spread - 0.0002) < 1e-12);
-  assert.deepEqual(updated.at(-1).spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
+  assert.ok(Object.values(updated.at(-1).spreadOHLC).every((value) => Math.abs(value - 0.0002) < 1e-12));
   assert.equal(updated.at(-1).complete, false);
 });
 

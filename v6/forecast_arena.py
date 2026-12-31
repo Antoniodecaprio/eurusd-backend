@@ -1007,8 +1007,17 @@ def _build_reference_challengers(
     return challengers
 
 
-def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
-    # De-overlap the 72-observed-H1-bar target windows before reporting effective sample size.
+def _metrics(
+    rows: list[dict[str, Any]],
+    model_key: str,
+    horizon_bars: int = H1_HORIZON_BARS,
+) -> dict[str, Any]:
+    # Never pool 24-bar and 72-bar evidence or weights. Within one horizon,
+    # de-overlap exact stored bar-endpoint windows before calculating skill.
+    rows = [
+        record for record in rows
+        if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+    ]
     raw_matured = sum(
         1 for record in rows
         if (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {}).get("status") == "scored"
@@ -1023,7 +1032,8 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             "status": "insufficient_matured_forecasts",
             "n": 0,
             "raw_matured_n": raw_matured,
-            "effective_sample_rule": "one forecast per non-overlapping 72-observed-H1-bar target window; legacy records use their stored clock-time target",
+            "horizon_bars": int(horizon_bars),
+            "effective_sample_rule": f"one forecast per non-overlapping exact {int(horizon_bars)}-observed-H1-bar target window; legacy records use their stored clock-time target",
         }
 
     actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
@@ -1039,7 +1049,8 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
         "status": "provisional" if n < 30 else "evaluated",
         "n": n,
         "raw_matured_n": raw_matured,
-        "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
+        "horizon_bars": int(horizon_bars),
+        "effective_sample_rule": f"one forecast per non-overlapping exact {int(horizon_bars)}-bar target window",
         "directional_accuracy": float(np.mean((p_up >= 0.5) == (up == 1))),
         "mae_pips": float(np.mean(np.abs(errors_pips))),
         "rmse_pips": float(np.sqrt(np.mean(errors_pips ** 2))),
@@ -2130,16 +2141,27 @@ def pd_timestamp(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def arena_history(days: int = 28, limit: int = 500) -> dict[str, Any]:
+def arena_history(days: int = 28, limit: int = 500, horizon_bars: int | None = None) -> dict[str, Any]:
     store = ArenaStore()
     records = store.history(_now() - timedelta(days=days), limit)
+    if horizon_bars in SUPPORTED_H1_HORIZONS:
+        records = [
+            record for record in records
+            if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+        ]
     return {"days": days, "count": len(records), "storage_mode": store.storage_mode,
-            "records": records}
+            "horizon_bars": horizon_bars, "records": records}
 
 
-def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
+def arena_leaderboard(days: int = 28, limit: int = 1000, horizon_bars: int = H1_HORIZON_BARS) -> dict[str, Any]:
+    if int(horizon_bars) not in SUPPORTED_H1_HORIZONS:
+        raise ValueError("Forecast Arena leaderboard supports horizon_bars=24 or 72")
     store = ArenaStore()
     records = store.history(_now() - timedelta(days=days), limit)
+    records = [
+        record for record in records
+        if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+    ]
     keys = set()
     for record in records:
         payload = record.get("payload") or {}
@@ -2151,9 +2173,9 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
     benchmark_ids = {"RANDOM_WALK", "EQUAL_WEIGHT"}
     benchmark_keys = keys.intersection(benchmark_ids)
     keys.intersection_update(MODEL_IDS)
-    leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
+    leaderboard = {key: _metrics(records, key, int(horizon_bars)) for key in sorted(keys)}
     benchmark_leaderboard = {
-        key: _metrics(records, key) for key in sorted(benchmark_keys)
+        key: _metrics(records, key, int(horizon_bars)) for key in sorted(benchmark_keys)
     }
     ranked = sorted(
         leaderboard.items(),
@@ -2165,13 +2187,14 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
     )
     return {
         "window_days": days,
+        "horizon_bars": int(horizon_bars),
         "leaderboard": leaderboard,
         "benchmark_leaderboard": benchmark_leaderboard,
         "benchmark_policy": "RANDOM_WALK is a zero-drift benchmark; EQUAL_WEIGHT is a transparent mixture challenger. Neither is a specialist registry member or consensus gate.",
         "ranking": [{"rank": i + 1, "model": name, **metrics}
                     for i, (name, metrics) in enumerate(ranked)],
         "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",
-        "selection_rule": "Brier score primary; MAE, QLIKE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-completed-H1-bar matured outcomes before declaring a champion.",
+        "selection_rule": f"Brier score primary; MAE, QLIKE and calibration/coverage as safeguards. Vintages are evaluated only against the separate {int(horizon_bars)}-completed-H1-bar horizon and require at least 30 independent matured outcomes before declaring a champion.",
         "records_in_window": len(records),
         "storage_mode": store.storage_mode,
     }

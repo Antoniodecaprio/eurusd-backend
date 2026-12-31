@@ -54,6 +54,7 @@ export interface ChartSourceMetadata {
   provider?: string;
   provider_family?: string;
   provider_selection?: string;
+  history_mode?: string | null;
   route?: string | null;
   route_formula?: string | null;
   timeframe?: Timeframe;

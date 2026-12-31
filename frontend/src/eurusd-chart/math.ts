@@ -37,14 +37,20 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
   };
   if (bucket === Date.parse(last.time)) {
     const newSpread = hasBidAsk ? ask! - bid! : undefined;
-    const spreadOHLC = newSpread === undefined ? last.spreadOHLC : last.spreadOHLC
-      ? { ...last.spreadOHLC, high: Math.max(last.spreadOHLC.high, newSpread), low: Math.min(last.spreadOHLC.low, newSpread), close: newSpread }
-      : { open: newSpread, high: newSpread, low: newSpread, close: newSpread };
+    const hasHistoricalSidePath = Boolean(last.bid && last.ask);
+    const spreadOHLC = newSpread === undefined || !last.spreadOHLC ? last.spreadOHLC : {
+      ...last.spreadOHLC,
+      high: Math.max(last.spreadOHLC.high, newSpread),
+      low: Math.min(last.spreadOHLC.low, newSpread),
+      close: newSpread,
+    };
     return [...candles.slice(0, -1), {
       ...last,
       close: m, high: Math.max(last.high, m), low: Math.min(last.low, m),
-      bid: updateSide(bid, last.bid),
-      ask: updateSide(ask, last.ask),
+      // Never invent the opening BID/ASK of an already-started historical
+      // candle when that side path was not present in the source archive.
+      bid: hasHistoricalSidePath ? updateSide(bid, last.bid) : undefined,
+      ask: hasHistoricalSidePath ? updateSide(ask, last.ask) : undefined,
       spreadOHLC,
       ticks: (last.ticks ?? 0) + 1, spread, complete: false,
     }];

@@ -232,10 +232,13 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
         <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
         <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
+        <span>History: {(metadata.quality?.history_completeness || 'not reported').replace(/_/g, ' ')}</span>
       </div>
       {metadata.source_semantics?.price && <p>{metadata.source_semantics.price}</p>}
       {metadata.source_semantics?.high_low_semantics && <p>{metadata.source_semantics.high_low_semantics}</p>}
       {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}
+      {metadata.source_semantics?.volume && <p>{metadata.source_semantics.volume}</p>}
+      {metadata.source_semantics?.source_independence && <p>{metadata.source_semantics.source_independence}</p>}
       {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
     </div>}
     <div className="ec-bar" aria-label="Tools">

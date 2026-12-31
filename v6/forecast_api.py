@@ -1141,7 +1141,7 @@ def chart_range_run(x_arena_cron_secret: Optional[str] = Header(None)):
             (item or {}).get("status")
             for item in (result.get("sources") or {}).values()
         ]
-        if statuses and all(value == "failed" for value in statuses):
+        if statuses and any(value == "failed" for value in statuses):
             raise HTTPException(
                 status_code=503,
                 detail={

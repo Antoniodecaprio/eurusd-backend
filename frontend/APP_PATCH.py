@@ -22,7 +22,15 @@ s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\
     "<ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
 if n != 1:
     sys.exit('Not changed: could not find the Forecast chart')
-# 3. imports
+# 3. imports and keep the app-level refresh action wired to the new chart
+state_anchor = "const [data, setData] = useState<Partial<Record<Tab, Json>>>({});"
+if state_anchor not in s:
+    sys.exit('Not changed: could not find app data state')
+s = s.replace(state_anchor, state_anchor + "\\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);")
+refresh_anchor = "function refreshActive() { void loadTab(activeTab, true); }"
+if refresh_anchor not in s:
+    sys.exit('Not changed: could not find refresh handler')
+s = s.replace(refresh_anchor, "function refreshActive() { if (activeTab === 'Charts') setChartRefreshSignal((v) => v + 1); else void loadTab(activeTab, true); }")
 marker = "import ExtendedWorkspace from './ExtendedWorkspace';"
 if marker not in s:
     sys.exit('Not changed: could not find the imports')

@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 from v6.chart_range import (
@@ -74,7 +75,8 @@ class ChartRangeTests(unittest.TestCase):
         too_short = calculate_likely_range(sample_candles(120), "H1")
         self.assertEqual(too_short["status"], "insufficient_history")
 
-        result = calculate_likely_range(sample_candles(), "H1")
+        with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
+            result = calculate_likely_range(sample_candles(), "H1")
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["horizon_bars"], 24)
         self.assertEqual(len(result["points"]), 24)
@@ -89,8 +91,8 @@ class ChartRangeTests(unittest.TestCase):
     def test_future_times_skip_weekend_closure(self):
         friday = datetime(2026, 12, 4, 21, tzinfo=timezone.utc).isoformat()
         future = future_times(friday, "H1", 3)
-        self.assertEqual(future[0], "2026-12-04T22:00:00+00:00")
-        self.assertEqual(future[1], "2026-12-04T23:00:00+00:00")
+        self.assertEqual(future[0], "2026-12-06T22:00:00+00:00")
+        self.assertEqual(future[1], "2026-12-06T23:00:00+00:00")
         self.assertEqual(future[2], "2026-12-07T00:00:00+00:00")
 
     def test_range_journal_is_immutable_and_scores_only_exact_target_close(self):
@@ -118,7 +120,8 @@ class ChartRangeTests(unittest.TestCase):
             "outcome": None,
         }
         store = FakeRangeStore([prior])
-        first = journal_and_score(candles, **provider_key, store=store)
+        with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
+            first = journal_and_score(candles, **provider_key, store=store)
         self.assertEqual(first["status"], "available")
         self.assertTrue(first["record_immutable"])
         self.assertEqual(first["scored_now"], 1)
@@ -129,7 +132,8 @@ class ChartRangeTests(unittest.TestCase):
         self.assertIn("covered_50", scored)
         self.assertIn("covered_90", scored)
 
-        second = journal_and_score(candles, **provider_key, store=store)
+        with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
+            second = journal_and_score(candles, **provider_key, store=store)
         self.assertEqual(second["range_record_id"], first["range_record_id"])
         self.assertEqual(store.insert_calls, 1)
         self.assertEqual(len(store.score_calls), 1)

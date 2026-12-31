@@ -1103,6 +1103,36 @@ def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
         raise HTTPException(status_code=502, detail=f"Forecast settlement failed: {type(exc).__name__}") from exc
 
 
+@router.post("/v6/chart-range/run")
+def chart_range_run(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Scheduled-only H1 no-drift range issuance and settlement."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    try:
+        from .chart_range_job import run_scheduled_chart_range_cycle
+        result = run_scheduled_chart_range_cycle()
+        statuses = [
+            (item or {}).get("status")
+            for item in (result.get("sources") or {}).values()
+        ]
+        if statuses and all(value == "failed" for value in statuses):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "chart_range_journal_unavailable",
+                    "next_action": "Check the additive chart-range migration and source access.",
+                },
+            )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Scheduled chart-range journal failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Chart-range journal failed: {type(exc).__name__}",
+        ) from exc
+
+
 @router.get("/v6/arena/history")
 def arena_history_endpoint(
     days: int = Query(28, ge=1, le=365),

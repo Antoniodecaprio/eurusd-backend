@@ -79,7 +79,9 @@ def _resolve_bar_horizon_target(candles: Any, origin_candle_open_utc: str | date
     log_prices = np.log(segment)
     returns = np.diff(log_prices)
     rv = float(np.sum(returns ** 2))
-    if not np.isfinite(rv) or rv <= 0:
+    # A flat target window is a valid observed outcome. Its realised
+    # variance is exactly zero; do not leave the forecast pending forever.
+    if not np.isfinite(rv) or rv < 0:
         return None
     return {
         "origin_position": position,

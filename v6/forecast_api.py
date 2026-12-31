@@ -887,7 +887,10 @@ def arena_run(
     from .forecast_arena import run_forecast_cycle
 
     attempt_store = ArenaAttemptStore()
-    request_id = ArenaAttemptStore.request_id(x_arena_request_id, "authenticated_http", horizon_bars)
+    # FastAPI supplies a Header sentinel when this function is invoked
+    # directly by internal code/tests rather than through request injection.
+    request_header = x_arena_request_id if isinstance(x_arena_request_id, str) else None
+    request_id = ArenaAttemptStore.request_id(request_header, "authenticated_http", horizon_bars)
     attempt, is_new_attempt = attempt_store.start(
         request_id=request_id,
         runner="authenticated_http",

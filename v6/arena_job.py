@@ -24,9 +24,28 @@ def run_once(now: datetime | None = None) -> dict:
     else:
         current = current.astimezone(timezone.utc)
 
+    from .arena_attempts import ArenaAttemptStore
+
+    attempt_store = ArenaAttemptStore()
+    request_id = ArenaAttemptStore.request_id(None, "render_process_scheduler", 72)
+    attempt, is_new_attempt = attempt_store.start(
+        request_id=request_id,
+        runner="render_process_scheduler",
+        horizon_bars=72,
+        timeframe="H1",
+        lease_key=ARENA_JOB_LEASE_KEY,
+    )
+    if not is_new_attempt:
+        return {"job_status": "duplicate_attempt_ignored", "attempt_id": attempt.get("id")}
+
     lease_store = AIREStore()
     owner_token = uuid4().hex
     if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=600):
+        attempt_store.finish(
+            str(attempt["id"]), "skipped_existing_lease",
+            failure_reason="another_arena_cycle_holds_the_lease",
+            details={"lease_was_acquired": False},
+        )
         return {"job_status": "skipped_existing_lease", "reason": "another_arena_cycle_holds_the_lease"}
 
     try:
@@ -64,6 +83,11 @@ def run_once(now: datetime | None = None) -> dict:
                 current - parsed.astimezone(timezone.utc) < timedelta(hours=6)
                 and arima_is_current_and_healthy
             ):
+                attempt_store.finish(
+                    str(attempt["id"]), "succeeded",
+                    cycle_id=str(latest_cycle_id) if latest_cycle_id else None,
+                    details={"new_cycle_issued": False, "settlement": settlement, "reason": "six_hour_cycle_not_due"},
+                )
                 return {
                     "job_status": "settled_only_no_new_cycle_due",
                     "latest_issued_at": latest,
@@ -97,6 +121,17 @@ def run_once(now: datetime | None = None) -> dict:
         except Exception as telemetry_exc:
             telemetry_reason = type(telemetry_exc).__name__
 
+        attempt_store.finish(
+            str(attempt["id"]), "succeeded",
+            cycle_id=str(forecast.get("cycle_id")) if forecast.get("cycle_id") else None,
+            origin_candle_open_utc=(forecast.get("data") or {}).get("last_completed_candle"),
+            details={
+                "new_cycle_issued": True,
+                "aire_telemetry_status": telemetry_status,
+                "aire_telemetry_recorded_count": recorded_count,
+                "aire_telemetry_expected_count": expected_count,
+            },
+        )
         return {
             "job_status": "issued",
             "cycle_id": forecast.get("cycle_id"),
@@ -110,6 +145,17 @@ def run_once(now: datetime | None = None) -> dict:
             "aire_telemetry_recorded_count": recorded_count,
             "aire_telemetry_expected_count": expected_count,
         }
+    except Exception as exc:
+        try:
+            attempt_store.finish(
+                str(attempt["id"]), "failed",
+                error_type=type(exc).__name__,
+                error_message=str(exc)[:500],
+                failure_reason="render_process_arena_cycle_failed",
+            )
+        except Exception:
+            pass
+        raise
     finally:
         lease_store.release_lease(ARENA_JOB_LEASE_KEY, owner_token)
 

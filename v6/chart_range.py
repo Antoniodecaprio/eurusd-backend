@@ -491,45 +491,97 @@ def _monthly_review(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def journal_and_score(
-    candles: list[dict[str, Any]], *, provider: str, route: str, history_mode: str,
-    timeframe: str, store: ChartRangeStore | None = None,
+def saved_range_summary(
+    *, provider: str, route: str, history_mode: str, timeframe: str,
+    store: ChartRangeStore | None = None,
 ) -> dict[str, Any]:
-    """Score closed targets, then retrieve or insert today's immutable range."""
+    """Read saved forecast/outcome records only; chart requests never issue or settle."""
     instance = store or ChartRangeStore()
     key = {
         "provider": provider, "route": route, "history_mode": history_mode,
         "timeframe": timeframe,
     }
-    completed = [row for row in candles if row.get("is_complete", row.get("complete", True)) is True]
+    history = instance.history(key)
+    latest = history[0] if history else None
+    if latest is None:
+        return {
+            "status": "warming",
+            "range_type": "no_drift",
+            "points": [],
+            "track_record": _summary([]),
+            "monthly_review": _monthly_review([]),
+            "forecasting_trigger": "scheduled_closed_candle_job_only",
+        }
+    return {
+        "status": "available",
+        "range_type": "no_drift",
+        "origin_candle_open_utc": latest.get("origin_candle_open_utc"),
+        "target_candle_open_utc": latest.get("target_candle_open_utc"),
+        "horizon_bars": latest.get("horizon_bars"),
+        "points": latest.get("range_points") or [],
+        "range_record_id": latest.get("id"),
+        "record_immutable": True,
+        "track_record": _summary(history),
+        "monthly_review": _monthly_review(history),
+        "forecasting_trigger": "scheduled_closed_candle_job_only",
+        "trading_enabled": False,
+    }
+
+
+def journal_and_score(
+    candles: list[dict[str, Any]], *, provider: str, route: str, history_mode: str,
+    timeframe: str, store: ChartRangeStore | None = None,
+) -> dict[str, Any]:
+    """Scheduled-only issue/settlement for eligible completed source candles."""
+    instance = store or ChartRangeStore()
+    key = {
+        "provider": provider, "route": route, "history_mode": history_mode,
+        "timeframe": timeframe,
+    }
+    completed = [
+        row for row in candles
+        if row.get("is_complete", row.get("complete", True)) is True
+        and row.get("model_eligible", True) is True
+        and row.get("forecast_feature_eligible", True) is True
+    ]
     completed.sort(key=lambda row: str(row.get("time", "")))
     if not completed:
-        return {"status": "warming", "points": [], "track_record": _summary([]), "monthly_review": _monthly_review([])}
-    latest_time = _iso(_stamp(completed[-1]["time"]))
-    close_map = {_iso(_stamp(row["time"])): float(row["close"]) for row in completed}
+        return {
+            "status": "warming", "points": [],
+            "track_record": _summary([]), "monthly_review": _monthly_review([]),
+            "reason": "no_forecast_eligible_completed_candles",
+        }
 
-    # Score only at the exact saved target candle. Updates are conditional on outcome IS NULL.
+    time_keys = [_iso(_stamp(row["time"])) for row in completed]
+    position_by_time = {value: index for index, value in enumerate(time_keys)}
+    latest_time = time_keys[-1]
+
+    # Resolve every due target by its exact position in this source's own
+    # completed-candle series. Never guess a calendar timestamp or mix feeds.
     scored_now = 0
     for record in instance.pending(key, latest_time):
-        target_time = str(record.get("target_candle_open_utc", ""))
-        actual = close_map.get(_iso(_stamp(target_time))) if target_time else None
-        if actual is None:
+        origin_key = _iso(_stamp(record["origin_candle_open_utc"]))
+        origin_position = position_by_time.get(origin_key)
+        if origin_position is None:
             continue
+        horizon = int(record.get("horizon_bars") or HORIZONS[timeframe.upper()])
+        target_position = origin_position + horizon
+        if target_position >= len(completed):
+            continue
+        target_row = completed[target_position]
+        actual = float(target_row["close"])
         lower50, upper50 = float(record["lower50"]), float(record["upper50"])
         lower90, upper90 = float(record["lower90"]), float(record["upper90"])
-        origin_price = float(record["origin_price"])
-        median = float(record["median"])
         outcome = {
             "status": "scored",
-            "target_candle_open_utc": target_time,
+            "target_candle_open_utc": time_keys[target_position],
             "actual_price": actual,
             "covered_50": lower50 <= actual <= upper50,
             "covered_90": lower90 <= actual <= upper90,
-            "forecast_miss_pips": abs(median - actual) / PIP,
-            "no_change_miss_pips": abs(origin_price - actual) / PIP,
-            "signed_forecast_error_pips": (median - actual) / PIP,
-            "outer_90_miss_pips": max(lower90 - actual, actual - upper90, 0.0) / PIP,
-            "settlement_policy": "exact_saved_target_candle_close_only",
+            "interval_score_50_pips": _interval_score(lower50, upper50, actual, 0.50),
+            "interval_score_90_pips": _interval_score(lower90, upper90, actual, 0.10),
+            "settlement_policy": "exact_h_subsequent_completed_candles_from_same_source_series",
+            "horizon_bars": horizon,
         }
         instance.score(str(record["id"]), outcome)
         scored_now += 1
@@ -545,21 +597,22 @@ def journal_and_score(
             history = instance.history(key)
             return {
                 "status": calculated.get("status", "warming"),
+                "range_type": "no_drift",
                 "points": [],
                 "reason": calculated.get("reason"),
                 "minimum_prior_origins": calculated.get("minimum_prior_origins", MIN_CALIBRATION),
+                "minimum_history": calculated.get("minimum_history"),
                 "completed_candles": len(completed),
                 "scored_now": scored_now,
                 "track_record": _summary(history),
                 "monthly_review": _monthly_review(history),
             }
-        target = calculated["terminal"]["time"]
         terminal = calculated["terminal"]
         record = {
             **key,
             "origin_candle_open_utc": origin,
             "issued_at": _iso(datetime.now(timezone.utc)),
-            "target_candle_open_utc": target,
+            "target_candle_open_utc": terminal["time"],
             "horizon_bars": calculated["horizon_bars"],
             "origin_price": calculated["origin_price"],
             "median": terminal["median"],
@@ -575,13 +628,13 @@ def journal_and_score(
             "news_event_count": calculated["calendar"].get("event_count"),
             "news_context": calculated["calendar"],
             "algorithm": calculated["algorithm"],
-            "outcome": None,
         }
         forecast = instance.insert_if_absent(record)
-        # A concurrent request may have inserted the same origin. Its frozen row wins.
+
     history = instance.history(key)
     return {
         "status": "available",
+        "range_type": "no_drift",
         "origin_candle_open_utc": forecast.get("origin_candle_open_utc"),
         "target_candle_open_utc": forecast.get("target_candle_open_utc"),
         "horizon_bars": forecast.get("horizon_bars"),
@@ -591,5 +644,6 @@ def journal_and_score(
         "scored_now": scored_now,
         "track_record": _summary(history),
         "monthly_review": _monthly_review(history),
+        "forecasting_trigger": "scheduled_closed_candle_job_only",
         "trading_enabled": False,
     }

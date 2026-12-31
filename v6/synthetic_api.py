@@ -416,13 +416,22 @@ def synthetic_fx_chart_analysis(
                 source_fetched_at = raw.attrs.get("source_fetched_at_utc")
                 cache_status = raw.attrs.get("cache_status", "unknown")
                 cache_age = raw.attrs.get("cache_age_seconds")
-                persistence = persist_synthetic_candles(
-                    selected_route,
-                    tf,
-                    completed_candles,
-                    provider="dukascopy_component_cross_history_v1",
-                    series_kind="component_history",
-                ) if completed_candles else {"status": "empty", "snapshot_id": None}
+                try:
+                    persistence = persist_synthetic_candles(
+                        selected_route,
+                        tf,
+                        completed_candles,
+                        provider="dukascopy_component_cross_history_v1",
+                        series_kind="component_history",
+                    ) if completed_candles else {"status": "empty", "snapshot_id": None}
+                except Exception as persist_exc:
+                    # A successful component-history fetch remains displayable
+                    # if the immutable archive is temporarily unavailable.
+                    persistence = {
+                        "status": "not_confirmed",
+                        "snapshot_id": None,
+                        "error": type(persist_exc).__name__,
+                    }
                 quality.update({
                     "completed_candle_count": len(completed_candles),
                     "component_candle_counts": raw.attrs.get("component_candle_counts"),
@@ -435,6 +444,7 @@ def synthetic_fx_chart_analysis(
                     "forecast_eligible": False,
                     "archive_snapshot_id": persistence.get("snapshot_id"),
                     "archive_status": persistence.get("status"),
+                    "archive_error": persistence.get("error"),
                 })
             except Exception as exc:
                 component_archive_error = type(exc).__name__

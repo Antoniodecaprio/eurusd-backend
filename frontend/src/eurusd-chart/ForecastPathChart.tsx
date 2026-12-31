@@ -13,16 +13,19 @@ export default function ForecastPathChart({ points, timeZone = 'Africa/Kampala',
   const min = Math.min(...lows) - pad, max = Math.max(...highs) + pad;
   const x = (i: number) => (i / (n - 1)) * (W - AXIS), y = (v: number) => ((max - v) / (max - min)) * H;
   const path = (get: (p: ForecastPoint) => number) => points.map((p, i) => `${i ? 'L' : 'M'}${x(i)},${y(get(p))}`).join('');
-  const band = path((p) => p.upper90) + [...points.keys()].reverse().map((i) => `L${x(i)},${y(points[i].lower90)}`).join('') + 'Z';
+  const band90 = path((p) => p.upper90) + [...points.keys()].reverse().map((i) => `L${x(i)},${y(points[i].lower90)}`).join('') + 'Z';
+  const has50 = points.every((p) => Number.isFinite(p.lower50) && Number.isFinite(p.upper50));
+  const band50 = has50 ? path((p) => p.upper50!) + [...points.keys()].reverse().map((i) => `L${x(i)},${y(points[i].lower50!)}`).join('') + 'Z' : null;
   const at = points[hover ?? n - 1];
   return <div className="ec">
     <div className="ec-read"><b className="ec-when">{formatTime(Date.parse(at.time), timeZone, 'full')} {timeZoneLabel}</b>
-      <span>Median <b>{at.median.toFixed(5)}</b></span><span>90% range <b>{at.lower90.toFixed(5)} – {at.upper90.toFixed(5)}</b></span></div>
+      <span>Median <b>{at.median.toFixed(5)}</b></span>{at.lower50 != null && at.upper50 != null && <span>50% range <b>{at.lower50.toFixed(5)} – {at.upper50.toFixed(5)}</b></span>}<span>90% range <b>{at.lower90.toFixed(5)} – {at.upper90.toFixed(5)}</b></span></div>
     <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', touchAction: 'pan-y' }} role="img" aria-label="Forecast path"
       onPointerMove={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHover(Math.max(0, Math.min(n - 1, Math.round((((e.clientX - r.left) / r.width) * W / (W - AXIS)) * (n - 1))))); }}
       onPointerLeave={() => setHover(null)}>
       {[0.1, 0.35, 0.6, 0.85].map((f) => { const v = max - f * (max - min); return <g key={f}><line x1={0} x2={W - AXIS} y1={y(v)} y2={y(v)} stroke="var(--ec-line)"/><text x={W - AXIS + 6} y={y(v) + 4} fill="var(--ec-muted)" fontSize="13">{v.toFixed(5)}</text></g>; })}
-      <path d={band} fill="var(--ec-forecast)" opacity="0.2"/>
+      <path d={band90} fill="var(--ec-forecast)" opacity="0.14"/>
+      {band50 && <path d={band50} fill="var(--ec-forecast)" opacity="0.30"/>}
       <path d={path((p) => p.median)} fill="none" stroke="var(--ec-forecast)" strokeWidth="2.5"/>
       {hover !== null && <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} stroke="var(--ec-muted)" strokeDasharray="4 4"/>}
     </svg>

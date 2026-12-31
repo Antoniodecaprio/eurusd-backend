@@ -107,16 +107,42 @@ class V6ApiTests(unittest.TestCase):
         self.assertFalse(response.json()["trading_enabled"])
 
     def test_arena_mutation_endpoints_require_secret(self):
-        from unittest.mock import patch
+        from contextlib import nullcontext
+        from unittest.mock import Mock, patch
         with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
             self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
             self.assertEqual(self.client.post("/v6/arena/settle").status_code, 401)
+            self.assertEqual(self.client.post("/v6/chart-range/run").status_code, 401)
             headers = {"X-Arena-Cron-Secret": "wrong"}
             self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
             headers = {"X-Arena-Cron-Secret": "test-secret"}
+            fake_lease_store = Mock()
+            fake_lease_store.acquire_lease.return_value = True
+            fake_lease_store.record_model_runs.side_effect = lambda _cycle_id, rows: len(rows)
             with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {})), \
-                 patch("v6.forecast_arena.run_forecast_cycle", return_value={"status": "recorded"}):
-                self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 200)
+                 patch("v6.forecast_arena.run_forecast_cycle", return_value={
+                     "status": "recorded",
+                     "forecast": {
+                         "cycle_id": "cycle-test",
+                         "standalone_models": {},
+                         "supplementary_models": {},
+                     },
+                 }), \
+                 patch("v6.aire.store.AIREStore", return_value=fake_lease_store), \
+                 patch("v6.runtime_guard.HEAVY.reserve", return_value=nullcontext()):
+                response = self.client.post("/v6/arena/run", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["attempt"]["status"], "succeeded")
+                fake_lease_store.acquire_lease.assert_called_once()
+                fake_lease_store.release_lease.assert_called_once()
+            with patch("v6.chart_range_job.run_scheduled_chart_range_cycle", return_value={
+                "status": "complete",
+                "scheduled_only": True,
+                "sources": {},
+            }), patch("v6.runtime_guard.HEAVY.reserve", return_value=nullcontext()):
+                range_response = self.client.post("/v6/chart-range/run", headers=headers)
+            self.assertEqual(range_response.status_code, 200)
+            self.assertTrue(range_response.json()["scheduled_only"])
 
     def test_aire_reflection_schedule_is_due_when_no_current_day_report_exists(self):
         from datetime import datetime, timezone

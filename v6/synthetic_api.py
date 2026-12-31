@@ -652,6 +652,31 @@ def synthetic_fx_chart_analysis(
         "source_independence_status": source_independence_status,
         "price_basis": source_semantics.get("price_basis"),
     })
+
+    # The likely range is a server-owned immutable forecast vintage. Its
+    # database key keeps providers, synthetic routes, and history constructions
+    # isolated even when their timestamps happen to match.
+    try:
+        from .chart_range import saved_range_summary
+
+        range_route = selected_route or "DIRECT"
+        range_mode = history_mode if selected_provider == "currency_derived" else "native"
+        result["chart_range_forecast"] = saved_range_summary(
+            provider=selected_provider,
+            route=range_route,
+            history_mode=range_mode,
+            timeframe=tf,
+        )
+    except Exception as range_exc:
+        # A track-record store outage should remain visible, but must not make
+        # otherwise valid chart history unavailable.
+        result["chart_range_forecast"] = {
+            "status": "journal_unavailable",
+            "reason": type(range_exc).__name__,
+            "points": [],
+            "record_immutable": True,
+            "trading_enabled": False,
+        }
     return result
 
 

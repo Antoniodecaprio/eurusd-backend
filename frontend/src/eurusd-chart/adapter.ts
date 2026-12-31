@@ -154,6 +154,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
         structure: body.structure,
         volume_semantics: body.volume_semantics,
         data_quality: body.data_quality,
+        chart_range_forecast: body.chart_range_forecast,
         data: body.data,
       };
       return candles;

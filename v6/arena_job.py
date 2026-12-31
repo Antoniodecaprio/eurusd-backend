@@ -1,7 +1,8 @@
-"""Six-hour EUR/USD Forecast Arena job.
+"""Six-hour EUR/USD Forecast Arena compatibility scheduler.
 
-The same entry point is used by an external cron runner or the V6 process
-scheduler. A database lease prevents duplicate cycles if both are ever active.
+The GitHub schedule is the durable external trigger. This in-process entry
+point remains as a fallback; a shared database lease and durable attempt row
+make overlap and process interruption auditable.
 """
 from __future__ import annotations
 
@@ -12,30 +13,63 @@ from .aire.store import AIREStore
 from .forecast_arena import ArenaStore, arena_history, run_forecast_cycle, settle_matured
 from .market_cache import fetch_timeframe
 
-
 ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"
 
 
-def run_once(now: datetime | None = None) -> dict:
-    """Settle matured forecasts and issue a new H1 cycle when six hours are due."""
+def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
+    """Settle mature vintages, then issue an immutable 24- or 72-bar cycle."""
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     else:
         current = current.astimezone(timezone.utc)
+    horizon = int(horizon_bars)
+    if horizon not in (24, 72):
+        raise ValueError("Forecast Arena supports horizon_bars=24 or 72")
 
-    lease_store = AIREStore()
+    from .arena_attempts import ArenaAttemptStore
+    attempt_store = ArenaAttemptStore()
+    request_id = ArenaAttemptStore.request_id(None, "render_process_scheduler", horizon)
+    attempt, is_new_attempt = attempt_store.start(
+        request_id=request_id,
+        runner="render_process_scheduler",
+        horizon_bars=horizon,
+        timeframe="H1",
+        lease_key=ARENA_JOB_LEASE_KEY,
+    )
+    if not is_new_attempt:
+        return {
+            "job_status": "duplicate_attempt_ignored",
+            "attempt_id": attempt.get("id"),
+            "attempt_status": attempt.get("status"),
+            "cycle_id": attempt.get("cycle_id"),
+            "horizon_bars": horizon,
+        }
+
+    lease_store = None
     owner_token = uuid4().hex
-    if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=600):
-        return {"job_status": "skipped_existing_lease", "reason": "another_arena_cycle_holds_the_lease"}
-
+    lease_acquired = False
     try:
+        lease_store = AIREStore()
+        if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=600):
+            terminal = attempt_store.finish(
+                str(attempt["id"]), "skipped_existing_lease",
+                failure_reason="another_arena_cycle_holds_the_lease",
+                details={"lease_was_acquired": False, "horizon_bars": horizon},
+            )
+            if not terminal:
+                raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
+            return {
+                "job_status": "skipped_existing_lease",
+                "reason": "another_arena_cycle_holds_the_lease",
+                "horizon_bars": horizon,
+            }
+        lease_acquired = True
+
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
         settlement = settle_matured(candles)
-        recent = arena_history(days=2, limit=20)
-        latest_record = max(
-            recent["records"], key=lambda record: record["issued_at"], default=None
-        )
+        recent = arena_history(days=2, limit=40, horizon_bars=horizon)
+        latest_record = max(recent["records"], key=lambda row: row["issued_at"], default=None)
         latest = latest_record.get("issued_at") if latest_record else None
         if latest_record and latest:
             parsed = datetime.fromisoformat(latest.replace("Z", "+00:00"))
@@ -64,32 +98,41 @@ def run_once(now: datetime | None = None) -> dict:
                 current - parsed.astimezone(timezone.utc) < timedelta(hours=6)
                 and arima_is_current_and_healthy
             ):
+                terminal = attempt_store.finish(
+                    str(attempt["id"]), "succeeded",
+                    cycle_id=str(latest_cycle_id) if latest_cycle_id else None,
+                    details={
+                        "new_cycle_issued": False,
+                        "horizon_bars": horizon,
+                        "settlement": settlement,
+                        "reason": "six_hour_cycle_not_due",
+                    },
+                )
+                if not terminal:
+                    raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
                 return {
                     "job_status": "settled_only_no_new_cycle_due",
                     "latest_issued_at": latest,
                     "latest_cycle_id": latest_cycle_id,
                     "settlement": settlement,
+                    "horizon_bars": horizon,
                     "storage_mode": ArenaStore().storage_mode,
                 }
 
-        result = run_forecast_cycle(candles, metadata, "H1")
+        result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon)
         forecast = result.get("forecast") or {}
+        cycle_id = forecast.get("cycle_id")
+        if not cycle_id:
+            raise ValueError("arena_forecast_cycle_id_missing")
         standalone = forecast.get("standalone_models") or {}
         arima = standalone.get("ARIMA") or {}
 
-        # Keep the cron/process runner's telemetry path identical to the
-        # authenticated API runner. A forecast vintage without aire_model_runs
-        # rows cannot update model health and must remain visibly degraded.
         telemetry_status = "degraded"
         telemetry_reason = None
         recorded_count = 0
         expected_count = 0
         try:
             from .forecast_api import _build_aire_model_run_rows
-
-            cycle_id = forecast.get("cycle_id")
-            if not cycle_id:
-                raise ValueError("arena_forecast_cycle_id_missing")
             run_rows = _build_aire_model_run_rows(forecast)
             expected_count = len(run_rows)
             recorded_count = lease_store.record_model_runs(cycle_id, run_rows)
@@ -97,9 +140,24 @@ def run_once(now: datetime | None = None) -> dict:
         except Exception as telemetry_exc:
             telemetry_reason = type(telemetry_exc).__name__
 
+        terminal = attempt_store.finish(
+            str(attempt["id"]), "succeeded",
+            cycle_id=str(cycle_id),
+            origin_candle_open_utc=forecast.get("origin_candle_open_utc"),
+            details={
+                "new_cycle_issued": result.get("status") != "already_recorded",
+                "horizon_bars": horizon,
+                "aire_telemetry_status": telemetry_status,
+                "aire_telemetry_recorded_count": recorded_count,
+                "aire_telemetry_expected_count": expected_count,
+            },
+        )
+        if not terminal:
+            raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
         return {
-            "job_status": "issued",
-            "cycle_id": forecast.get("cycle_id"),
+            "job_status": "issued" if result.get("status") != "already_recorded" else "already_recorded",
+            "cycle_id": cycle_id,
+            "horizon_bars": horizon,
             "storage_mode": result.get("storage_mode"),
             "settlement": settlement,
             "arima_status": arima.get("status"),
@@ -110,8 +168,32 @@ def run_once(now: datetime | None = None) -> dict:
             "aire_telemetry_recorded_count": recorded_count,
             "aire_telemetry_expected_count": expected_count,
         }
+    except Exception as exc:
+        try:
+            terminal = attempt_store.finish(
+                str(attempt["id"]), "failed",
+                error_type=type(exc).__name__,
+                error_message=str(exc)[:500],
+                failure_reason="render_process_arena_cycle_failed",
+                details={"horizon_bars": horizon},
+            )
+            if not terminal:
+                raise RuntimeError("arena_attempt_failure_update_not_confirmed")
+        except Exception as journal_exc:
+            # Preserve the original failure as the cause while making the
+            # missing terminal acknowledgement visible to the scheduler.
+            raise RuntimeError(
+                "arena_attempt_failure_update_not_confirmed"
+            ) from journal_exc
+        raise
     finally:
-        lease_store.release_lease(ARENA_JOB_LEASE_KEY, owner_token)
+        if lease_acquired and lease_store is not None:
+            try:
+                lease_store.release_lease(ARENA_JOB_LEASE_KEY, owner_token)
+            except Exception:
+                # The durable attempt remains present; the 10-minute database
+                # lease naturally expires if shutdown prevents release.
+                pass
 
 
 def main() -> None:

@@ -130,6 +130,16 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         frame = pd.DataFrame({"close":prices},index=index)
         self.assertIsNone(_resolve_bar_horizon_target(frame,index[0].isoformat(),72))
 
+    def test_exact_h1_target_accepts_a_flat_price_window(self):
+        import pandas as pd
+        index = pd.date_range("2026-01-01T00:00:00Z", periods=30, freq="h")
+        frame = pd.DataFrame({"close": np.full(len(index), 1.10)}, index=index)
+        target = _resolve_bar_horizon_target(frame, index[0].isoformat(), 24)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["actual_price"], 1.10)
+        self.assertEqual(target["realized_variance"], 0.0)
+        self.assertEqual(target["realized_variance_return_count"], 24)
+
     def test_vintage_non_overlap_uses_exact_target_endpoints(self):
         records = [
             {"issued_at":"2026-01-02T21:00:00+00:00","outcome":{"status":"scored","origin_candle_open_utc":"2026-01-02T20:00:00+00:00","target_candle_open_utc":"2026-01-07T20:00:00+00:00"}},
@@ -214,6 +224,59 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             metrics["n"],
         )
 
+    def test_24_and_72_bar_metrics_and_calibration_never_pool_evidence(self):
+        combined = []
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for horizon in (24, 72):
+            spacing = timedelta(hours=horizon)
+            for index in range(24):
+                origin = start + timedelta(days=(0 if horizon == 24 else 50), hours=index * horizon)
+                target = origin + spacing
+                combined.append({
+                    "issued_at": (origin + timedelta(minutes=1)).isoformat(),
+                    "payload": {"target_horizon_bars": horizon},
+                    "outcome": {
+                        "status": "scored",
+                        "origin_candle_open_utc": origin.isoformat(),
+                        "target_candle_open_utc": target.isoformat(),
+                        "models": {
+                            "MODEL": {
+                                "status": "scored",
+                                "actual_price": 1.101,
+                                "median": 1.100,
+                                "probability_up": 0.7,
+                                "actual_up": 1,
+                                "covered_50": True,
+                                "covered_90": True,
+                            },
+                        },
+                    },
+                })
+
+        metrics_24 = _metrics(combined, "MODEL", horizon_bars=24)
+        metrics_72 = _metrics(combined, "MODEL", horizon_bars=72)
+        self.assertEqual(metrics_24["raw_matured_n"], 24)
+        self.assertEqual(metrics_24["n"], 24)
+        self.assertEqual(metrics_24["horizon_bars"], 24)
+        self.assertEqual(metrics_72["raw_matured_n"], 24)
+        self.assertEqual(metrics_72["n"], 24)
+        self.assertEqual(metrics_72["horizon_bars"], 72)
+
+        forecast_24 = {"status": "available", "probability_up": 0.7}
+        calibrated_24 = _calibrate_model_probability(
+            forecast_24, combined, "MODEL",
+            as_of=start + timedelta(days=200),
+            horizon_bars=24,
+        )
+        forecast_72 = {"status": "available", "probability_up": 0.7}
+        calibrated_72 = _calibrate_model_probability(
+            forecast_72, combined, "MODEL",
+            as_of=start + timedelta(days=200),
+            horizon_bars=72,
+        )
+        self.assertEqual(calibrated_24["effective_observations"], 24)
+        self.assertEqual(calibrated_72["effective_observations"], 24)
+
     def test_supabase_is_mandatory_and_no_local_fallback_exists(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}, clear=False):
             with self.assertRaisesRegex(RuntimeError, "arena_supabase_configuration_required"):
@@ -223,7 +286,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
     def test_supabase_insert_must_confirm_persisted_row(self):
         from unittest.mock import Mock
         store = object.__new__(ArenaStore)
-        store.remote = ("https://example.supabase.co", "server-secret")
+        store.remote = ("https://example.supabase.co", "unit-test-placeholder")
         record = {"id": "cycle-id", "issued_at": self.as_of.isoformat()}
         response = Mock()
         response.json.return_value = [{"id": "cycle-id"}]
@@ -238,9 +301,39 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         store.remote = ("https://example.supabase.co", "server-secret")
         response = Mock()
         response.json.return_value = []
-        with patch("requests.post", return_value=response):
-            with self.assertRaisesRegex(RuntimeError, "arena_supabase_insert_not_confirmed"):
-                store.insert({"id": "missing-row"})
+        with patch("requests.post", return_value=response), \
+             patch("requests.get", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "arena_forecast_insert_not_confirmed"):
+                store.insert({
+                    "id": "missing-row",
+                    "timeframe": "H1",
+                    "horizon_bars": 72,
+                    "origin_candle_open_utc": self.as_of.isoformat(),
+                    "source": "Twelve Data",
+                })
+
+    def test_concurrent_arena_origin_insert_reuses_the_first_immutable_vintage(self):
+        from unittest.mock import Mock
+        store = object.__new__(ArenaStore)
+        store.remote = ("https://example.supabase.co", "server-secret")
+        conflict_response = Mock()
+        conflict_response.json.return_value = []
+        conflict_response.raise_for_status.return_value = None
+        existing = {
+            "id": "first-cycle",
+            "payload": {"cycle_id": "first-cycle", "frozen": True},
+        }
+        with patch("requests.post", return_value=conflict_response), \
+             patch.object(store, "get_by_origin", return_value=existing):
+            saved = store.insert({
+                "id": "second-cycle",
+                "timeframe": "H1",
+                "horizon_bars": 72,
+                "origin_candle_open_utc": self.as_of.isoformat(),
+                "source": "Twelve Data",
+            })
+        self.assertEqual(saved["id"], "first-cycle")
+        self.assertTrue(saved["payload"]["frozen"])
 
     def test_combination_renormalises_only_available_components(self):
         distributions = {

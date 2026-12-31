@@ -23,9 +23,10 @@ from .research_models import run_new_models
 MODEL_IDS = [
     "ARIMA", "MSM", "TAR_SETAR", "MACRO_FAIR_VALUE", "CURRENCY_DERIVED", "BMA", "AFC",
 ]
-HORIZON_HOURS = 72
+HORIZON_HOURS = 72  # legacy default clock-time eligibility
 REFRESH_HOURS = 6
 H1_HORIZON_BARS = 72
+SUPPORTED_H1_HORIZONS = (24, 72)
 MIN_WEIGHT_OBSERVATIONS = 8
 AFC_HALF_LIFE_DAYS = 10.0
 AFC_BRIER_TEMPERATURE = 0.02
@@ -37,6 +38,18 @@ def _now() -> datetime:
 
 def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
+
+
+def _record_horizon(record: dict[str, Any]) -> int:
+    """Read the persisted horizon from either the row or its payload."""
+    payload = record.get("payload") or {}
+    raw = payload.get("target_horizon_bars")
+    if raw is None:
+        raw = record.get("horizon_bars", H1_HORIZON_BARS)
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return H1_HORIZON_BARS
 
 
 def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float | None = None) -> dict[str, Any]:
@@ -78,7 +91,9 @@ def _resolve_bar_horizon_target(candles: Any, origin_candle_open_utc: str | date
     log_prices = np.log(segment)
     returns = np.diff(log_prices)
     rv = float(np.sum(returns ** 2))
-    if not np.isfinite(rv) or rv <= 0:
+    # A flat target window is a valid observed outcome. Its realised
+    # variance is exactly zero; do not leave the forecast pending forever.
+    if not np.isfinite(rv) or rv < 0:
         return None
     return {
         "origin_position": position,
@@ -159,16 +174,55 @@ class ArenaStore:
     def storage_mode(self) -> str:
         return "supabase"
 
-    def insert(self, record: dict[str, Any]) -> None:
+    def get_by_origin(
+        self, timeframe: str, horizon_bars: int, origin_candle_open_utc: str,
+        source: str,
+    ) -> dict[str, Any] | None:
         import requests
         url, key = self.remote
-        response = requests.post(f"{url}/rest/v1/arena_forecasts",
-            headers={"apikey": key, "Content-Type": "application/json", "Prefer": "return=representation"},
-            json=record, timeout=20)
+        response = requests.get(
+            f"{url}/rest/v1/arena_forecasts",
+            params={
+                "select": "*",
+                "timeframe": f"eq.{timeframe}",
+                "horizon_bars": f"eq.{int(horizon_bars)}",
+                "origin_candle_open_utc": f"eq.{origin_candle_open_utc}",
+                "source": f"eq.{source}",
+                "limit": "1",
+            },
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=20,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        return rows[0] if rows else None
+
+    def insert(self, record: dict[str, Any]) -> dict[str, Any]:
+        import requests
+        url, key = self.remote
+        response = requests.post(
+            f"{url}/rest/v1/arena_forecasts",
+            params={"on_conflict": "timeframe,horizon_bars,origin_candle_open_utc,source"},
+            headers={
+                "apikey": key, "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            },
+            json=record, timeout=20,
+        )
         response.raise_for_status()
         inserted = response.json()
-        if not isinstance(inserted, list) or len(inserted) != 1 or inserted[0].get("id") != record["id"]:
-            raise RuntimeError("arena_supabase_insert_not_confirmed")
+        if isinstance(inserted, list) and len(inserted) == 1:
+            return inserted[0]
+        # A concurrent runner may have inserted the unique origin after our
+        # pre-insert check. Re-read and reuse that frozen vintage.
+        existing = self.get_by_origin(
+            str(record["timeframe"]), int(record["horizon_bars"]),
+            str(record["origin_candle_open_utc"]), str(record["source"]),
+        )
+        if existing:
+            return existing
+        raise RuntimeError("arena_forecast_insert_not_confirmed")
 
     def pending(self, now: datetime) -> list[dict[str, Any]]:
         import requests
@@ -203,13 +257,11 @@ class ArenaStore:
         return response.json()
 
 
-def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
+def _distribution_from_existing(result: dict[str, Any], horizon_bars: int = H1_HORIZON_BARS) -> dict[str, Any]:
     rows = result.get("forecasts", [])
-    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS), None)
-    if row is None and rows:
-        row = rows[-1]
+    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == int(horizon_bars)), None)
     if row is None:
-        raise ValueError("existing_forecast_72h_missing")
+        raise ValueError(f"existing_forecast_{int(horizon_bars)}h1_bars_missing")
     spot = float(result["reference_price"])
     sigma = float(row.get("forecast_log_sigma", 0.0))
     return {
@@ -228,10 +280,10 @@ def _distribution_from_existing(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _distribution_from_ou_candidate(result: dict[str, Any]) -> dict[str, Any]:
+def _distribution_from_ou_candidate(result: dict[str, Any], horizon_bars: int = H1_HORIZON_BARS) -> dict[str, Any]:
     candidate = result.get("ou_candidate") or {}
     rows = candidate.get("forecasts") or []
-    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == H1_HORIZON_BARS), None)
+    row = next((item for item in rows if int(item.get("horizon_bars", -1)) == int(horizon_bars)), None)
     if row is None:
         return {"status": "unavailable", "reason": candidate.get("rejection_reason") or "OU candidate forecast unavailable",
                 "diagnostics": candidate.get("diagnostics")}
@@ -939,6 +991,7 @@ def _build_reference_challengers(
     *,
     ewma_horizon_variance: float | None = None,
     ewma_diagnostics: dict[str, Any] | None = None,
+    horizon_bars: int = H1_HORIZON_BARS,
 ) -> dict[str, dict[str, Any]]:
     """Build zero-return EWMA and equal-weight mixture challengers."""
     challengers: dict[str, Any] = {}
@@ -1000,8 +1053,17 @@ def _build_reference_challengers(
     return challengers
 
 
-def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
-    # De-overlap the 72-observed-H1-bar target windows before reporting effective sample size.
+def _metrics(
+    rows: list[dict[str, Any]],
+    model_key: str,
+    horizon_bars: int = H1_HORIZON_BARS,
+) -> dict[str, Any]:
+    # Never pool 24-bar and 72-bar evidence or weights. Within one horizon,
+    # de-overlap exact stored bar-endpoint windows before calculating skill.
+    rows = [
+        record for record in rows
+        if _record_horizon(record) == int(horizon_bars)
+    ]
     raw_matured = sum(
         1 for record in rows
         if (((record.get("outcome") or {}).get("models") or {}).get(model_key) or {}).get("status") == "scored"
@@ -1016,7 +1078,8 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
             "status": "insufficient_matured_forecasts",
             "n": 0,
             "raw_matured_n": raw_matured,
-            "effective_sample_rule": "one forecast per non-overlapping 72-observed-H1-bar target window; legacy records use their stored clock-time target",
+            "horizon_bars": int(horizon_bars),
+            "effective_sample_rule": f"one forecast per non-overlapping exact {int(horizon_bars)}-observed-H1-bar target window; legacy records use their stored clock-time target",
         }
 
     actual = np.asarray([r["actual_price"] for r in independent], dtype=float)
@@ -1032,7 +1095,8 @@ def _metrics(rows: list[dict[str, Any]], model_key: str) -> dict[str, Any]:
         "status": "provisional" if n < 30 else "evaluated",
         "n": n,
         "raw_matured_n": raw_matured,
-        "effective_sample_rule": "one forecast per non-overlapping 72-hour issuance window",
+        "horizon_bars": int(horizon_bars),
+        "effective_sample_rule": f"one forecast per non-overlapping exact {int(horizon_bars)}-bar target window",
         "directional_accuracy": float(np.mean((p_up >= 0.5) == (up == 1))),
         "mae_pips": float(np.mean(np.abs(errors_pips))),
         "rmse_pips": float(np.sqrt(np.mean(errors_pips ** 2))),
@@ -1174,6 +1238,7 @@ def _calibrate_model_probability(
     as_of: datetime | None = None,
     *,
     minimum_effective_observations: int = 20,
+    horizon_bars: int = H1_HORIZON_BARS,
 ) -> dict[str, Any]:
     """Calibrate one model from its own prior, matured, horizon-spaced outcomes.
 
@@ -1207,11 +1272,13 @@ def _calibrate_model_probability(
     cutoff = as_of or _now()
     rows = []
     for record in records:
+        payload = record.get("payload") or {}
         try:
+            record_horizon = _record_horizon(record)
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue
-        if issued >= cutoff:
+        if record_horizon != int(horizon_bars) or issued >= cutoff:
             continue
         outcome = record.get("outcome") or {}
         item = (outcome.get("models") or {}).get(name) or {}
@@ -1230,15 +1297,22 @@ def _calibrate_model_probability(
             rows.append((issued, probability, actual))
 
     rows.sort(key=lambda row: row[0])
-    independent = []
-    last_issued = None
-    for row in rows:
-        if (
-            last_issued is None
-            or row[0] - last_issued >= timedelta(hours=HORIZON_HOURS)
-        ):
-            independent.append(row)
-            last_issued = row[0]
+    # Use persisted exact origin/target candle endpoints, not wall-clock
+    # spacing. FX weekend closures make calendar-hour de-overlap inaccurate.
+    candidate_records = []
+    for record in records:
+        payload = record.get("payload") or {}
+        if _record_horizon(record) != int(horizon_bars):
+            continue
+        outcome = record.get("outcome") or {}
+        item = (outcome.get("models") or {}).get(name) or {}
+        if outcome.get("status") == "scored" and item.get("status") == "scored":
+            candidate_records.append(record)
+    independent_issues = {
+        pd_timestamp(record["issued_at"])
+        for record in _non_overlapping_forecast_records(candidate_records)
+    }
+    independent = [row for row in rows if row[0] in independent_issues]
 
     raw = float(np.clip(raw_probability, 0.001, 0.999))
     minimum_n = max(20, int(minimum_effective_observations))
@@ -1293,6 +1367,7 @@ def _calibrate_model_probability(
         "status": "applied",
         "model_id": name,
         "effective_matured_outcomes": len(independent),
+        "effective_observations": len(independent),
         "local_neighbourhood_n": local_n,
         "local_empirical_frequency": empirical_frequency,
         "raw_probability_up": raw,
@@ -1528,12 +1603,18 @@ def _persist_source_series_snapshots(
         "currency_source_series_snapshot_ids": currency_ids,
     }
 
-def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
-                       timeframe: str = "H1") -> dict[str, Any]:
-    """Freeze standalone and supplementary forecasts for the next 72 completed H1 candles."""
+def run_forecast_cycle(
+    candles: Any,
+    metadata: dict[str, Any],
+    timeframe: str = "H1",
+    *,
+    horizon_bars: int = H1_HORIZON_BARS,
+) -> dict[str, Any]:
+    """Freeze one H1 forecast vintage for an exact 24- or 72-bar horizon."""
     tf = timeframe.upper()
-    if tf != "H1":
-        raise ValueError("Forecast Arena 72-completed-H1-bar cycle currently requires H1 candles")
+    horizon_bars = int(horizon_bars)
+    if tf != "H1" or horizon_bars not in SUPPORTED_H1_HORIZONS:
+        raise ValueError("Forecast Arena supports separate 24- and 72-completed-H1-bar horizons")
     import pandas as pd
     frame = candles.sort_index()
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.has_duplicates:
@@ -1544,15 +1625,26 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     from .mathematical_benchmarks import _validate_h1_timestamps
     timestamp_quality = _validate_h1_timestamps(pd.DatetimeIndex(frame.index))
     origin_timestamp = pd.Timestamp(frame.index[-1]).tz_convert("UTC").isoformat()
-    ewma_diagnostics = _independent_ewma_horizon_variance(prices, H1_HORIZON_BARS)
+    store = ArenaStore()
+    source_id = str(metadata.get("source") or "unknown")
+    existing = store.get_by_origin(tf, horizon_bars, origin_timestamp, source_id)
+    if existing:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": existing.get("payload") or {},
+            "record_id": existing.get("id"),
+            "note": "An immutable forecast already exists for this horizon and closed candle; the stored vintage was reused.",
+        }
+    ewma_diagnostics = _independent_ewma_horizon_variance(prices, horizon_bars)
     spot = float(prices[-1])
     calculation_started = _now()
 
     # Keep the legacy adaptive forecast available for UI comparison only.
     # It is not a seventh Arena participant and cannot influence BMA/AFC.
-    incumbent = build_forecast(frame, tf, horizons=[H1_HORIZON_BARS])
+    incumbent = build_forecast(frame, tf, horizons=[horizon_bars])
     standalone: dict[str, dict[str, Any]] = run_new_models(
-        prices, H1_HORIZON_BARS, tf,
+        prices, horizon_bars, tf,
         focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
         currency_candles=frame,
     )
@@ -1563,6 +1655,12 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     prior_records = ArenaStore().history(
         weight_evidence_as_of - timedelta(days=180), 5000
     )
+    # The 24- and 72-bar vintages have independent evidence, calibration and
+    # ensemble weights. Legacy records without a horizon remain 72-bar records.
+    prior_records = [
+        record for record in prior_records
+        if _record_horizon(record) == horizon_bars
+    ]
 
     # Apply model-specific probability calibration from each model's own
     # matured, horizon-spaced outcomes. Insufficient evidence leaves raw
@@ -1572,6 +1670,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         probability_calibrations[model_id] = _calibrate_model_probability(
             model_forecast, prior_records, model_id,
             as_of=weight_evidence_as_of,
+            horizon_bars=horizon_bars,
         )
     currency_learning = probability_calibrations.get(
         "CURRENCY_DERIVED",
@@ -1612,6 +1711,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         bma_inputs, incumbent, spot,
         ewma_horizon_variance=ewma_diagnostics["horizon_variance"],
         ewma_diagnostics=ewma_diagnostics,
+        horizon_bars=horizon_bars,
     )
     component_names = list(bma_inputs)
     current_high_volatility_probability = _high_volatility_state_probability(
@@ -1636,6 +1736,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             probability_calibrations["BMA"] = _calibrate_model_probability(
                 supplementary["BMA"], prior_records, "BMA",
                 as_of=weight_evidence_as_of,
+                horizon_bars=horizon_bars,
             )
         except Exception as exc:
             supplementary["BMA"] = {"status": "unavailable", "reason": str(exc)}
@@ -1657,6 +1758,7 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             probability_calibrations["AFC"] = _calibrate_model_probability(
                 supplementary["AFC"], prior_records, "AFC",
                 as_of=weight_evidence_as_of,
+                horizon_bars=horizon_bars,
             )
         except Exception as exc:
             supplementary["AFC"] = {"status": "unavailable", "reason": str(exc)}
@@ -1666,10 +1768,12 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
         probability_calibrations["BMA"] = _calibrate_model_probability(
             supplementary["BMA"], prior_records, "BMA",
             as_of=weight_evidence_as_of,
+            horizon_bars=horizon_bars,
         )
         probability_calibrations["AFC"] = _calibrate_model_probability(
             supplementary["AFC"], prior_records, "AFC",
             as_of=weight_evidence_as_of,
+            horizon_bars=horizon_bars,
         )
         regime_weighting["BMA"] = {
             "status": "not_applied",
@@ -1680,15 +1784,15 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
 
     # Freeze the cycle only after standalone and supplementary forecasts are complete.
     issued = _now()
-    # target_at is the earliest eligibility scan time; settlement resolves the
-    # actual target from the exact 72nd subsequent completed H1 candle.
-    target = issued + timedelta(hours=HORIZON_HOURS)
+    # target_at is the earliest eligibility scan time; settlement resolves
+    # the actual target from the exact horizon_bars-th subsequent completed H1 candle.
+    target = issued + timedelta(hours=horizon_bars)
 
     payload = {
         "cycle_id": str(uuid4()),
         "issued_at": _iso(issued),
         "target_at": _iso(target),
-        "target_horizon_bars": H1_HORIZON_BARS,
+        "target_horizon_bars": horizon_bars,
         "origin_candle_open_utc": origin_timestamp,
         "target_definition": "exact_Hth_subsequent_completed_H1_candle",
         "settlement_eligibility_at": _iso(target),
@@ -1715,10 +1819,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             "persisted_before_forecast_record": True,
             "vintage_policy": "immutable_content_addressed_source_snapshots",
         },
-        "horizon_hours": HORIZON_HOURS,
-        "horizon_hours_semantics": "legacy calendar-time settlement eligibility only; not the statistical forecast horizon",
-        "horizon_bars": H1_HORIZON_BARS,
-        "horizon_label": "72 completed H1 candles",
+        "horizon_hours": horizon_bars,
+        "horizon_hours_semantics": "early settlement eligibility scan only; the target is the exact subsequent completed H1 candle",
+        "horizon_bars": horizon_bars,
+        "horizon_label": f"{horizon_bars} completed H1 candles",
         "refresh_interval_hours": REFRESH_HOURS,
         "timestamp_quality": timestamp_quality,
         "zero_return_volatility_benchmark": ewma_diagnostics,
@@ -1745,10 +1849,10 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
             "limitations": metadata.get("limitations", []),
         },
         "scoring": {
-            "status": "pending_72h",
-            "target_definition": "exact 72nd subsequent completed H1 candle after origin_candle_open_utc",
-            "horizon_label": "72 completed H1 candles",
-            "settlement_eligibility_definition": "first settlement scan no earlier than issued_at plus 72 clock hours; actual target remains the exact 72nd completed H1 candle",
+            "status": f"pending_{horizon_bars}_bars",
+            "target_definition": f"exact {horizon_bars}th subsequent completed H1 candle after origin_candle_open_utc",
+            "horizon_label": f"{horizon_bars} completed H1 candles",
+            "settlement_eligibility_definition": f"first settlement scan no earlier than issued_at plus {horizon_bars} clock hours; actual target remains the exact {horizon_bars}th completed H1 candle",
             "settlement_eligibility_at": _iso(target),
             "target_at_is_exact_target": False,
         },
@@ -1756,10 +1860,30 @@ def run_forecast_cycle(candles: Any, metadata: dict[str, Any],
     record = {
         "id": payload["cycle_id"], "issued_at": payload["issued_at"],
         "target_at": payload["target_at"], "timeframe": tf,
-        "spot": spot, "source": metadata.get("source"), "payload": payload,
+        "horizon_bars": horizon_bars,
+        "origin_candle_open_utc": origin_timestamp,
+        "spot": spot, "source": source_id, "payload": payload,
     }
-    store = ArenaStore()
-    store.insert(record)
+    # Check again after model fitting to close the race between concurrent
+    # runners that started before either committed its immutable vintage.
+    existing = store.get_by_origin(tf, horizon_bars, origin_timestamp, source_id)
+    if existing:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": existing.get("payload") or {},
+            "record_id": existing.get("id"),
+            "note": "A concurrent runner committed this origin first; its immutable forecast was reused.",
+        }
+    saved = store.insert(record)
+    if saved.get("id") != payload["cycle_id"]:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": saved.get("payload") or {},
+            "record_id": saved.get("id"),
+            "note": "A concurrent runner committed this immutable origin first; its stored vintage was reused.",
+        }
 
     return {
         "status": "recorded",
@@ -1975,7 +2099,7 @@ def _forecast_cdf_at_log_price(
     })
 
 def settle_matured(candles: Any) -> dict[str, Any]:
-    """Settle new vintages on their exact 72nd subsequent H1 candle.
+    """Settle 24- and 72-bar vintages at their exact subsequent H1 candle.
 
     Legacy vintages without a stored origin retain their old calendar-time rule.
     """
@@ -1990,9 +2114,13 @@ def settle_matured(candles: Any) -> dict[str, Any]:
         origin_value, horizon = payload.get("origin_candle_open_utc"), payload.get("target_horizon_bars")
         target_info = None
         if origin_value and horizon is not None:
-            if int(horizon) != H1_HORIZON_BARS:
+            try:
+                horizon_bars = int(horizon)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            target_info = _resolve_bar_horizon_target(frame, str(origin_value), H1_HORIZON_BARS)
+            if horizon_bars not in SUPPORTED_H1_HORIZONS:
+                continue
+            target_info = _resolve_bar_horizon_target(frame, str(origin_value), horizon_bars)
             if target_info is None:
                 continue
             actual = float(target_info["actual_price"])
@@ -2098,16 +2226,27 @@ def pd_timestamp(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def arena_history(days: int = 28, limit: int = 500) -> dict[str, Any]:
+def arena_history(days: int = 28, limit: int = 500, horizon_bars: int | None = None) -> dict[str, Any]:
     store = ArenaStore()
     records = store.history(_now() - timedelta(days=days), limit)
+    if horizon_bars in SUPPORTED_H1_HORIZONS:
+        records = [
+            record for record in records
+            if _record_horizon(record) == int(horizon_bars)
+        ]
     return {"days": days, "count": len(records), "storage_mode": store.storage_mode,
-            "records": records}
+            "horizon_bars": horizon_bars, "records": records}
 
 
-def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
+def arena_leaderboard(days: int = 28, limit: int = 1000, horizon_bars: int = H1_HORIZON_BARS) -> dict[str, Any]:
+    if int(horizon_bars) not in SUPPORTED_H1_HORIZONS:
+        raise ValueError("Forecast Arena leaderboard supports horizon_bars=24 or 72")
     store = ArenaStore()
     records = store.history(_now() - timedelta(days=days), limit)
+    records = [
+        record for record in records
+        if _record_horizon(record) == int(horizon_bars)
+    ]
     keys = set()
     for record in records:
         payload = record.get("payload") or {}
@@ -2119,9 +2258,9 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
     benchmark_ids = {"RANDOM_WALK", "EQUAL_WEIGHT"}
     benchmark_keys = keys.intersection(benchmark_ids)
     keys.intersection_update(MODEL_IDS)
-    leaderboard = {key: _metrics(records, key) for key in sorted(keys)}
+    leaderboard = {key: _metrics(records, key, int(horizon_bars)) for key in sorted(keys)}
     benchmark_leaderboard = {
-        key: _metrics(records, key) for key in sorted(benchmark_keys)
+        key: _metrics(records, key, int(horizon_bars)) for key in sorted(benchmark_keys)
     }
     ranked = sorted(
         leaderboard.items(),
@@ -2133,13 +2272,14 @@ def arena_leaderboard(days: int = 28, limit: int = 1000) -> dict[str, Any]:
     )
     return {
         "window_days": days,
+        "horizon_bars": int(horizon_bars),
         "leaderboard": leaderboard,
         "benchmark_leaderboard": benchmark_leaderboard,
         "benchmark_policy": "RANDOM_WALK is a zero-drift benchmark; EQUAL_WEIGHT is a transparent mixture challenger. Neither is a specialist registry member or consensus gate.",
         "ranking": [{"rank": i + 1, "model": name, **metrics}
                     for i, (name, metrics) in enumerate(ranked)],
         "champion_status": "provisional_until_at_least_30_effectively_independent_matured_forecasts",
-        "selection_rule": "Brier score primary; MAE, QLIKE and calibration/coverage as safeguards. Six-hour overlapping vintages are not independent; require at least 30 non-overlapping 72-completed-H1-bar matured outcomes before declaring a champion.",
+        "selection_rule": f"Brier score primary; MAE, QLIKE and calibration/coverage as safeguards. Vintages are evaluated only against the separate {int(horizon_bars)}-completed-H1-bar horizon and require at least 30 independent matured outcomes before declaring a champion.",
         "records_in_window": len(records),
         "storage_mode": store.storage_mode,
     }

@@ -236,7 +236,40 @@ def _next_forecast_arena_run(now: datetime) -> datetime:
 
 
 def _run_due_forecast_arena_cycle() -> float | None:
-    """Run one guarded Arena cycle and report ARIMA execution status."""
+    """Run one guarded Arena cycle and persist even pre-lease gate failures."""
+    def record_scheduler_attempt(status: str, reason: str, error_type: str | None = None) -> None:
+        try:
+            from v6.arena_attempts import ArenaAttemptStore
+            now = datetime.now(timezone.utc)
+            slot = now.replace(hour=(now.hour // 6) * 6, minute=0, second=0, microsecond=0)
+            store = ArenaAttemptStore()
+            request_id = ArenaAttemptStore.request_id(
+                f"render-scheduler-controller-{now.strftime('%Y%m%dT%H%M%S%fZ')}",
+                "render_process_scheduler_controller",
+                72,
+            )
+            attempt, created = store.start(
+                request_id=request_id,
+                runner="render_process_scheduler_controller",
+                horizon_bars=72,
+                timeframe="H1",
+                lease_key="arena-forecast-cycle",
+            )
+            if created:
+                terminal = store.finish(
+                    str(attempt["id"]),
+                    status,
+                    error_type=error_type,
+                    error_message=reason[:500],
+                    failure_reason=reason[:160],
+                    details={"recorded_before_model_execution": True, "scheduler_slot_utc": slot.isoformat()},
+                )
+                if not terminal:
+                    logger.error("Forecast Arena controller attempt terminal write was not confirmed")
+        except Exception:
+            logger.exception("Could not persist pre-lease Forecast Arena scheduler attempt")
+
+    run_once_started = False
     try:
         from v6.arena_job import run_once
 
@@ -248,6 +281,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
         )
         with HEAVY.reserve("forecast-arena-six-hour-cycle", 220.0):
             try:
+                run_once_started = True
                 result = run_once()
             finally:
                 memory_cleanup = release_process_memory()
@@ -262,7 +296,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
             )
             return 300.0
 
-        if job_status == "settled_only_no_new_cycle_due":
+        if job_status in {"settled_only_no_new_cycle_due", "already_recorded", "duplicate_attempt_ignored"}:
             from v6.aire.store import AIREStore
 
             health = AIREStore().model_health()
@@ -340,10 +374,16 @@ def _run_due_forecast_arena_cycle() -> float | None:
             reason=reason,
             next_action=f"Another heavy task is active or memory is tight; retrying in {int(retry_seconds)} seconds.",
         )
+        record_scheduler_attempt("deferred", reason, type(rejection).__name__)
         logger.warning("Forecast Arena cycle deferred: %s retry_seconds=%s", reason, retry_seconds)
-        return retry_seconds
+        return max(300.0, retry_seconds)
     except Exception as exc:
         reason = f"forecast_arena_scheduler_error:{type(exc).__name__}"
+        # run_once owns and records failures after its attempt row is created.
+        # The controller records only failures that occur before run_once starts
+        # (for example, a Render heavy-memory gate rejection).
+        if not run_once_started:
+            record_scheduler_attempt("failed", reason, type(exc).__name__)
         _set_forecast_arena_scheduler_state(
             status="degraded",
             reason=reason,

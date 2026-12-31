@@ -872,35 +872,85 @@ def outcome_validation(
 
 
 @router.post("/v6/arena/run")
-def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
-    """Issue a frozen forecast, persist AIRE telemetry, then perform bounded secondary checks."""
+def arena_run(
+    horizon_bars: int = 72,
+    x_arena_cron_secret: Optional[str] = Header(None),
+    x_arena_request_id: Optional[str] = Header(None),
+):
+    """Run one immutable 24- or 72-bar Arena vintage and durably record every attempt."""
     _require_arena_job_secret(x_arena_cron_secret)
-    from .forecast_arena import run_forecast_cycle
+    if horizon_bars not in (24, 72):
+        raise HTTPException(status_code=400, detail="Forecast Arena supports horizon_bars=24 or 72")
+
     from uuid import uuid4
+    from .arena_attempts import ArenaAttemptStore
+    from .forecast_arena import run_forecast_cycle
+
+    attempt_store = ArenaAttemptStore()
+    # FastAPI supplies a Header sentinel when this function is invoked
+    # directly by internal code/tests rather than through request injection.
+    request_header = x_arena_request_id if isinstance(x_arena_request_id, str) else None
+    request_id = ArenaAttemptStore.request_id(request_header, "authenticated_http", horizon_bars)
+    attempt, is_new_attempt = attempt_store.start(
+        request_id=request_id,
+        runner="authenticated_http",
+        horizon_bars=horizon_bars,
+        timeframe="H1",
+        lease_key="arena-forecast-cycle",
+    )
+    if not is_new_attempt:
+        if attempt.get("status") == "succeeded":
+            return {
+                "status": "duplicate_request_ignored",
+                "attempt": attempt,
+                "cycle_id": attempt.get("cycle_id"),
+                "horizon_bars": horizon_bars,
+                "record_immutable": True,
+            }
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "status": "duplicate_request_in_progress_or_terminal",
+                "request_id": request_id,
+                "attempt_status": attempt.get("status"),
+            },
+            headers={"Retry-After": "30"},
+        )
 
     lease_store = None
     lease_owner = str(uuid4())
     lease_acquired = False
-    try:
+    attempt_terminal = False
+
+    def finish_attempt(status: str, **kwargs) -> None:
+        nonlocal attempt_terminal
         try:
-            from .aire.store import AIREStore
-            candidate_store = AIREStore()
-            if not candidate_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=600):
-                raise HTTPException(
-                    status_code=409,
-                    detail={"status": "in_progress", "reason": "arena_cycle_lease_already_held",
-                            "next_action": "Wait for the active cycle or stale-lease expiry before retrying."},
-                    headers={"Retry-After": "30"},
-                )
-            lease_store = candidate_store
-            lease_acquired = True
-        except HTTPException:
-            raise
-        except Exception as lease_exc:
-            logger.warning(
-                "AIRE cycle lease unavailable; continuing under Arena scheduler concurrency: %s",
-                type(lease_exc).__name__,
+            updated = attempt_store.finish(str(attempt["id"]), status, **kwargs)
+            attempt_terminal = bool(updated)
+            if not attempt_terminal:
+                logger.error("Forecast Arena attempt ledger did not confirm terminal status=%s", status)
+        except Exception:
+            logger.exception("Forecast Arena attempt ledger terminal update failed")
+
+    try:
+        from .aire.store import AIREStore
+        lease_store = AIREStore()
+        if not lease_store.acquire_lease("arena-forecast-cycle", lease_owner, lease_seconds=600):
+            finish_attempt(
+                "skipped_existing_lease",
+                failure_reason="arena_cycle_lease_already_held",
+                details={"retryable": False, "lease_was_acquired": False},
             )
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "status": "in_progress",
+                    "reason": "arena_cycle_lease_already_held",
+                    "next_action": "The active runner owns this cycle; the shared lease prevents a duplicate forecast.",
+                },
+                headers={"Retry-After": "30"},
+            )
+        lease_acquired = True
 
         candles, metadata = fetch_timeframe("H1", minimum_candles=400, fresh=True)
         intelligence_status = {"snapshot": "unavailable", "focus": "unavailable"}
@@ -941,78 +991,100 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
             logger.exception("V6 intelligence focus computation unavailable")
             intelligence_status["error"] = type(intelligence_exc).__name__
 
-        result = run_forecast_cycle(candles, metadata, "H1")
-        forecast_payload = result.get("forecast") or {}
+        from .runtime_guard import HEAVY, HeavyGateRejected
 
-        # Persist every registered model immediately after the immutable forecast.
         try:
-            from .aire.store import AIREStore
-            telemetry_store = lease_store or AIREStore()
-            cycle_id = forecast_payload.get("cycle_id")
+            # Reserve one heavy slot for the model fit. The 220 MB estimate
+            # matches the existing scheduler budget and leaves headroom below
+            # the 512 MB Render process limit.
+            with HEAVY.reserve(f"forecast-arena-h1-{horizon_bars}", 220.0):
+                result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon_bars)
+        except HeavyGateRejected as rejection:
+            finish_attempt(
+                "deferred",
+                failure_reason="heavy_gate_rejected",
+                error_type=type(rejection).__name__,
+                error_message=str(rejection)[:500],
+                details={"gate": rejection.payload, "horizon_bars": horizon_bars},
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={**rejection.payload, "cycle_attempt_status": "deferred"},
+                headers={"Retry-After": str(rejection.retry_after)},
+            ) from rejection
+        forecast_payload = result.get("forecast") or {}
+        cycle_id = forecast_payload.get("cycle_id")
+        if not cycle_id:
+            raise RuntimeError("arena_forecast_cycle_id_missing_after_run")
+
+        # Persist AIRE model runs before marking the cycle attempt successful.
+        try:
             run_rows = _build_aire_model_run_rows(forecast_payload)
-            recorded_count = telemetry_store.record_model_runs(cycle_id, run_rows)
-            telemetry_status = "recorded" if recorded_count == len(run_rows) else "partial"
+            run_rows_count = len(run_rows)
+            recorded_count = lease_store.record_model_runs(cycle_id, run_rows)
+            telemetry_status = "recorded" if recorded_count == run_rows_count else "partial"
             result["aire_telemetry"] = {
                 "status": telemetry_status, "recorded_count": recorded_count,
-                "expected_count": len(run_rows), "cycle_id": cycle_id,
+                "expected_count": run_rows_count, "cycle_id": cycle_id,
             }
             result["aire_telemetry_status"] = telemetry_status
         except Exception as telemetry_exc:
             logger.exception("AIRE telemetry failed after Arena forecast persistence")
+            telemetry_status = "degraded"
             result["aire_telemetry"] = {
                 "status": "degraded", "reason": type(telemetry_exc).__name__,
-                "cycle_id": forecast_payload.get("cycle_id"),
+                "cycle_id": cycle_id,
             }
             result["aire_telemetry_status"] = "degraded"
             result["aire_telemetry_error"] = type(telemetry_exc).__name__
 
-        def capture_provider_comparison(timeframe):
-            from .provider_comparison import fetch_provider_evidence
-            from .intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
-            from .intelligence.store import IntelligenceStore
-            provider_evidence = fetch_provider_evidence(timeframe)
-            provider_snapshots = build_provider_data_snapshots(provider_evidence)
-            memory = IntelligenceStore()
-            provider_ids = []
-            for provider_snapshot in provider_snapshots.values():
-                memory.save_snapshot(snapshot_payload(provider_snapshot))
-                provider_ids.append(provider_snapshot.snapshot_id)
-            comparison = provider_evidence.get("comparison") or {}
-            return {
-                "status": comparison.get("status", "unknown"),
-                "latest_close_difference_pips": comparison.get("latest_close_difference_pips"),
-                "deviation_status": comparison.get("deviation_status"),
-                "snapshot_ids": provider_ids,
-            }
+        finish_attempt(
+            "succeeded",
+            cycle_id=cycle_id,
+            origin_candle_open_utc=forecast_payload.get("origin_candle_open_utc"),
+            details={
+                "forecast_record_persisted": True,
+                "aire_telemetry_status": telemetry_status,
+                "model_count": len(forecast_payload.get("standalone_models") or {}),
+                "horizon_bars": horizon_bars,
+            },
+        )
+        if not attempt_terminal:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "status": "forecast_recorded_attempt_terminal_unconfirmed",
+                    "cycle_id": cycle_id,
+                    "next_action": "Retry with a new request ID; the immutable forecast origin will be reused.",
+                },
+                headers={"Retry-After": "30"},
+            )
 
-        provider_comparison_status = _run_with_timeout(capture_provider_comparison, "H1", 20.0)
-        intelligence_status["provider_comparison"] = provider_comparison_status
-        intelligence_status["macro_source_series_memory_status"] = result.get(
-            "macro_source_series_memory_status", "not_available"
-        )
-        intelligence_status["macro_source_series_snapshot_ids"] = result.get(
-            "macro_source_series_snapshot_ids", []
-        )
-        intelligence_status["currency_source_series_memory_status"] = result.get(
-            "currency_source_series_memory_status", "not_available"
-        )
-        intelligence_status["currency_source_series_snapshot_ids"] = result.get(
-            "currency_source_series_snapshot_ids", []
-        )
-        intelligence_status["source_series_memory_status"] = result.get(
-            "source_series_memory_status", "not_available"
-        )
-        intelligence_status["source_series_snapshot_ids"] = result.get(
-            "source_series_snapshot_ids", []
-        )
-        intelligence_status["source_series_errors"] = result.get(
-            "source_series_errors", {}
-        )
+        intelligence_status["macro_source_series_memory_status"] = result.get("macro_source_series_memory_status", "not_available")
+        intelligence_status["macro_source_series_snapshot_ids"] = result.get("macro_source_series_snapshot_ids", [])
+        intelligence_status["currency_source_series_memory_status"] = result.get("currency_source_series_memory_status", "not_available")
+        intelligence_status["currency_source_series_snapshot_ids"] = result.get("currency_source_series_snapshot_ids", [])
+        intelligence_status["source_series_memory_status"] = result.get("source_series_memory_status", "not_available")
+        intelligence_status["source_series_snapshot_ids"] = result.get("source_series_snapshot_ids", [])
+        intelligence_status["source_series_errors"] = result.get("source_series_errors", {})
         result["intelligence_status"] = intelligence_status
+        result["attempt"] = {
+            "request_id": request_id,
+            "status": "succeeded" if attempt_terminal else "terminal_update_not_confirmed",
+            "horizon_bars": horizon_bars,
+        }
         return result
     except HTTPException:
+        if not attempt_terminal:
+            finish_attempt("failed", error_type="HTTPException", failure_reason="arena_run_http_exception")
         raise
     except Exception as exc:
+        finish_attempt(
+            "failed",
+            error_type=type(exc).__name__,
+            error_message=str(exc)[:500],
+            failure_reason="arena_forecast_cycle_failed",
+        )
         logger.exception("Forecast Arena cycle failed")
         raise HTTPException(
             status_code=502,
@@ -1024,13 +1096,16 @@ def arena_run(x_arena_cron_secret: Optional[str] = Header(None)):
                 lease_store.release_lease("arena-forecast-cycle", lease_owner)
             except Exception:
                 logger.exception("AIRE forecast-cycle lease release failed")
-
-
+        try:
+            from .runtime_guard import release_process_memory
+            logger.info("Forecast Arena post-cycle memory cleanup: %s", release_process_memory())
+        except Exception:
+            logger.exception("Forecast Arena memory cleanup failed")
 
 
 @router.post("/v6/arena/settle")
 def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
-    """Score every matured 72-hour forecast against completed H1 candles."""
+    """Score every matured 24- and 72-bar Arena forecast against completed H1 candles."""
     _require_arena_job_secret(x_arena_cron_secret)
     from .forecast_arena import settle_matured
     try:
@@ -1041,15 +1116,62 @@ def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
         raise HTTPException(status_code=502, detail=f"Forecast settlement failed: {type(exc).__name__}") from exc
 
 
+@router.post("/v6/chart-range/run")
+def chart_range_run(x_arena_cron_secret: Optional[str] = Header(None)):
+    """Scheduled-only H1 no-drift range issuance and settlement."""
+    _require_arena_job_secret(x_arena_cron_secret)
+    try:
+        from .chart_range_job import run_scheduled_chart_range_cycle
+        from .runtime_guard import HEAVY, HeavyGateRejected
+        try:
+            # The small reservation prevents the two-source archive read from
+            # competing with a 220 MB Arena model fit on the 512 MB Render plan.
+            with HEAVY.reserve("scheduled-chart-range-journal", 35.0):
+                result = run_scheduled_chart_range_cycle()
+        except HeavyGateRejected as rejection:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "chart_range_deferred_by_resource_guard",
+                    "gate": rejection.payload,
+                },
+                headers={"Retry-After": str(max(60, rejection.retry_after))},
+            ) from rejection
+        statuses = [
+            (item or {}).get("status")
+            for item in (result.get("sources") or {}).values()
+        ]
+        if statuses and any(value == "failed" for value in statuses):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "chart_range_journal_unavailable",
+                    "next_action": "Check the additive chart-range migration and source access.",
+                },
+            )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Scheduled chart-range journal failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Chart-range journal failed: {type(exc).__name__}",
+        ) from exc
+
+
 @router.get("/v6/arena/history")
 def arena_history_endpoint(
     days: int = Query(28, ge=1, le=365),
     limit: int = Query(500, ge=1, le=2000),
+    horizon_bars: Optional[int] = Query(None, ge=24, le=72),
 ):
-    """Return immutable six-hour forecast vintages and their matured outcomes."""
+    """Return immutable forecast vintages, optionally for one exact H1 horizon."""
     from .forecast_arena import arena_history
+    if horizon_bars is not None and horizon_bars not in (24, 72):
+        raise HTTPException(status_code=400, detail="horizon_bars must be 24 or 72")
     try:
-        return arena_history(days, limit)
+        return arena_history(days, limit, horizon_bars)
     except Exception as exc:
         logger.exception("Forecast Arena history failed")
         raise HTTPException(status_code=502, detail=f"Forecast history failed: {type(exc).__name__}") from exc
@@ -1059,11 +1181,14 @@ def arena_history_endpoint(
 def arena_leaderboard_endpoint(
     days: int = Query(28, ge=1, le=365),
     limit: int = Query(1000, ge=1, le=5000),
+    horizon_bars: int = Query(72, ge=24, le=72),
 ):
-    """Compare matured standalone and supplementary model results."""
+    """Compare matured model results for one independent H1 horizon."""
+    if horizon_bars not in (24, 72):
+        raise HTTPException(status_code=400, detail="horizon_bars must be 24 or 72")
     from .forecast_arena import arena_leaderboard
     try:
-        return arena_leaderboard(days, limit)
+        return arena_leaderboard(days, limit, horizon_bars)
     except Exception as exc:
         logger.exception("Forecast Arena leaderboard failed")
         raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc

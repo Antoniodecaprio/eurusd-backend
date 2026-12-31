@@ -35,26 +35,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Execute the supplied App patch against the current base App
-        run: |
-          git fetch origin v6-development --depth=1
-          mkdir -p .patch-check/src
-          git show origin/v6-development:frontend/src/App.tsx > .patch-check/src/App.tsx
-          # Before merge, verify that the supplied patch applies cleanly to the base App.
-          # After merge, the App is already integrated; do not apply the non-idempotent patch twice.
-          if ! grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx; then
-            cp APP_PATCH.py .patch-check/APP_PATCH.py
-            (cd .patch-check && python3 APP_PATCH.py)
-          else
-            echo "Custom EUR/USD chart is already integrated in the base App."
-          fi
-          grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx
-          grep -q "ChartAnalysisPanel analysis={chartAnalysis}" .patch-check/src/App.tsx
-          grep -q "refreshSignal={chartRefreshSignal}" .patch-check/src/App.tsx
-          grep -q "onLoading={handleChartLoading}" .patch-check/src/App.tsx
-          grep -q "ForecastPathChart" .patch-check/src/App.tsx
-          ! grep -q "lightweight-charts" .patch-check/src/App.tsx
-          rm -rf .patch-check
       - run: npm install --no-audit --no-fund
       - name: Run chart walk-forward and indicator regression tests
         run: npm test

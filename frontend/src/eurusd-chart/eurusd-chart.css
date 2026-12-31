@@ -41,3 +41,18 @@
 .ec-source-meta-line b{color:var(--ec-ink)}
 .ec-source-meta p{margin:5px 0 0}
 .ec-read-values{display:contents}
+
+
+/* Saved backend range evidence is shown below the chart, including on phones. */
+.ec-track-record,.ec-monthly-review{margin-top:12px;padding:14px;min-width:0}
+.ec-track-record h3,.ec-monthly-review h3{font-size:15px;margin:0 0 8px}
+.ec-track-record h4{font-size:13px;margin:14px 0 4px}
+.ec-track-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:10px}
+.ec-track-grid>div{display:flex;flex-direction:column;gap:5px;min-width:0;padding:10px;border:1px solid var(--ec-line);border-radius:7px}
+.ec-track-grid span{font-size:11px;color:var(--ec-muted)}
+.ec-track-grid b{font:600 15px var(--ec-mono);overflow-wrap:anywhere}
+.ec-review-segment{border-top:1px solid var(--ec-line);padding:9px 0}
+.ec-review-segment>b{text-transform:capitalize;font-size:13px}
+.ec-review-segment p{font-size:12px}
+@media (max-width:800px){.ec-track-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:420px){.ec-track-grid{grid-template-columns:1fr 1fr}.ec-track-grid>div{padding:8px}.ec-track-grid b{font-size:13px}}

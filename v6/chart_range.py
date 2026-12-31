@@ -1,0 +1,508 @@
+"""Backend-owned, immutable likely-range forecasts for the V6 chart.
+
+Ranges are calculated only from completed candles available at the recorded
+origin. The source/route/history-mode/timeframe/origin key is immutable; later
+chart requests may score a record but never replace its original quantiles.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from math import sqrt
+import os
+from typing import Any
+
+import numpy as np
+
+
+PIP = 0.0001
+HORIZONS = {"M15": 32, "H1": 24, "H4": 18, "D1": 10}
+MIN_HISTORY = 150
+MIN_CALIBRATION = 20
+MAX_CALIBRATION = 140
+
+
+def _stamp(value: Any) -> datetime:
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _market_open(value: datetime) -> bool:
+    weekday, hour = value.weekday(), value.hour
+    return not (weekday == 5 or (weekday == 4 and hour >= 22) or (weekday == 6 and hour < 22))
+
+
+def future_times(last: str, timeframe: str, count: int) -> list[str]:
+    seconds = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[timeframe]
+    current = _stamp(last)
+    output: list[str] = []
+    while len(output) < count:
+        current += timedelta(seconds=seconds)
+        if timeframe == "D1":
+            if current.weekday() < 5:
+                output.append(_iso(current))
+        elif _market_open(current):
+            output.append(_iso(current))
+    return output
+
+
+def _profile(
+    hours: np.ndarray,
+    hourly_sum: np.ndarray,
+    hourly_count: np.ndarray,
+    total_sum: np.ndarray,
+    total_count: np.ndarray,
+    timeframe: str,
+    end: int,
+) -> np.ndarray:
+    if timeframe == "D1":
+        return np.ones(24, dtype=float)
+    last = max(1, min(end, len(hours) - 1))
+    first = max(1, last - 4000)
+    total = total_sum[last + 1] - total_sum[first]
+    count = total_count[last + 1] - total_count[first]
+    factors = np.ones(24, dtype=float)
+    if count <= 0 or total <= 0:
+        return factors
+    for hour in range(24):
+        sum_sq = hourly_sum[hour, last + 1] - hourly_sum[hour, first]
+        n = hourly_count[hour, last + 1] - hourly_count[hour, first]
+        if n > 5 and sum_sq > 0:
+            factors[hour] = sqrt((sum_sq / n) / (total / count))
+    return factors
+
+
+def _spread(
+    returns: np.ndarray,
+    hours: np.ndarray,
+    times: list[datetime],
+    index: int,
+    horizon: int,
+    profile: np.ndarray,
+    timeframe: str,
+) -> float:
+    variance, weight = 0.0, 0.0
+    for k in range(max(1, index - 60), index + 1):
+        factor = max(float(profile[int(hours[k])]), 1e-12)
+        variance = 0.94 * variance + 0.06 * (float(returns[k]) / factor) ** 2
+        weight = 0.94 * weight + 0.06
+    future = future_times(_iso(times[index]), timeframe, horizon)
+    ahead = sum(float(profile[_stamp(item).hour]) ** 2 for item in future)
+    return max(sqrt((variance / weight if weight else 0.0) * ahead), PIP / 10.0)
+
+
+def _quantile(values: list[float], probability: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * probability
+    lower = int(position)
+    fraction = position - lower
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dict[str, Any]:
+    """Port of the former chart-side split-conformal, hour-profiled range."""
+    tf = timeframe.upper()
+    if tf not in HORIZONS:
+        return {"status": "unsupported_timeframe", "points": []}
+    rows = [row for row in candles if row.get("is_complete", row.get("complete", True)) is True]
+    rows = sorted(rows, key=lambda row: str(row.get("time", "")))
+    if len(rows) < MIN_HISTORY:
+        return {"status": "insufficient_history", "points": [], "completed_candles": len(rows)}
+    try:
+        closes = np.asarray([float(row["close"]) for row in rows], dtype=float)
+        times = [_stamp(row["time"]) for row in rows]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {"status": "invalid_history", "points": []}
+    if not np.isfinite(closes).all() or np.any(closes <= 0):
+        return {"status": "invalid_history", "points": []}
+    if len(set(times)) != len(times):
+        return {"status": "invalid_history", "points": []}
+
+    n = len(rows)
+    hours = np.asarray([item.hour for item in times], dtype=np.int16)
+    returns = np.zeros(n, dtype=float)
+    returns[1:] = np.diff(closes)
+    squared = returns * returns
+    total_sum = np.zeros(n + 1, dtype=float)
+    total_count = np.zeros(n + 1, dtype=np.int32)
+    total_sum[1:] = np.cumsum(squared * np.r_[0.0, np.ones(n - 1)])
+    total_count[1:] = np.cumsum(np.r_[0, np.ones(n - 1, dtype=np.int32)])
+    hourly_sum = np.zeros((24, n + 1), dtype=float)
+    hourly_count = np.zeros((24, n + 1), dtype=np.int32)
+    for hour in range(24):
+        mask = (hours == hour) & (np.arange(n) > 0)
+        hourly_sum[hour, 1:] = np.cumsum(squared * mask)
+        hourly_count[hour, 1:] = np.cumsum(mask.astype(np.int32))
+
+    def profile_at(end: int) -> np.ndarray:
+        return _profile(hours, hourly_sum, hourly_count, total_sum, total_count, tf, end)
+
+    def range_at(index: int, horizon: int, current_profile: np.ndarray) -> dict[str, float] | None:
+        residuals: list[float] = []
+        step = max(1, HORIZONS[tf] >> 2)
+        for origin in range(index - horizon, 40, -step):
+            historical_profile = profile_at(origin)
+            scale = _spread(returns, hours, times, origin, horizon, historical_profile, tf)
+            residuals.append(float((closes[origin + horizon] - closes[origin]) / scale))
+            if len(residuals) >= MAX_CALIBRATION:
+                break
+        if len(residuals) < MIN_CALIBRATION:
+            return None
+        scale = _spread(returns, hours, times, index, horizon, current_profile, tf)
+        centre = float(closes[index])
+        return {
+            "lower90": centre + _quantile(residuals, 0.05) * scale,
+            "lower50": centre + _quantile(residuals, 0.25) * scale,
+            "median": centre,
+            "upper50": centre + _quantile(residuals, 0.75) * scale,
+            "upper90": centre + _quantile(residuals, 0.95) * scale,
+        }
+
+    horizon = HORIZONS[tf]
+    current_profile = profile_at(n - 1)
+    points: list[dict[str, Any]] = []
+    future = future_times(_iso(times[-1]), tf, horizon)
+    for step in range(1, horizon + 1):
+        bounds = range_at(n - 1, step, current_profile)
+        if bounds is None:
+            return {
+                "status": "collecting_calibration",
+                "points": [],
+                "completed_candles": n,
+                "minimum_prior_origins": MIN_CALIBRATION,
+            }
+        points.append({"time": future[step - 1], **bounds})
+    vol_samples = []
+    for end in range(24, n):
+        window = returns[max(1, end - 23):end + 1]
+        if len(window) >= 12:
+            vol_samples.append(float(np.std(window) / PIP))
+    current_vol = float(np.std(returns[max(1, n - 24):n]) / PIP)
+    lower_threshold = float(np.quantile(vol_samples, 1/3)) if vol_samples else current_vol
+    upper_threshold = float(np.quantile(vol_samples, 2/3)) if vol_samples else current_vol
+    volatility_bucket = "low" if current_vol <= lower_threshold else "high" if current_vol >= upper_threshold else "medium"
+    hour = times[-1].hour
+    session = (
+        "Asia" if hour < 7 else
+        "London" if hour < 12 else
+        "London-New_York_overlap" if hour < 16 else
+        "New_York" if hour < 21 else
+        "Rollover_off_hours"
+    )
+    return {
+        "status": "available",
+        "timeframe": tf,
+        "horizon_bars": horizon,
+        "origin_candle_open_utc": _iso(times[-1]),
+        "origin_price": float(closes[-1]),
+        "points": points,
+        "terminal": points[-1],
+        "volatility_metric_pips": current_vol,
+        "volatility_thresholds_pips": {"low_upper": lower_threshold, "medium_upper": upper_threshold},
+        "volatility_bucket": volatility_bucket,
+        "session_bucket": session,
+        "session_bucket_timezone": "UTC_fixed_windows",
+        "calendar": _news_context(times[-1]),
+        "algorithm": "hour_of_day_profiled_ewma_split_conformal_v1",
+        "uses_future_candles": False,
+        "trading_enabled": False,
+    }
+
+
+def _news_context(origin: datetime) -> dict[str, Any]:
+    try:
+        from .macro_live import _fetch_calendar
+        calendar = _fetch_calendar(14)
+        start = origin.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        coverage_start = _stamp(calendar.get("coverage_start_utc")) if calendar.get("coverage_start_utc") else None
+        coverage_end = _stamp(calendar.get("coverage_end_utc")) if calendar.get("coverage_end_utc") else None
+        verified = bool(calendar.get("coverage_verified") and coverage_start and coverage_end and coverage_start <= start and coverage_end >= end)
+        if not verified:
+            return {"status": "unknown", "event_count": None, "reason": "calendar_coverage_not_verified_for_forecast_day"}
+        events = [
+            item for item in calendar.get("events", [])
+            if item.get("datetime_utc") and
+            start <= _stamp(item["datetime_utc"]) < end and
+            str(item.get("currency", "")).upper() in {"EUR", "USD"} and
+            str(item.get("impact", "")).lower() in {"high", "medium"}
+        ]
+        return {
+            "status": "yes" if events else "no",
+            "event_count": len(events),
+            "events": [{"title": item.get("title"), "currency": item.get("currency"), "impact": item.get("impact"), "datetime_utc": item.get("datetime_utc")} for item in events[:20]],
+            "calendar_provider": calendar.get("provider"),
+            "coverage_verified": True,
+            "scope": "EUR/USD medium- and high-impact calendar events",
+        }
+    except Exception as exc:
+        return {"status": "unknown", "event_count": None, "reason": f"calendar_unavailable:{type(exc).__name__}"}
+
+
+def _supabase_config() -> tuple[str, str]:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not url or not key:
+        raise RuntimeError("chart_range_supabase_configuration_required")
+    return url, key
+
+
+class ChartRangeStore:
+    def __init__(self):
+        self.remote = _supabase_config()
+
+    def _request(self, method: str, table: str, **kwargs):
+        import requests
+        url, key = self.remote
+        headers = {"apikey": key, "Authorization": f"Bearer {key}", **kwargs.pop("headers", {})}
+        response = requests.request(method, f"{url}/rest/v1/{table}", headers=headers, timeout=20, **kwargs)
+        response.raise_for_status()
+        return response.json() if response.content else None
+
+    def get(self, key: dict[str, str]) -> dict[str, Any] | None:
+        params = {"select": "*", **{name: f"eq.{value}" for name, value in key.items()}, "limit": "1"}
+        rows = self._request("GET", "chart_range_forecasts", params=params)
+        return rows[0] if rows else None
+
+    def insert_if_absent(self, record: dict[str, Any]) -> dict[str, Any]:
+        import requests
+        url, key = self.remote
+        response = requests.post(
+            f"{url}/rest/v1/chart_range_forecasts",
+            params={"on_conflict": "provider,route,history_mode,timeframe,origin_candle_open_utc"},
+            headers={
+                "apikey": key, "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            },
+            json=record, timeout=20,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if rows:
+            return rows[0]
+        key_fields = {
+            "provider": record["provider"], "route": record["route"],
+            "history_mode": record["history_mode"], "timeframe": record["timeframe"],
+            "origin_candle_open_utc": record["origin_candle_open_utc"],
+        }
+        existing = self.get(key_fields)
+        if not existing:
+            raise RuntimeError("chart_range_immutable_insert_not_confirmed")
+        return existing
+
+    def pending(self, key: dict[str, str], latest_time: str) -> list[dict[str, Any]]:
+        params = {
+            "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
+            "outcome": "is.null", "target_candle_open_utc": f"lte.{latest_time}",
+            "order": "origin_candle_open_utc.asc", "limit": "5000",
+        }
+        return self._request("GET", "chart_range_forecasts", params=params) or []
+
+    def score(self, record_id: str, outcome: dict[str, Any]) -> None:
+        self._request(
+            "PATCH", "chart_range_forecasts",
+            params={"id": f"eq.{record_id}", "outcome": "is.null"},
+            headers={"Content-Type": "application/json", "Prefer": "return=representation"},
+            json={"outcome": outcome, "scored_at": _iso(datetime.now(timezone.utc))},
+        )
+
+    def history(self, key: dict[str, str], limit: int = 5000) -> list[dict[str, Any]]:
+        params = {
+            "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
+            "order": "issued_at.desc", "limit": str(min(5000, max(1, limit))),
+        }
+        return self._request("GET", "chart_range_forecasts", params=params) or []
+
+
+def _independent(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    scored = [row for row in records if (row.get("outcome") or {}).get("status") == "scored"]
+    scored.sort(key=lambda row: str(row.get("origin_candle_open_utc", "")))
+    selected: list[dict[str, Any]] = []
+    last_target: datetime | None = None
+    for row in scored:
+        try:
+            origin = _stamp(row["origin_candle_open_utc"])
+            target = _stamp(row["target_candle_open_utc"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if last_target is None or origin >= last_target:
+            selected.append(row)
+            last_target = target
+    return selected
+
+
+def _summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    scored = [row for row in records if (row.get("outcome") or {}).get("status") == "scored"]
+    independent = _independent(records)
+    def metric(rows: list[dict[str, Any]], key: str):
+        values = [float((row.get("outcome") or {}).get(key)) for row in rows if (row.get("outcome") or {}).get(key) is not None]
+        return float(np.mean(values)) if values else None
+    independent_outcomes = [row.get("outcome") or {} for row in independent]
+    cover50 = [row.get("outcome", {}).get("covered_50") for row in independent if row.get("outcome", {}).get("covered_50") is not None]
+    cover90 = [row.get("outcome", {}).get("covered_90") for row in independent if row.get("outcome", {}).get("covered_90") is not None]
+    worst = sorted(
+        scored,
+        key=lambda row: float((row.get("outcome") or {}).get("no_change_miss_pips") or 0),
+        reverse=True,
+    )[:5]
+    n_ind = len(independent)
+    return {
+        "status": "provisional" if n_ind < 30 else "evaluated",
+        "forecasts_scored": len(scored),
+        "forecasts_independent": n_ind,
+        "overlapping_forecasts": max(0, len(scored) - n_ind),
+        "independence_rule": "Greedy chronological selection; each selected origin is at or after the prior selected target candle.",
+        "coverage_50": float(np.mean(cover50)) if cover50 else None,
+        "coverage_90": float(np.mean(cover90)) if cover90 else None,
+        "average_forecast_miss_pips": metric(independent, "forecast_miss_pips"),
+        "average_no_change_miss_pips": metric(independent, "no_change_miss_pips"),
+        "average_miss_vs_no_change_pips": metric(independent, "forecast_miss_pips") - metric(independent, "no_change_miss_pips") if metric(independent, "forecast_miss_pips") is not None and metric(independent, "no_change_miss_pips") is not None else None,
+        "worst_misses": [{
+            "issued_at": row.get("issued_at"),
+            "target_candle_open_utc": row.get("target_candle_open_utc"),
+            "origin_price": row.get("origin_price"),
+            "actual_price": (row.get("outcome") or {}).get("actual_price"),
+            "no_change_miss_pips": (row.get("outcome") or {}).get("no_change_miss_pips"),
+            "outside_90": not bool((row.get("outcome") or {}).get("covered_90")),
+        } for row in worst],
+        "minimum_independent_outcomes": 30,
+    }
+
+
+def _monthly_review(records: list[dict[str, Any]]) -> dict[str, Any]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    recent = [row for row in records if _stamp(row["issued_at"]) >= cutoff]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in recent:
+        groups.setdefault(str(row.get("volatility_bucket") or "unknown"), []).append(row)
+        groups.setdefault(str(row.get("session_bucket") or "unknown"), []).append(row)
+        groups.setdefault("news:" + str(row.get("news_day_status") or "unknown"), []).append(row)
+    output = []
+    for name, rows in sorted(groups.items()):
+        summary = _summary(rows)
+        proposal = None
+        if summary["status"] == "provisional":
+            proposal = "Collect at least 30 independent scored outcomes before considering a range or model change."
+        elif summary["coverage_90"] is not None and summary["coverage_90"] < 0.85:
+            proposal = "Review widening the 90% range calibration for this slice; proposal only."
+        elif summary["coverage_90"] is not None and summary["coverage_90"] > 0.97:
+            proposal = "Review whether the 90% range is unnecessarily wide for this slice; proposal only."
+        output.append({"segment": name, **summary, "proposal": proposal, "automatic_changes_applied": False})
+    return {
+        "status": "provisional" if len(_independent(recent)) < 30 else "reviewable",
+        "window_days": 30,
+        "window_start": _iso(cutoff),
+        "window_end": _iso(datetime.now(timezone.utc)),
+        "segments": output,
+        "automatic_changes_applied": False,
+        "minimum_independent_outcomes": 30,
+    }
+
+
+def journal_and_score(
+    candles: list[dict[str, Any]], *, provider: str, route: str, history_mode: str,
+    timeframe: str, store: ChartRangeStore | None = None,
+) -> dict[str, Any]:
+    """Score closed targets, then retrieve or insert today's immutable range."""
+    instance = store or ChartRangeStore()
+    key = {
+        "provider": provider, "route": route, "history_mode": history_mode,
+        "timeframe": timeframe,
+    }
+    completed = [row for row in candles if row.get("is_complete", row.get("complete", True)) is True]
+    completed.sort(key=lambda row: str(row.get("time", "")))
+    if not completed:
+        return {"status": "warming", "points": [], "track_record": _summary([]), "monthly_review": _monthly_review([])}
+    latest_time = _iso(_stamp(completed[-1]["time"]))
+    close_map = {_iso(_stamp(row["time"])): float(row["close"]) for row in completed}
+
+    # Score only at the exact saved target candle. Updates are conditional on outcome IS NULL.
+    scored_now = 0
+    for record in instance.pending(key, latest_time):
+        target_time = str(record.get("target_candle_open_utc", ""))
+        actual = close_map.get(_iso(_stamp(target_time))) if target_time else None
+        if actual is None:
+            continue
+        lower50, upper50 = float(record["lower50"]), float(record["upper50"])
+        lower90, upper90 = float(record["lower90"]), float(record["upper90"])
+        origin_price = float(record["origin_price"])
+        median = float(record["median"])
+        outcome = {
+            "status": "scored",
+            "target_candle_open_utc": target_time,
+            "actual_price": actual,
+            "covered_50": lower50 <= actual <= upper50,
+            "covered_90": lower90 <= actual <= upper90,
+            "forecast_miss_pips": abs(median - actual) / PIP,
+            "no_change_miss_pips": abs(origin_price - actual) / PIP,
+            "signed_forecast_error_pips": (median - actual) / PIP,
+            "outer_90_miss_pips": max(lower90 - actual, actual - upper90, 0.0) / PIP,
+            "settlement_policy": "exact_saved_target_candle_close_only",
+        }
+        instance.score(str(record["id"]), outcome)
+        scored_now += 1
+
+    origin = latest_time
+    record_key = {**key, "origin_candle_open_utc": origin}
+    existing = instance.get(record_key)
+    if existing:
+        forecast = existing
+    else:
+        calculated = calculate_likely_range(completed, timeframe)
+        if calculated.get("status") != "available":
+            history = instance.history(key)
+            return {
+                "status": calculated.get("status", "warming"),
+                "points": [],
+                "reason": calculated.get("reason"),
+                "minimum_prior_origins": calculated.get("minimum_prior_origins", MIN_CALIBRATION),
+                "completed_candles": len(completed),
+                "scored_now": scored_now,
+                "track_record": _summary(history),
+                "monthly_review": _monthly_review(history),
+            }
+        target = calculated["terminal"]["time"]
+        terminal = calculated["terminal"]
+        record = {
+            **key,
+            "origin_candle_open_utc": origin,
+            "issued_at": _iso(datetime.now(timezone.utc)),
+            "target_candle_open_utc": target,
+            "horizon_bars": calculated["horizon_bars"],
+            "origin_price": calculated["origin_price"],
+            "median": terminal["median"],
+            "lower50": terminal["lower50"], "upper50": terminal["upper50"],
+            "lower90": terminal["lower90"], "upper90": terminal["upper90"],
+            "range_points": calculated["points"],
+            "volatility_metric_pips": calculated["volatility_metric_pips"],
+            "volatility_bucket": calculated["volatility_bucket"],
+            "volatility_thresholds_pips": calculated["volatility_thresholds_pips"],
+            "session_bucket": calculated["session_bucket"],
+            "session_bucket_timezone": calculated["session_bucket_timezone"],
+            "news_day_status": calculated["calendar"].get("status", "unknown"),
+            "news_event_count": calculated["calendar"].get("event_count"),
+            "news_context": calculated["calendar"],
+            "algorithm": calculated["algorithm"],
+            "outcome": None,
+        }
+        forecast = instance.insert_if_absent(record)
+        # A concurrent request may have inserted the same origin. Its frozen row wins.
+    history = instance.history(key)
+    return {
+        "status": "available",
+        "origin_candle_open_utc": forecast.get("origin_candle_open_utc"),
+        "target_candle_open_utc": forecast.get("target_candle_open_utc"),
+        "horizon_bars": forecast.get("horizon_bars"),
+        "points": forecast.get("range_points") or [],
+        "range_record_id": forecast.get("id"),
+        "record_immutable": True,
+        "scored_now": scored_now,
+        "track_record": _summary(history),
+        "monthly_review": _monthly_review(history),
+        "trading_enabled": False,
+    }

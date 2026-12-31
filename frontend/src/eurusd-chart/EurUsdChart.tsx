@@ -29,7 +29,7 @@ function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: b
         <span className="ec-when">Synthetic ASK O/H/L/C</span><span>{bar.ask.open.toFixed(5)} / {bar.ask.high.toFixed(5)} / {bar.ask.low.toFixed(5)} / {bar.ask.close.toFixed(5)}</span>
       </> : null}
       {bar.spreadOHLC && <><span className="ec-when">Spread O/H/L/C (pips)</span><span>{(bar.spreadOHLC.open / PIP).toFixed(1)} / {(bar.spreadOHLC.high / PIP).toFixed(1)} / {(bar.spreadOHLC.low / PIP).toFixed(1)} / {(bar.spreadOHLC.close / PIP).toFixed(1)}</span></>}
-      {bar.spread != null && <span>Spread close <b>{(bar.spread / PIP).toFixed(1)}</b></span>
+      {bar.spread != null && <span>Spread close <b>{(bar.spread / PIP).toFixed(1)}</b></span>}
     </>
   );
 }

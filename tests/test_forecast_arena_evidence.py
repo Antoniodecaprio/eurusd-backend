@@ -286,7 +286,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
     def test_supabase_insert_must_confirm_persisted_row(self):
         from unittest.mock import Mock
         store = object.__new__(ArenaStore)
-        store.remote = ("https://example.supabase.co", "server-secret")
+        store.remote = ("https://example.supabase.co", "unit-test-placeholder")
         record = {"id": "cycle-id", "issued_at": self.as_of.isoformat()}
         response = Mock()
         response.json.return_value = [{"id": "cycle-id"}]

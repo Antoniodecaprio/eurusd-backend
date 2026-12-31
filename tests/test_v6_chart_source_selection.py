@@ -120,10 +120,10 @@ def test_currency_derived_uses_deep_component_history_when_biquote_archive_is_sh
         lambda route, timeframe, limit=5000: frame.copy(deep=True),
     )
     result = synthetic_api.synthetic_fx_chart_analysis(
-        route="GBP", timeframe="H1", limit=5000, provider="currency_derived",
+        route="GBP", timeframe="H1", limit=5000, provider="currency_derived", history_mode="component_history",
     )
     assert result["provider_selection"] == "currency_derived"
-    assert result["provider_family"] == "currency_derived_dukascopy"
+    assert result["provider_family"] == "currency_derived_dukascopy_components"
     assert result["completed_candle_count"] == 120
     assert result["quality"]["model_eligible_candle_count"] == 0
     assert result["candles"][-1]["forecast_feature_eligible"] is False

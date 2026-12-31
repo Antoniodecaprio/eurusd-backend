@@ -1,13 +1,14 @@
 // Custom canvas renderer. No charting library.
 import type { Candle, ChartEvent, Forecast, Timeframe } from './types';
-import { futureTimes, PIP, type RangePoint, type Studies } from './math';
+import { futureTimes, PIP, type RangePoint } from './math';
+import type { ExtendedStudies } from './extendedStudies';
 
-export interface Toggles { forecast: boolean; ema20: boolean; ema50: boolean; ema200: boolean; bollinger: boolean; levels: boolean; sessions: boolean; rsi: boolean; macd: boolean; atr: boolean; ticks: boolean }
+export interface Toggles { forecast: boolean; ema20: boolean; ema50: boolean; ema200: boolean; bollinger: boolean; keltner: boolean; donchian: boolean; sar: boolean; sma: boolean; wma: boolean; ichimoku: boolean; vwap: boolean; levels: boolean; sessions: boolean; rsi: boolean; macd: boolean; atr: boolean; ticks: boolean; adx: boolean; stochastic: boolean; cci: boolean }
 export interface Anchor { t: number; p: number }  // time in ms, price
 export interface Drawing { kind: 'hline' | 'trend' | 'box' | 'measure'; a: Anchor; b?: Anchor }
 export interface View { end: number; bars: number }  // index at the right edge, candles visible
 export interface Scene {
-  candles: Candle[]; tf: Timeframe; timeZone: string; studies: Studies; on: Toggles; view: View; origin: number;
+  candles: Candle[]; tf: Timeframe; timeZone: string; studies: ExtendedStudies; on: Toggles; view: View; origin: number;
   range: RangePoint[]; server: Forecast | null; events: ChartEvent[]; drawings: Drawing[]; pending: Anchor | null;
   cross: { x: number; y: number } | null; levels: { support: number | null; resistance: number | null };
   quote: { bid?: number; ask?: number } | null;
@@ -39,7 +40,7 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   const font = `11px ${color('mono') || 'monospace'}`; g.font = font; g.textBaseline = 'middle';
 
   const hasTickCounts = s.candles.some((b) => Number.isFinite(b.ticks));
-  const subs = (['rsi', 'macd', 'atr', 'ticks'] as const).filter((k) => s.on[k] && (k !== 'ticks' || hasTickCounts));
+  const subs = (['rsi', 'macd', 'atr', 'ticks', 'adx', 'stochastic', 'cci'] as const).filter((k) => s.on[k] && (k !== 'ticks' || hasTickCounts));
   const plotW = W - AXIS_W, subH = subs.length ? Math.min(92, Math.floor(((H - AXIS_H) * 0.46) / subs.length)) : 0;
   const priceH = H - AXIS_H - subH * subs.length;
   const step = plotW / s.view.bars, first = s.view.end - s.view.bars;
@@ -125,13 +126,35 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   // overlays stop at the replay point
   const path = (values: number[], c: string, yOf: (v: number) => number, dash: number[] = [], width = 1.4) => {
     g.beginPath(); g.setLineDash(dash); g.strokeStyle = c; g.lineWidth = width;
-    for (let i = from; i <= Math.min(to, s.origin); i++) g[i === from ? 'moveTo' : 'lineTo'](X(i), yOf(values[i]));
+    let drawing = false;
+    for (let i = from; i <= Math.min(to, s.origin); i++) {
+      if (!Number.isFinite(values[i])) { drawing = false; continue; }
+      if (!drawing) { g.moveTo(X(i), yOf(values[i])); drawing = true; }
+      else g.lineTo(X(i), yOf(values[i]));
+    }
     g.stroke(); g.setLineDash([]);
   };
   if (s.on.ema20) path(s.studies.ema20, color('ema20'), Y);
   if (s.on.ema50) path(s.studies.ema50, color('ema50'), Y);
   if (s.on.ema200) path(s.studies.ema200, color('ema200'), Y, [], 2);
-  if (s.on.bollinger) { path(s.studies.bbUp, color('muted'), Y, [4, 4]); path(s.studies.bbLo, color('muted'), Y, [4, 4]); }
+  if (s.on.bollinger) { path(s.studies.bbUp, color('muted'), Y, [4, 4]); path(s.studies.bbLo, color('muted'), Y, [4, 4]); path(s.studies.bollingerMiddle, color('muted'), Y, [1, 3]); }
+  if (s.on.keltner) { path(s.studies.keltnerUpper, color('newyork'), Y, [5, 3]); path(s.studies.keltnerMiddle, color('newyork'), Y, [1, 3]); path(s.studies.keltnerLower, color('newyork'), Y, [5, 3]); }
+  if (s.on.donchian) { path(s.studies.donchianUpper, color('ema50'), Y, [4, 3]); path(s.studies.donchianLower, color('ema50'), Y, [4, 3]); }
+  if (s.on.sma) { path(s.studies.sma20, color('draw'), Y); path(s.studies.sma50, color('overlap'), Y, [3, 2]); }
+  if (s.on.wma) path(s.studies.wma20, color('ema20'), Y, [2, 2]);
+  if (s.on.ichimoku) {
+    path(s.studies.ichimokuTenkan, color('ema20'), Y);
+    path(s.studies.ichimokuKijun, color('ema50'), Y);
+    path(s.studies.ichimokuSpanA, color('up'), Y, [5, 3]);
+    path(s.studies.ichimokuSpanB, color('down'), Y, [5, 3]);
+  }
+  if (s.on.vwap) path(s.studies.vwap24, color('event'), Y, [3, 3], 2);
+  if (s.on.sar) {
+    g.fillStyle = color('warn');
+    for (let i = from; i <= Math.min(to, s.origin); i++) if (Number.isFinite(s.studies.sar[i])) {
+      g.beginPath(); g.arc(X(i), Y(s.studies.sar[i]), Math.max(1.3, Math.min(2.3, step * 0.18)), 0, Math.PI * 2); g.fill();
+    }
+  }
   // server forecast: a path, or a single end-of-horizon interval
   if (s.on.forecast && s.server) {
     const pts = s.server.points.map((p) => ({ ...p, x: X(indexOf(Date.parse(p.time))) }));
@@ -176,23 +199,47 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   const hover = s.cross ? Math.round(first + s.cross.x / step - 0.5) : s.origin;
   const at = Math.max(0, Math.min(s.origin, hover));
   subs.forEach((key, k) => {
-    const top = priceH + k * subH, values = key === 'ticks' ? s.candles.map((b) => b.ticks ?? Number.NaN) : s.studies[key];
-    let lo = 0, hi = 100;
-    if (key !== 'rsi') { lo = 0; hi = 0; for (let i = from; i <= Math.min(to, s.origin); i++) { if (Number.isFinite(values[i])) { lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]); } } if (hi === lo) hi = lo + 1; }
+    const top = priceH + k * subH;
+    const valuesByKey: Record<string, number[]> = {
+      rsi: s.studies.rsi, macd: s.studies.macd, atr: s.studies.atr,
+      ticks: s.candles.map((b) => b.ticks ?? Number.NaN),
+      adx: s.studies.adx14, stochastic: s.studies.stochasticK14, cci: s.studies.cci20,
+    };
+    const values = valuesByKey[key];
+    const fixedPercent = key === 'rsi' || key === 'adx' || key === 'stochastic';
+    let lo = fixedPercent ? 0 : Infinity, hi = fixedPercent ? 100 : -Infinity;
+    for (let i = from; i <= Math.min(to, s.origin); i++) if (Number.isFinite(values[i])) { lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]); }
+    if (key === 'cci' || key === 'macd') { const extent = Math.max(Math.abs(lo), Math.abs(hi), key === 'cci' ? 100 : 0.1) * 1.08; lo = -extent; hi = extent; }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo) { lo = 0; hi = 1; }
     const y = (v: number) => top + subH - 4 - ((v - lo) / (hi - lo)) * (subH - 20);
     line(0, top, W, top, color('line'));
     g.save(); g.beginPath(); g.rect(0, top, plotW, subH); g.clip();
     if (key === 'rsi') { [30, 70].forEach((v) => line(0, y(v), plotW, y(v), color('muted'), 0.8, [4, 4])); path(values, color('ema200'), y); }
-    else if (key === 'atr') path(values, color('ema20'), y);
+    else if (key === 'adx') {
+      line(0, y(25), plotW, y(25), color('muted'), 0.8, [4, 4]);
+      path(values, color('ema20'), y, [], 1.6);
+      path(s.studies.plusDi14, color('up'), y);
+      path(s.studies.minusDi14, color('down'), y);
+    } else if (key === 'stochastic') {
+      [20, 80].forEach((v) => line(0, y(v), plotW, y(v), color('muted'), 0.8, [4, 4]));
+      path(values, color('ema50'), y);
+      path(s.studies.stochasticD3, color('ema20'), y, [3, 2]);
+    } else if (key === 'cci') {
+      [-100, 0, 100].forEach((v) => line(0, y(v), plotW, y(v), color('muted'), 0.8, v === 0 ? [] : [4, 4]));
+      path(values, color('ema200'), y);
+    } else if (key === 'atr') path(values, color('ema20'), y);
+    else if (key === 'rsi') path(values, color('ema200'), y);
     else for (let i = from; i <= Math.min(to, s.origin); i++) {
       if (!Number.isFinite(values[i])) continue;
       g.fillStyle = key === 'ticks' ? color('ema50') : color(values[i] >= 0 ? 'up' : 'down');
       g.fillRect(X(i) - body / 2, Math.min(y(values[i]), y(0)), body, Math.abs(y(values[i]) - y(0)));
     }
     g.restore();
-    const name = { rsi: 'RSI 14', macd: 'MACD histogram (pips)', atr: 'ATR (pips)', ticks: 'Ticks per candle' }[key];
+    const name = { rsi: 'RSI 14', macd: 'MACD histogram (pips)', atr: 'ATR (pips)', ticks: 'Ticks per candle', adx: 'ADX 14 / +DI / -DI', stochastic: 'Stochastic 14 / 3', cci: 'CCI 20' }[key];
     const current = Number.isFinite(values[at]) ? values[at].toFixed(key === 'ticks' ? 0 : 1) : '—';
-    g.fillStyle = color('ink'); g.fillText(`${name}  ${current}`, 6, top + 10);
+    const suffix = key === 'adx' ? ` / ${Number.isFinite(s.studies.plusDi14[at]) ? s.studies.plusDi14[at].toFixed(1) : '—'} / ${Number.isFinite(s.studies.minusDi14[at]) ? s.studies.minusDi14[at].toFixed(1) : '—'}`
+      : key === 'stochastic' ? ` / D ${Number.isFinite(s.studies.stochasticD3[at]) ? s.studies.stochasticD3[at].toFixed(1) : '—'}` : '';
+    g.fillStyle = color('ink'); g.fillText(`${name}  ${current}${suffix}`, 6, top + 10);
   });
 
   // crosshair

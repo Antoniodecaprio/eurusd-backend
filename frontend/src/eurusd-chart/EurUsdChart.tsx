@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Candle, CandleSeries, ChartDataAdapter, ChartEvent, ChartSourceMetadata, Forecast, Timeframe } from './types';
-import { applyTick, HORIZON, likelyRange, MIN_HISTORY, PIP, scorecard, studies, swingLevels } from './math';
+import { applyTick, HORIZON, MIN_HISTORY, PIP, swingLevels } from './math';
 import { buildChartStudies, hasSeries } from './extendedStudies';
 import { draw, formatTime, type Anchor, type Drawing, type Geometry, type PriceLevel, type Toggles, type View } from './render';
 import './eurusd-chart.css';
@@ -88,16 +88,18 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const hasAdx = hasSeries(study.adx14);
   const hasStochastic = hasSeries(study.stochasticK14);
   const hasCci = hasSeries(study.cci20);
-  // forecasts and scores change only when a candle closes, not on every tick
+  // The likely range is created and frozen by the backend for the selected
+  // source/route/history-mode/timeframe and latest completed candle. Historical
+  // replay does not borrow today's forecast or silently calculate a new one.
   const closedKey = `${key}:${completed}:${completed >= 0 ? candles[completed].time : ''}`;
-  const rangeOrigin = replay === null ? completed : origin;
-  const closed = useMemo(() => candles.slice(0, completed + 1), [closedKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const savedRange = metadata?.chart_range_forecast;
   const range = useMemo(() => {
-    if (!on.forecast || rangeOrigin < 0) return [];
-    return likelyRange(replay === null ? closed : candles, tf, rangeOrigin);
-  }, [closedKey, rangeOrigin, on.forecast]); // eslint-disable-line react-hooks/exhaustive-deps
-  const scoreCandles = useMemo(() => replay === null ? closed : candles.slice(0, origin + 1), [closed, candles, replay, origin]);
-  const score = useMemo(() => (scoreCandles.length > MIN_HISTORY ? scorecard(scoreCandles, tf, studies(scoreCandles).ema20) : null), [scoreCandles, tf]);
+    if (!on.forecast || replay !== null || completed < 0 || savedRange?.status !== 'available') return [];
+    const latestClosed = Date.parse(candles[completed]?.time ?? '');
+    const savedOrigin = Date.parse(savedRange.origin_candle_open_utc ?? '');
+    if (!Number.isFinite(latestClosed) || latestClosed !== savedOrigin) return [];
+    return savedRange.points ?? [];
+  }, [on.forecast, replay, completed, candles, savedRange]);
   const levels = useMemo(() => (origin >= 0 ? swingLevels(candles, origin) : { support: null, resistance: null }), [closedKey, origin]); // eslint-disable-line react-hooks/exhaustive-deps
   const structureLevels = useMemo<PriceLevel[]>(() => {
     const structure = metadata?.structure;
@@ -268,7 +270,6 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const bar = candles[i];
   const dayAgo = useMemo(() => { if (origin < 0) return 0; const t = Date.parse(candles[origin].time) - 86400000; for (let k = origin; k >= 0; k--) if (Date.parse(candles[k].time) <= t) return candles[k].close; return candles[0].open; }, [candles, origin]);
   const end = range[range.length - 1];
-  const outcome = replay !== null && end && replay + range.length < n ? candles[replay + range.length].close : null;
   const when = (t: string) => formatTime(Date.parse(t), timeZone, tf === 'D1' ? 'day' : 'full') + (tf === 'D1' ? '' : ` ${timeZoneLabel}`);
   const hint = tool === 'hline' ? 'Tap a price to place a level.' : tool ? (pending ? 'Tap the second point.' : 'Tap the first point.')
     : replay !== null ? 'Replay: grey candles happened after the forecast.' : 'Drag to move, pinch or scroll to zoom, tap for values.';
@@ -325,17 +326,6 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         else {
           const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
           const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
-          setView(clampView(n, days * barsPerDay));
-        }
-      }, n === 0))}
-    </div>
-    <div className="ec-bar" aria-label="Visible date window">
-      <span className="ec-status">VISIBLE WINDOW</span>
-      {(['1D', '1W', '1M', '3M', 'ALL'] as const).map((windowName) => chip(windowName, null, () => {
-        if (windowName === 'ALL') setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2));
-        else {
-          const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
-          const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
           setView(clampView(n + 2, days * barsPerDay + 2));
         }
       }, n === 0))}
@@ -385,26 +375,70 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
 
       <aside className="ec-side">
         <div className="ec-card ec-pad"><h3>Where price is likely to be</h3>
-          {end ? <><p>By <b>{when(end.time)}</b></p>
-            <div className="ec-row"><span>Half the time, between</span><span>{end.lower50.toFixed(5)} – {end.upper50.toFixed(5)}</span></div>
-            <div className="ec-row"><span>9 times in 10, between</span><span>{end.lower90.toFixed(5)} – {end.upper90.toFixed(5)}</span></div>
-            <div className="ec-row"><span>Best single guess</span><span>No change</span></div>
-            {outcome !== null && <p className={outcome >= end.lower90 && outcome <= end.upper90 ? 'ec-up' : 'ec-down'}>Price went to {outcome.toFixed(5)}: {outcome >= end.lower90 && outcome <= end.upper90 ? 'inside' : 'outside'} the 9-in-10 range.</p>}
-          </> : <p className="ec-muted">{on.forecast ? `Requires at least ${MIN_HISTORY} completed bars plus 20 earlier horizon-matched outcomes for the empirical range.` : 'Turn on Likely range.'}</p>}
-          {server && replay === null && server.points.slice(-1).map((p) => <div className="ec-row" key="server"><span>{server.label}, by {when(p.time)}</span><span>{p.lower90.toFixed(5)} – {p.upper90.toFixed(5)}</span></div>)}
-        </div>
-        <div className="ec-card ec-pad"><h3>Does this range keep its promise?</h3>
-          {score ? <><p className="ec-muted">{score.n} past forecasts, each using only earlier candles.</p>
-            {/* allow two standard errors of luck around the promised 90% */}
-            <p className={score.n >= 30 && score.cover90 >= 0.9 - 2 * Math.sqrt(0.09 / score.n) ? 'ec-up' : 'ec-warn'}><b>{score.n < 30 ? 'Too few tests to judge yet.' : score.cover90 >= 0.9 - 2 * Math.sqrt(0.09 / score.n) ? 'No clear sign it is too narrow.' : 'Too narrow lately. Do not rely on it.'}</b></p>
-            <div className="ec-row"><span>Half-the-time range held</span><span>{Math.round(score.cover50 * 100)}%</span></div>
-            <div className="ec-row"><span>9-in-10 range held</span><span>{Math.round(score.cover90 * 100)}%</span></div>
-            <div className="ec-row"><span>Typical miss, no change</span><span>{score.noChange.toFixed(1)} pips</span></div>
-            <div className="ec-row"><span>Typical miss, trend model</span><span>{score.trend.toFixed(1)} pips</span></div>
-          </> : <p className="ec-muted">Not enough history yet.</p>}
+          {end ? <>
+            <p>Backend-frozen {savedRange?.horizon_bars ?? range.length}-bar range, targeting <b>{when(end.time)}</b>.</p>
+            <div className="ec-row"><span>50% range</span><span>{end.lower50.toFixed(5)} – {end.upper50.toFixed(5)}</span></div>
+            <div className="ec-row"><span>90% range</span><span>{end.lower90.toFixed(5)} – {end.upper90.toFixed(5)}</span></div>
+            <div className="ec-row"><span>Median / no-change benchmark</span><span>{end.median.toFixed(5)}</span></div>
+            <p className="ec-muted">Saved at candle close {savedRange?.origin_candle_open_utc ? when(savedRange.origin_candle_open_utc) : ''}. Refreshes never rewrite this forecast.</p>
+          </> : <p className="ec-muted">
+            {!on.forecast ? 'Turn on Likely range.' :
+              replay !== null ? 'The live saved range is hidden during historical replay.' :
+              savedRange?.status === 'collecting_calibration' ? 'Collecting enough prior, source-specific calibration outcomes. No range is shown until it is supported.' :
+              savedRange?.status === 'insufficient_history' ? 'At least 150 completed candles are required.' :
+              savedRange?.status === 'journal_unavailable' ? 'The backend range journal is temporarily unavailable; no browser-generated substitute is used.' :
+              savedRange?.status === 'invalid_history' ? 'This source history failed range validation.' :
+              'The backend has not saved a likely-range forecast for this closed candle yet.'}
+          </p>}
+          {server && replay === null && server.points.slice(-1).map((p) => <div className="ec-row" key="server"><span>{server.label}, separate model feed</span><span>{p.lower90.toFixed(5)} – {p.upper90.toFixed(5)}</span></div>)}
         </div>
         {events.length > 0 && <div className="ec-card ec-pad"><h3>Calendar</h3>{events.map((e) => <div className="ec-row" key={e.time + e.title}><span>{e.title}</span><span>{when(e.time)}</span></div>)}</div>}
       </aside>
     </div>
+
+    <section className="ec-card ec-pad ec-track-record" aria-label="Likely range track record">
+      <h3>Track record</h3>
+      {savedRange?.track_record ? <>
+        <p className={savedRange.track_record.status === 'provisional' ? 'ec-warn' : 'ec-up'}>
+          {savedRange.track_record.status === 'provisional'
+            ? `Provisional: fewer than ${savedRange.track_record.minimum_independent_outcomes ?? 30} independent outcomes.`
+            : 'At least 30 independent outcomes are available for review.'}
+        </p>
+        <div className="ec-track-grid">
+          <div><span>Forecasts scored</span><b>{savedRange.track_record.forecasts_scored ?? 0}</b></div>
+          <div><span>Independent outcomes</span><b>{savedRange.track_record.forecasts_independent ?? 0}</b></div>
+          <div><span>Overlapping forecasts</span><b>{savedRange.track_record.overlapping_forecasts ?? 0}</b></div>
+          <div><span>50% range held</span><b>{savedRange.track_record.coverage_50 == null ? '—' : `${(savedRange.track_record.coverage_50 * 100).toFixed(1)}%`}</b></div>
+          <div><span>90% range held</span><b>{savedRange.track_record.coverage_90 == null ? '—' : `${(savedRange.track_record.coverage_90 * 100).toFixed(1)}%`}</b></div>
+          <div><span>Average forecast miss</span><b>{savedRange.track_record.average_forecast_miss_pips == null ? '—' : `${savedRange.track_record.average_forecast_miss_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Average no-change miss</span><b>{savedRange.track_record.average_no_change_miss_pips == null ? '—' : `${savedRange.track_record.average_no_change_miss_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Forecast miss vs no change</span><b>{savedRange.track_record.average_miss_vs_no_change_pips == null ? '—' : `${savedRange.track_record.average_miss_vs_no_change_pips > 0 ? '+' : ''}${savedRange.track_record.average_miss_vs_no_change_pips.toFixed(1)} pips`}</b></div>
+        </div>
+        {(savedRange.track_record.worst_misses?.length ?? 0) > 0 && <>
+          <h4>Worst misses</h4>
+          {savedRange.track_record.worst_misses!.map((miss, index) => <div className="ec-row" key={miss.issued_at ?? index}>
+            <span>{miss.target_candle_open_utc ? when(miss.target_candle_open_utc) : miss.issued_at ? when(miss.issued_at) : 'Date unavailable'}</span>
+            <span>{miss.forecast_miss_pips == null ? '—' : `${miss.forecast_miss_pips.toFixed(1)} pips`}{miss.outside_90 ? ' · outside 90%' : ''}</span>
+          </div>)}
+        </>}
+      </> : <p className="ec-muted">No saved range outcomes have been scored for this exact source, route, history mode and timeframe yet.</p>}
+    </section>
+
+    {savedRange?.monthly_review && <section className="ec-card ec-pad ec-monthly-review" aria-label="Monthly range review">
+      <h3>Monthly review</h3>
+      <p className={savedRange.monthly_review.status === 'provisional' ? 'ec-warn' : 'ec-muted'}>
+        {savedRange.monthly_review.status === 'provisional'
+          ? 'Provisional: fewer than 30 independent outcomes in this review window.'
+          : 'Reviewable evidence window. Suggestions are not applied automatically.'}
+      </p>
+      <p className="ec-muted">Volatility, trading session and EUR/USD news-day slices. Recommendations are review-only; automatic model or range changes are disabled.</p>
+      {(savedRange.monthly_review.segments ?? []).map((segment) => <div className="ec-review-segment" key={segment.segment}>
+        <b>{segment.segment.replace(/_/g, ' ')}</b>
+        <div className="ec-row"><span>Independent outcomes / scored</span><span>{segment.forecasts_independent ?? 0} / {segment.forecasts_scored ?? 0}</span></div>
+        <div className="ec-row"><span>50% / 90% coverage</span><span>{segment.coverage_50 == null ? '—' : `${(segment.coverage_50 * 100).toFixed(1)}%`} / {segment.coverage_90 == null ? '—' : `${(segment.coverage_90 * 100).toFixed(1)}%`}</span></div>
+        {segment.proposal && <p className="ec-muted">{segment.proposal}</p>}
+        <p className="ec-muted">Provisional: {(segment.forecasts_independent ?? 0) < (segment.minimum_independent_outcomes ?? 30) ? 'yes' : 'no'}. No automatic changes applied.</p>
+      </div>)}
+    </section>}
   </div>;
 }

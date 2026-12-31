@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyTick, likelyRange } from '../src/eurusd-chart/math.ts';
-import { cleanCandles } from '../src/eurusd-chart/adapter.ts';
+import { cleanCandles, createV6Adapter } from '../src/eurusd-chart/adapter.ts';
 import { buildChartStudies, hasSeries } from '../src/eurusd-chart/extendedStudies.ts';
 
 function makeCandles(count) {
@@ -139,4 +139,64 @@ test('new compatible live quote bucket starts with paired BID ASK OHLC', () => {
   assert.deepEqual(updated[1].bid, { open: 1.0804, high: 1.0804, low: 1.0804, close: 1.0804 });
   assert.deepEqual(updated[1].ask, { open: 1.0806, high: 1.0806, low: 1.0806, close: 1.0806 });
   assert.deepEqual(updated[1].spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
+});
+
+
+test('currency-derived adapter sends and verifies the selected history construction', async () => {
+  const priorFetch = globalThis.fetch;
+  let requestUrl = '';
+  globalThis.fetch = async (input) => {
+    requestUrl = String(input);
+    return new Response(JSON.stringify({
+      status: 'available',
+      provider_selection: 'currency_derived',
+      history_mode: 'component_history',
+      provider: 'Currency-derived historical cross (Dukascopy component BID OHLC)',
+      provider_family: 'currency_derived_dukascopy_components',
+      route: 'JPY',
+      route_formula: 'EUR/JPY ÷ USD/JPY',
+      timeframe: 'H1',
+      candles: [{
+        time: '2026-12-30T08:00:00Z',
+        open: 1.08, high: 1.081, low: 1.079, close: 1.0805,
+        is_complete: true,
+      }],
+      candle_count: 1,
+      completed_candle_count: 1,
+      quality: { requested_candle_count: 5000, completed_candle_count: 1, model_eligible_candle_count: 0 },
+      price_basis: 'dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const adapter = createV6Adapter('/api');
+    const rows = await adapter.getCandles('currency_derived', 'H1', new AbortController().signal, 'JPY', 'component_history');
+    const url = new URL(requestUrl, 'https://example.test');
+    assert.equal(url.searchParams.get('provider'), 'currency_derived');
+    assert.equal(url.searchParams.get('route'), 'JPY');
+    assert.equal(url.searchParams.get('history_mode'), 'component_history');
+    assert.equal(rows.length, 1);
+    assert.equal(rows.metadata.history_mode, 'component_history');
+    assert.equal(rows.metadata.provider_family, 'currency_derived_dukascopy_components');
+  } finally {
+    globalThis.fetch = priorFetch;
+  }
+});
+
+test('component BID history refuses BiQuote live polling before requesting a quote', () => {
+  const priorFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error('should not fetch live quotes'); };
+  try {
+    const adapter = createV6Adapter('/api');
+    const statuses = [];
+    adapter.subscribeTicks('currency_derived', () => {}, (status) => statuses.push(status), 'GBP', {
+      provider_family: 'currency_derived_dukascopy_components',
+      price_basis: 'dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint',
+    });
+    assert.equal(calls, 0);
+    assert.equal(statuses.length, 1);
+    assert.match(statuses[0], /not compatible/i);
+  } finally {
+    globalThis.fetch = priorFetch;
+  }
 });

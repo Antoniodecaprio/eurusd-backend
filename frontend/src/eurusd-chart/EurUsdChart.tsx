@@ -102,7 +102,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
     adapter.getCandles(source, tf, abort.signal, route)
       .then((rows) => { const sourceMetadata = (rows as CandleSeries).metadata; setData({ key, candles: rows, metadata: sourceMetadata }); onAnalysis?.(sourceMetadata ?? null); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
-      .catch((e: unknown) => { onAnalysis?.(null); const reason = abort.signal.reason; if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
+      .catch((e: unknown) => { const reason = abort.signal.reason; if (abort.signal.aborted && (!reason || (reason instanceof Error && reason.name === 'AbortError'))) return; onAnalysis?.(null); if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
       .finally(() => window.clearTimeout(timeout));
     return () => { window.clearTimeout(timeout); abort.abort(); };
   }, [adapter, source, route, tf, key, reload, refreshSignal, onAnalysis]);

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from math import isfinite
 
 from fastapi import APIRouter, Header, HTTPException, Query
 import hmac

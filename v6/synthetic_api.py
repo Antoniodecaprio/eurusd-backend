@@ -122,8 +122,14 @@ def _direct_candle_records(frame: pd.DataFrame) -> list[dict]:
             for field in (
                 "bid_open", "bid_high", "bid_low", "bid_close",
                 "ask_open", "ask_high", "ask_low", "ask_close",
-                "spread_open", "spread_high", "spread_low", "spread_close",
             ):
+                try:
+                    value = float(row[field])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if isfinite(value) and value > 0:
+                    record[field] = value
+            for field in ("spread_open", "spread_high", "spread_low", "spread_close"):
                 try:
                     value = float(row[field])
                 except (KeyError, TypeError, ValueError, OverflowError):

@@ -347,7 +347,7 @@ def _summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     cover90 = [row.get("outcome", {}).get("covered_90") for row in independent if row.get("outcome", {}).get("covered_90") is not None]
     worst = sorted(
         scored,
-        key=lambda row: float((row.get("outcome") or {}).get("no_change_miss_pips") or 0),
+        key=lambda row: float((row.get("outcome") or {}).get("forecast_miss_pips") or 0),
         reverse=True,
     )[:5]
     n_ind = len(independent)
@@ -367,6 +367,7 @@ def _summary(records: list[dict[str, Any]]) -> dict[str, Any]:
             "target_candle_open_utc": row.get("target_candle_open_utc"),
             "origin_price": row.get("origin_price"),
             "actual_price": (row.get("outcome") or {}).get("actual_price"),
+            "forecast_miss_pips": (row.get("outcome") or {}).get("forecast_miss_pips"),
             "no_change_miss_pips": (row.get("outcome") or {}).get("no_change_miss_pips"),
             "outside_90": not bool((row.get("outcome") or {}).get("covered_90")),
         } for row in worst],
@@ -379,8 +380,8 @@ def _monthly_review(records: list[dict[str, Any]]) -> dict[str, Any]:
     recent = [row for row in records if _stamp(row["issued_at"]) >= cutoff]
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in recent:
-        groups.setdefault(str(row.get("volatility_bucket") or "unknown"), []).append(row)
-        groups.setdefault(str(row.get("session_bucket") or "unknown"), []).append(row)
+        groups.setdefault("volatility:" + str(row.get("volatility_bucket") or "unknown"), []).append(row)
+        groups.setdefault("session:" + str(row.get("session_bucket") or "unknown"), []).append(row)
         groups.setdefault("news:" + str(row.get("news_day_status") or "unknown"), []).append(row)
     output = []
     for name, rows in sorted(groups.items()):

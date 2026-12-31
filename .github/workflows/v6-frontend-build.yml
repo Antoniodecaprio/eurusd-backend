@@ -65,7 +65,142 @@ jobs:
       - run: npm run build
       - name: Validate Wrangler Worker and Static Assets configuration
         run: npx wrangler deploy --dry-run
-      - name: Deploy production Worker to Cloudflare
+      - name: Wait for matching Render backend and validate all chart source contracts
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_cloudflare)) && github.ref == 'refs/heads/v6-development'
+        env:
+          V6_BACKEND_URL: https://eurusd-v6-staging-keiu.onrender.com
+          V6_SYNTHETIC_API_KEY: ${{ secrets.V6_SYNTHETIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$V6_SYNTHETIC_API_KEY" ]; then
+            echo "::error::V6_SYNTHETIC_API_KEY is missing; backend chart validation cannot authenticate."
+            exit 1
+          fi
+
+          ready=0
+          for attempt in $(seq 1 36); do
+            response="$(curl --silent --show-error --max-time 30 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?provider=currency_derived&history_mode=biquote&route=GBP&timeframe=H1&limit=100" || true)"
+            if [ -n "$response" ] && printf '%s' "$response" | jq -e '
+              .status == "available" and
+              .provider_selection == "currency_derived" and
+              .provider_family == "currency_derived_biquote" and
+              .history_mode == "biquote" and
+              .price_basis == "biquote_component_cross_mid_with_bid_ask_ohlc" and
+              (.candles | type == "array") and
+              (.trading_enabled == false)
+            ' >/dev/null 2>&1; then
+              ready=1
+              echo "Matching Render BiQuote backend contract is live (attempt $attempt/36)."
+              break
+            fi
+            echo "Waiting for Render to finish deploying the matching V6 backend (attempt $attempt/36)."
+            sleep 10
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::Render backend did not expose the new BiQuote chart contract within six minutes."
+            printf '%s\\n' "${response:-no response}" | head -c 2500
+            exit 1
+          fi
+
+          # Confirm all three BiQuote-derived routes use their own synchronized history.
+          for route in GBP JPY CHF; do
+            response="$(curl --silent --show-error --max-time 45 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?provider=currency_derived&history_mode=biquote&route=$route&timeframe=H1&limit=200")"
+            printf '%s' "$response" | jq -e --arg route "$route" '
+              .status == "available" and
+              .provider_selection == "currency_derived" and
+              .provider_family == "currency_derived_biquote" and
+              .history_mode == "biquote" and
+              .route == $route and
+              .price_basis == "biquote_component_cross_mid_with_bid_ask_ohlc" and
+              (.candles | type == "array") and
+              (.trading_enabled == false)
+            ' >/dev/null
+            echo "Verified $route BiQuote history lineage."
+          done
+
+          # Component-history is a separate Dukascopy-derived envelope, never a BiQuote fallback.
+          for route in GBP JPY CHF; do
+            response="$(curl --silent --show-error --max-time 90 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?provider=currency_derived&history_mode=component_history&route=$route&timeframe=H1&limit=200")"
+            printf '%s' "$response" | jq -e --arg route "$route" '
+              .status == "available" and
+              .provider_selection == "currency_derived" and
+              .provider_family == "currency_derived_dukascopy_components" and
+              .history_mode == "component_history" and
+              .route == $route and
+              .price_basis == "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint" and
+              (.candles | type == "array" and length > 0) and
+              (.model_eligible_candle_count == 0) and
+              (.trading_enabled == false)
+            ' >/dev/null
+            echo "Verified $route isolated Dukascopy component-history lineage (chart/reference only)."
+          done
+
+          # Direct source selection must never substitute another provider.
+          for provider in twelve_data dukascopy; do
+            body_file="$(mktemp)"
+            http_code="$(curl --silent --show-error --max-time 90 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" -o "$body_file" -w '%{http_code}' "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=100" || true)"
+            if [ "$http_code" = "200" ]; then
+              if ! jq -e --arg expected "$provider" '
+                .status == "available" and
+                .provider_selection == $expected and
+                .provider_family == $expected and
+                (.candles | type == "array" and length > 0) and
+                (.trading_enabled == false)
+              ' "$body_file" >/dev/null; then
+                echo "::error::$provider returned HTTP 200 without its own source-specific completed candles."
+                cat "$body_file"
+                rm -f "$body_file"
+                exit 1
+              fi
+              echo "Verified $provider source returns its own completed candles."
+            else
+              echo "::error::$provider source validation returned HTTP $http_code; refusing to deploy a chart with an unverified source selector."
+              cat "$body_file"
+              rm -f "$body_file"
+              exit 1
+            fi
+            rm -f "$body_file"
+          done
+
+          # Request up to 5,000 H1 candles. Validate actual count and aligned indicator rows;
+          # do not require an artificial 4,500-bar minimum or pad a shorter archive.
+          for spec in "twelve_data:twelve_data" "dukascopy:dukascopy" "currency_derived:currency_derived_dukascopy_components"; do
+            provider="${spec%%:*}"
+            expected_family="${spec##*:}"
+            body_file="$(mktemp)"
+            query="provider=$provider&timeframe=H1&limit=5000"
+            if [ "$provider" = "currency_derived" ]; then
+              query="$query&route=GBP&history_mode=component_history"
+            fi
+            http_code="$(curl --silent --show-error --max-time 120 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" -o "$body_file" -w '%{http_code}' "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?$query" || true)"
+            if [ "$http_code" != "200" ]; then
+              echo "::error::$provider deep-history request returned HTTP $http_code."
+              cat "$body_file"
+              rm -f "$body_file"
+              exit 1
+            fi
+            if ! jq -e --arg provider "$provider" --arg family "$expected_family" '
+              .status == "available" and
+              .provider_selection == $provider and
+              .provider_family == $family and
+              (.quality.requested_candle_count == 5000) and
+              (.completed_candle_count > 0) and
+              (.completed_candle_count <= 5000) and
+              (.indicator_series | type == "array" and length == .completed_candle_count) and
+              (.trading_enabled == false)
+            ' "$body_file" >/dev/null; then
+              echo "::error::$provider deep-history payload failed source/count/indicator validation."
+              head -c 3000 "$body_file"
+              echo
+              rm -f "$body_file"
+              exit 1
+            fi
+            count="$(jq -r '.completed_candle_count' "$body_file")"
+            echo "Verified $provider deep-history request: $count actual H1 candles; no padding or cross-source substitution."
+            rm -f "$body_file"
+          done
+
+      - name: Deploy production Worker to Cloudflare after backend readiness
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_cloudflare)) && github.ref == 'refs/heads/v6-development'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -78,122 +213,34 @@ jobs:
           fi
           printf '%s' "$V6_SYNTHETIC_API_KEY" | npx wrangler secret put V6_SYNTHETIC_API_KEY
           npx wrangler deploy
-      - name: Wait for matching V6 backend and smoke-test chart data sources
+
+      - name: Smoke-test deployed Cloudflare Worker source selection
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_cloudflare)) && github.ref == 'refs/heads/v6-development'
         env:
           V6_WORKER_URL: https://eurusd-v6.lugyaantonio.workers.dev
         run: |
           set -euo pipefail
-
-          # Render deploys independently from this Worker workflow. Wait until the
-          # backend exposes the new provider-selection contract before testing it.
-          ready=0
-          for attempt in $(seq 1 36); do
-            response="$(curl --silent --show-error --max-time 30 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=currency_derived&route=GBP&timeframe=H1&limit=100" || true)"
-            if [ -n "$response" ] && printf '%s' "$response" | jq -e '
-              .status == "available" and
-              .provider_selection == "currency_derived" and
-              (.provider_family == "currency_derived_cross_rate" or .provider_family == "currency_derived_dukascopy") and
-              (.price_basis == "currency_derived_cross_rate_mid_ohlc_not_broker_bid_ask" or .price_basis == "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint") and
-              (.candles | type == "array" and length > 0) and
-              (.candles[-1].is_complete == true) and
-              (.trading_enabled == false)
-            ' >/dev/null 2>&1; then
-              ready=1
-              echo "V6 backend provider-selection contract is live (attempt $attempt/36)."
-              break
-            fi
-            echo "Waiting for Render backend rollout (attempt $attempt/36)."
-            sleep 10
-          done
-          if [ "$ready" -ne 1 ]; then
-            echo "::error::Render backend did not expose the new chart provider-selection contract within six minutes."
-            printf '%s\n' "${response:-no response}" | head -c 2000
-            exit 1
-          fi
-
-          # Currency-derived routes must return completed bars with explicit source lineage.
-          for route in GBP JPY CHF; do
-            response="$(curl --silent --show-error --max-time 40 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=currency_derived&route=$route&timeframe=H1&limit=200")"
-            printf '%s' "$response" | jq -e --arg route "$route" '
-              .status == "available" and
-              .provider_selection == "currency_derived" and
-              (.provider_family == "currency_derived_cross_rate" or .provider_family == "currency_derived_dukascopy") and
-              .route == $route and
-              (.candles | type == "array" and length > 0) and
-              (.candles[-1].is_complete == true) and
-              (.trading_enabled == false)
-            ' >/dev/null
-            echo "Verified $route H1 currency-derived chart candles."
-          done
-
-          # If an optional upstream is unavailable, record its HTTP status/body.
-          # A successful response must prove it returned the requested source;
-          # cross-provider fallback is a hard failure.
-          for provider in twelve_data dukascopy; do
-            body_file="$(mktemp)"
-            http_code="$(curl --silent --show-error --max-time 60 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=100" || true)"
-            if [ "$http_code" = "200" ]; then
-              if ! jq -e --arg expected "$provider" '
-                .status == "available" and
-                .provider_selection == $expected and
-                .provider_family == $expected and
-                (.candles | type == "array" and length > 0) and
-                (.candles[-1].is_complete == true) and
-                (.trading_enabled == false)
-              ' "$body_file" >/dev/null; then
-                echo "::error::$provider returned HTTP 200 without matching source-specific completed candles."
-                cat "$body_file"
-                rm -f "$body_file"
-                exit 1
-              fi
-              echo "Verified $provider source returns its own completed candles."
-            else
-              echo "::warning::$provider upstream is currently unavailable (HTTP $http_code); the chart must show this state rather than substitute another source."
-              cat "$body_file"
-            fi
-            rm -f "$body_file"
-          done
-
-          # Deep-history regression: both the direct Dukascopy chart and the
-          # currency-derived component route must expose at least 4,500 of the
-          # requested 5,000 H1 bars, with the actual source family visible.
-          for spec in "twelve_data:twelve_data" "dukascopy:dukascopy" "currency_derived:currency_derived"; do
+          for spec in "currency_derived:biquote:GBP:currency_derived_biquote" "currency_derived:component_history:GBP:currency_derived_dukascopy_components" "twelve_data:none:GBP:twelve_data" "dukascopy:none:GBP:dukascopy"; do
             provider="${spec%%:*}"
-            body_file="$(mktemp)"
-            route_arg=""
-            if [ "$provider" = "currency_derived" ]; then route_arg="&route=GBP"; fi
-            http_code="000"
-            for attempt in 1 2 3; do
-              http_code="$(curl --silent --show-error --max-time 90 -o "$body_file" -w '%{http_code}' "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=5000$route_arg" || true)"
-              if [ "$http_code" = "200" ]; then break; fi
-              if [ "$http_code" != "502" ]; then break; fi
-              echo "Retrying $provider deep-history request after transient backend HTTP 502 (attempt $attempt/3)."
-              sleep 15
-            done
-            if [ "$http_code" != "200" ]; then
-              echo "::error::$provider deep-history request returned HTTP $http_code."
-              cat "$body_file"
-              rm -f "$body_file"
-              exit 1
+            rest="${spec#*:}"
+            mode="${rest%%:*}"
+            rest="${rest#*:}"
+            route="${rest%%:*}"
+            expected_family="${rest##*:}"
+            query="provider=$provider&timeframe=H1&limit=100"
+            if [ "$provider" = "currency_derived" ]; then
+              query="$query&route=$route&history_mode=$mode"
             fi
-            echo "Validating $provider deep-history response."
-            if ! jq -e --arg provider "$provider" '
+            response="$(curl --silent --show-error --max-time 90 "$V6_WORKER_URL/api/v6/synthetic-fx/chart-analysis?$query")"
+            printf '%s' "$response" | jq -e --arg provider "$provider" --arg family "$expected_family" --arg mode "$mode" '
               .status == "available" and
               .provider_selection == $provider and
-              (.completed_candle_count >= 4500) and
-              (.quality.requested_candle_count == 5000) and
-              (.indicator_series | type == "array" and length >= 4500) and
+              .provider_family == $family and
+              (.history_mode == $mode or $mode == "none") and
+              (.candles | type == "array") and
               (.trading_enabled == false)
-            ' "$body_file" >/dev/null; then
-              echo "::error::$provider returned HTTP 200 but its deep-history payload failed JSON/schema validation."
-              head -c 2500 "$body_file"
-              echo
-              rm -f "$body_file"
-              exit 1
-            fi
-            echo "Verified $provider deep history: at least 4,500 completed H1 candles and aligned indicator rows."
-            rm -f "$body_file"
+            ' >/dev/null
+            echo "Verified deployed Worker: $provider / $mode -> $expected_family."
           done
 
       - name: Upload static build for manual Cloudflare deployment

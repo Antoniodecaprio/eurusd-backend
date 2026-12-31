@@ -1367,6 +1367,7 @@ def _calibrate_model_probability(
         "status": "applied",
         "model_id": name,
         "effective_matured_outcomes": len(independent),
+        "effective_observations": len(independent),
         "local_neighbourhood_n": local_n,
         "local_empirical_frequency": empirical_frequency,
         "raw_probability_up": raw,

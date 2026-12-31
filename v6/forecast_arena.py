@@ -40,6 +40,18 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+def _record_horizon(record: dict[str, Any]) -> int:
+    """Read the persisted horizon from either the row or its payload."""
+    payload = record.get("payload") or {}
+    raw = payload.get("target_horizon_bars")
+    if raw is None:
+        raw = record.get("horizon_bars", H1_HORIZON_BARS)
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return H1_HORIZON_BARS
+
+
 def _independent_ewma_horizon_variance(prices: Any, horizon_bars: int = H1_HORIZON_BARS, decay: float | None = None) -> dict[str, Any]:
     """Independent zero-mean RiskMetrics EWMA variance benchmark."""
     from .mathematical_benchmarks import EWMA_LAMBDA, _ewma_horizon_variance
@@ -1041,7 +1053,7 @@ def _metrics(
     # de-overlap exact stored bar-endpoint windows before calculating skill.
     rows = [
         record for record in rows
-        if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+        if _record_horizon(record) == int(horizon_bars)
     ]
     raw_matured = sum(
         1 for record in rows
@@ -1253,7 +1265,7 @@ def _calibrate_model_probability(
     for record in records:
         payload = record.get("payload") or {}
         try:
-            record_horizon = int(payload.get("target_horizon_bars", H1_HORIZON_BARS))
+            record_horizon = _record_horizon(record)
             issued = pd_timestamp(record["issued_at"])
         except Exception:
             continue

@@ -1,7 +1,6 @@
 # Custom EUR/USD chart (V6)
 
-A canvas chart written for this app. **No charting library, no widget, no iframe, no third-party logo.**
-Tested with made-up data against a copy of `v6-cloudflare-frontend` at commit 4796db1. Not yet run against the live backend.
+A canvas chart written for this app. **No charting library, no widget, no iframe, no third-party logo.** The V6 integration uses the current `v6-development` app/API contract; provider history and live quote behaviour are covered by automated tests. Live production visual smoke testing remains separate from build verification.
 
 ## Paste this to ChatGPT
 > Add the attached files to `frontend/` on branch `v6-cloudflare-frontend`, keeping their paths. Do not rewrite or shorten them. Then run `python3 APP_PATCH.py` inside `frontend/`, then `npm install` and `npm run build`, and fix nothing else. Do not change any Python file. Show me the diff before pushing.
@@ -33,7 +32,7 @@ Tested with made-up data against a copy of `v6-cloudflare-frontend` at commit 47
 All times are ISO-8601 in UTC; the chart shows Africa/Kampala (change with the `timeZone` prop).
 
 ```ts
-Candle   { time: string; open: number; high: number; low: number; close: number; ticks?: number; spread?: number; complete?: boolean }
+Candle   { time: string; open: number; high: number; low: number; close: number; bid?: OHLC; ask?: OHLC; spreadOHLC?: OHLC; ticks?: number; spread?: number; complete?: boolean }
 Tick     { time: string; mid: number; bid?: number; ask?: number }
 Forecast { label: string; points: { time: string; median: number; lower90: number; upper90: number }[] }
 Event    { time: string; title: string }
@@ -65,7 +64,7 @@ const myAdapter: ChartDataAdapter = {
 
 ## Things to know
 - Completed-candle indicators use the canonical V6 server series. Limited OHLC-only calculations are used for a forming live candle when applicable.
-- The range is not one of your server models. It needs at least 150 closed candles, and 30 past tests before it gives a verdict.
+- The range is not one of your server models. It needs at least 150 completed candles and 20 horizon-matched historical outcomes before its coverage score is displayed.
 - BiQuote history is never silently substituted by Dukascopy. A short BiQuote archive is shown with its actual returned count. The explicit component-history mode is a separate Dukascopy component-BID envelope, is not synchronized tick-mid history, has no inferred ASK, and is chart/reference-only (zero forecast-model eligibility).
 - Live quotes are a two-second check of `/v6/synthetic-fx/live`, not a complete raw tick stream. Per-candle counts are provider-supplied quote/observation updates, not consolidated market trades.
 - The chart's likely-range overlay is a separate historical empirical diagnostic, not a server forecast. The saved V6 server forecast is shown separately; the Forecast workspace retains both 50% and 90% simulation bands.
@@ -89,7 +88,7 @@ The archive was authored against an older `v6-cloudflare-frontend` snapshot. The
 - The current Wrangler entrypoint remains `worker.ts`; the supplied `worker/index.ts` is retained at its archive path but is not the deployed entrypoint. The existing `wrangler.jsonc` keeps its current V6 configuration and routes the chart, live-quote and saved-forecast requests through the active Worker.
 - The V6 saved forecast is labelled as a separate server-model feed; it is not represented as having been fitted from the selected chart candles.
 - The App patch was validated in CI against a clean copy of the current base `App.tsx`. The actual App integration is already applied in this feature branch.
-- No backend Python files are changed by this chart integration.
+- The V6 integration makes targeted backend changes to `v6/synthetic_api.py` and `v6/synthetic_archive.py` to isolate BiQuote and component-history series, preserve synthetic BID/ASK/spread OHLC, and remove automatic source substitution. The existing `v6/dukascopy_data.py` component-history builder is reused; it is never used as a hidden fallback.
 
 **Security:** the Worker secret stays server-side and `.dev.vars` is ignored by Git. The Worker proxy does make the allowed chart data readable to anyone who can access the site URL. Cloudflare Access has not been configured by this change; enable it before exposing licensed/derived chart data publicly.
 

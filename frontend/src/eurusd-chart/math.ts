@@ -56,6 +56,7 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
       time: new Date(bucket).toISOString(), open: m, high: m, low: m, close: m,
       bid: bid !== undefined ? { open: bid, high: bid, low: bid, close: bid } : undefined,
       ask: ask !== undefined ? { open: ask, high: ask, low: ask, close: ask } : undefined,
+      spreadOHLC: hasBidAsk ? { open: ask! - bid!, high: ask! - bid!, low: ask! - bid!, close: ask! - bid! } : undefined,
       ticks: 1, spread, complete: false,
     },
   ];

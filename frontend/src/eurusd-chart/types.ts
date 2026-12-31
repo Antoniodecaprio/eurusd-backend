@@ -50,6 +50,69 @@ export interface ChartStructureLevel {
   [key: string]: unknown;
 }
 
+export interface ChartRangePoint {
+  time: string;
+  lower90: number;
+  lower50: number;
+  median: number;
+  upper50: number;
+  upper90: number;
+}
+
+export interface ChartRangeWorstMiss {
+  issued_at?: string;
+  target_candle_open_utc?: string;
+  forecast_miss_pips?: number | null;
+  no_change_miss_pips?: number | null;
+  outside_90?: boolean;
+}
+
+export interface ChartRangeTrackRecord {
+  status?: 'provisional' | 'evaluated' | string;
+  forecasts_scored?: number;
+  forecasts_independent?: number;
+  overlapping_forecasts?: number;
+  coverage_50?: number | null;
+  coverage_90?: number | null;
+  average_forecast_miss_pips?: number | null;
+  average_no_change_miss_pips?: number | null;
+  average_miss_vs_no_change_pips?: number | null;
+  worst_misses?: ChartRangeWorstMiss[];
+  minimum_independent_outcomes?: number;
+}
+
+export interface ChartRangeReviewSegment extends ChartRangeTrackRecord {
+  segment: string;
+  proposal?: string | null;
+  automatic_changes_applied?: false;
+}
+
+export interface ChartRangeMonthlyReview {
+  status?: 'provisional' | 'reviewable' | string;
+  window_days?: number;
+  window_start?: string;
+  window_end?: string;
+  segments?: ChartRangeReviewSegment[];
+  automatic_changes_applied?: false;
+  minimum_independent_outcomes?: number;
+}
+
+export interface ChartRangeForecast {
+  status?: string;
+  origin_candle_open_utc?: string;
+  target_candle_open_utc?: string;
+  horizon_bars?: number;
+  points?: ChartRangePoint[];
+  terminal?: ChartRangePoint;
+  record_immutable?: boolean;
+  reason?: string;
+  completed_candles?: number;
+  scored_now?: number;
+  track_record?: ChartRangeTrackRecord;
+  monthly_review?: ChartRangeMonthlyReview;
+  trading_enabled?: false;
+}
+
 /** Source lineage and coverage reported by the V6 chart endpoint. */
 export interface ChartSourceMetadata {
   provider?: string;
@@ -100,6 +163,7 @@ export interface ChartSourceMetadata {
   };
   volume_semantics?: string;
   data_quality?: Record<string, unknown>;
+  chart_range_forecast?: ChartRangeForecast;
   data?: Record<string, unknown>;
   quality?: {
     requested_candle_count?: number;

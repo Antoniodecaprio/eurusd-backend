@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type { ChartSourceMetadata, ChartStructureLevel } from './types';
 
 function number(value: unknown, digits = 2): string {
@@ -17,7 +18,7 @@ function Detail({ name, value }: { name: string; value: unknown }) {
   if (value === undefined || value === null) return null;
   return <details className="json-details"><summary>{name}</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>;
 }
-function Panel({ name, note, children }: { name: string; note?: string; children: React.ReactNode }) {
+function Panel({ name, note, children }: { name: string; note?: string; children: ReactNode }) {
   return <section className="panel"><div className="panel-title"><div><h3>{name}</h3>{note && <p>{note}</p>}</div></div>{children}</section>;
 }
 function Metric({ name, value, note }: { name: string; value: string; note?: string }) {
@@ -44,7 +45,7 @@ export default function ChartAnalysisPanel({ analysis }: { analysis: ChartSource
     || 'Provider volume/recorded activity was not supplied; VWAP is unavailable.';
   const atrPips = volatility.atr14_pips ?? (Number(volatility.atr14) * 10000);
 
-  return <section className="workspace-view chart-analysis-context">
+  return <section className="chart-analysis-context">
     <div className="section-heading">
       <div><h2>Technical analysis</h2><p>Canonical V6 completed-candle indicators and confirmed market structure. Descriptive context, not calibrated probability votes.</p></div>
     </div>

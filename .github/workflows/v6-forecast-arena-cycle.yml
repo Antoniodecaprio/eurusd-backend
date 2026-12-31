@@ -113,13 +113,14 @@ jobs:
               rm -f "$body"
               break
             fi
-            rm -f "$body"
-            if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
-              echo "::warning::Chart-range journal deferred by the resource guard (HTTP $code); retrying once after 45 seconds."
+            if [ "$code" = "503" ] && jq -e '.detail.reason == "chart_range_deferred_by_resource_guard"' "$body" >/dev/null 2>&1 && [ "$attempt" -lt 2 ]; then
+              rm -f "$body"
+              echo "::warning::Chart-range journal deferred by the resource guard; retrying once after 45 seconds without re-fetching provider data."
               sleep 45
               continue
             fi
-            echo "::error::Scheduled chart-range journal returned HTTP $code."
+            rm -f "$body"
+            echo "::error::Scheduled chart-range journal returned HTTP $code; source/database failures are not retried to avoid duplicate provider requests."
             exit 1
           done
           if [ "$completed" -ne 1 ]; then

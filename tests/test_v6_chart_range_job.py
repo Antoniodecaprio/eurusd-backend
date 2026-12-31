@@ -78,6 +78,30 @@ class ChartRangeJobTests(unittest.TestCase):
         self.assertEqual(metadata["status"], "not_configured")
         fetch.assert_not_called()
 
+    def test_weekend_stale_source_warming_is_nonfatal_to_scheduled_job(self):
+        rows = [{
+            "time": "2026-12-04T20:00:00+00:00",
+            "open": 1.10, "high": 1.11, "low": 1.09, "close": 1.10,
+            "is_complete": True, "model_eligible": True,
+            "forecast_feature_eligible": True,
+        }]
+        stale = {
+            "status": "warming",
+            "reason": "stale_source_candles",
+            "scored_now": 0,
+            "skipped_for_gaps": 0,
+        }
+        with patch("v6.chart_range.ChartRangeStore"), \
+             patch("v6.chart_range_job._biquote_gbp_rows", return_value=rows), \
+             patch("v6.chart_range_job._twelve_data_h1_rows", return_value=(rows, {"status": "available", "provider": "Twelve Data"})), \
+             patch("v6.chart_range_job.journal_and_score", return_value=stale):
+            result = chart_range_job.run_scheduled_chart_range_cycle()
+
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["sources"]["currency_derived_biquote_gbp_h1"]["reason"], "stale_source_candles")
+        self.assertEqual(result["sources"]["twelve_data_h1"]["reason"], "stale_source_candles")
+        self.assertFalse(result["component_history_recorded"])
+
     def test_scheduled_cycle_uses_only_the_two_approved_source_identities(self):
         biquote_rows = [{
             "time": "2026-12-30T10:00:00+00:00",

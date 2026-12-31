@@ -12,7 +12,7 @@ This change is prepared but has **not** been executed against Supabase.
    - `chart_range_forecasts` and its unique source/route/history/timeframe/origin key;
    - `chart_range_outcomes.forecast_id` primary key and foreign key to `chart_range_forecasts.id`;
    - RLS is enabled on all three new tables, and only `service_role` has the required backend privileges;
-   - `service_role` has SELECT/INSERT but no UPDATE/DELETE/TRUNCATE on `chart_range_outcomes`.
+   - `service_role` has SELECT/INSERT but no UPDATE/DELETE/TRUNCATE on both `chart_range_forecasts` and `chart_range_outcomes`.
 4. **Only after verification, merge the backend PR.** Do not deploy or merge before the schema verification is recorded. The Arena attempt-ledger client deliberately falls back to a non-durable in-process attempt until the new table is available, so the established Arena forecast journal remains operational while this migration is pending.
 
 ## Read-only verification SQL
@@ -41,6 +41,16 @@ where n.nspname = 'public'
     'chart_range_outcomes'
   )
 order by c.relname;
+
+select
+  has_table_privilege('service_role', 'public.chart_range_forecasts', 'SELECT') as forecasts_select,
+  has_table_privilege('service_role', 'public.chart_range_forecasts', 'INSERT') as forecasts_insert,
+  has_table_privilege('service_role', 'public.chart_range_forecasts', 'UPDATE') as forecasts_update,
+  has_table_privilege('service_role', 'public.chart_range_forecasts', 'DELETE') as forecasts_delete,
+  has_table_privilege('service_role', 'public.chart_range_outcomes', 'SELECT') as outcomes_select,
+  has_table_privilege('service_role', 'public.chart_range_outcomes', 'INSERT') as outcomes_insert,
+  has_table_privilege('service_role', 'public.chart_range_outcomes', 'UPDATE') as outcomes_update,
+  has_table_privilege('service_role', 'public.chart_range_outcomes', 'DELETE') as outcomes_delete;
 
 select indexname, indexdef
 from pg_indexes

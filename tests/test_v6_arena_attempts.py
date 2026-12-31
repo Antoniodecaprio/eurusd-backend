@@ -22,7 +22,7 @@ class ArenaAttemptStoreTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {
             "SUPABASE_URL": "https://supabase.invalid",
-            "SUPABASE_SERVICE_ROLE_KEY": "test-secret-never-printed",
+            "SUPABASE_SERVICE_ROLE_KEY": "unit-test-placeholder",
         })
         self.env.start()
         self.addCleanup(self.env.stop)

@@ -277,7 +277,15 @@ class ChartRangeStore:
     def get(self, key: dict[str, str]) -> dict[str, Any] | None:
         params = {"select": "*", **{name: f"eq.{value}" for name, value in key.items()}, "limit": "1"}
         rows = self._request("GET", "chart_range_forecasts", params=params)
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        forecast = rows[0]
+        outcomes = self._request(
+            "GET", "chart_range_outcomes",
+            params={"select": "*", "forecast_id": f"eq.{forecast['id']}", "limit": "1"},
+        ) or []
+        saved = outcomes[0] if outcomes else {}
+        return {**forecast, "outcome": saved.get("outcome"), "scored_at": saved.get("scored_at")}
 
     def insert_if_absent(self, record: dict[str, Any]) -> dict[str, Any]:
         import requests
@@ -383,9 +391,10 @@ def _independent(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     last_target: datetime | None = None
     for row in scored:
+        outcome = row.get("outcome") or {}
         try:
             origin = _stamp(row["origin_candle_open_utc"])
-            target = _stamp(row["target_candle_open_utc"])
+            target = _stamp(outcome.get("target_candle_open_utc") or row["target_candle_open_utc"])
         except (KeyError, TypeError, ValueError):
             continue
         if last_target is None or origin >= last_target:
@@ -394,39 +403,58 @@ def _independent(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return selected
 
 
+def _interval_score(lower: float, upper: float, actual: float, alpha: float) -> float:
+    """Gneiting-Raftery interval score in pips for a central (1-alpha) band."""
+    width = max(0.0, upper - lower) / PIP
+    penalty = max(lower - actual, 0.0) + max(actual - upper, 0.0)
+    return float(width + (2.0 / alpha) * penalty / PIP)
+
+
 def _summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     scored = [row for row in records if (row.get("outcome") or {}).get("status") == "scored"]
     independent = _independent(records)
+
     def metric(rows: list[dict[str, Any]], key: str):
-        values = [float((row.get("outcome") or {}).get(key)) for row in rows if (row.get("outcome") or {}).get(key) is not None]
+        values = [
+            float((row.get("outcome") or {}).get(key))
+            for row in rows
+            if (row.get("outcome") or {}).get(key) is not None
+            and np.isfinite(float((row.get("outcome") or {}).get(key)))
+        ]
         return float(np.mean(values)) if values else None
-    independent_outcomes = [row.get("outcome") or {} for row in independent]
-    cover50 = [row.get("outcome", {}).get("covered_50") for row in independent if row.get("outcome", {}).get("covered_50") is not None]
-    cover90 = [row.get("outcome", {}).get("covered_90") for row in independent if row.get("outcome", {}).get("covered_90") is not None]
+
+    def coverage(key: str):
+        values = [
+            bool((row.get("outcome") or {}).get(key))
+            for row in independent
+            if (row.get("outcome") or {}).get(key) is not None
+        ]
+        return float(np.mean(values)) if values else None
+
     worst = sorted(
         scored,
-        key=lambda row: float((row.get("outcome") or {}).get("forecast_miss_pips") or 0),
+        key=lambda row: float((row.get("outcome") or {}).get("interval_score_90_pips") or 0),
         reverse=True,
     )[:5]
     n_ind = len(independent)
     return {
         "status": "provisional" if n_ind < 30 else "evaluated",
+        "range_type": "no_drift",
+        "centre_method": "current_completed_candle_close",
         "forecasts_scored": len(scored),
         "forecasts_independent": n_ind,
         "overlapping_forecasts": max(0, len(scored) - n_ind),
-        "independence_rule": "Greedy chronological selection; each selected origin is at or after the prior selected target candle.",
-        "coverage_50": float(np.mean(cover50)) if cover50 else None,
-        "coverage_90": float(np.mean(cover90)) if cover90 else None,
-        "average_forecast_miss_pips": metric(independent, "forecast_miss_pips"),
-        "average_no_change_miss_pips": metric(independent, "no_change_miss_pips"),
-        "average_miss_vs_no_change_pips": metric(independent, "forecast_miss_pips") - metric(independent, "no_change_miss_pips") if metric(independent, "forecast_miss_pips") is not None and metric(independent, "no_change_miss_pips") is not None else None,
+        "independence_rule": "Greedy chronological selection using the actual target candle recorded at settlement.",
+        "coverage_50": coverage("covered_50"),
+        "coverage_90": coverage("covered_90"),
+        "mean_interval_score_50_pips": metric(independent, "interval_score_50_pips"),
+        "mean_interval_score_90_pips": metric(independent, "interval_score_90_pips"),
         "worst_misses": [{
             "issued_at": row.get("issued_at"),
-            "target_candle_open_utc": row.get("target_candle_open_utc"),
+            "target_candle_open_utc": (row.get("outcome") or {}).get("target_candle_open_utc") or row.get("target_candle_open_utc"),
             "origin_price": row.get("origin_price"),
             "actual_price": (row.get("outcome") or {}).get("actual_price"),
-            "forecast_miss_pips": (row.get("outcome") or {}).get("forecast_miss_pips"),
-            "no_change_miss_pips": (row.get("outcome") or {}).get("no_change_miss_pips"),
+            "interval_score_90_pips": (row.get("outcome") or {}).get("interval_score_90_pips"),
             "outside_90": not bool((row.get("outcome") or {}).get("covered_90")),
         } for row in worst],
         "minimum_independent_outcomes": 30,

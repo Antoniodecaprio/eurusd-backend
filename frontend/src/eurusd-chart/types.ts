@@ -1,14 +1,23 @@
 // Input schema. Times are ISO-8601 strings in UTC. Prices are plain numbers.
 export type Timeframe = 'M15' | 'H1' | 'H4' | 'D1';
 
+export interface CandleOHLC { open: number; high: number; low: number; close: number }
 export interface Candle {
   time: string;            // bucket start, e.g. "<YYYY-MM-DD>T<HH:mm>:00Z"
   open: number; high: number; low: number; close: number;
+  /** Synthetic cross BID/ASK OHLC only when the selected source actually supplies them. */
+  bid?: CandleOHLC;
+  ask?: CandleOHLC;
   ticks?: number;          // quote updates inside the candle
   spread?: number;         // ask - bid at close, in price units
   complete?: boolean;      // false while the candle is still forming
 }
-export interface Tick { time: string; mid: number; bid?: number; ask?: number }
+export interface Tick {
+  time: string; mid: number; bid?: number; ask?: number;
+  providerFamily?: string;
+  route?: string;
+  priceBasis?: string;
+}
 export interface ForecastPoint { time: string; median: number; lower50?: number; upper50?: number; lower90: number; upper90: number }
 export interface Forecast { label: string; points: ForecastPoint[] }
 export interface ChartEvent { time: string; title: string }
@@ -19,9 +28,9 @@ export interface ChartDataAdapter {
   /** Three source types are shown in the selector; routes is a subordinate currency-cross selector. */
   sources: Source[];
   routes?: Source[];
-  getCandles(source: string, tf: Timeframe, signal: AbortSignal, route?: string): Promise<Candle[]>;
+  getCandles(source: string, tf: Timeframe, signal: AbortSignal, route?: string, historyMode?: string): Promise<Candle[]>;
   /** Call onTick for each fresh quote. Return a function that stops it. */
-  subscribeTicks?(source: string, onTick: (t: Tick) => void, onStatus: (s: string) => void, route?: string): () => void;
+  subscribeTicks?(source: string, onTick: (t: Tick) => void, onStatus: (s: string) => void, route?: string, metadata?: ChartSourceMetadata): () => void;
   getForecast?(source: string, tf: Timeframe, signal: AbortSignal): Promise<Forecast | null>;
   getEvents?(signal: AbortSignal): Promise<ChartEvent[]>;
 }

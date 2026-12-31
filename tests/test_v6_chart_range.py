@@ -112,6 +112,30 @@ class ChartRangeTests(unittest.TestCase):
         self.assertGreater(outside, inside)
         self.assertGreater(wider, inside)
 
+    def test_range_history_reads_outcomes_in_one_embedded_query(self):
+        store = object.__new__(ChartRangeStore)
+        store._request = Mock(return_value=[{
+            "id": "range-1",
+            "chart_range_outcomes": [{
+                "forecast_id": "range-1",
+                "outcome": {"status": "scored"},
+                "interval_score_90_pips": 9.0,
+            }],
+        }])
+        rows = store.history({
+            "provider": "twelve_data",
+            "route": "DIRECT",
+            "history_mode": "native",
+            "timeframe": "H1",
+        })
+        self.assertEqual(rows[0]["outcome"]["status"], "scored")
+        self.assertEqual(rows[0]["interval_score_90_pips"], 9.0)
+        self.assertEqual(store._request.call_count, 1)
+        self.assertEqual(
+            store._request.call_args.kwargs["params"]["select"],
+            "*,chart_range_outcomes(*)",
+        )
+
     def test_range_outcome_is_appended_without_patching_forecast(self):
         from unittest.mock import Mock
         store = object.__new__(ChartRangeStore)

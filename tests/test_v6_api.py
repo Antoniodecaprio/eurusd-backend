@@ -107,6 +107,7 @@ class V6ApiTests(unittest.TestCase):
         self.assertFalse(response.json()["trading_enabled"])
 
     def test_arena_mutation_endpoints_require_secret(self):
+        from contextlib import nullcontext
         from unittest.mock import Mock, patch
         with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
             self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
@@ -127,7 +128,8 @@ class V6ApiTests(unittest.TestCase):
                          "supplementary_models": {},
                      },
                  }), \
-                 patch("v6.aire.store.AIREStore", return_value=fake_lease_store):
+                 patch("v6.aire.store.AIREStore", return_value=fake_lease_store), \
+                 patch("v6.runtime_guard.HEAVY.reserve", return_value=nullcontext()):
                 response = self.client.post("/v6/arena/run", headers=headers)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["attempt"]["status"], "succeeded")

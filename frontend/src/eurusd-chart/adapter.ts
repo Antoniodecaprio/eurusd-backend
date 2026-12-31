@@ -34,12 +34,19 @@ export function cleanCandles(rows: Json[]): Candle[] {
       ask.open >= bid.open && ask.high >= bid.high &&
       ask.low >= bid.low && ask.close >= bid.close
     );
+    const spreadValues = ['open', 'high', 'low', 'close'].map((part) => Number(r[`spread_${part}`]));
+    const spreadOHLC = spreadValues.every((value) => Number.isFinite(value) && value >= 0)
+      && spreadValues[1] >= Math.max(spreadValues[0], spreadValues[3], spreadValues[2])
+      && spreadValues[2] <= Math.min(spreadValues[0], spreadValues[3], spreadValues[1])
+      ? { open: spreadValues[0], high: spreadValues[1], low: spreadValues[2], close: spreadValues[3] }
+      : undefined;
     const ticks = Number(r.quote_updates ?? r.observation_count ?? r.ticks);
     const spread = Number(r.spread_close ?? r.spread);
     byTime.set(t, {
       time: new Date(t).toISOString(), open: o, high: h, low: l, close: c,
       bid: compatibleSides ? bid : undefined,
       ask: compatibleSides ? ask : undefined,
+      spreadOHLC: compatibleSides ? spreadOHLC : undefined,
       ticks: Number.isFinite(ticks) && ticks > 0 ? ticks : undefined,
       spread: Number.isFinite(spread) && spread >= 0 ? spread : undefined,
       complete: true,

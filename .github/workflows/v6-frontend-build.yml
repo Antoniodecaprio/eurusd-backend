@@ -47,6 +47,8 @@ jobs:
           ! grep -q "lightweight-charts" .patch-check/src/App.tsx
           rm -rf .patch-check
       - run: npm install --no-audit --no-fund
+      - name: Run chart walk-forward and indicator regression tests
+        run: npm test
       - name: Commit npm lockfile on isolated chart branch
         if: github.event_name == 'push' && github.ref == 'refs/heads/feature/v6-custom-canvas-chart'
         run: |

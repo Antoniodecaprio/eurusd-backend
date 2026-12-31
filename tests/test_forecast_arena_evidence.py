@@ -220,7 +220,7 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         for horizon in (24, 72):
             spacing = timedelta(hours=horizon)
             for index in range(24):
-                origin = start + timedelta(days=100 * (horizon // 24) + index * horizon)
+                origin = start + timedelta(days=(0 if horizon == 24 else 50) + index * horizon)
                 target = origin + spacing
                 combined.append({
                     "issued_at": (origin + timedelta(minutes=1)).isoformat(),

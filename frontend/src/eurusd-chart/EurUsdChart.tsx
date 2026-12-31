@@ -410,8 +410,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
           <div><span>Overlapping forecasts</span><b>{savedRange.track_record.overlapping_forecasts ?? 0}</b></div>
           <div><span>50% range held</span><b>{savedRange.track_record.coverage_50 == null ? '—' : `${(savedRange.track_record.coverage_50 * 100).toFixed(1)}%`}</b></div>
           <div><span>90% range held</span><b>{savedRange.track_record.coverage_90 == null ? '—' : `${(savedRange.track_record.coverage_90 * 100).toFixed(1)}%`}</b></div>
-          <div><span>Mean 50% interval score</span><b>{savedRange.track_record.mean_interval_score_50_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_50_pips.toFixed(1)} pips`}</b></div>
-          <div><span>Mean 90% interval score</span><b>{savedRange.track_record.mean_interval_score_90_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_90_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Mean 50% interval score · lower is better</span><b>{savedRange.track_record.mean_interval_score_50_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_50_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Mean 90% interval score · lower is better</span><b>{savedRange.track_record.mean_interval_score_90_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_90_pips.toFixed(1)} pips`}</b></div>
         </div>
         {(savedRange.track_record.worst_misses?.length ?? 0) > 0 && <>
           <h4>Worst misses</h4>
@@ -435,6 +435,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         <b>{segment.segment.replace(/_/g, ' ')}</b>
         <div className="ec-row"><span>Independent outcomes / scored</span><span>{segment.forecasts_independent ?? 0} / {segment.forecasts_scored ?? 0}</span></div>
         <div className="ec-row"><span>50% / 90% coverage</span><span>{segment.coverage_50 == null ? '—' : `${(segment.coverage_50 * 100).toFixed(1)}%`} / {segment.coverage_90 == null ? '—' : `${(segment.coverage_90 * 100).toFixed(1)}%`}</span></div>
+        <div className="ec-row"><span>90% interval score · lower is better</span><span>{segment.mean_interval_score_90_pips == null ? '—' : `${segment.mean_interval_score_90_pips.toFixed(1)} pips`}</span></div>
         {segment.proposal && <p className="ec-muted">{segment.proposal}</p>}
         <p className="ec-muted">Provisional: {(segment.forecasts_independent ?? 0) < (segment.minimum_independent_outcomes ?? 30) ? 'yes' : 'no'}. No automatic changes applied.</p>
       </div>)}

@@ -299,7 +299,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
             <div className="ec-row"><span>9 times in 10, between</span><span>{end.lower90.toFixed(5)} – {end.upper90.toFixed(5)}</span></div>
             <div className="ec-row"><span>Best single guess</span><span>No change</span></div>
             {outcome !== null && <p className={outcome >= end.lower90 && outcome <= end.upper90 ? 'ec-up' : 'ec-down'}>Price went to {outcome.toFixed(5)}: {outcome >= end.lower90 && outcome <= end.upper90 ? 'inside' : 'outside'} the 9-in-10 range.</p>}
-          </> : <p className="ec-muted">{on.forecast ? `Needs at least ${MIN_HISTORY} closed candles.` : 'Turn on Forecast range.'}</p>}
+          </> : <p className="ec-muted">{on.forecast ? `Requires at least ${MIN_HISTORY} completed bars plus 20 earlier horizon-matched outcomes for the empirical range.` : 'Turn on Likely range.'}</p>}
           {server && replay === null && server.points.slice(-1).map((p) => <div className="ec-row" key="server"><span>{server.label}, by {when(p.time)}</span><span>{p.lower90.toFixed(5)} – {p.upper90.toFixed(5)}</span></div>)}
         </div>
         <div className="ec-card ec-pad"><h3>Does this range keep its promise?</h3>

@@ -1,4 +1,4 @@
-"""Single-cycle EUR/USD Forecast Arena runner used by GitHub Actions.
+"""Single-cycle EUR/USD Forecast Arena runner for Actions and opt-in Render fallback.
 
 Each horizon run creates a durable attempt before acquiring the shared lease.
 The attempt ledger, lease, and immutable forecast origin prevent duplicate
@@ -21,7 +21,7 @@ def run_once(
     now: datetime | None = None,
     horizon_bars: int = 72,
     *,
-    runner: str = "github_actions",
+    runner: str = "render_process_scheduler",
     request_id: str | None = None,
 ) -> dict:
     """Settle mature vintages, then issue an immutable 24- or 72-bar cycle."""

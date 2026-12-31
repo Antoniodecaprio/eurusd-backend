@@ -1,8 +1,8 @@
-"""Six-hour EUR/USD Forecast Arena compatibility scheduler.
+"""Single-cycle EUR/USD Forecast Arena runner used by GitHub Actions.
 
-The GitHub schedule is the durable external trigger. This in-process entry
-point remains as a fallback; a shared database lease and durable attempt row
-make overlap and process interruption auditable.
+Each horizon run creates a durable attempt before acquiring the shared lease.
+The attempt ledger, lease, and immutable forecast origin prevent duplicate
+work across Actions reruns and other application processes.
 """
 from __future__ import annotations
 
@@ -206,7 +206,7 @@ def run_once(
 def main(argv: list[str] | None = None) -> int:
     """Run a bounded Arena cycle with log output restricted to safe metadata."""
     parser = argparse.ArgumentParser(description="Run one EUR/USD Forecast Arena cycle.")
-    parser.add_argument("--horizon-bars", type=int, choices=(24, 72), required=True)
+    parser.add_argument("--horizon-bars", type=int, choices=(24, 72), default=72)
     parser.add_argument("--runner", default="github_actions")
     parser.add_argument("--request-id", default=None)
     args = parser.parse_args(argv)

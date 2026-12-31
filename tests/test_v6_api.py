@@ -107,14 +107,14 @@ class V6ApiTests(unittest.TestCase):
         self.assertFalse(response.json()["trading_enabled"])
 
     def test_arena_mutation_endpoints_require_secret(self):
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
         with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
             self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
             self.assertEqual(self.client.post("/v6/arena/settle").status_code, 401)
             headers = {"X-Arena-Cron-Secret": "wrong"}
             self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
             headers = {"X-Arena-Cron-Secret": "test-secret"}
-            fake_lease_store = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+            fake_lease_store = Mock()
             fake_lease_store.acquire_lease.return_value = True
             fake_lease_store.record_model_runs.side_effect = lambda _cycle_id, rows: len(rows)
             with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {})), \

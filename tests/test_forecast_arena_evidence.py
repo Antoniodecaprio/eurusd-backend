@@ -12,6 +12,7 @@ from v6.forecast_arena import (
     _persist_source_series_snapshots, _pinball_loss_pips,
     _forecast_quantile_points, _build_reference_challengers,
     _resolve_bar_horizon_target, _non_overlapping_forecast_records,
+    _eligible_ensemble_inputs, _sanitize_non_finite_json,
 )
 
 
@@ -1000,6 +1001,72 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
                 "q75": 1.1010,
                 "q95": 1.1020,
             },
+        )
+
+
+    def test_non_finite_distribution_parameters_are_unavailable_before_ensemble_weighting(self):
+        forecasts = {
+            "GOOD": {
+                "status": "available", "median": 1.10,
+                "variance_log_price": 0.0001, "diagnostics": {},
+            },
+            "BAD_MEDIAN": {
+                "status": "available", "median": float("nan"),
+                "variance_log_price": 0.0001, "diagnostics": {},
+            },
+            "BAD_VARIANCE": {
+                "status": "available", "median": 1.11,
+                "variance_log_price": float("inf"), "diagnostics": {},
+            },
+            "RECONSTRUCTED": {
+                "status": "available", "median": 1.09,
+                "variance_log_price": None,
+                "interval_90": {"lower": 1.07, "upper": 1.12},
+                "diagnostics": {},
+            },
+        }
+        eligible = _eligible_ensemble_inputs(forecasts)
+
+        self.assertEqual(set(eligible), {"GOOD", "RECONSTRUCTED"})
+        self.assertEqual(forecasts["BAD_MEDIAN"]["status"], "unavailable")
+        self.assertEqual(forecasts["BAD_MEDIAN"]["reason"], "non_finite_median")
+        self.assertEqual(forecasts["BAD_VARIANCE"]["status"], "unavailable")
+        self.assertEqual(
+            forecasts["BAD_VARIANCE"]["reason"],
+            "non_finite_variance_log_price",
+        )
+        self.assertEqual(
+            forecasts["GOOD"]["diagnostics"]["distribution_validation"]["status"],
+            "valid",
+        )
+        self.assertTrue(np.isfinite(eligible["RECONSTRUCTED"]["variance_log_price"]))
+
+    def test_non_finite_diagnostics_are_null_and_field_names_are_recorded(self):
+        record = {
+            "payload": {
+                "standalone_models": {
+                    "MSM": {
+                        "status": "unavailable",
+                        "diagnostics": {
+                            "optimizer": {
+                                "objective": float("inf"),
+                                "gradient_norm": np.float64(float("nan")),
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        cleaned, fields = _sanitize_non_finite_json(record)
+        serialized = __import__("json").dumps(cleaned, allow_nan=False)
+
+        self.assertIn("null", serialized)
+        self.assertEqual(
+            fields,
+            [
+                "record.payload.standalone_models.MSM.diagnostics.optimizer.objective",
+                "record.payload.standalone_models.MSM.diagnostics.optimizer.gradient_norm",
+            ],
         )
 
 

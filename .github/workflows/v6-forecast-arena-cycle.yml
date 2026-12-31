@@ -1,10 +1,8 @@
-name: V6 Forecast Arena and range journal
+name: V6 Forecast Arena and no-drift range schedule
 
 on:
   schedule:
-    # Arena model cycles remain six-hourly.
     - cron: "5 */6 * * *"
-    # The H1 chart-range journal is independent and runs once per hour.
     - cron: "10 * * * *"
   workflow_dispatch:
 
@@ -16,11 +14,11 @@ permissions:
   contents: read
 
 jobs:
-  scheduled-journal:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 2
     steps:
-      - name: Validate existing endpoint secrets
+      - name: Validate existing endpoint secrets without printing them
         env:
           ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
           ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
@@ -28,8 +26,13 @@ jobs:
           test -n "$ARENA_BASE_URL" || (echo "::error::Missing V6_ARENA_BASE_URL secret" && exit 1)
           test -n "$ARENA_SECRET" || (echo "::error::Missing V6_ARENA_CRON_SECRET secret" && exit 1)
 
+  settle-arena:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
       - name: Settle matured Arena forecasts
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
         env:
           ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
           ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
@@ -46,8 +49,13 @@ jobs:
           fi
           echo "Matured Arena forecasts settled."
 
-      - name: Run 24- and 72-bar H1 Arena cycles
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+  arena-h24:
+    needs: [validate, settle-arena]
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Run 24-bar H1 Arena cycle with one bounded deferral retry
         env:
           ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
           ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
@@ -55,44 +63,85 @@ jobs:
         run: |
           set -euo pipefail
           base="${ARENA_BASE_URL%/}"
-          for horizon in 24 72; do
-            completed=0
-            # A full Arena cycle can take several minutes. Retry only a quick
-            # lease/memory deferral; a network timeout is treated as uncertain
-            # completion and is not blindly repeated.
-            for attempt in 1 2; do
-              body="$(mktemp)"
-              request_id="gha-$RUN_ID-h$horizon-try$attempt"
-              code="$(curl --silent --show-error --max-time 600 -X POST \
-                -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
-                -H "X-Arena-Request-ID: $request_id" \
-                -H "Accept: application/json" \
-                -o "$body" -w '%{http_code}' \
-                "$base/v6/arena/run?horizon_bars=$horizon" || true)"
-              if [ "$code" = "200" ]; then
-                status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
-                echo "Arena H1/$horizon completed: $status"
-                completed=1
-                rm -f "$body"
-                break
-              fi
+          completed=0
+          for attempt in 1 2; do
+            body="$(mktemp)"
+            request_id="gha-$RUN_ID-h24-try$attempt"
+            code="$(curl --silent --show-error --max-time 600 -X POST \
+              -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+              -H "X-Arena-Request-ID: $request_id" \
+              -H "Accept: application/json" \
+              -o "$body" -w '%{http_code}' \
+              "$base/v6/arena/run?horizon_bars=24" || true)"
+            if [ "$code" = "200" ]; then
+              status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+              echo "Arena H1/24 completed: $status"
+              completed=1
               rm -f "$body"
-              if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
-                echo "::warning::Arena H1/$horizon was deferred (HTTP $code); retrying once after 45 seconds."
-                sleep 45
-                continue
-              fi
-              echo "::error::Arena H1/$horizon did not complete (HTTP $code)."
-              exit 1
-            done
-            if [ "$completed" -ne 1 ]; then
-              echo "::error::Arena H1/$horizon exhausted its bounded retry."
-              exit 1
+              break
             fi
+            if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
+              rm -f "$body"
+              echo "::warning::Arena H1/24 was deferred (HTTP $code); retrying once after 45 seconds."
+              sleep 45
+              continue
+            fi
+            rm -f "$body"
+            echo "::error::Arena H1/24 did not complete (HTTP $code). Network timeouts are not blindly retried."
+            exit 1
           done
+          test "$completed" -eq 1
 
-      - name: Issue and settle scheduled H1 no-drift ranges
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '10 * * * *'
+  arena-h72:
+    needs: [validate, arena-h24]
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Run 72-bar H1 Arena cycle with one bounded deferral retry
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          base="${ARENA_BASE_URL%/}"
+          completed=0
+          for attempt in 1 2; do
+            body="$(mktemp)"
+            request_id="gha-$RUN_ID-h72-try$attempt"
+            code="$(curl --silent --show-error --max-time 600 -X POST \
+              -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+              -H "X-Arena-Request-ID: $request_id" \
+              -H "Accept: application/json" \
+              -o "$body" -w '%{http_code}' \
+              "$base/v6/arena/run?horizon_bars=72" || true)"
+            if [ "$code" = "200" ]; then
+              status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+              echo "Arena H1/72 completed: $status"
+              completed=1
+              rm -f "$body"
+              break
+            fi
+            if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
+              rm -f "$body"
+              echo "::warning::Arena H1/72 was deferred (HTTP $code); retrying once after 45 seconds."
+              sleep 45
+              continue
+            fi
+            rm -f "$body"
+            echo "::error::Arena H1/72 did not complete (HTTP $code). Network timeouts are not blindly retried."
+            exit 1
+          done
+          test "$completed" -eq 1
+
+  scheduled-range:
+    needs: [validate, arena-h72]
+    if: always() && needs.validate.result == 'success' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '10 * * * *')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Issue and settle scheduled H1 no-drift ranges with one pre-fetch deferral retry
         env:
           ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
           ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
@@ -115,15 +164,12 @@ jobs:
             fi
             if [ "$code" = "503" ] && jq -e '.detail.reason == "chart_range_deferred_by_resource_guard"' "$body" >/dev/null 2>&1 && [ "$attempt" -lt 2 ]; then
               rm -f "$body"
-              echo "::warning::Chart-range journal deferred by the resource guard; retrying once after 45 seconds without re-fetching provider data."
+              echo "::warning::Range job was deferred before source fetching; retrying once after 45 seconds."
               sleep 45
               continue
             fi
             rm -f "$body"
-            echo "::error::Scheduled chart-range journal returned HTTP $code; source/database failures are not retried to avoid duplicate provider requests."
+            echo "::error::Scheduled chart-range journal returned HTTP $code. Source/database failures are not retried."
             exit 1
           done
-          if [ "$completed" -ne 1 ]; then
-            echo "::error::Scheduled chart-range journal exhausted its bounded retry."
-            exit 1
-          fi
+          test "$completed" -eq 1

@@ -179,7 +179,19 @@ class ArenaAttemptStore:
             attempt = self._ephemeral.get(attempt_id)
             if attempt is None:
                 return None
-            attempt.update({"status": status, "completed_at": _iso(_now()), **(details or {})})
+            attempt.update({"status": status, "completed_at": _iso(_now())})
+            if cycle_id:
+                attempt["cycle_id"] = cycle_id
+            if origin_candle_open_utc:
+                attempt["origin_candle_open_utc"] = origin_candle_open_utc
+            if error_type:
+                attempt["error_type"] = error_type[:120]
+            if error_message:
+                attempt["error_message"] = error_message[:500]
+            if failure_reason:
+                attempt["failure_reason"] = failure_reason[:160]
+            if details:
+                attempt["details"] = details
             return {**attempt, "durable": False}
         body: dict[str, Any] = {"status": status, "completed_at": _iso(_now())}
         if cycle_id:

@@ -17,6 +17,7 @@ import numpy as np
 PIP = 0.0001
 HORIZONS = {"M15": 32, "H1": 24, "H4": 18, "D1": 10}
 MIN_HISTORY = 150
+MIN_INDEPENDENT_CALIBRATION = 20
 MIN_CALIBRATION = 20
 MAX_CALIBRATION = 140
 
@@ -110,8 +111,14 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
         return {"status": "unsupported_timeframe", "points": []}
     rows = [row for row in candles if row.get("is_complete", row.get("complete", True)) is True]
     rows = sorted(rows, key=lambda row: str(row.get("time", "")))
-    if len(rows) < MIN_HISTORY:
-        return {"status": "insufficient_history", "points": [], "completed_candles": len(rows)}
+    minimum_history = MIN_HISTORY + MIN_INDEPENDENT_CALIBRATION * HORIZONS[tf]
+    if len(rows) < minimum_history:
+        return {
+            "status": "insufficient_history", "points": [],
+            "completed_candles": len(rows),
+            "minimum_history": minimum_history,
+            "calibration_independence": "non_overlapping_horizon_windows",
+        }
     try:
         closes = np.asarray([float(row["close"]) for row in rows], dtype=float)
         times = [_stamp(row["time"]) for row in rows]
@@ -143,7 +150,9 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
 
     def range_at(index: int, horizon: int, current_profile: np.ndarray) -> dict[str, float] | None:
         residuals: list[float] = []
-        step = max(1, HORIZONS[tf] >> 2)
+        # Calibration windows are spaced by the full forecast horizon.
+        # This avoids treating overlapping outcomes as independent evidence.
+        step = max(1, HORIZONS[tf])
         for origin in range(index - horizon, 40, -step):
             historical_profile = profile_at(origin)
             scale = _spread(returns, hours, times, origin, horizon, historical_profile, tf)
@@ -207,7 +216,9 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
         "session_bucket": session,
         "session_bucket_timezone": "UTC_fixed_windows",
         "calendar": _news_context(times[-1]),
-        "algorithm": "hour_of_day_profiled_ewma_split_conformal_v1",
+        "algorithm": "hour_of_day_profiled_non_overlapping_conformal_no_drift_v2",
+        "range_type": "no_drift",
+        "centre_method": "current_completed_candle_close",
         "uses_future_candles": False,
         "trading_enabled": False,
     }
@@ -296,27 +307,74 @@ class ChartRangeStore:
         return existing
 
     def pending(self, key: dict[str, str], latest_time: str) -> list[dict[str, Any]]:
-        params = {
-            "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
-            "outcome": "is.null", "target_candle_open_utc": f"lte.{latest_time}",
-            "order": "origin_candle_open_utc.asc", "limit": "5000",
-        }
-        return self._request("GET", "chart_range_forecasts", params=params) or []
+        return [
+            row for row in self.history(key)
+            if not row.get("outcome")
+            and row.get("origin_candle_open_utc")
+            and _stamp(row["origin_candle_open_utc"]) <= _stamp(latest_time)
+        ]
 
-    def score(self, record_id: str, outcome: dict[str, Any]) -> None:
-        self._request(
-            "PATCH", "chart_range_forecasts",
-            params={"id": f"eq.{record_id}", "outcome": "is.null"},
-            headers={"Content-Type": "application/json", "Prefer": "return=representation"},
-            json={"outcome": outcome, "scored_at": _iso(datetime.now(timezone.utc))},
+    def score(self, record_id: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        """Append one immutable outcome row; never PATCH a forecast vintage."""
+        import requests
+        url, key = self.remote
+        row = {
+            "forecast_id": record_id,
+            "scored_at": _iso(datetime.now(timezone.utc)),
+            "outcome": outcome,
+            "interval_score_50_pips": outcome.get("interval_score_50_pips"),
+            "interval_score_90_pips": outcome.get("interval_score_90_pips"),
+        }
+        response = requests.post(
+            f"{url}/rest/v1/chart_range_outcomes",
+            params={"on_conflict": "forecast_id"},
+            headers={
+                "apikey": key, "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=ignore-duplicates,return=representation",
+            },
+            json=row, timeout=20,
         )
+        response.raise_for_status()
+        rows = response.json() if response.content else []
+        if rows:
+            return rows[0]
+        existing = self._request(
+            "GET", "chart_range_outcomes",
+            params={"select": "*", "forecast_id": f"eq.{record_id}", "limit": "1"},
+        ) or []
+        if not existing:
+            raise RuntimeError("chart_range_outcome_insert_not_confirmed")
+        return existing[0]
 
     def history(self, key: dict[str, str], limit: int = 5000) -> list[dict[str, Any]]:
         params = {
             "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
-            "order": "issued_at.desc", "limit": str(min(5000, max(1, limit))),
+            "order": "origin_candle_open_utc.desc",
+            "limit": str(min(5000, max(1, limit))),
         }
-        return self._request("GET", "chart_range_forecasts", params=params) or []
+        forecasts = self._request("GET", "chart_range_forecasts", params=params) or []
+        if not forecasts:
+            return []
+        ids = [str(row["id"]) for row in forecasts if row.get("id")]
+        outcomes: dict[str, dict[str, Any]] = {}
+        if ids:
+            rows = self._request(
+                "GET", "chart_range_outcomes",
+                params={
+                    "select": "*",
+                    "forecast_id": "in.(" + ",".join(ids) + ")",
+                    "limit": str(len(ids)),
+                },
+            ) or []
+            outcomes = {str(row["forecast_id"]): row for row in rows}
+        return [{
+            **forecast,
+            "outcome": (outcomes.get(str(forecast.get("id"))) or {}).get("outcome"),
+            "scored_at": (outcomes.get(str(forecast.get("id"))) or {}).get("scored_at"),
+            "interval_score_50_pips": (outcomes.get(str(forecast.get("id"))) or {}).get("interval_score_50_pips"),
+            "interval_score_90_pips": (outcomes.get(str(forecast.get("id"))) or {}).get("interval_score_90_pips"),
+        } for forecast in forecasts]
 
 
 def _independent(records: list[dict[str, Any]]) -> list[dict[str, Any]]:

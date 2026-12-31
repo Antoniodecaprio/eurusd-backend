@@ -16,7 +16,7 @@ def cut(start, end, new):
 
 # 1. new Charts screen
 cut("{activeTab === 'Charts' && <section", "{activeTab === 'Intelligence' && <section",
-    "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\"/></section>}\n\n        ")
+    "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\" refreshSignal={chartRefreshSignal}/></section>}\n\n        ")
 # 2. forecast screen chart
 s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\(forecast\.reference_price\)\}/>",
     "<ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
@@ -26,7 +26,7 @@ if n != 1:
 state_anchor = "const [data, setData] = useState<Partial<Record<Tab, Json>>>({});"
 if state_anchor not in s:
     sys.exit('Not changed: could not find app data state')
-s = s.replace(state_anchor, state_anchor + "\\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);")
+s = s.replace(state_anchor, state_anchor + "\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);")
 refresh_anchor = "function refreshActive() { void loadTab(activeTab, true); }"
 if refresh_anchor not in s:
     sys.exit('Not changed: could not find refresh handler')

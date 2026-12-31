@@ -64,7 +64,7 @@ export default {
     } else {
       const timeframe = (incoming.searchParams.get("timeframe") || "H1").toUpperCase();
       const horizon = Number(incoming.searchParams.get("horizon_bars") || "72");
-      if (!ALLOWED_TIMEFRAMES.has(timeframe) || !Number.isInteger(horizon) || horizon < 1 || horizon > 500) {
+      if (!ALLOWED_TIMEFRAMES.has(timeframe) || !Number.isInteger(horizon) || horizon < 1 || horizon > 240) {
         return json({ detail: "invalid_currency_forecast_timeframe_or_horizon" }, 400);
       }
       upstream = new URL("/v6/research/currency-forecast", env.V6_API_BASE_URL);

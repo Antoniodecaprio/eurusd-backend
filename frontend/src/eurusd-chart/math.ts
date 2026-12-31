@@ -22,12 +22,38 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
   const bucket = Math.floor(Date.parse(tick.time) / (SECONDS[tf] * 1000)) * SECONDS[tf] * 1000;
   const last = candles[candles.length - 1];
   if (!last || !Number.isFinite(bucket) || bucket < Date.parse(last.time)) return candles;
-  const spread = tick.ask != null && tick.bid != null ? tick.ask - tick.bid : last.spread;
+  const hasBidAsk = Number.isFinite(tick.bid) && Number.isFinite(tick.ask)
+    && Number(tick.bid) > 0 && Number(tick.ask) >= Number(tick.bid)
+    && Math.abs(((Number(tick.bid) + Number(tick.ask)) / 2) - tick.mid) < 0.0000002;
+  const bid = hasBidAsk ? Number(tick.bid) : undefined;
+  const ask = hasBidAsk ? Number(tick.ask) : undefined;
+  const spread = hasBidAsk ? ask! - bid! : last.spread;
   const m = tick.mid;
-  if (bucket === Date.parse(last.time))
-    return [...candles.slice(0, -1), { ...last, close: m, high: Math.max(last.high, m), low: Math.min(last.low, m), ticks: (last.ticks ?? 0) + 1, spread, complete: false }];
-  return [...candles.slice(0, -1), { ...last, complete: true },
-    { time: new Date(bucket).toISOString(), open: m, high: m, low: m, close: m, ticks: 1, spread, complete: false }];
+  const updateSide = (side: 'bid' | 'ask', value: number | undefined, current?: Candle['bid']) => {
+    if (value === undefined) return current;
+    return current
+      ? { ...current, high: Math.max(current.high, value), low: Math.min(current.low, value), close: value }
+      : { open: value, high: value, low: value, close: value };
+  };
+  if (bucket === Date.parse(last.time)) {
+    return [...candles.slice(0, -1), {
+      ...last,
+      close: m, high: Math.max(last.high, m), low: Math.min(last.low, m),
+      bid: updateSide('bid', bid, last.bid),
+      ask: updateSide('ask', ask, last.ask),
+      ticks: (last.ticks ?? 0) + 1, spread, complete: false,
+    }];
+  }
+  return [
+    ...candles.slice(0, -1),
+    { ...last, complete: true },
+    {
+      time: new Date(bucket).toISOString(), open: m, high: m, low: m, close: m,
+      bid: bid !== undefined ? { open: bid, high: bid, low: bid, close: bid } : undefined,
+      ask: ask !== undefined ? { open: ask, high: ask, low: ask, close: ask } : undefined,
+      ticks: 1, spread, complete: false,
+    },
+  ];
 }
 
 const ema = (a: number[], n: number) => { let e = a[0] ?? 0; return a.map((v) => (e += (v - e) * 2 / (n + 1))); };

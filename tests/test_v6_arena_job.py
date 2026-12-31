@@ -195,5 +195,43 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.lease_store.release_lease.assert_not_called()
 
 
+    def test_run_once_records_the_requested_external_runner_identity(self):
+        self.lease_store.acquire_lease.return_value = False
+        self.attempt_store_class.request_id.return_value = "gha-run-1-h24"
+        with patch("v6.arena_job.AIREStore", return_value=self.lease_store):
+            result = arena_job.run_once(
+                self.now,
+                horizon_bars=24,
+                runner="github_actions",
+                request_id="gha-run-1-attempt-1-h24",
+            )
+
+        self.assertEqual(result["job_status"], "skipped_existing_lease")
+        self.attempt_store_class.request_id.assert_called_once_with(
+            "gha-run-1-attempt-1-h24", "github_actions", 24
+        )
+        self.attempt_store.start.assert_called_once_with(
+            request_id="gha-run-1-h24",
+            runner="github_actions",
+            horizon_bars=24,
+            timeframe="H1",
+            lease_key=arena_job.ARENA_JOB_LEASE_KEY,
+        )
+
+    def test_render_arena_scheduler_is_disabled_by_default_flag(self):
+        import v6_app
+
+        with (
+            patch.dict("os.environ", {"V6_ARENA_RENDER_SCHEDULER_ENABLED": "false"}),
+            patch("v6_app.threading.Thread") as thread,
+        ):
+            v6_app._start_forecast_arena_scheduler()
+
+        thread.assert_not_called()
+        state = v6_app._forecast_arena_scheduler_snapshot()
+        self.assertEqual(state["status"], "disabled")
+        self.assertEqual(state["control_plane"], "GitHub Actions")
+
+
 if __name__ == "__main__":
     unittest.main()

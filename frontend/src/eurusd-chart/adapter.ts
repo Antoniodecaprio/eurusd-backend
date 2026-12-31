@@ -3,6 +3,8 @@ import type { Candle, CandleOHLC, CandleSeries, ChartDataAdapter, ChartSourceMet
 type Json = Record<string, any>;
 export const SECONDS: Record<Timeframe, number> = { M15: 900, H1: 3600, H4: 14400, D1: 86400 };
 
+const BIQUOTE_CROSS_PRICE_BASIS = 'biquote_component_cross_mid_with_bid_ask_ohlc';
+
 async function getJson(url: string, signal?: AbortSignal): Promise<Json> {
   const res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
   const body = await res.json().catch(() => null);
@@ -146,7 +148,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
       }
       if (
         metadata?.provider_family !== 'currency_derived_biquote' ||
-        metadata?.price_basis !== 'biquote_component_cross_mid_with_bid_ask_ohlc'
+        metadata?.price_basis !== BIQUOTE_CROSS_PRICE_BASIS
       ) {
         onStatus('Live BiQuote quotes are not compatible with this historical component-BID series');
         return () => {};
@@ -159,7 +161,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
           if (stopped) return;
           const compatible = q?.status === 'available'
             && q?.provider_family === 'biquote'
-            && q?.price_basis === metadata.price_basis
+            && q?.price_basis === BIQUOTE_CROSS_PRICE_BASIS
             && Number(q.mid) > 0 && Number(q.bid) > 0 && Number(q.ask) >= Number(q.bid)
             && q.event_timestamp_utc;
           if (compatible) {
@@ -174,7 +176,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
                 ask: Number(q.ask),
                 providerFamily: 'biquote',
                 route,
-                priceBasis: metadata.price_basis,
+                priceBasis: BIQUOTE_CROSS_PRICE_BASIS,
               });
             }
           } else onStatus('No fresh compatible BiQuote route quote for ' + route);

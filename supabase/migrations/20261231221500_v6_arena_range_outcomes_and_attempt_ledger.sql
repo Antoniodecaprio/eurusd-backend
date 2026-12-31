@@ -144,7 +144,7 @@ begin
   ) then
     alter table public.chart_range_forecasts
       add constraint chart_range_forecasts_timeframe_check
-      check (timeframe = 'H1');
+      check (timeframe in ('M15','H1','H4','D1'));
   end if;
   if not exists (
     select 1 from pg_constraint
@@ -153,7 +153,7 @@ begin
   ) then
     alter table public.chart_range_forecasts
       add constraint chart_range_forecasts_horizon_check
-      check (horizon_bars = 24);
+      check (horizon_bars in (10,18,24,32));
   end if;
 end $$;
 

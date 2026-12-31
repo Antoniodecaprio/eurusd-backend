@@ -224,18 +224,14 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     <div className="ec-main">
       <section className="ec-card">
         <div className="ec-read">
-          {bar ? (
-            <>
-              <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
-              <span>Open <b>{bar.open.toFixed(5)}</b></span><span>High <b>{bar.high.toFixed(5)}</b></span><span>Low <b>{bar.low.toFixed(5)}</b></span>
-              <span>Close <b className={bar.close >= bar.open ? 'ec-up' : 'ec-down'}>{bar.close.toFixed(5)}</b></span>
-              <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
-              {bar.ticks != null && <span>Ticks <b>{bar.ticks}</b></span>}
-              {bar.spread != null && <span>Spread <b>{(bar.spread / PIP).toFixed(1)}</b></span>
-            </>
-          ) : (
-            <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>
-          )}
+          {bar ? <div className="ec-read-values">
+            <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
+            <span>Open <b>{bar.open.toFixed(5)}</b></span><span>High <b>{bar.high.toFixed(5)}</b></span><span>Low <b>{bar.low.toFixed(5)}</b></span>
+            <span>Close <b className={bar.close >= bar.open ? 'ec-up' : 'ec-down'}>{bar.close.toFixed(5)}</b></span>
+            <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
+            {bar.ticks != null && <span>Ticks <b>{bar.ticks}</b></span>}
+            {bar.spread != null && <span>Spread <b>{(bar.spread / PIP).toFixed(1)}</b></span>
+          </div> : <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>}
         </div>
         <div className="ec-stage">
           <canvas ref={canvas} className="ec-canvas" tabIndex={0} role="img" aria-label={`${brand} ${tf} candlestick chart`}

@@ -9,7 +9,7 @@ export interface Candle {
   bid?: CandleOHLC;
   ask?: CandleOHLC;
   spreadOHLC?: CandleOHLC;
-  ticks?: number;          // quote updates inside the candle
+  ticks?: number;          // provider-supplied quote/observation update count; not consolidated trade ticks
   spread?: number;         // ask - bid at close, in price units
   complete?: boolean;      // false while the candle is still forming
 }

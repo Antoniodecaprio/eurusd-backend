@@ -56,18 +56,18 @@ const myAdapter: ChartDataAdapter = {
 `subscribeTicks`, `getForecast` and `getEvents` are optional. If you use a new backend path, add it to `ALLOWED` in `worker/index.ts`.
 
 ## What you can do on the chart
-- Hover or tap: date, time, open, high, low, close, move, tick count, spread.
+- Hover or tap: date, time, midpoint OHLC, synthetic BID/ASK OHLC and spread OHLC when the selected source actually provides them; provider quote-update counts where supplied.
 - Drag to pan; wheel or pinch to zoom; arrow keys and + / - on a keyboard; Latest.
-- M15, H1, H4, D1; three V6 provider choices (currency-derived, Twelve Data and Dukascopy); live BiQuote quotes with bid and ask lines for currency-derived routes only.
-- EMA 20/50/200, SMA/WMA, Bollinger, Keltner, Donchian, Parabolic SAR, Ichimoku, support/resistance, sessions, RSI, MACD, ADX, Stochastic, CCI, ATR and source-supplied tick counts. VWAP is enabled only when the provider supplies volume with usable semantics.
+- M15, H1, H4, D1; three V6 providers (currency-derived, Twelve Data and Dukascopy). Currency-derived has GBP/JPY/CHF routes and two explicit constructions: BiQuote synchronized bid/ask quote candles or separately archived Dukascopy component-BID history. Live BiQuote updates are enabled only for the matching BiQuote construction.
+- EMA 20/50/200, SMA/WMA, Bollinger, Keltner, Donchian, Parabolic SAR, Ichimoku, support/resistance, sessions, RSI, MACD, ADX, Stochastic, CCI, ATR and source-supplied quote-update counts. VWAP is enabled only when the provider supplies volume with usable semantics.
 - Drawing: level, trend line, box, measure; Undo, Clear. Drawings are saved in the browser.
 - Replay slider and Step, Big chart, one-column phone layout.
 
 ## Things to know
-- Indicators and the likely range are calculated in the browser from the candles shown, so they can differ slightly from server values.
+- Completed-candle indicators use the canonical V6 server series. Limited OHLC-only calculations are used for a forming live candle when applicable.
 - The range is not one of your server models. It needs at least 150 closed candles, and 30 past tests before it gives a verdict.
-- A currency source shows "no candles yet" until the backend's quote capture has saved some.
-- Live ticks are a 2-second check of `/v6/synthetic-fx/live`, not a push stream.
+- BiQuote history is never silently substituted by Dukascopy. A short BiQuote archive is shown with its actual returned count. The explicit component-history mode is a separate Dukascopy component-BID envelope, is not synchronized tick-mid history, has no inferred ASK, and is chart/reference-only (zero forecast-model eligibility).
+- Live quotes are a two-second check of `/v6/synthetic-fx/live`, not a complete raw tick stream. Per-candle counts are provider-supplied quote/observation updates, not consolidated market trades.
 - The chart's likely-range overlay is a separate historical empirical diagnostic, not a server forecast. The saved V6 server forecast is shown separately; the Forecast workspace retains both 50% and 90% simulation bands.
 - Weekends are skipped for future times; holidays are not.
 - The calendar card appears only if your adapter supplies events; the V6 adapter supplies none.

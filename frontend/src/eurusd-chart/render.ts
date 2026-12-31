@@ -3,7 +3,7 @@ import type { Candle, ChartEvent, Forecast, Timeframe } from './types';
 import { futureTimes, PIP, type RangePoint } from './math';
 import type { ExtendedStudies } from './extendedStudies';
 
-export interface Toggles { forecast: boolean; ema20: boolean; ema50: boolean; ema200: boolean; bollinger: boolean; keltner: boolean; donchian: boolean; sar: boolean; sma: boolean; wma: boolean; ichimoku: boolean; vwap: boolean; levels: boolean; sessions: boolean; rsi: boolean; macd: boolean; atr: boolean; ticks: boolean; adx: boolean; stochastic: boolean; cci: boolean }
+export interface Toggles { forecast: boolean; bidask: boolean; ema20: boolean; ema50: boolean; ema200: boolean; bollinger: boolean; keltner: boolean; donchian: boolean; sar: boolean; sma: boolean; wma: boolean; ichimoku: boolean; vwap: boolean; levels: boolean; sessions: boolean; rsi: boolean; macd: boolean; atr: boolean; ticks: boolean; adx: boolean; stochastic: boolean; cci: boolean }
 export interface Anchor { t: number; p: number }  // time in ms, price
 export interface Drawing { kind: 'hline' | 'trend' | 'box' | 'measure'; a: Anchor; b?: Anchor }
 export interface View { end: number; bars: number }  // index at the right edge, candles visible
@@ -66,7 +66,14 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   // price scale from what is visible
   let min = Infinity, max = -Infinity;
   const see = (v: number) => { if (v < min) min = v; if (v > max) max = v; };
-  for (let i = from; i <= to; i++) { see(s.candles[i].low); see(s.candles[i].high); }
+  for (let i = from; i <= to; i++) {
+    const bar = s.candles[i];
+    see(bar.low); see(bar.high);
+    if (s.on.bidask) {
+      if (bar.bid) { see(bar.bid.low); see(bar.bid.high); }
+      if (bar.ask) { see(bar.ask.low); see(bar.ask.high); }
+    }
+  }
   // Keep backend-confirmed structure, previous-bar pivots and Fibonacci levels
   // inside the actual price scale so the restored overlays are not clipped.
   s.structureLevels.forEach((level) => { if (Number.isFinite(level.price)) see(level.price); });
@@ -126,6 +133,28 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
     const b = s.candles[i], c = i > s.origin ? color('muted') : b.close >= b.open ? color('up') : color('down');
     line(X(i), Y(b.high), X(i), Y(b.low), c);
     g.fillStyle = c; g.fillRect(X(i) - body / 2, Math.min(Y(b.open), Y(b.close)), body, Math.max(1, Math.abs(Y(b.open) - Y(b.close))));
+  }
+  // Synthetic BID/ASK are separate observed OHLC paths, not broker executable quotes.
+  // Plot their close paths only when both sides were actually supplied for each bar.
+  if (s.on.bidask) {
+    const bidClose = s.candles.map((bar) => bar.bid?.close ?? Number.NaN);
+    const askClose = s.candles.map((bar) => bar.ask?.close ?? Number.NaN);
+    const pathSide = (values: number[], c: string) => {
+      g.beginPath(); g.strokeStyle = c; g.lineWidth = 1.3;
+      let drawing = false;
+      for (let i = from; i <= Math.min(to, s.origin); i++) {
+        if (!Number.isFinite(values[i])) { drawing = false; continue; }
+        if (!drawing) { g.moveTo(X(i), Y(values[i])); drawing = true; }
+        else g.lineTo(X(i), Y(values[i]));
+      }
+      g.stroke();
+    };
+    pathSide(bidClose, color('bid'));
+    pathSide(askClose, color('ask'));
+    for (let i = from; i <= Math.min(to, s.origin); i++) {
+      if (!Number.isFinite(bidClose[i]) || !Number.isFinite(askClose[i])) continue;
+      line(X(i), Y(askClose[i]), X(i), Y(bidClose[i]), color('muted'), Math.max(1, step * 0.15));
+    }
   }
   // overlays stop at the replay point
   const path = (values: number[], c: string, yOf: (v: number) => number, dash: number[] = [], width = 1.4) => {

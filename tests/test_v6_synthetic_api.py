@@ -252,7 +252,7 @@ class SyntheticApiSecurityTests(unittest.TestCase):
                     self.assertEqual(result["model_eligible_candle_count"], 0)
                     self.assertEqual(result["price_basis"], "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint")
                     self.assertFalse(any("bid_open" in candle or "ask_open" in candle for candle in result["candles"]))
-                    self.assertIn("not compatible with BiQuote live quotes", result["source_semantics"]["live_compatibility"].lower())
+                    self.assertIn("not compatible with biquote live quotes", result["source_semantics"]["live_compatibility"].lower())
 
     def test_component_history_error_uses_only_its_own_archive(self):
         rows = [{

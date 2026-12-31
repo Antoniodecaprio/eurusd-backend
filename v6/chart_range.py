@@ -363,11 +363,11 @@ class ChartRangeStore:
             raise RuntimeError("chart_range_outcome_insert_not_confirmed")
         return existing[0]
 
-    def history(self, key: dict[str, str], limit: int = 5000) -> list[dict[str, Any]]:
+    def history(self, key: dict[str, str], limit: int = 1000) -> list[dict[str, Any]]:
         params = {
             "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
             "order": "origin_candle_open_utc.desc",
-            "limit": str(min(5000, max(1, limit))),
+            "limit": str(min(1000, max(1, limit))),
         }
         forecasts = self._request("GET", "chart_range_forecasts", params=params) or []
         if not forecasts:

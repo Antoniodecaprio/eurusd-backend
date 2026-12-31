@@ -1,5 +1,5 @@
 import type { Candle, ChartIndicatorPoint } from './types';
-import { PIP, studies as basicStudies } from './math';
+import { PIP, studies as basicStudies, type Studies } from './math';
 
 export interface ExtendedStudies extends Studies {
   sma20: number[];
@@ -106,8 +106,8 @@ export function buildChartStudies(candles: Candle[], serverRows: ChartIndicatorP
     ema50: server('ema50', base.ema50),
     ema200: server('ema200', base.ema200),
     rsi: server('rsi14', base.rsi),
-    atr: server('atr14', base.atr.map((v) => v / PIP)),
-    macd: server('macd_histogram', base.macd).map((v) => Number.isFinite(v) ? v / PIP : Number.NaN),
+    atr: server('atr14', base.atr.map((v) => v * PIP)).map((v) => Number.isFinite(v) ? v / PIP : Number.NaN),
+    macd: server('macd_histogram', base.macd.map((v) => v * PIP)).map((v) => Number.isFinite(v) ? v / PIP : Number.NaN),
     macdLine: server('macd', macdLineFallback),
     macdSignal: server('macd_signal', macdSignalFallback),
     bbUp: server('bollinger_upper', base.bbUp),

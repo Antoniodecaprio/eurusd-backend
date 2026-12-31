@@ -8,6 +8,7 @@ export interface Candle {
   /** Synthetic cross BID/ASK OHLC only when the selected source actually supplies them. */
   bid?: CandleOHLC;
   ask?: CandleOHLC;
+  spreadOHLC?: CandleOHLC;
   ticks?: number;          // quote updates inside the candle
   spread?: number;         // ask - bid at close, in price units
   complete?: boolean;      // false while the candle is still forming

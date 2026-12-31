@@ -16,9 +16,8 @@ export interface Source { id: string; label: string; note?: string }
 
 /** Implement this to connect any backend. Only `sources` and `getCandles` are required. */
 export interface ChartDataAdapter {
-  /** Exactly three V6 provider choices: currency-derived, Twelve Data and Dukascopy. */
+  /** Three source types are shown in the selector; routes is a subordinate currency-cross selector. */
   sources: Source[];
-  /** Secondary route selector used only when source === 'currency_derived'. */
   routes?: Source[];
   getCandles(source: string, tf: Timeframe, signal: AbortSignal, route?: string): Promise<Candle[]>;
   /** Call onTick for each fresh quote. Return a function that stops it. */

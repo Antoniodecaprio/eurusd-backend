@@ -236,7 +236,37 @@ def _next_forecast_arena_run(now: datetime) -> datetime:
 
 
 def _run_due_forecast_arena_cycle() -> float | None:
-    """Run one guarded Arena cycle and report ARIMA execution status."""
+    """Run one guarded Arena cycle and persist even pre-lease gate failures."""
+    def record_scheduler_attempt(status: str, reason: str, error_type: str | None = None) -> None:
+        try:
+            from v6.arena_attempts import ArenaAttemptStore
+            now = datetime.now(timezone.utc)
+            slot = now.replace(hour=(now.hour // 6) * 6, minute=0, second=0, microsecond=0)
+            store = ArenaAttemptStore()
+            request_id = ArenaAttemptStore.request_id(
+                f"render-scheduler-controller-{slot.strftime('%Y%m%dT%H%MZ')}",
+                "render_process_scheduler_controller",
+                72,
+            )
+            attempt, created = store.start(
+                request_id=request_id,
+                runner="render_process_scheduler_controller",
+                horizon_bars=72,
+                timeframe="H1",
+                lease_key="arena-forecast-cycle",
+            )
+            if created:
+                store.finish(
+                    str(attempt["id"]),
+                    status,
+                    error_type=error_type,
+                    error_message=reason[:500],
+                    failure_reason=reason[:160],
+                    details={"recorded_before_model_execution": True, "scheduler_slot_utc": slot.isoformat()},
+                )
+        except Exception:
+            logger.exception("Could not persist pre-lease Forecast Arena scheduler attempt")
+
     try:
         from v6.arena_job import run_once
 
@@ -340,10 +370,12 @@ def _run_due_forecast_arena_cycle() -> float | None:
             reason=reason,
             next_action=f"Another heavy task is active or memory is tight; retrying in {int(retry_seconds)} seconds.",
         )
+        record_scheduler_attempt("deferred", reason, type(rejection).__name__)
         logger.warning("Forecast Arena cycle deferred: %s retry_seconds=%s", reason, retry_seconds)
-        return retry_seconds
+        return max(300.0, retry_seconds)
     except Exception as exc:
         reason = f"forecast_arena_scheduler_error:{type(exc).__name__}"
+        record_scheduler_attempt("failed", reason, type(exc).__name__)
         _set_forecast_arena_scheduler_state(
             status="degraded",
             reason=reason,

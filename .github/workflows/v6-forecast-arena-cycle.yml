@@ -1,0 +1,114 @@
+name: V6 Forecast Arena and range journal
+
+on:
+  schedule:
+    # Arena model cycles remain six-hourly.
+    - cron: "5 */6 * * *"
+    # The H1 chart-range journal is independent and runs once per hour.
+    - cron: "10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v6-arena-and-chart-range-schedule
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scheduled-journal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate existing endpoint secrets
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$ARENA_BASE_URL" || (echo "::error::Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$ARENA_SECRET" || (echo "::error::Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+
+      - name: Settle matured Arena forecasts
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          base="${ARENA_BASE_URL%/}"
+          code="$(curl --silent --show-error --max-time 120 -X POST \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+            -H "Accept: application/json" \
+            -o /dev/null -w '%{http_code}' "$base/v6/arena/settle" || true)"
+          if [ "$code" != "200" ]; then
+            echo "::error::Arena settlement returned HTTP $code."
+            exit 1
+          fi
+          echo "Matured Arena forecasts settled."
+
+      - name: Run 24- and 72-bar H1 Arena cycles
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '5 */6 * * *'
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          base="${ARENA_BASE_URL%/}"
+          for horizon in 24 72; do
+            completed=0
+            # A full Arena cycle can take several minutes. Retry only a quick
+            # lease/memory deferral; a network timeout is treated as uncertain
+            # completion and is not blindly repeated.
+            for attempt in 1 2; do
+              body="$(mktemp)"
+              request_id="gha-$RUN_ID-h$horizon-try$attempt"
+              code="$(curl --silent --show-error --max-time 600 -X POST \
+                -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+                -H "X-Arena-Request-ID: $request_id" \
+                -H "Accept: application/json" \
+                -o "$body" -w '%{http_code}' \
+                "$base/v6/arena/run?horizon_bars=$horizon" || true)"
+              if [ "$code" = "200" ]; then
+                status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+                echo "Arena H1/$horizon completed: $status"
+                completed=1
+                rm -f "$body"
+                break
+              fi
+              rm -f "$body"
+              if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
+                echo "::warning::Arena H1/$horizon was deferred (HTTP $code); retrying once after 45 seconds."
+                sleep 45
+                continue
+              fi
+              echo "::error::Arena H1/$horizon did not complete (HTTP $code)."
+              exit 1
+            done
+            if [ "$completed" -ne 1 ]; then
+              echo "::error::Arena H1/$horizon exhausted its bounded retry."
+              exit 1
+            fi
+          done
+
+      - name: Issue and settle scheduled H1 no-drift ranges
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '10 * * * *'
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          base="${ARENA_BASE_URL%/}"
+          body="$(mktemp)"
+          code="$(curl --silent --show-error --max-time 180 -X POST \
+            -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+            -H "Accept: application/json" \
+            -o "$body" -w '%{http_code}' "$base/v6/chart-range/run" || true)"
+          if [ "$code" != "200" ]; then
+            rm -f "$body"
+            echo "::error::Scheduled chart-range journal returned HTTP $code."
+            exit 1
+          fi
+          status="$(jq -r '.status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+          rm -f "$body"
+          echo "Scheduled H1 no-drift range journal: $status"

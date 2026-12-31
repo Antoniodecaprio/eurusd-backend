@@ -7,7 +7,7 @@ import './eurusd-chart.css';
 
 const TIMEFRAMES: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
 const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Ticks', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
-const DEFAULT_ON: Toggles = { forecast: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: false, atr: false, ticks: true, adx: false, stochastic: false, cci: false };
+const DEFAULT_ON: Toggles = { forecast: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: true, atr: false, ticks: false, adx: true, stochastic: true, cci: true };
 type Tool = Drawing['kind'] | null;
 
 const load = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };

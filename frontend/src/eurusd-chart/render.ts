@@ -7,10 +7,11 @@ export interface Toggles { forecast: boolean; ema20: boolean; ema50: boolean; em
 export interface Anchor { t: number; p: number }  // time in ms, price
 export interface Drawing { kind: 'hline' | 'trend' | 'box' | 'measure'; a: Anchor; b?: Anchor }
 export interface View { end: number; bars: number }  // index at the right edge, candles visible
+export interface PriceLevel { price: number; title: string; kind: 'support' | 'resistance' | 'pivot' | 'fibonacci' | 'structure' }
 export interface Scene {
   candles: Candle[]; tf: Timeframe; timeZone: string; studies: ExtendedStudies; on: Toggles; view: View; origin: number;
   range: RangePoint[]; server: Forecast | null; events: ChartEvent[]; drawings: Drawing[]; pending: Anchor | null;
-  cross: { x: number; y: number } | null; levels: { support: number | null; resistance: number | null };
+  cross: { x: number; y: number } | null; levels: { support: number | null; resistance: number | null }; structureLevels: PriceLevel[];
   quote: { bid?: number; ask?: number } | null;
 }
 export interface Geometry { plotW: number; priceH: number; step: number; indexAt(x: number): number; priceAt(y: number): number; timeAt(index: number): number }
@@ -185,8 +186,22 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
     }
   }
   if (s.on.levels) {
-    if (s.levels.resistance) { line(0, Y(s.levels.resistance), plotW, Y(s.levels.resistance), color('down'), 1, [2, 3]); g.fillStyle = color('down'); g.fillText('Resistance', 6, Y(s.levels.resistance) - 8); }
-    if (s.levels.support) { line(0, Y(s.levels.support), plotW, Y(s.levels.support), color('up'), 1, [2, 3]); g.fillStyle = color('up'); g.fillText('Support', 6, Y(s.levels.support) + 9); }
+    const levels: PriceLevel[] = s.structureLevels.length ? s.structureLevels : [
+      ...(s.levels.resistance != null ? [{ price: s.levels.resistance, title: 'Resistance', kind: 'resistance' as const }] : []),
+      ...(s.levels.support != null ? [{ price: s.levels.support, title: 'Support', kind: 'support' as const }] : []),
+    ];
+    levels.slice(0, 14).forEach((level, index) => {
+      if (!Number.isFinite(level.price) || level.price <= min || level.price >= max) return;
+      const c = level.kind === 'support' ? color('up')
+        : level.kind === 'resistance' ? color('down')
+        : level.kind === 'pivot' ? color('ema200')
+        : level.kind === 'fibonacci' ? color('ema50')
+        : color('muted');
+      const dash = level.kind === 'support' || level.kind === 'resistance' ? [3, 3] : [1, 4];
+      line(0, Y(level.price), plotW, Y(level.price), c, 0.9, dash);
+      g.fillStyle = c;
+      g.fillText(`${level.title} ${level.price.toFixed(5)}`, 6, Y(level.price) + (index % 2 ? 8 : -8));
+    });
   }
   g.restore();
 

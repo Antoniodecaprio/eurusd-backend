@@ -57,7 +57,7 @@ test('canonical V6 ATR and MACD histogram are converted to pips exactly once', (
   }));
   const result = buildChartStudies(candles, rows);
   assert.equal(result.macd.at(-1), 2);
-  assert.equal(result.atr.at(-1), 12);
+  assert.ok(Math.abs(result.atr.at(-1) - 12) < 1e-9);
   assert.equal(result.ema20.at(-1), 1.081);
   assert.equal(result.macdLine.at(-1), 0.0003);
   assert.equal(result.macdSignal.at(-1), 0.0001);

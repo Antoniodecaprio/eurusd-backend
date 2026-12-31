@@ -275,5 +275,32 @@ class SyntheticArchiveTests(unittest.TestCase):
         self.assertEqual(params["offset"], "0")
 
 
+def test_component_history_candles_use_a_distinct_immutable_series_namespace():
+    from unittest.mock import Mock
+    from v6.synthetic_archive import persist_synthetic_candles
+
+    store = Mock()
+    store.save_source_series_snapshot.return_value = True
+    candle = {
+        "time": "2026-12-30T08:00:00Z",
+        "open": 1.08, "high": 1.081, "low": 1.079, "close": 1.0805,
+        "complete": True,
+        "model_eligible": False,
+        "forecast_feature_eligible": False,
+        "price_semantics": "dukascopy_component_bid_ohlc_derived_envelope",
+        "source_independence_status": "shared_dukascopy_upstream_not_independent",
+    }
+    result = persist_synthetic_candles(
+        "GBP", "H1", [candle],
+        provider="dukascopy_component_cross_history_v1",
+        series_kind="component_history",
+        store=store,
+    )
+    snapshot = store.save_source_series_snapshot.call_args.args[0]
+    assert snapshot["series_id"] == "SYNTHETIC_EURUSD_COMPONENT_HISTORY:GBP:H1"
+    assert result["series_kind"] == "component_history"
+    assert result["model_eligible_rows"] == 0
+
+
 if __name__ == "__main__":
     unittest.main()

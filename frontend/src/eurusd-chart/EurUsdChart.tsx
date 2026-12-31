@@ -6,8 +6,8 @@ import { draw, formatTime, type Anchor, type Drawing, type Geometry, type PriceL
 import './eurusd-chart.css';
 
 const TIMEFRAMES: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
-const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Ticks', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
-const DEFAULT_ON: Toggles = { forecast: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: true, atr: false, ticks: false, adx: true, stochastic: true, cci: true };
+const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', bidask: 'Synthetic BID/ASK', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Ticks', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
+const DEFAULT_ON: Toggles = { forecast: true, bidask: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: true, atr: false, ticks: false, adx: true, stochastic: true, cci: true };
 type Tool = Drawing['kind'] | null;
 
 const load = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };
@@ -76,6 +76,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
   const metadata = data.key === key ? data.metadata : undefined;
   const hasTickCounts = candles.some((bar) => Number.isFinite(bar.ticks));
+  const hasBidAsk = candles.some((bar) => bar.bid != null && bar.ask != null);
   const loading = data.key !== key && !error;
   const n = candles.length;
   const origin = replay === null ? n - 1 : Math.min(replay, n - 1);
@@ -346,7 +347,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {chip('Clear', null, () => setDrawings([]), !drawings.length)}
       {chip(big ? 'Close big chart' : 'Big chart', big, () => setBig(!big))}
     </div>
-    <div className="ec-bar" aria-label="Indicators">{(Object.keys(NAMES) as (keyof Toggles)[]).map((k) => { const available = k === 'ticks' ? hasTickCounts : k === 'vwap' ? hasVwap : k === 'sar' ? hasSar : k === 'adx' ? hasAdx : k === 'stochastic' ? hasStochastic : k === 'cci' ? hasCci : true; const label = !available ? NAMES[k] + (k === 'vwap' ? ' (no volume)' : ' (not supplied)') : NAMES[k]; return chip(label, on[k], () => toggle(k), !available); })}</div>
+    <div className="ec-bar" aria-label="Indicators">{(Object.keys(NAMES) as (keyof Toggles)[]).map((k) => { const available = k === 'ticks' ? hasTickCounts : k === 'bidask' ? hasBidAsk : k === 'vwap' ? hasVwap : k === 'sar' ? hasSar : k === 'adx' ? hasAdx : k === 'stochastic' ? hasStochastic : k === 'cci' ? hasCci : true; const label = !available ? NAMES[k] + (k === 'vwap' ? ' (no volume)' : ' (not supplied)') : NAMES[k]; return chip(label, on[k], () => toggle(k), !available); })}</div>
 
     <div className="ec-main">
       <section className="ec-card">

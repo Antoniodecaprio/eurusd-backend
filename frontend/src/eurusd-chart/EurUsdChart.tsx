@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import type { Candle, CandleSeries, ChartDataAdapter, ChartEvent, ChartSourceMetadata, Forecast, Timeframe } from './types';
 import { applyTick, HORIZON, likelyRange, MIN_HISTORY, PIP, scorecard, studies, swingLevels } from './math';
 import { buildChartStudies, hasSeries } from './extendedStudies';
-import { draw, formatTime, type Anchor, type Drawing, type Geometry, type Toggles, type View } from './render';
+import { draw, formatTime, type Anchor, type Drawing, type Geometry, type PriceLevel, type Toggles, type View } from './render';
 import './eurusd-chart.css';
 
 const TIMEFRAMES: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
@@ -91,6 +91,34 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const scoreCandles = useMemo(() => replay === null ? closed : candles.slice(0, origin + 1), [closed, candles, replay, origin]);
   const score = useMemo(() => (scoreCandles.length > MIN_HISTORY ? scorecard(scoreCandles, tf, studies(scoreCandles).ema20) : null), [scoreCandles, tf]);
   const levels = useMemo(() => (origin >= 0 ? swingLevels(candles, origin) : { support: null, resistance: null }), [closedKey, origin]); // eslint-disable-line react-hooks/exhaustive-deps
+  const structureLevels = useMemo<PriceLevel[]>(() => {
+    const structure = metadata?.structure;
+    if (!structure) return [];
+    const raw = structure.support_resistance_levels?.length
+      ? structure.support_resistance_levels
+      : [
+          ...(structure.nearest_supports ?? []).map((item) => ({ ...item, position: 'support' })),
+          ...(structure.nearest_resistances ?? []).map((item) => ({ ...item, position: 'resistance' })),
+        ];
+    const levels: PriceLevel[] = raw.slice(0, 6).flatMap((item) => {
+      const price = Number(item.price);
+      if (!Number.isFinite(price)) return [];
+      const kind = item.position === 'support' ? 'support' : item.position === 'resistance' ? 'resistance' : 'structure';
+      return [{ price, title: kind === 'structure' ? 'Structure' : kind === 'support' ? 'Support' : 'Resistance', kind }];
+    });
+    const pivots = structure.previous_bar_pivots ?? {};
+    for (const key of ['pivot', 'r1', 's1']) {
+      const price = Number(pivots[key]);
+      if (pivots[key] !== undefined && Number.isFinite(price)) levels.push({ price, title: 'Pivot ' + key.toUpperCase(), kind: 'pivot' });
+    }
+    const fibonacci = structure.fibonacci as { retracements?: Array<{ ratio?: number; price?: number }> } | null | undefined;
+    for (const row of fibonacci?.retracements ?? []) {
+      if (![0.382, 0.5, 0.618].includes(Number(row.ratio))) continue;
+      const price = Number(row.price);
+      if (Number.isFinite(price)) levels.push({ price, title: 'Fib ' + Number(row.ratio).toFixed(3), kind: 'fibonacci' });
+    }
+    return levels;
+  }, [metadata]);
 
   useEffect(() => store(`${storageKey}:settings`, settings), [settings, storageKey]);
   useEffect(() => store(`${storageKey}:drawings`, drawings), [drawings, storageKey]);
@@ -134,8 +162,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const paint = useCallback(() => {
     if (!canvas.current) return;
     geometry.current = draw(canvas.current, { candles, tf, timeZone, studies: study, on, view, origin: Math.max(0, origin), range,
-      server: replay === null ? server : null, events, drawings, pending, cross, levels, quote: replay === null ? quote : null });
-  }, [candles, tf, timeZone, study, on, view, origin, range, server, events, drawings, pending, cross, levels, quote, replay]);
+      server: replay === null ? server : null, events, drawings, pending, cross, levels, structureLevels, quote: replay === null ? quote : null });
+  }, [candles, tf, timeZone, study, on, view, origin, range, server, events, drawings, pending, cross, levels, structureLevels, quote, replay]);
   useLayoutEffect(paint, [paint, size, big]);
   useEffect(() => {
     const el = canvas.current!; const watch = new ResizeObserver(() => setSize((v) => v + 1)); watch.observe(el);
@@ -145,12 +173,12 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   }, []);
 
   const clampView = useCallback((end: number, bars: number): View => {
-    const b = Math.max(20, Math.min(bars, Math.max(40, n + 40)));
+    const b = Math.max(1, Math.min(bars, Math.max(40, n + 40)));
     return { bars: b, end: Math.max(Math.min(b * 0.5, n), Math.min(end, n + Math.max(HORIZON[tf], b * 0.7))) };
   }, [n, tf]);
   const zoom = useCallback((factor: number, x?: number) => setView((v) => {
     const w = geometry.current?.plotW ?? 1, share = x === undefined ? 1 : Math.min(1, x / w);
-    const bars = Math.max(20, Math.min(v.bars * factor, n + 40));
+    const bars = Math.max(1, Math.min(v.bars * factor, n + 40));
     return clampView(v.end + (bars - v.bars) * (1 - share), bars);
   }), [clampView, n]);
 
@@ -249,6 +277,17 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {metadata.source_semantics?.source_independence && <p>{metadata.source_semantics.source_independence}</p>}
       {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
     </div>}
+    <div className="ec-bar" aria-label="Visible date window">
+      <span className="ec-status">VISIBLE WINDOW</span>
+      {(['1D', '1W', '1M', '3M', 'ALL'] as const).map((windowName) => chip(windowName, null, () => {
+        if (windowName === 'ALL') setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2));
+        else {
+          const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
+          const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
+          setView(clampView(n + 2, days * barsPerDay + 2));
+        }
+      }, n === 0))}
+    </div>
     <div className="ec-bar" aria-label="Tools">
       {chip('Zoom in', null, () => zoom(0.7))}
       {chip('Zoom out', null, () => zoom(1.4))}

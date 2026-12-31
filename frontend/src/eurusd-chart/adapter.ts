@@ -1,4 +1,4 @@
-import type { Candle, ChartDataAdapter, Forecast, Timeframe } from './types';
+import type { Candle, CandleSeries, ChartDataAdapter, Forecast, Timeframe } from './types';
 
 type Json = Record<string, any>;
 export const SECONDS: Record<Timeframe, number> = { M15: 900, H1: 3600, H4: 14400, D1: 86400 };
@@ -64,12 +64,32 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
       if (body.provider_selection !== source) {
         throw new Error(`Source mismatch: requested ${source}, server returned ${String(body.provider_selection ?? 'unknown')}`);
       }
-      const candles = cleanCandles(body.candles);
+      const candles = cleanCandles(body.candles) as CandleSeries;
       if (!candles.length) {
         throw new Error(body.status === 'warming'
           ? `Not enough completed candles from ${body.provider || source} yet.`
           : `No completed candles were returned by ${body.provider || source}.`);
       }
+      candles.metadata = {
+        provider: body.provider,
+        provider_family: body.provider_family,
+        provider_selection: body.provider_selection,
+        route: body.route,
+        route_formula: body.route_formula,
+        timeframe: body.timeframe,
+        candle_count: body.candle_count,
+        completed_candle_count: body.completed_candle_count,
+        latest_candle_time: body.latest_candle_time,
+        oldest_candle_time: body.oldest_candle_time,
+        retrieved_at_utc: body.retrieved_at_utc,
+        source_fetched_at_utc: body.source_fetched_at_utc,
+        source_cache_status: body.source_cache_status,
+        source_cache_age_seconds: body.source_cache_age_seconds,
+        price_basis: body.price_basis,
+        source_independence_status: body.source_independence_status,
+        source_semantics: body.source_semantics,
+        quality: body.quality,
+      };
       return candles;
     },
 

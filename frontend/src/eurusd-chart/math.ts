@@ -69,15 +69,42 @@ export function swingLevels(candles: Candle[], i: number) {
 export interface RangePoint { time: string; lower90: number; lower50: number; median: number; upper50: number; upper90: number }
 
 function context(candles: Candle[], tf: Timeframe) {
-  return { hour: candles.map((b) => hourOf(b.time)), ret: candles.map((b, i) => (i ? b.close - candles[i - 1].close : 0)), candles, tf };
+  const hour = candles.map((b) => hourOf(b.time));
+  const ret = candles.map((b, i) => (i ? b.close - candles[i - 1].close : 0));
+  // Prefix sums allow each historical forecast origin to get its own past-only
+  // hour-of-day volatility profile without rescanning thousands of candles.
+  const hourlySum = Array.from({ length: 24 }, () => new Float64Array(candles.length + 1));
+  const hourlyCount = Array.from({ length: 24 }, () => new Uint32Array(candles.length + 1));
+  const totalSum = new Float64Array(candles.length + 1);
+  const totalCount = new Uint32Array(candles.length + 1);
+  for (let i = 0; i < candles.length; i++) {
+    const h = hour[i], v = ret[i] * ret[i];
+    for (let bucket = 0; bucket < 24; bucket++) {
+      hourlySum[bucket][i + 1] = hourlySum[bucket][i];
+      hourlyCount[bucket][i + 1] = hourlyCount[bucket][i];
+    }
+    totalSum[i + 1] = totalSum[i] + (i > 0 ? v : 0);
+    totalCount[i + 1] = totalCount[i] + (i > 0 ? 1 : 0);
+    if (i > 0) { hourlySum[h][i + 1] += v; hourlyCount[h][i + 1] += 1; }
+  }
+  return { hour, ret, candles, tf, hourlySum, hourlyCount, totalSum, totalCount };
 }
 type Context = ReturnType<typeof context>;
 
 function profile(x: Context, end: number) {
   if (x.tf === 'D1') return Array<number>(24).fill(1);
-  const sum = Array<number>(24).fill(0), num = Array<number>(24).fill(0); let all = 0, n = 0;
-  for (let i = Math.max(1, end - 4000); i <= end; i++) { const v = x.ret[i] ** 2; sum[x.hour[i]] += v; num[x.hour[i]]++; all += v; n++; }
-  return sum.map((v, h) => (num[h] > 5 && all > 0 && v > 0 ? Math.sqrt(v / num[h] / (all / n)) : 1));
+  const last = Math.max(1, Math.min(end, x.candles.length - 1));
+  const first = Math.max(1, last - 4000);
+  const length = last - first + 1;
+  const all = x.totalSum[last + 1] - x.totalSum[first];
+  const n = x.totalCount[last + 1] - x.totalCount[first];
+  return Array.from({ length: 24 }, (_, h) => {
+    const sum = x.hourlySum[h][last + 1] - x.hourlySum[h][first];
+    const count = x.hourlyCount[h][last + 1] - x.hourlyCount[h][first];
+    return count > 5 && n > 0 && all > 0 && sum > 0
+      ? Math.sqrt((sum / count) / (all / n))
+      : 1;
+  });
 }
 function spread(x: Context, i: number, h: number, prof: number[]) {
   let v = 0, w = 0;
@@ -91,7 +118,13 @@ const quantile = (a: number[], p: number) => { const k = (a.length - 1) * p, f =
 
 function at(x: Context, i: number, h: number, prof: number[]) {
   const z: number[] = [], step = Math.max(1, HORIZON[x.tf] >> 2);
-  for (let j = i - h; j > 40 && z.length < 140; j -= step) z.push((x.candles[j + h].close - x.candles[j].close) / spread(x, j, h, prof));
+  for (let j = i - h; j > 40 && z.length < 140; j -= step) {
+    // Standardise each historical outcome with volatility seasonality known
+    // at that historical origin. Using the current origin's profile here
+    // would leak future volatility structure into the calibration residuals.
+    const historicalProfile = profile(x, j);
+    z.push((x.candles[j + h].close - x.candles[j].close) / spread(x, j, h, historicalProfile));
+  }
   if (z.length < 20) return null;
   z.sort((a, b) => a - b);
   const s = spread(x, i, h, prof), m = x.candles[i].close;

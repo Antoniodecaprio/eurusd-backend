@@ -241,6 +241,10 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   const lastBar = s.candles[s.origin];
   if (s.quote?.bid && s.quote.ask) for (const p of [s.quote.bid, s.quote.ask]) if (p > min && p < max) line(0, Y(p), plotW, Y(p), color('muted'), 0.7, [1, 3]);
   if (lastBar.close > min && lastBar.close < max) { const c = lastBar.close >= lastBar.open ? color('up') : color('down'); line(0, Y(lastBar.close), plotW, Y(lastBar.close), c, 1, [3, 3]); tag(Y(lastBar.close), lastBar.close.toFixed(5), c); }
+  if (s.on.bidask && lastBar.bid && lastBar.ask) {
+    if (lastBar.ask.close > min && lastBar.ask.close < max) tag(Y(lastBar.ask.close), 'A ' + lastBar.ask.close.toFixed(5), color('ask'));
+    if (lastBar.bid.close > min && lastBar.bid.close < max) tag(Y(lastBar.bid.close), 'B ' + lastBar.bid.close.toFixed(5), color('bid'));
+  }
 
   // indicator panes, sharing the same time axis
   const hover = s.cross ? Math.round(first + s.cross.x / step - 0.5) : s.origin;

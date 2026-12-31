@@ -1760,8 +1760,8 @@ def run_forecast_cycle(
 
     # Freeze the cycle only after standalone and supplementary forecasts are complete.
     issued = _now()
-    # target_at is the earliest eligibility scan time; settlement resolves the
-    # actual target from the exact 72nd subsequent completed H1 candle.
+    # target_at is the earliest eligibility scan time; settlement resolves
+    # the actual target from the exact horizon_bars-th subsequent completed H1 candle.
     target = issued + timedelta(hours=horizon_bars)
 
     payload = {
@@ -1828,7 +1828,7 @@ def run_forecast_cycle(
             "status": f"pending_{horizon_bars}_bars",
             "target_definition": f"exact {horizon_bars}th subsequent completed H1 candle after origin_candle_open_utc",
             "horizon_label": f"{horizon_bars} completed H1 candles",
-            "settlement_eligibility_definition": "first settlement scan no earlier than issued_at plus 72 clock hours; actual target remains the exact 72nd completed H1 candle",
+            "settlement_eligibility_definition": f"first settlement scan no earlier than issued_at plus {horizon_bars} clock hours; actual target remains the exact {horizon_bars}th completed H1 candle",
             "settlement_eligibility_at": _iso(target),
             "target_at_is_exact_target": False,
         },

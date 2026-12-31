@@ -186,7 +186,7 @@ jobs:
               (.quality.requested_candle_count == 5000) and
               (.completed_candle_count > 0) and
               (.completed_candle_count <= 5000) and
-              (.indicator_series | type == "array" and length == .completed_candle_count) and
+              (.completed_candle_count as $n | (.indicator_series | type == "array" and length == $n)) and
               (.trading_enabled == false)
             ' "$body_file" >/dev/null; then
               echo "::error::$provider deep-history payload failed source/count/indicator validation."

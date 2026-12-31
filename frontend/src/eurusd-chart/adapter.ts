@@ -93,8 +93,28 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
       if (body.provider_selection !== source) {
         throw new Error(`Source mismatch: requested ${source}, server returned ${String(body.provider_selection ?? 'unknown')}`);
       }
+      if (body.timeframe !== tf) {
+        throw new Error(`Timeframe mismatch: requested ${tf}, server returned ${String(body.timeframe ?? 'unknown')}`);
+      }
+      const expectedFamily = source === 'currency_derived'
+        ? (historyMode === 'biquote' ? 'currency_derived_biquote' : 'currency_derived_dukascopy_components')
+        : source;
+      if (body.provider_family !== expectedFamily) {
+        throw new Error(`Provider-family mismatch: requested ${expectedFamily}, server returned ${String(body.provider_family ?? 'unknown')}`);
+      }
       if (source === 'currency_derived' && body.history_mode !== historyMode) {
         throw new Error(`History-mode mismatch: requested ${historyMode}, server returned ${String(body.history_mode ?? 'unknown')}`);
+      }
+      if (source === 'currency_derived' && body.route !== route) {
+        throw new Error(`Route mismatch: requested ${route}, server returned ${String(body.route ?? 'unknown')}`);
+      }
+      const expectedPriceBasis = source === 'currency_derived'
+        ? (historyMode === 'biquote'
+          ? BIQUOTE_CROSS_PRICE_BASIS
+          : 'dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint')
+        : undefined;
+      if (expectedPriceBasis && body.price_basis !== expectedPriceBasis) {
+        throw new Error(`Price-basis mismatch for ${historyMode}: ${String(body.price_basis ?? 'unknown')}`);
       }
       const candles = cleanCandles(body.candles) as CandleSeries;
       if (!candles.length) {
@@ -148,6 +168,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
       }
       if (
         metadata?.provider_family !== 'currency_derived_biquote' ||
+        metadata?.route !== route ||
         metadata?.price_basis !== BIQUOTE_CROSS_PRICE_BASIS
       ) {
         onStatus('Live BiQuote quotes are not compatible with this historical component-BID series');
@@ -161,6 +182,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
           if (stopped) return;
           const compatible = q?.status === 'available'
             && q?.provider_family === 'biquote'
+            && q?.route === route
             && q?.price_basis === BIQUOTE_CROSS_PRICE_BASIS
             && Number(q.mid) > 0 && Number(q.bid) > 0 && Number(q.ask) >= Number(q.bid)
             && q.event_timestamp_utc;

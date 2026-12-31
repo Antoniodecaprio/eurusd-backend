@@ -22,11 +22,15 @@ s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\
     "<ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
 if n != 1:
     sys.exit('Not changed: could not find the Forecast chart')
-# 3. imports and keep the app-level refresh action wired to the new chart
+# 3. imports and keep app-level refresh plus technical-analysis context wired
+react_import = "import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';"
+if react_import not in s:
+    sys.exit('Not changed: could not find React imports')
+s = s.replace(react_import, "import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';")
 state_anchor = "const [data, setData] = useState<Partial<Record<Tab, Json>>>({});"
 if state_anchor not in s:
     sys.exit('Not changed: could not find app data state')
-s = s.replace(state_anchor, state_anchor + "\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);")
+s = s.replace(state_anchor, state_anchor + "\n  const [chartRefreshSignal, setChartRefreshSignal] = useState(0);\n  const [chartAnalysis, setChartAnalysis] = useState<ChartSourceMetadata | null>(null);\n  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => setChartAnalysis(value), []);")
 refresh_anchor = "function refreshActive() { void loadTab(activeTab, true); }"
 if refresh_anchor not in s:
     sys.exit('Not changed: could not find refresh handler')
@@ -34,7 +38,7 @@ s = s.replace(refresh_anchor, "function refreshActive() { if (activeTab === 'Cha
 marker = "import ExtendedWorkspace from './ExtendedWorkspace';"
 if marker not in s:
     sys.exit('Not changed: could not find the imports')
-s = s.replace(marker, marker + "\nimport { EurUsdChart, ForecastPathChart, createV6Adapter } from './eurusd-chart';\n\nconst chartAdapter = createV6Adapter();")
+s = s.replace(marker, marker + "\nimport { ChartAnalysisPanel, EurUsdChart, ForecastPathChart, createV6Adapter, type ChartSourceMetadata } from './eurusd-chart';\n\nconst chartAdapter = createV6Adapter();")
 # 4. remove the old TradingView-library import and its two chart components and their time helper
 s, n = re.subn(r"import \{[^}]*\} from 'lightweight-charts';\n", '', s)
 for name in ('MarketChart', 'StudyChart', 'chartTime'):

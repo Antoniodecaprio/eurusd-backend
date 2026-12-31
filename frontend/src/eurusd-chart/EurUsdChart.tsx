@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import type { Candle, ChartDataAdapter, ChartEvent, Forecast, Timeframe } from './types';
+import type { Candle, CandleSeries, ChartDataAdapter, ChartEvent, ChartSourceMetadata, Forecast, Timeframe } from './types';
 import { applyTick, HORIZON, likelyRange, MIN_HISTORY, PIP, scorecard, studies, swingLevels } from './math';
 import { draw, formatTime, type Anchor, type Drawing, type Geometry, type Toggles, type View } from './render';
 import './eurusd-chart.css';
@@ -15,7 +15,7 @@ const store = (key: string, value: unknown) => { try { localStorage.setItem(key,
 function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: boolean; error: string; when: (time: string) => string }) {
   if (!bar) return <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>;
   return (
-    <div className="ec-read-values">
+    <>
       <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
       <span>Open <b>{bar.open.toFixed(5)}</b></span>
       <span>High <b>{bar.high.toFixed(5)}</b></span>
@@ -24,7 +24,7 @@ function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: b
       <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
       {bar.ticks != null && <span>Ticks <b>{bar.ticks}</b></span>}
       {bar.spread != null && <span>Spread <b>{(bar.spread / PIP).toFixed(1)}</b></span>}
-    </div>
+    </>
   );
 }
 
@@ -34,15 +34,16 @@ export interface EurUsdChartProps {
   timeZone?: string;
   timeZoneLabel?: string;
   storageKey?: string;
+  refreshSignal?: number;
 }
 
-export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart' }: EurUsdChartProps) {
+export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0 }: EurUsdChartProps) {
   const [settings, setSettings] = useState(() => {
     const saved = load<{ source?: string; route?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
     return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
   });
   const { source, route, tf, on } = settings;
-  const [data, setData] = useState<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
+  const [data, setData] = useState<{ key: string; candles: Candle[]; metadata?: ChartSourceMetadata }>({ key: '', candles: [] });
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   const [server, setServer] = useState<Forecast | null>(null);
@@ -65,6 +66,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
 
   const key = `${source}:${route}:${tf}`;
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
+  const metadata = data.key === key ? data.metadata : undefined;
+  const hasTickCounts = candles.some((bar) => Number.isFinite(bar.ticks));
   const loading = data.key !== key && !error;
   const n = candles.length;
   const origin = replay === null ? n - 1 : Math.min(replay, n - 1);
@@ -91,11 +94,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     setError(''); setReplay(null); setQuote(null); setPending(null);
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
     adapter.getCandles(source, tf, abort.signal, route)
-      .then((rows) => { setData({ key, candles: rows }); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
+      .then((rows) => { setData({ key, candles: rows, metadata: (rows as CandleSeries).metadata }); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
       .catch((e: unknown) => { const reason = abort.signal.reason; if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
       .finally(() => window.clearTimeout(timeout));
     return () => { window.clearTimeout(timeout); abort.abort(); };
-  }, [adapter, source, route, tf, key, reload]);
+  }, [adapter, source, route, tf, key, reload, refreshSignal]);
 
   // optional server forecast and events
   useEffect(() => {
@@ -103,7 +106,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     adapter.getForecast?.(source, tf, abort.signal).then((f) => !abort.signal.aborted && setServer(f)).catch(() => {});
     adapter.getEvents?.(abort.signal).then((e) => !abort.signal.aborted && setEvents(e)).catch(() => {});
     return () => abort.abort();
-  }, [adapter, source, tf, reload]);
+  }, [adapter, source, tf, reload, refreshSignal]);
 
   // live ticks
   useEffect(() => {
@@ -114,7 +117,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         if (d.key !== key) return d;
         const next = applyTick(d.candles, t, tf);
         if (next.length > d.candles.length) setView((v) => (v.end >= d.candles.length - 1 ? { ...v, end: v.end + 1 } : v));
-        return next === d.candles ? d : { key, candles: next };
+        return next === d.candles ? d : { ...d, candles: next };
       });
     }, setLiveStatus, route);
   }, [adapter, live, source, route, tf, key, data.key]);
@@ -223,6 +226,18 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || source !== 'currency_derived')}
       {chip('Reload', null, () => setReload((v) => v + 1))}
     </div>
+    {metadata && <div className="ec-source-meta" aria-live="polite">
+      <div className="ec-source-meta-line">
+        <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}</span>
+        <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
+        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
+        <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
+      </div>
+      {metadata.source_semantics?.price && <p>{metadata.source_semantics.price}</p>}
+      {metadata.source_semantics?.high_low_semantics && <p>{metadata.source_semantics.high_low_semantics}</p>}
+      {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}
+      {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
+    </div>}
     <div className="ec-bar" aria-label="Tools">
       {chip('Zoom in', null, () => zoom(0.7))}
       {chip('Zoom out', null, () => zoom(1.4))}
@@ -235,7 +250,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {chip('Clear', null, () => setDrawings([]), !drawings.length)}
       {chip(big ? 'Close big chart' : 'Big chart', big, () => setBig(!big))}
     </div>
-    <div className="ec-bar" aria-label="Indicators">{(Object.keys(NAMES) as (keyof Toggles)[]).map((k) => chip(NAMES[k], on[k], () => toggle(k)))}</div>
+    <div className="ec-bar" aria-label="Indicators">{(Object.keys(NAMES) as (keyof Toggles)[]).map((k) => chip(k === 'ticks' && !hasTickCounts ? 'Ticks (not supplied)' : NAMES[k], on[k], () => toggle(k), k === 'ticks' && !hasTickCounts))}</div>
 
     <div className="ec-main">
       <section className="ec-card">

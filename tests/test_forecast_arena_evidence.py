@@ -291,9 +291,39 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         store.remote = ("https://example.supabase.co", "server-secret")
         response = Mock()
         response.json.return_value = []
-        with patch("requests.post", return_value=response):
-            with self.assertRaisesRegex(RuntimeError, "arena_supabase_insert_not_confirmed"):
-                store.insert({"id": "missing-row"})
+        with patch("requests.post", return_value=response), \
+             patch("requests.get", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "arena_forecast_insert_not_confirmed"):
+                store.insert({
+                    "id": "missing-row",
+                    "timeframe": "H1",
+                    "horizon_bars": 72,
+                    "origin_candle_open_utc": self.as_of.isoformat(),
+                    "source": "Twelve Data",
+                })
+
+    def test_concurrent_arena_origin_insert_reuses_the_first_immutable_vintage(self):
+        from unittest.mock import Mock
+        store = object.__new__(ArenaStore)
+        store.remote = ("https://example.supabase.co", "server-secret")
+        conflict_response = Mock()
+        conflict_response.json.return_value = []
+        conflict_response.raise_for_status.return_value = None
+        existing = {
+            "id": "first-cycle",
+            "payload": {"cycle_id": "first-cycle", "frozen": True},
+        }
+        with patch("requests.post", return_value=conflict_response), \
+             patch.object(store, "get_by_origin", return_value=existing):
+            saved = store.insert({
+                "id": "second-cycle",
+                "timeframe": "H1",
+                "horizon_bars": 72,
+                "origin_candle_open_utc": self.as_of.isoformat(),
+                "source": "Twelve Data",
+            })
+        self.assertEqual(saved["id"], "first-cycle")
+        self.assertTrue(saved["payload"]["frozen"])
 
     def test_combination_renormalises_only_available_components(self):
         distributions = {

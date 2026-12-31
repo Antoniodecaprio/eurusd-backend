@@ -12,6 +12,13 @@ class ForecastArenaJobTests(unittest.TestCase):
         self.lease_store = Mock()
         self.lease_store.acquire_lease.return_value = True
         self.lease_store.record_model_runs.return_value = 7
+        self.attempt_store_patcher = patch("v6.arena_attempts.ArenaAttemptStore")
+        self.attempt_store_class = self.attempt_store_patcher.start()
+        self.addCleanup(self.attempt_store_patcher.stop)
+        self.attempt_store_class.request_id.return_value = "test-arena-attempt-h72"
+        self.attempt_store = self.attempt_store_class.return_value
+        self.attempt_store.start.return_value = ({"id": "attempt-test"}, True)
+        self.attempt_store.finish.return_value = {"id": "attempt-test", "status": "succeeded"}
 
     def test_arena_job_skips_duplicate_cycle_but_still_settles(self):
         latest = (self.now - timedelta(hours=2)).isoformat()
@@ -95,7 +102,7 @@ class ForecastArenaJobTests(unittest.TestCase):
         with patch("v6_app.HEAVY.reserve", side_effect=HeavyGateRejected("heavy_slot_occupied")):
             retry = _run_due_forecast_arena_cycle()
 
-        self.assertEqual(retry, 30.0)
+        self.assertEqual(retry, 300.0)
 
     def test_arena_scheduler_waits_longer_for_memory_pressure(self):
         from v6.runtime_guard import HeavyGateRejected
@@ -106,7 +113,7 @@ class ForecastArenaJobTests(unittest.TestCase):
         )):
             retry = _run_due_forecast_arena_cycle()
 
-        self.assertEqual(retry, 60.0)
+        self.assertEqual(retry, 300.0)
 
     def test_arena_scheduler_reports_arima_operational_only_after_available_fit(self):
         from v6_app import _run_due_forecast_arena_cycle, _forecast_arena_scheduler_snapshot

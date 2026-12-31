@@ -143,11 +143,11 @@ class ArenaAttemptStore:
         try:
             inserted = self._request(
                 "POST",
-            params={"on_conflict": "request_id"},
-            headers={
-                "Content-Type": "application/json",
-                "Prefer": "resolution=ignore-duplicates,return=representation",
-            },
+                params={"on_conflict": "request_id"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Prefer": "resolution=ignore-duplicates,return=representation",
+                },
                 json=record,
             ) or []
             if inserted:

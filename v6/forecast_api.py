@@ -1049,6 +1049,16 @@ def arena_run(
                 "horizon_bars": horizon_bars,
             },
         )
+        if not attempt_terminal:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "status": "forecast_recorded_attempt_terminal_unconfirmed",
+                    "cycle_id": cycle_id,
+                    "next_action": "Retry with a new request ID; the immutable forecast origin will be reused.",
+                },
+                headers={"Retry-After": "30"},
+            )
 
         intelligence_status["macro_source_series_memory_status"] = result.get("macro_source_series_memory_status", "not_available")
         intelligence_status["macro_source_series_snapshot_ids"] = result.get("macro_source_series_snapshot_ids", [])

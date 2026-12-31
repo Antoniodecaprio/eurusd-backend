@@ -110,7 +110,6 @@ def persist_tick_quotes(
         "status": "saved_or_existing" if saved else "not_confirmed",
         "snapshot_id": snapshot["snapshot_id"],
         "series_id": snapshot["series_id"],
-        "series_kind": series_kind,
         "rows": len(records),
         "provider": provider,
     }
@@ -209,6 +208,7 @@ def persist_synthetic_candles(
         "status": "saved_or_existing" if saved else "not_confirmed",
         "snapshot_id": snapshot["snapshot_id"],
         "series_id": snapshot["series_id"],
+        "series_kind": series_kind,
         "rows": len(records),
         "model_eligible_rows": sum(row.get("model_eligible") is True for row in records),
     }

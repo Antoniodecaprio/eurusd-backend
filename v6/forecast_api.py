@@ -1006,7 +1006,7 @@ def arena_run(
             )
             raise HTTPException(
                 status_code=503,
-                detail={"status": "deferred", **rejection.payload},
+                detail={**rejection.payload, "cycle_attempt_status": "deferred"},
                 headers={"Retry-After": str(rejection.retry_after)},
             ) from rejection
         forecast_payload = result.get("forecast") or {}

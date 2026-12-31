@@ -197,7 +197,7 @@ class ArenaStore:
         rows = response.json()
         return rows[0] if rows else None
 
-    def insert(self, record: dict[str, Any]) -> None:
+    def insert(self, record: dict[str, Any]) -> dict[str, Any]:
         import requests
         url, key = self.remote
         response = requests.post(
@@ -212,8 +212,17 @@ class ArenaStore:
         )
         response.raise_for_status()
         inserted = response.json()
-        if not isinstance(inserted, list) or len(inserted) != 1 or inserted[0].get("id") != record["id"]:
-            raise RuntimeError("arena_forecast_origin_horizon_already_persisted_or_insert_unconfirmed")
+        if isinstance(inserted, list) and len(inserted) == 1:
+            return inserted[0]
+        # A concurrent runner may have inserted the unique origin after our
+        # pre-insert check. Re-read and reuse that frozen vintage.
+        existing = self.get_by_origin(
+            str(record["timeframe"]), int(record["horizon_bars"]),
+            str(record["origin_candle_open_utc"]), str(record["source"]),
+        )
+        if existing:
+            return existing
+        raise RuntimeError("arena_forecast_insert_not_confirmed")
 
     def pending(self, now: datetime) -> list[dict[str, Any]]:
         import requests
@@ -1865,7 +1874,15 @@ def run_forecast_cycle(
             "record_id": existing.get("id"),
             "note": "A concurrent runner committed this origin first; its immutable forecast was reused.",
         }
-    store.insert(record)
+    saved = store.insert(record)
+    if saved.get("id") != payload["cycle_id"]:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": saved.get("payload") or {},
+            "record_id": saved.get("id"),
+            "note": "A concurrent runner committed this immutable origin first; its stored vintage was reused.",
+        }
 
     return {
         "status": "recorded",

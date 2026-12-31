@@ -1079,11 +1079,14 @@ def arena_settle(x_arena_cron_secret: Optional[str] = Header(None)):
 def arena_history_endpoint(
     days: int = Query(28, ge=1, le=365),
     limit: int = Query(500, ge=1, le=2000),
+    horizon_bars: Optional[int] = Query(None, ge=24, le=72),
 ):
-    """Return immutable six-hour forecast vintages and their matured outcomes."""
+    """Return immutable forecast vintages, optionally for one exact H1 horizon."""
     from .forecast_arena import arena_history
+    if horizon_bars is not None and horizon_bars not in (24, 72):
+        raise HTTPException(status_code=400, detail="horizon_bars must be 24 or 72")
     try:
-        return arena_history(days, limit)
+        return arena_history(days, limit, horizon_bars)
     except Exception as exc:
         logger.exception("Forecast Arena history failed")
         raise HTTPException(status_code=502, detail=f"Forecast history failed: {type(exc).__name__}") from exc
@@ -1093,11 +1096,14 @@ def arena_history_endpoint(
 def arena_leaderboard_endpoint(
     days: int = Query(28, ge=1, le=365),
     limit: int = Query(1000, ge=1, le=5000),
+    horizon_bars: int = Query(72, ge=24, le=72),
 ):
-    """Compare matured standalone and supplementary model results."""
+    """Compare matured model results for one independent H1 horizon."""
+    if horizon_bars not in (24, 72):
+        raise HTTPException(status_code=400, detail="horizon_bars must be 24 or 72")
     from .forecast_arena import arena_leaderboard
     try:
-        return arena_leaderboard(days, limit)
+        return arena_leaderboard(days, limit, horizon_bars)
     except Exception as exc:
         logger.exception("Forecast Arena leaderboard failed")
         raise HTTPException(status_code=502, detail=f"Forecast leaderboard failed: {type(exc).__name__}") from exc

@@ -111,6 +111,7 @@ class V6ApiTests(unittest.TestCase):
         with patch.dict("os.environ", {"V6_ARENA_CRON_SECRET": "test-secret"}):
             self.assertEqual(self.client.post("/v6/arena/run").status_code, 401)
             self.assertEqual(self.client.post("/v6/arena/settle").status_code, 401)
+            self.assertEqual(self.client.post("/v6/chart-range/run").status_code, 401)
             headers = {"X-Arena-Cron-Secret": "wrong"}
             self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
             headers = {"X-Arena-Cron-Secret": "test-secret"}
@@ -132,6 +133,14 @@ class V6ApiTests(unittest.TestCase):
                 self.assertEqual(response.json()["attempt"]["status"], "succeeded")
                 fake_lease_store.acquire_lease.assert_called_once()
                 fake_lease_store.release_lease.assert_called_once()
+            with patch("v6.chart_range_job.run_scheduled_chart_range_cycle", return_value={
+                "status": "complete",
+                "scheduled_only": True,
+                "sources": {},
+            }):
+                range_response = self.client.post("/v6/chart-range/run", headers=headers)
+            self.assertEqual(range_response.status_code, 200)
+            self.assertTrue(range_response.json()["scheduled_only"])
 
     def test_aire_reflection_schedule_is_due_when_no_current_day_report_exists(self):
         from datetime import datetime, timezone

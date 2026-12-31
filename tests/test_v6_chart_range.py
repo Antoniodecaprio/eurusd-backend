@@ -8,6 +8,8 @@ from v6.chart_range import (
     calculate_likely_range,
     future_times,
     journal_and_score,
+    saved_range_summary,
+    _interval_score,
 )
 
 
@@ -94,6 +96,35 @@ class ChartRangeTests(unittest.TestCase):
         self.assertFalse(result["trading_enabled"])
         self.assertEqual(result["range_type"], "no_drift")
         self.assertEqual(result["centre_method"], "current_completed_candle_close")
+
+    def test_no_drift_interval_score_rewards_coverage_and_penalises_misses(self):
+        inside = _interval_score(1.09, 1.11, 1.10, 0.10)
+        outside = _interval_score(1.09, 1.11, 1.12, 0.10)
+        wider = _interval_score(1.08, 1.12, 1.10, 0.10)
+        self.assertGreater(outside, inside)
+        self.assertGreater(wider, inside)
+
+    def test_saved_range_summary_is_read_only(self):
+        provider_key = {
+            "provider": "currency_derived",
+            "route": "GBP",
+            "history_mode": "biquote",
+            "timeframe": "H1",
+        }
+        store = FakeRangeStore([{
+            "id": "range-saved",
+            **provider_key,
+            "origin_candle_open_utc": "2026-12-30T10:00:00+00:00",
+            "issued_at": "2026-12-30T10:01:00+00:00",
+            "target_candle_open_utc": "2026-12-31T10:00:00+00:00",
+            "horizon_bars": 24,
+            "range_points": [{"time": "2026-12-31T10:00:00+00:00", "median": 1.1}],
+        }])
+        result = saved_range_summary(**provider_key, store=store)
+        self.assertEqual(result["range_record_id"], "range-saved")
+        self.assertEqual(result["forecasting_trigger"], "scheduled_closed_candle_job_only")
+        self.assertEqual(store.insert_calls, 0)
+        self.assertEqual(store.score_calls, [])
 
     def test_future_times_skip_weekend_closure(self):
         friday = datetime(2026, 12, 4, 21, tzinfo=timezone.utc).isoformat()

@@ -244,7 +244,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
             slot = now.replace(hour=(now.hour // 6) * 6, minute=0, second=0, microsecond=0)
             store = ArenaAttemptStore()
             request_id = ArenaAttemptStore.request_id(
-                f"render-scheduler-controller-{slot.strftime('%Y%m%dT%H%MZ')}",
+                f"render-scheduler-controller-{now.strftime('%Y%m%dT%H%M%S%fZ')}",
                 "render_process_scheduler_controller",
                 72,
             )
@@ -256,7 +256,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
                 lease_key="arena-forecast-cycle",
             )
             if created:
-                store.finish(
+                terminal = store.finish(
                     str(attempt["id"]),
                     status,
                     error_type=error_type,
@@ -264,6 +264,8 @@ def _run_due_forecast_arena_cycle() -> float | None:
                     failure_reason=reason[:160],
                     details={"recorded_before_model_execution": True, "scheduler_slot_utc": slot.isoformat()},
                 )
+                if not terminal:
+                    logger.error("Forecast Arena controller attempt terminal write was not confirmed")
         except Exception:
             logger.exception("Could not persist pre-lease Forecast Arena scheduler attempt")
 

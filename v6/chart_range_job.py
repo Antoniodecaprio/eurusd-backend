@@ -94,7 +94,7 @@ def run_scheduled_chart_range_cycle() -> dict[str, Any]:
     results: dict[str, Any] = {}
 
     try:
-        biquote = _biquote_gbp_rows(5000)
+        biquote = _biquote_gbp_rows(1000)
         results["currency_derived_biquote_gbp_h1"] = journal_and_score(
             biquote,
             provider="currency_derived",
@@ -110,7 +110,7 @@ def run_scheduled_chart_range_cycle() -> dict[str, Any]:
         }
 
     try:
-        twelve_rows, metadata = _twelve_data_h1_rows(5000)
+        twelve_rows, metadata = _twelve_data_h1_rows(1000)
         if metadata.get("status") in {"not_configured", "source_mismatch"}:
             results["twelve_data_h1"] = {
                 "status": metadata["status"],

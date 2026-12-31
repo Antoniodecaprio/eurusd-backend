@@ -873,7 +873,7 @@ def outcome_validation(
 
 @router.post("/v6/arena/run")
 def arena_run(
-    horizon_bars: int = Query(72, ge=24, le=72),
+    horizon_bars: int = 72,
     x_arena_cron_secret: Optional[str] = Header(None),
     x_arena_request_id: Optional[str] = Header(None),
 ):

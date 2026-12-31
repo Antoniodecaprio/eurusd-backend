@@ -36,9 +36,10 @@ export interface EurUsdChartProps {
   timeZoneLabel?: string;
   storageKey?: string;
   refreshSignal?: number;
+  onAnalysis?: (metadata: ChartSourceMetadata | null) => void;
 }
 
-export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0 }: EurUsdChartProps) {
+export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0, onAnalysis }: EurUsdChartProps) {
   const [settings, setSettings] = useState(() => {
     const saved = load<{ source?: string; route?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
     return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
@@ -97,14 +98,14 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   useEffect(() => {
     const abort = new AbortController();
     const timeout = window.setTimeout(() => abort.abort(new Error('The data service took too long to reply')), 90000);
-    setError(''); setReplay(null); setQuote(null); setPending(null);
+    setError(''); setReplay(null); setQuote(null); setPending(null); onAnalysis?.(null);
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
     adapter.getCandles(source, tf, abort.signal, route)
-      .then((rows) => { setData({ key, candles: rows, metadata: (rows as CandleSeries).metadata }); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
-      .catch((e: unknown) => { const reason = abort.signal.reason; if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
+      .then((rows) => { const sourceMetadata = (rows as CandleSeries).metadata; setData({ key, candles: rows, metadata: sourceMetadata }); onAnalysis?.(sourceMetadata ?? null); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
+      .catch((e: unknown) => { onAnalysis?.(null); const reason = abort.signal.reason; if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
       .finally(() => window.clearTimeout(timeout));
     return () => { window.clearTimeout(timeout); abort.abort(); };
-  }, [adapter, source, route, tf, key, reload, refreshSignal]);
+  }, [adapter, source, route, tf, key, reload, refreshSignal, onAnalysis]);
 
   // optional server forecast and events
   useEffect(() => {

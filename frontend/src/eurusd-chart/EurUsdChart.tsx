@@ -37,9 +37,10 @@ export interface EurUsdChartProps {
   storageKey?: string;
   refreshSignal?: number;
   onAnalysis?: (metadata: ChartSourceMetadata | null) => void;
+  onLoading?: (loading: boolean) => void;
 }
 
-export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0, onAnalysis }: EurUsdChartProps) {
+export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0, onAnalysis, onLoading }: EurUsdChartProps) {
   const [settings, setSettings] = useState(() => {
     const saved = load<{ source?: string; route?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
     return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
@@ -65,6 +66,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const geometry = useRef<Geometry | null>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef({ x: 0, end: 0, bars: 100, dist: 0, moved: false });
+  const requestSequence = useRef(0);
 
   const key = `${source}:${route}:${tf}`;
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
@@ -125,16 +127,25 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
 
   // candles
   useEffect(() => {
+    const requestId = ++requestSequence.current;
     const abort = new AbortController();
+    onLoading?.(true);
     const timeout = window.setTimeout(() => abort.abort(new Error('The data service took too long to reply')), 90000);
     setError(''); setReplay(null); setQuote(null); setPending(null); onAnalysis?.(null);
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
     adapter.getCandles(source, tf, abort.signal, route)
       .then((rows) => { const sourceMetadata = (rows as CandleSeries).metadata; setData({ key, candles: rows, metadata: sourceMetadata }); onAnalysis?.(sourceMetadata ?? null); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
       .catch((e: unknown) => { const reason = abort.signal.reason; if (abort.signal.aborted && (!reason || (reason instanceof Error && reason.name === 'AbortError'))) return; onAnalysis?.(null); if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
-      .finally(() => window.clearTimeout(timeout));
-    return () => { window.clearTimeout(timeout); abort.abort(); };
-  }, [adapter, source, route, tf, key, reload, refreshSignal, onAnalysis]);
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (requestSequence.current === requestId) onLoading?.(false);
+      });
+    return () => {
+      window.clearTimeout(timeout);
+      abort.abort();
+      if (requestSequence.current === requestId) onLoading?.(false);
+    };
+  }, [adapter, source, route, tf, key, reload, refreshSignal, onAnalysis, onLoading]);
 
   // optional server forecast and events
   useEffect(() => {

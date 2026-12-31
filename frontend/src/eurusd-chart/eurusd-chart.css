@@ -19,7 +19,7 @@
 .ec-pad{padding:12px}
 .ec-read{display:flex;flex-wrap:wrap;gap:2px 12px;align-content:center;min-height:56px;padding:8px 10px;border-bottom:1px solid var(--ec-line);font:12px var(--ec-mono)}
 .ec-when{width:100%}
-.ec-stage{position:relative;height:640px}
+.ec-stage{position:relative;height:720px}
 .ec-canvas{display:block;width:100%;height:100%;touch-action:pan-y;cursor:crosshair;user-select:none;-webkit-user-select:none}
 .ec-error{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;text-align:center;padding:20px}
 .ec-replay{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-top:1px solid var(--ec-line)}
@@ -32,7 +32,7 @@
 .ec-big{position:fixed;inset:0;z-index:1000;border-radius:0;overflow:auto;padding:max(8px,env(safe-area-inset-top)) 8px max(8px,env(safe-area-inset-bottom))}
 .ec-big .ec-main{grid-template-columns:1fr}.ec-big .ec-side{display:none}.ec-big .ec-stage{height:max(380px,calc(100dvh - 330px))}
 @media (max-width:1100px){.ec-main{grid-template-columns:1fr}}
-@media (max-width:600px){.ec{padding:6px}.ec-stage{height:480px}.ec-price{font-size:22px}}
+@media (max-width:600px){.ec{padding:6px}.ec-stage{height:560px}.ec-price{font-size:22px}}
 @media (max-height:500px){.ec-stage,.ec-big .ec-stage{height:max(300px,85dvh)}}
 
 /* Source provenance and exact history coverage returned by the selected V6 provider. */

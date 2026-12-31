@@ -6,6 +6,7 @@ make overlap and process interruption auditable.
 """
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -16,7 +17,13 @@ from .market_cache import fetch_timeframe
 ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"
 
 
-def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
+def run_once(
+    now: datetime | None = None,
+    horizon_bars: int = 72,
+    *,
+    runner: str = "github_actions",
+    request_id: str | None = None,
+) -> dict:
     """Settle mature vintages, then issue an immutable 24- or 72-bar cycle."""
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -29,10 +36,10 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
 
     from .arena_attempts import ArenaAttemptStore
     attempt_store = ArenaAttemptStore()
-    request_id = ArenaAttemptStore.request_id(None, "render_process_scheduler", horizon)
+    durable_request_id = ArenaAttemptStore.request_id(request_id, runner, horizon)
     attempt, is_new_attempt = attempt_store.start(
-        request_id=request_id,
-        runner="render_process_scheduler",
+        request_id=durable_request_id,
+        runner=runner,
         horizon_bars=horizon,
         timeframe="H1",
         lease_key=ARENA_JOB_LEASE_KEY,
@@ -174,7 +181,7 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 str(attempt["id"]), "failed",
                 error_type=type(exc).__name__,
                 error_message=str(exc)[:500],
-                failure_reason="render_process_arena_cycle_failed",
+                failure_reason="arena_cycle_failed",
                 details={"horizon_bars": horizon},
             )
             if not terminal:
@@ -196,9 +203,40 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 pass
 
 
-def main() -> None:
-    print(run_once())
+def main(argv: list[str] | None = None) -> int:
+    """Run a bounded Arena cycle with log output restricted to safe metadata."""
+    parser = argparse.ArgumentParser(description="Run one EUR/USD Forecast Arena cycle.")
+    parser.add_argument("--horizon-bars", type=int, choices=(24, 72), required=True)
+    parser.add_argument("--runner", default="github_actions")
+    parser.add_argument("--request-id", default=None)
+    args = parser.parse_args(argv)
+
+    try:
+        result = run_once(
+            horizon_bars=args.horizon_bars,
+            runner=args.runner,
+            request_id=args.request_id,
+        )
+        status = str(result.get("job_status") or "unknown")
+        if status == "duplicate_attempt_ignored":
+            if result.get("attempt_status") == "succeeded":
+                print(f"Forecast Arena H1/{args.horizon_bars}: duplicate successful attempt reused.")
+                return 0
+            raise RuntimeError("duplicate_attempt_not_successful")
+        if status == "skipped_existing_lease":
+            raise RuntimeError("arena_cycle_lease_already_held")
+        if status not in {
+            "issued", "already_recorded", "settled_only_no_new_cycle_due",
+        }:
+            raise RuntimeError("arena_cycle_terminal_status_not_successful")
+        print(f"Forecast Arena H1/{args.horizon_bars}: {status}.")
+        return 0
+    except Exception as exc:
+        # Do not print exception text or traceback: provider errors can embed
+        # request details. The attempt ledger stores a bounded failure record.
+        print(f"Forecast Arena H1/{args.horizon_bars}: failed ({type(exc).__name__}).")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

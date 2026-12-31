@@ -23,12 +23,18 @@ alter table public.arena_forecasts
   add column if not exists horizon_bars integer not null default 72,
   add column if not exists origin_candle_open_utc timestamptz;
 
+-- Preserve pre-existing source labels and make the source key non-null so
+-- PostgREST can target the non-partial unique index via on_conflict.
+update public.arena_forecasts set source = 'unknown' where source is null;
+alter table public.arena_forecasts alter column source set default 'unknown';
+alter table public.arena_forecasts alter column source set not null;
+
 create index if not exists arena_forecasts_horizon_issued_idx
   on public.arena_forecasts (horizon_bars, issued_at desc);
 
-create unique index if not exists arena_forecasts_origin_horizon_source_uidx
-  on public.arena_forecasts (timeframe, horizon_bars, origin_candle_open_utc, source)
-  where origin_candle_open_utc is not null and source is not null;
+drop index if exists public.arena_forecasts_origin_horizon_source_uidx;
+create unique index arena_forecasts_origin_horizon_source_uidx
+  on public.arena_forecasts (timeframe, horizon_bars, origin_candle_open_utc, source);
 
 -- Durable attempt ledger. A row is committed before acquiring a lease or
 -- starting model work; stale running rows are converted to explicit failures

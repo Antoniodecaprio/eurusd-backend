@@ -38,7 +38,13 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
         lease_key=ARENA_JOB_LEASE_KEY,
     )
     if not is_new_attempt:
-        return {"job_status": "duplicate_attempt_ignored", "attempt_id": attempt.get("id")}
+        return {
+            "job_status": "duplicate_attempt_ignored",
+            "attempt_id": attempt.get("id"),
+            "attempt_status": attempt.get("status"),
+            "cycle_id": attempt.get("cycle_id"),
+            "horizon_bars": horizon,
+        }
 
     lease_store = None
     owner_token = uuid4().hex
@@ -46,11 +52,13 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
     try:
         lease_store = AIREStore()
         if not lease_store.acquire_lease(ARENA_JOB_LEASE_KEY, owner_token, lease_seconds=600):
-            attempt_store.finish(
+            terminal = attempt_store.finish(
                 str(attempt["id"]), "skipped_existing_lease",
                 failure_reason="another_arena_cycle_holds_the_lease",
                 details={"lease_was_acquired": False, "horizon_bars": horizon},
             )
+            if not terminal:
+                raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
             return {
                 "job_status": "skipped_existing_lease",
                 "reason": "another_arena_cycle_holds_the_lease",
@@ -90,7 +98,7 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 current - parsed.astimezone(timezone.utc) < timedelta(hours=6)
                 and arima_is_current_and_healthy
             ):
-                attempt_store.finish(
+                terminal = attempt_store.finish(
                     str(attempt["id"]), "succeeded",
                     cycle_id=str(latest_cycle_id) if latest_cycle_id else None,
                     details={
@@ -100,6 +108,8 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                         "reason": "six_hour_cycle_not_due",
                     },
                 )
+                if not terminal:
+                    raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
                 return {
                     "job_status": "settled_only_no_new_cycle_due",
                     "latest_issued_at": latest,
@@ -130,7 +140,7 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
         except Exception as telemetry_exc:
             telemetry_reason = type(telemetry_exc).__name__
 
-        attempt_store.finish(
+        terminal = attempt_store.finish(
             str(attempt["id"]), "succeeded",
             cycle_id=str(cycle_id),
             origin_candle_open_utc=forecast.get("origin_candle_open_utc"),
@@ -142,6 +152,8 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 "aire_telemetry_expected_count": expected_count,
             },
         )
+        if not terminal:
+            raise RuntimeError("arena_attempt_terminal_update_not_confirmed")
         return {
             "job_status": "issued" if result.get("status") != "already_recorded" else "already_recorded",
             "cycle_id": cycle_id,

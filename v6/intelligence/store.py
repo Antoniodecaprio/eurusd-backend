@@ -183,7 +183,7 @@ class IntelligenceStore:
         *,
         symbol: str = "EUR/USD",
         timeframe: str,
-        provider_families: tuple[str, ...] = ("twelve_data", "oanda_v20", "yahoo_finance"),
+        provider_families: tuple[str, ...] = ("twelve_data", "dukascopy", "yahoo_finance"),
     ) -> dict[str, Any] | None:
         """Load the most recent durable candle snapshot for provider outage fallback."""
         params = {

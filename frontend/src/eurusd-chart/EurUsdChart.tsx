@@ -165,7 +165,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const liveCompatible = source === 'currency_derived'
     && historyMode === 'biquote'
     && metadata?.provider_family === 'currency_derived_biquote'
-    && metadata.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
+    && metadata?.route === route
+    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
   useEffect(() => {
     if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
       if (live && !liveCompatible) setLiveStatus('Live updates are disabled for the selected historical component-BID series');

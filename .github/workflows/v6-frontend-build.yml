@@ -141,32 +141,7 @@ jobs:
             echo "Verified $route isolated Dukascopy component-history lineage (chart/reference only)."
           done
 
-          # Direct source selection must never substitute another provider.
-          for provider in twelve_data dukascopy; do
-            body_file="$(mktemp)"
-            http_code="$(curl --silent --show-error --max-time 90 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" -o "$body_file" -w '%{http_code}' "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?provider=$provider&timeframe=H1&limit=100" || true)"
-            if [ "$http_code" = "200" ]; then
-              if ! jq -e --arg expected "$provider" '
-                .status == "available" and
-                .provider_selection == $expected and
-                .provider_family == $expected and
-                (.candles | type == "array" and length > 0) and
-                (.trading_enabled == false)
-              ' "$body_file" >/dev/null; then
-                echo "::error::$provider returned HTTP 200 without its own source-specific completed candles."
-                cat "$body_file"
-                rm -f "$body_file"
-                exit 1
-              fi
-              echo "Verified $provider source returns its own completed candles."
-            else
-              echo "::error::$provider source validation returned HTTP $http_code; refusing to deploy a chart with an unverified source selector."
-              cat "$body_file"
-              rm -f "$body_file"
-              exit 1
-            fi
-            rm -f "$body_file"
-          done
+          # Direct provider lineage and depth are checked together in the single 5,000-bar request below.
 
           # Request up to 5,000 H1 candles. Validate actual count and aligned indicator rows;
           # do not require an artificial 4,500-bar minimum or pad a shorter archive.
@@ -178,9 +153,19 @@ jobs:
             if [ "$provider" = "currency_derived" ]; then
               query="$query&route=GBP&history_mode=component_history"
             fi
-            http_code="$(curl --silent --show-error --max-time 120 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" -o "$body_file" -w '%{http_code}' "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?$query" || true)"
+            http_code="000"
+            for attempt in 1 2 3; do
+              http_code="$(curl --silent --show-error --max-time 120 -H "X-V6-Synthetic-Key: $V6_SYNTHETIC_API_KEY" -o "$body_file" -w '%{http_code}' "$V6_BACKEND_URL/v6/synthetic-fx/chart-analysis?$query" || true)"
+              if [ "$http_code" = "200" ]; then break; fi
+              if [ "$http_code" = "503" ] && grep -qi "cooldown active" "$body_file"; then
+                echo "$provider is under its local provider cooldown; waiting 35 seconds before retry $attempt/3."
+                sleep 35
+                continue
+              fi
+              break
+            done
             if [ "$http_code" != "200" ]; then
-              echo "::error::$provider deep-history request returned HTTP $http_code."
+              echo "::error::$provider deep-history request returned HTTP $http_code after retry policy."
               cat "$body_file"
               rm -f "$body_file"
               exit 1

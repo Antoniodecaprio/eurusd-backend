@@ -16,6 +16,7 @@ from .synthetic_fx import FXQuote
 
 RAW_TICK_SERIES_PREFIX = "BIQUOTE_TICK:"
 SYNTHETIC_CANDLE_SERIES_PREFIX = "SYNTHETIC_EURUSD:"
+SYNTHETIC_COMPONENT_HISTORY_SERIES_PREFIX = "SYNTHETIC_EURUSD_COMPONENT_HISTORY:"
 SYNTHETIC_CLOSE_SERIES_PREFIX = "SYNTHETIC_EURUSD_CLOSE:"
 
 
@@ -109,6 +110,7 @@ def persist_tick_quotes(
         "status": "saved_or_existing" if saved else "not_confirmed",
         "snapshot_id": snapshot["snapshot_id"],
         "series_id": snapshot["series_id"],
+        "series_kind": series_kind,
         "rows": len(records),
         "provider": provider,
     }
@@ -120,12 +122,19 @@ def persist_synthetic_candles(
     candles: Iterable[dict[str, Any]],
     *,
     provider: str = "synthetic_fx_engine_v1",
+    series_kind: str = "biquote",
     store: IntelligenceStore | None = None,
 ) -> dict[str, Any]:
     route = str(route_name).strip().upper()
     tf = str(timeframe).strip().upper()
     if route not in {"GBP", "JPY", "CHF", "DIRECT"} or tf not in {"M15", "H1", "H4", "D1"}:
         raise ValueError("unsupported synthetic or direct reference route/timeframe")
+    prefixes = {
+        "biquote": SYNTHETIC_CANDLE_SERIES_PREFIX,
+        "component_history": SYNTHETIC_COMPONENT_HISTORY_SERIES_PREFIX,
+    }
+    if series_kind not in prefixes:
+        raise ValueError("series_kind must be biquote or component_history")
     records = [dict(row) for row in candles]
     bucket_seconds = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[tf]
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -192,7 +201,7 @@ def persist_synthetic_candles(
             row["model_eligible"] = False
             row["forecast_feature_eligible"] = False
     snapshot = _content_snapshot(
-        f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}", provider, records
+        f"{prefixes[series_kind]}{route}:{tf}", provider, records
     )
     target = store or IntelligenceStore(request_timeout=8.0)
     saved = bool(target.save_source_series_snapshot(snapshot))
@@ -378,6 +387,7 @@ def load_synthetic_candles(
     *,
     limit: int = 50,
     model_eligible_only: bool = False,
+    series_kind: str = "biquote",
     store: IntelligenceStore | None = None,
 ) -> list[dict[str, Any]]:
     """Load the newest candle revisions without allowing quality downgrades.
@@ -390,7 +400,13 @@ def load_synthetic_candles(
     """
     route = str(route_name).strip().upper()
     tf = str(timeframe).strip().upper()
-    series_id = f"{SYNTHETIC_CANDLE_SERIES_PREFIX}{route}:{tf}"
+    prefixes = {
+        "biquote": SYNTHETIC_CANDLE_SERIES_PREFIX,
+        "component_history": SYNTHETIC_COMPONENT_HISTORY_SERIES_PREFIX,
+    }
+    if series_kind not in prefixes:
+        raise ValueError("series_kind must be biquote or component_history")
+    series_id = f"{prefixes[series_kind]}{route}:{tf}"
     requested = max(1, min(int(limit), 5000))
     page_size = 100
     max_snapshots = 5000

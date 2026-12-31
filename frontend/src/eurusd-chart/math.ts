@@ -95,7 +95,6 @@ function profile(x: Context, end: number) {
   if (x.tf === 'D1') return Array<number>(24).fill(1);
   const last = Math.max(1, Math.min(end, x.candles.length - 1));
   const first = Math.max(1, last - 4000);
-  const length = last - first + 1;
   const all = x.totalSum[last + 1] - x.totalSum[first];
   const n = x.totalCount[last + 1] - x.totalCount[first];
   return Array.from({ length: 24 }, (_, h) => {
@@ -109,9 +108,10 @@ function profile(x: Context, end: number) {
 function spread(x: Context, i: number, h: number, prof: number[]) {
   let v = 0, w = 0;
   for (let k = Math.max(1, i - 60); k <= i; k++) { v = 0.94 * v + 0.06 * (x.ret[k] / prof[x.hour[k]]) ** 2; w = 0.94 * w + 0.06; }
+  // Forecast the future bar calendar from the origin. Do not inspect actual
+  // future candle timestamps (holidays/gaps) when scoring historical origins.
   let ahead = 0;
-  if (i + h < x.candles.length) for (let k = i + 1; k <= i + h; k++) ahead += prof[x.hour[k]] ** 2;
-  else for (const t of futureTimes(x.candles[i].time, x.tf, h)) ahead += prof[hourOf(t)] ** 2;
+  for (const t of futureTimes(x.candles[i].time, x.tf, h)) ahead += prof[hourOf(t)] ** 2;
   return Math.max(Math.sqrt((w ? v / w : 0) * ahead), PIP / 10);
 }
 const quantile = (a: number[], p: number) => { const k = (a.length - 1) * p, f = Math.floor(k); return a[f] + (a[Math.min(f + 1, a.length - 1)] - a[f]) * (k - f); };

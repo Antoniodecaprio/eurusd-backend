@@ -284,7 +284,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         else {
           const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
           const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
-          setView(clampView(n + 2, days * barsPerDay + 2));
+          setView(clampView(n, days * barsPerDay));
         }
       }, n === 0))}
     </div>

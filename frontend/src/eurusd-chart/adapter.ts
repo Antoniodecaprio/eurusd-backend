@@ -1,4 +1,4 @@
-import type { Candle, CandleSeries, ChartDataAdapter, Forecast, Timeframe } from './types';
+import type { Candle, CandleOHLC, CandleSeries, ChartDataAdapter, ChartSourceMetadata, Forecast, Timeframe } from './types';
 
 type Json = Record<string, any>;
 export const SECONDS: Record<Timeframe, number> = { M15: 900, H1: 3600, H4: 14400, D1: 86400 };
@@ -19,10 +19,27 @@ export function cleanCandles(rows: Json[]): Candle[] {
     const [o, h, l, c] = [r.open, r.high, r.low, r.close].map(Number);
     if (!Number.isFinite(t) || ![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
     if (h < Math.max(o, c, l) || l > Math.min(o, c, h)) continue;
+    const readSide = (side: 'bid' | 'ask'): CandleOHLC | undefined => {
+      const values = ['open', 'high', 'low', 'close'].map((part) => Number(r[`${side}_${part}`]));
+      if (!values.every((value) => Number.isFinite(value) && value > 0)) return undefined;
+      const [so, sh, sl, sc] = values;
+      if (sh < Math.max(so, sc, sl) || sl > Math.min(so, sc, sh)) return undefined;
+      return { open: so, high: sh, low: sl, close: sc };
+    };
+    const bid = readSide('bid');
+    const ask = readSide('ask');
+    // Keep BID/ASK together. A one-sided or malformed pair is not presented
+    // as a complete synthetic bid/ask history.
+    const compatibleSides = bid && ask && (
+      ask.open >= bid.open && ask.high >= bid.high &&
+      ask.low >= bid.low && ask.close >= bid.close
+    );
     const ticks = Number(r.quote_updates ?? r.observation_count ?? r.ticks);
-    const spread = Number(r.median_spread ?? r.spread_close ?? r.spread);
+    const spread = Number(r.spread_close ?? r.spread);
     byTime.set(t, {
       time: new Date(t).toISOString(), open: o, high: h, low: l, close: c,
+      bid: compatibleSides ? bid : undefined,
+      ask: compatibleSides ? ask : undefined,
       ticks: Number.isFinite(ticks) && ticks > 0 ? ticks : undefined,
       spread: Number.isFinite(spread) && spread >= 0 ? spread : undefined,
       complete: true,
@@ -44,13 +61,13 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
 
   return {
     sources: [
-      { id: 'currency_derived', label: 'Currency-derived candles', note: 'BiQuote archive or explicitly labelled component-history fallback' },
+      { id: 'currency_derived', label: 'Currency-derived candles', note: 'Choose BiQuote quote-built candles or separately archived component BID history' },
       { id: 'twelve_data', label: 'Twelve Data', note: 'Provider EUR/USD OHLC' },
       { id: 'dukascopy', label: 'Dukascopy', note: 'Historical EUR/USD BID OHLC' },
     ],
     routes,
 
-    async getCandles(source, tf, signal, route = 'GBP') {
+    async getCandles(source, tf, signal, route = 'GBP', historyMode = 'biquote') {
       if (!['currency_derived', 'twelve_data', 'dukascopy'].includes(source)) {
         throw new Error('Unsupported V6 chart source: ' + source);
       }
@@ -59,10 +76,16 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
         timeframe: tf,
         limit: '5000',
       });
-      if (source === 'currency_derived') params.set('route', route);
+      if (source === 'currency_derived') {
+        params.set('route', route);
+        params.set('history_mode', historyMode);
+      }
       const body = await getJson(`${base}/v6/synthetic-fx/chart-analysis?${params.toString()}`, signal);
       if (body.provider_selection !== source) {
         throw new Error(`Source mismatch: requested ${source}, server returned ${String(body.provider_selection ?? 'unknown')}`);
+      }
+      if (source === 'currency_derived' && body.history_mode !== historyMode) {
+        throw new Error(`History-mode mismatch: requested ${historyMode}, server returned ${String(body.history_mode ?? 'unknown')}`);
       }
       const candles = cleanCandles(body.candles) as CandleSeries;
       if (!candles.length) {
@@ -74,6 +97,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
         provider: body.provider,
         provider_family: body.provider_family,
         provider_selection: body.provider_selection,
+        history_mode: body.history_mode,
         route: body.route,
         route_formula: body.route_formula,
         timeframe: body.timeframe,
@@ -106,12 +130,18 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
       return candles;
     },
 
-    // Only the currency-derived BiQuote stream has a matching live quote path.
-    // Historical Dukascopy BID candles and Twelve Data OHLC are never relabelled
-    // as live midpoint ticks or mixed into the selected source.
-    subscribeTicks(source, onTick, onStatus, route = 'GBP') {
+    // Live quote updates may only modify the matching BiQuote quote-built series.
+    // Component BID-OHLC history is a distinct archive and never accepts BiQuote ticks.
+    subscribeTicks(source, onTick, onStatus, route = 'GBP', metadata?: ChartSourceMetadata) {
       if (source !== 'currency_derived') {
         onStatus(source === 'dukascopy' ? 'Dukascopy history only; no live tick stream' : 'No live tick stream for Twelve Data');
+        return () => {};
+      }
+      if (
+        metadata?.provider_family !== 'currency_derived_biquote' ||
+        metadata?.price_basis !== 'biquote_component_cross_mid_with_bid_ask_ohlc'
+      ) {
+        onStatus('Live BiQuote quotes are not compatible with this historical component-BID series');
         return () => {};
       }
       let stopped = false, timer = 0, last = '';
@@ -120,14 +150,27 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
           const body = await getJson(`${base}/v6/synthetic-fx/live`);
           const q = body.synthetic_routes?.[route];
           if (stopped) return;
-          if (q?.status === 'available' && Number(q.mid) > 0 && q.event_timestamp_utc) {
-            onStatus('Live BiQuote route ' + route);
-            const key = `${q.event_timestamp_utc}|${q.mid}`;
+          const compatible = q?.status === 'available'
+            && q?.provider_family === 'biquote'
+            && q?.price_basis === metadata.price_basis
+            && Number(q.mid) > 0 && Number(q.bid) > 0 && Number(q.ask) >= Number(q.bid)
+            && q.event_timestamp_utc;
+          if (compatible) {
+            onStatus('Live BiQuote synthetic route ' + route);
+            const key = `${q.event_timestamp_utc}|${q.bid}|${q.ask}`;
             if (key !== last) {
               last = key;
-              onTick({ time: q.event_timestamp_utc, mid: Number(q.mid), bid: Number.isFinite(Number(q.bid)) ? Number(q.bid) : undefined, ask: Number.isFinite(Number(q.ask)) ? Number(q.ask) : undefined });
+              onTick({
+                time: q.event_timestamp_utc,
+                mid: Number(q.mid),
+                bid: Number(q.bid),
+                ask: Number(q.ask),
+                providerFamily: 'biquote',
+                route,
+                priceBasis: metadata.price_basis,
+              });
             }
-          } else onStatus('No fresh BiQuote for ' + route);
+          } else onStatus('No fresh compatible BiQuote route quote for ' + route);
         } catch (error) {
           if (!stopped) onStatus(error instanceof Error ? error.message : 'Live quotes unavailable');
         }

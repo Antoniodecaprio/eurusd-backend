@@ -285,7 +285,7 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
       g.fillRect(X(i) - body / 2, Math.min(y(values[i]), y(0)), body, Math.abs(y(values[i]) - y(0)));
     }
     g.restore();
-    const name = { rsi: 'RSI 14', macd: 'MACD histogram (pips)', atr: 'ATR (pips)', ticks: 'Ticks per candle', adx: 'ADX 14 / +DI / -DI', stochastic: 'Stochastic 14 / 3', cci: 'CCI 20' }[key];
+    const name = { rsi: 'RSI 14', macd: 'MACD histogram (pips)', atr: 'ATR (pips)', ticks: 'Quote updates per candle', adx: 'ADX 14 / +DI / -DI', stochastic: 'Stochastic 14 / 3', cci: 'CCI 20' }[key];
     const current = Number.isFinite(values[at]) ? values[at].toFixed(key === 'ticks' ? 0 : 1) : '—';
     const suffix = key === 'adx' ? ` / ${Number.isFinite(s.studies.plusDi14[at]) ? s.studies.plusDi14[at].toFixed(1) : '—'} / ${Number.isFinite(s.studies.minusDi14[at]) ? s.studies.minusDi14[at].toFixed(1) : '—'}`
       : key === 'stochastic' ? ` / D ${Number.isFinite(s.studies.stochasticD3[at]) ? s.studies.stochasticD3[at].toFixed(1) : '—'}` : '';

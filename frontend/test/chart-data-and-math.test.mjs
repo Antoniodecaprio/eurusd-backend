@@ -219,3 +219,42 @@ test('live quote does not invent historical BID ASK opens for a candle without s
   assert.equal(updated[0].spreadOHLC, undefined);
   assert.equal(updated[0].spread, 0.0002);
 });
+
+
+test('live BiQuote snapshot for a different route cannot update selected route candles', async () => {
+  const priorFetch = globalThis.fetch;
+  const priorWindow = globalThis.window;
+  const priorDocument = globalThis.document;
+  let ticks = 0;
+  const statuses = [];
+  globalThis.window = { setTimeout: () => 1, clearTimeout: () => {} };
+  globalThis.document = { hidden: true };
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    synthetic_routes: {
+      GBP: {
+        status: 'available',
+        provider_family: 'biquote',
+        route: 'JPY',
+        price_basis: 'biquote_component_cross_mid_with_bid_ask_ohlc',
+        mid: 1.08, bid: 1.0799, ask: 1.0801,
+        event_timestamp_utc: '2026-12-30T08:00:00Z',
+      },
+    },
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  try {
+    const adapter = createV6Adapter('/api');
+    const stop = adapter.subscribeTicks('currency_derived', () => { ticks += 1; }, (s) => statuses.push(s), 'GBP', {
+      provider_family: 'currency_derived_biquote',
+      route: 'GBP',
+      price_basis: 'biquote_component_cross_mid_with_bid_ask_ohlc',
+    });
+    await new Promise((resolve) => globalThis.setImmediate(resolve));
+    stop();
+    assert.equal(ticks, 0);
+    assert.ok(statuses.some((s) => /no fresh compatible/i.test(s)));
+  } finally {
+    globalThis.fetch = priorFetch;
+    if (priorWindow === undefined) delete globalThis.window; else globalThis.window = priorWindow;
+    if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
+  }
+});

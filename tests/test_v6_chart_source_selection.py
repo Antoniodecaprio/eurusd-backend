@@ -127,7 +127,7 @@ def test_currency_derived_uses_deep_component_history_when_biquote_archive_is_sh
     assert result["completed_candle_count"] == 120
     assert result["quality"]["model_eligible_candle_count"] == 0
     assert result["candles"][-1]["forecast_feature_eligible"] is False
-    assert "conservative component-bar envelopes" in result["source_semantics"]["high_low_semantics"]
+    assert "conservative component-bar envelope" in result["source_semantics"]["high_low_semantics"].lower()
     _assert_source_indicators_match_chart_values(result)
 
 

@@ -190,8 +190,9 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
       g.fillRect(X(i) - body / 2, Math.min(y(values[i]), y(0)), body, Math.abs(y(values[i]) - y(0)));
     }
     g.restore();
-    const name = { rsi: 'RSI 14', macd: 'MACD (pips)', atr: 'ATR (pips)', ticks: 'Ticks per candle' }[key];
-    g.fillStyle = color('ink'); g.fillText(`${name}  ${values[at]?.toFixed(key === 'ticks' ? 0 : 1) ?? ''}`, 6, top + 10);
+    const name = { rsi: 'RSI 14', macd: 'MACD histogram (pips)', atr: 'ATR (pips)', ticks: 'Ticks per candle' }[key];
+    const current = Number.isFinite(values[at]) ? values[at].toFixed(key === 'ticks' ? 0 : 1) : '—';
+    g.fillStyle = color('ink'); g.fillText(`${name}  ${current}`, 6, top + 10);
   });
 
   // crosshair

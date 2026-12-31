@@ -83,9 +83,9 @@ The chart code is custom and needs no attribution. It uses React (MIT). The rest
 The archive was authored against an older `v6-cloudflare-frontend` snapshot. The active V6 frontend has moved to `v6-development`, so this integration keeps the current app and its Worker deployment layout instead of rolling back to the older branch.
 
 - The live chart component is the supplied `src/eurusd-chart/` canvas implementation.
-- The source selector has three providers: `currency_derived`, `twelve_data`, and `dukascopy`. The currency-derived source has a separate GBP/JPY/CHF route selector.
-- The adapter uses the current `/v6/synthetic-fx/chart-analysis` API with a 5,000-candle request and checks that the backend confirms the selected provider. It never silently substitutes a different provider.
-- Live tick polling is enabled only for the currency-derived BiQuote route. Twelve Data and Dukascopy remain historical-candle sources in this chart.
+- The source selector has three providers: `currency_derived`, `twelve_data`, and `dukascopy`. Currency-derived has a separate GBP/JPY/CHF route selector and an explicit history-construction selector: BiQuote synchronized quote candles or a separately archived Dukascopy component-BID OHLC history.
+- The adapter requests up to 5,000 candles from `/v6/synthetic-fx/chart-analysis` and validates both provider and Currency-derived history mode. A short BiQuote archive remains short; it is never automatically substituted by Dukascopy. The component-history mode is an explicit selection, persisted under a separate immutable series ID.
+- Live tick polling is enabled only for the BiQuote quote-built mode when provider family, route and price basis match. Component BID-OHLC history cannot be modified by live BiQuote quotes. Twelve Data and native Dukascopy remain historical-candle sources in this chart.
 - The current Wrangler entrypoint remains `worker.ts`; the supplied `worker/index.ts` is retained at its archive path but is not the deployed entrypoint. The existing `wrangler.jsonc` keeps its current V6 configuration and routes the chart, live-quote and saved-forecast requests through the active Worker.
 - The V6 saved forecast is labelled as a separate server-model feed; it is not represented as having been fitted from the selected chart candles.
 - The App patch was validated in CI against a clean copy of the current base `App.tsx`. The actual App integration is already applied in this feature branch.

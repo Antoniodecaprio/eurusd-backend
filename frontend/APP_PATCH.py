@@ -19,7 +19,7 @@ cut("{activeTab === 'Charts' && <section", "{activeTab === 'Intelligence' && <se
     "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}\n\n        ")
 # 2. forecast screen chart
 s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\(forecast\.reference_price\)\}/>",
-    "<ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
+    "<ForecastPathChart referencePrice={Number(forecast.reference_price)} points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower50: r.lower_50 ?? undefined, upper50: r.upper_50 ?? undefined, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
 if n != 1:
     sys.exit('Not changed: could not find the Forecast chart')
 # 3. imports and keep app-level refresh plus technical-analysis context wired

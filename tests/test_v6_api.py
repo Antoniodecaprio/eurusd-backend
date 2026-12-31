@@ -114,9 +114,24 @@ class V6ApiTests(unittest.TestCase):
             headers = {"X-Arena-Cron-Secret": "wrong"}
             self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 401)
             headers = {"X-Arena-Cron-Secret": "test-secret"}
+            fake_lease_store = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+            fake_lease_store.acquire_lease.return_value = True
+            fake_lease_store.record_model_runs.side_effect = lambda _cycle_id, rows: len(rows)
             with patch("v6.forecast_api.fetch_timeframe", return_value=("candles", {})), \
-                 patch("v6.forecast_arena.run_forecast_cycle", return_value={"status": "recorded"}):
-                self.assertEqual(self.client.post("/v6/arena/run", headers=headers).status_code, 200)
+                 patch("v6.forecast_arena.run_forecast_cycle", return_value={
+                     "status": "recorded",
+                     "forecast": {
+                         "cycle_id": "cycle-test",
+                         "standalone_models": {},
+                         "supplementary_models": {},
+                     },
+                 }), \
+                 patch("v6.aire.store.AIREStore", return_value=fake_lease_store):
+                response = self.client.post("/v6/arena/run", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["attempt"]["status"], "succeeded")
+                fake_lease_store.acquire_lease.assert_called_once()
+                fake_lease_store.release_lease.assert_called_once()
 
     def test_aire_reflection_schedule_is_due_when_no_current_day_report_exists(self):
         from datetime import datetime, timezone

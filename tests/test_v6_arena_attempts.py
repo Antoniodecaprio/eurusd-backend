@@ -111,6 +111,21 @@ class ArenaAttemptStoreTests(unittest.TestCase):
         self.assertEqual(updated["status"], "failed")
         self.assertEqual(request.call_args.kwargs["params"]["status"], "eq.running")
 
+    def test_missing_attempt_migration_keeps_existing_arena_path_available(self):
+        with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}):
+            store = ArenaAttemptStore()
+        attempt, created = store.start(
+            request_id="pre-migration-run:h24",
+            runner="github_actions",
+            horizon_bars=24,
+            lease_key="arena-forecast-cycle",
+        )
+        self.assertTrue(created)
+        self.assertFalse(attempt["durable"])
+        terminal = store.finish(attempt["id"], "succeeded")
+        self.assertEqual(terminal["status"], "succeeded")
+        self.assertFalse(terminal["durable"])
+
     def test_finish_rejects_unknown_terminal_status(self):
         with self.assertRaises(ValueError):
             self.store.finish("attempt-1", "unknown")

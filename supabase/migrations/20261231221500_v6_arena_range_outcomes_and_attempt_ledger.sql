@@ -165,6 +165,7 @@ create index if not exists chart_range_forecasts_issued_idx
 alter table public.chart_range_forecasts enable row level security;
 revoke all on table public.chart_range_forecasts from anon, authenticated;
 grant select, insert on table public.chart_range_forecasts to service_role;
+revoke update, delete, truncate on table public.chart_range_forecasts from service_role;
 
 -- 4) Append-only outcomes. Forecast rows are never updated after issuance.
 create table if not exists public.chart_range_outcomes (

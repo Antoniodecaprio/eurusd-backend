@@ -99,6 +99,12 @@ class ChartRangeTests(unittest.TestCase):
         self.assertEqual(result["range_type"], "no_drift")
         self.assertEqual(result["centre_method"], "current_completed_candle_close")
 
+    def test_future_times_use_dst_aware_new_york_fx_weekend_close(self):
+        before_us_dst = future_times("2026-03-06T21:00:00+00:00", "H1", 1)
+        after_us_dst = future_times("2026-03-13T20:00:00+00:00", "H1", 1)
+        self.assertEqual(before_us_dst[0], "2026-03-08T21:00:00+00:00")
+        self.assertEqual(after_us_dst[0], "2026-03-15T21:00:00+00:00")
+
     def test_no_drift_interval_score_rewards_coverage_and_penalises_misses(self):
         inside = _interval_score(1.09, 1.11, 1.10, 0.10)
         outside = _interval_score(1.09, 1.11, 1.12, 0.10)

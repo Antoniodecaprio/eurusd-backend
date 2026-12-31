@@ -48,26 +48,38 @@ jobs:
 
           failed=0
           for horizon in 24 72; do
-            body="$(mktemp)"
-            echo "Requesting an immutable H1 forecast vintage for horizon=$horizon."
-            code="$(curl --silent --show-error --max-time 900 --retry 2 --retry-delay 10 \
-              -X POST "${headers[@]}" \
-              -H "X-Arena-Request-ID: $ARENA_REQUEST_ID" \
-              -o "$body" -w '%{http_code}' \
-              "$base/v6/arena/run?horizon_bars=$horizon" || true)"
-            cat "$body"
+            succeeded=0
+            for try_number in $(seq 1 8); do
+              body="$(mktemp)"
+              request_id="$ARENA_REQUEST_ID-h${horizon}-try${try_number}"
+              echo "Requesting immutable H1 horizon=$horizon (attempt $try_number/8)."
+              code="$(curl --silent --show-error --max-time 900 \
+                -X POST "${headers[@]}" \
+                -H "X-Arena-Request-ID: $request_id" \
+                -o "$body" -w '%{http_code}' \
+                "$base/v6/arena/run?horizon_bars=$horizon" || true)"
 
-            if [ "$code" = "200" ]; then
-              status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
-              echo "Arena horizon $horizon completed with status: $status"
-            elif [ "$code" = "409" ] || [ "$code" = "503" ]; then
-              echo "::warning::Arena horizon $horizon was deferred by an active lease or the memory gate (HTTP $code). The attempt and reason are persisted for review."
-              failed=1
-            else
-              echo "::error::Arena horizon $horizon failed with HTTP $code."
+              if [ "$code" = "200" ]; then
+                status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+                echo "Arena horizon $horizon completed with status: $status"
+                succeeded=1
+                rm -f "$body"
+                break
+              elif [ "$code" = "409" ] || [ "$code" = "503" ]; then
+                echo "::warning::Arena horizon $horizon attempt $try_number was deferred by an active lease or memory gate (HTTP $code). This attempt is journalled; a new idempotency key will be used after the retry delay."
+                rm -f "$body"
+                if [ "$try_number" -lt 8 ]; then sleep 60; fi
+              else
+                echo "::error::Arena horizon $horizon failed with HTTP $code."
+                cat "$body"
+                rm -f "$body"
+                break
+              fi
+            done
+            if [ "$succeeded" -ne 1 ]; then
+              echo "::error::Arena horizon $horizon did not complete within its retry window."
               failed=1
             fi
-            rm -f "$body"
           done
 
           if [ "$failed" -ne 0 ]; then

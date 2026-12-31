@@ -206,45 +206,53 @@ class SyntheticApiSecurityTests(unittest.TestCase):
         self.assertEqual(result["candles"][-1]["bid_close"], rows[-1]["bid_close"])
         self.assertEqual(result["candles"][-1]["ask_close"], rows[-1]["ask_close"])
 
-    def test_explicit_component_history_mode_uses_separate_series_for_all_chart_timeframes(self):
+    def test_explicit_component_history_mode_uses_separate_series_for_all_routes_and_timeframes(self):
         import pandas as pd
 
-        for timeframe in ("M15", "H1", "H4", "D1"):
-            with self.subTest(timeframe=timeframe):
-                index = pd.date_range("2026-12-27T00:00:00Z", periods=4, freq="1D")
-                frame = pd.DataFrame({
-                    "Open": [1.08, 1.081, 1.082, 1.083],
-                    "High": [1.081, 1.082, 1.083, 1.084],
-                    "Low": [1.079, 1.080, 1.081, 1.082],
-                    "Close": [1.0805, 1.0815, 1.0825, 1.0835],
-                }, index=index)
-                frame.attrs.update({
-                    "source_fetched_at_utc": "2026-12-31T00:00:00Z",
-                    "cache_status": "miss",
-                    "cache_age_seconds": 0,
-                    "history_completeness": "provider_history_shorter_than_requested_depth",
-                    "lookback_days": 3,
-                    "component_candle_counts": {"EUR/GBP": 4, "GBP/USD": 4},
-                    "matched_component_candle_count": 4,
-                })
-                with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}), \
-                     patch("v6.dukascopy_data.fetch_currency_derived_candles", return_value=frame) as fetch_components, \
-                     patch("v6.synthetic_api.persist_synthetic_candles", return_value={"status": "saved_or_existing", "snapshot_id": "component-snapshot"}) as persist:
-                    result = synthetic_fx_chart_analysis(
-                        route="GBP", timeframe=timeframe, limit=5000,
-                        provider="currency_derived", history_mode="component_history",
-                        x_v6_synthetic_key="test-secret",
-                    )
-                fetch_components.assert_called_once_with("GBP", timeframe, limit=5000)
-                persist.assert_called_once()
-                self.assertEqual(persist.call_args.kwargs["series_kind"], "component_history")
-                self.assertEqual(result["provider_family"], "currency_derived_dukascopy_components")
-                self.assertEqual(result["history_mode"], "component_history")
-                self.assertEqual(result["completed_candle_count"], 4)
-                self.assertEqual(result["model_eligible_candle_count"], 0)
-                self.assertEqual(result["price_basis"], "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint")
-                self.assertFalse(any("bid_open" in candle or "ask_open" in candle for candle in result["candles"]))
-                self.assertIn("live BiQuote quotes", result["source_semantics"]["live_compatibility"])
+        component_pairs = {
+            "GBP": ("EUR/GBP", "GBP/USD"),
+            "JPY": ("EUR/JPY", "USD/JPY"),
+            "CHF": ("EUR/CHF", "USD/CHF"),
+        }
+        for route, pairs in component_pairs.items():
+            for timeframe in ("M15", "H1", "H4", "D1"):
+                with self.subTest(route=route, timeframe=timeframe):
+                    index = pd.date_range("2026-12-27T00:00:00Z", periods=4, freq="1D")
+                    frame = pd.DataFrame({
+                        "Open": [1.08, 1.081, 1.082, 1.083],
+                        "High": [1.081, 1.082, 1.083, 1.084],
+                        "Low": [1.079, 1.080, 1.081, 1.082],
+                        "Close": [1.0805, 1.0815, 1.0825, 1.0835],
+                    }, index=index)
+                    frame.attrs.update({
+                        "source_fetched_at_utc": "2026-12-31T00:00:00Z",
+                        "cache_status": "miss",
+                        "cache_age_seconds": 0,
+                        "history_completeness": "provider_history_shorter_than_requested_depth",
+                        "lookback_days": 3,
+                        "component_candle_counts": {pairs[0]: 4, pairs[1]: 4},
+                        "matched_component_candle_count": 4,
+                    })
+                    with patch.dict("os.environ", {"V6_SYNTHETIC_API_KEY": "test-secret"}), \
+                         patch("v6.dukascopy_data.fetch_currency_derived_candles", return_value=frame) as fetch_components, \
+                         patch("v6.synthetic_api.persist_synthetic_candles", return_value={"status": "saved_or_existing", "snapshot_id": "component-snapshot"}) as persist:
+                        result = synthetic_fx_chart_analysis(
+                            route=route, timeframe=timeframe, limit=5000,
+                            provider="currency_derived", history_mode="component_history",
+                            x_v6_synthetic_key="test-secret",
+                        )
+                    fetch_components.assert_called_once_with(route, timeframe, limit=5000)
+                    persist.assert_called_once()
+                    self.assertEqual(persist.call_args.kwargs["series_kind"], "component_history")
+                    self.assertEqual(result["provider_family"], "currency_derived_dukascopy_components")
+                    self.assertEqual(result["history_mode"], "component_history")
+                    self.assertEqual(result["route"], route)
+                    self.assertEqual(result["completed_candle_count"], 4)
+                    self.assertEqual(result["quality"]["requested_candle_count"], 5000)
+                    self.assertEqual(result["model_eligible_candle_count"], 0)
+                    self.assertEqual(result["price_basis"], "dukascopy_component_bid_ohlc_derived_envelope_not_tick_midpoint")
+                    self.assertFalse(any("bid_open" in candle or "ask_open" in candle for candle in result["candles"]))
+                    self.assertIn("live BiQuote quotes", result["source_semantics"]["live_compatibility"])
 
     def test_component_history_error_uses_only_its_own_archive(self):
         rows = [{

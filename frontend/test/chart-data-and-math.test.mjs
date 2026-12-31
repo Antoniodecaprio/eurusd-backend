@@ -217,7 +217,7 @@ test('live quote does not invent historical BID ASK opens for a candle without s
   assert.equal(updated[0].bid, undefined);
   assert.equal(updated[0].ask, undefined);
   assert.equal(updated[0].spreadOHLC, undefined);
-  assert.equal(updated[0].spread, 0.0002);
+  assert.ok(Math.abs(updated[0].spread - 0.0002) < 1e-12);
 });
 
 

@@ -139,7 +139,7 @@ class V6ApiTests(unittest.TestCase):
                 "status": "complete",
                 "scheduled_only": True,
                 "sources": {},
-            }):
+            }), patch("v6.runtime_guard.HEAVY.reserve", return_value=nullcontext()):
                 range_response = self.client.post("/v6/chart-range/run", headers=headers)
             self.assertEqual(range_response.status_code, 200)
             self.assertTrue(range_response.json()["scheduled_only"])

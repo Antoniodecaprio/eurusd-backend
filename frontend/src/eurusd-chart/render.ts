@@ -38,7 +38,8 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   const color = (name: string) => css.getPropertyValue(`--ec-${name}`).trim();
   const font = `11px ${color('mono') || 'monospace'}`; g.font = font; g.textBaseline = 'middle';
 
-  const subs = (['rsi', 'macd', 'atr', 'ticks'] as const).filter((k) => s.on[k]);
+  const hasTickCounts = s.candles.some((b) => Number.isFinite(b.ticks));
+  const subs = (['rsi', 'macd', 'atr', 'ticks'] as const).filter((k) => s.on[k] && (k !== 'ticks' || hasTickCounts));
   const plotW = W - AXIS_W, subH = subs.length ? Math.min(92, Math.floor(((H - AXIS_H) * 0.46) / subs.length)) : 0;
   const priceH = H - AXIS_H - subH * subs.length;
   const step = plotW / s.view.bars, first = s.view.end - s.view.bars;
@@ -175,15 +176,16 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   const hover = s.cross ? Math.round(first + s.cross.x / step - 0.5) : s.origin;
   const at = Math.max(0, Math.min(s.origin, hover));
   subs.forEach((key, k) => {
-    const top = priceH + k * subH, values = key === 'ticks' ? s.candles.map((b) => b.ticks ?? 0) : s.studies[key];
+    const top = priceH + k * subH, values = key === 'ticks' ? s.candles.map((b) => b.ticks ?? Number.NaN) : s.studies[key];
     let lo = 0, hi = 100;
-    if (key !== 'rsi') { lo = 0; hi = 0; for (let i = from; i <= Math.min(to, s.origin); i++) { lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]); } if (hi === lo) hi = lo + 1; }
+    if (key !== 'rsi') { lo = 0; hi = 0; for (let i = from; i <= Math.min(to, s.origin); i++) { if (Number.isFinite(values[i])) { lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]); } } if (hi === lo) hi = lo + 1; }
     const y = (v: number) => top + subH - 4 - ((v - lo) / (hi - lo)) * (subH - 20);
     line(0, top, W, top, color('line'));
     g.save(); g.beginPath(); g.rect(0, top, plotW, subH); g.clip();
     if (key === 'rsi') { [30, 70].forEach((v) => line(0, y(v), plotW, y(v), color('muted'), 0.8, [4, 4])); path(values, color('ema200'), y); }
     else if (key === 'atr') path(values, color('ema20'), y);
     else for (let i = from; i <= Math.min(to, s.origin); i++) {
+      if (!Number.isFinite(values[i])) continue;
       g.fillStyle = key === 'ticks' ? color('ema50') : color(values[i] >= 0 ? 'up' : 'down');
       g.fillRect(X(i) - body / 2, Math.min(y(values[i]), y(0)), body, Math.abs(y(values[i]) - y(0)));
     }

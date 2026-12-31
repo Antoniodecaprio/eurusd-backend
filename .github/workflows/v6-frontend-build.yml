@@ -39,9 +39,15 @@ jobs:
         run: |
           git fetch origin v6-development --depth=1
           mkdir -p .patch-check/src
-          cp APP_PATCH.py .patch-check/APP_PATCH.py
           git show origin/v6-development:frontend/src/App.tsx > .patch-check/src/App.tsx
-          (cd .patch-check && python3 APP_PATCH.py)
+          # Before merge, verify that the supplied patch applies cleanly to the base App.
+          # After merge, the App is already integrated; do not apply the non-idempotent patch twice.
+          if ! grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx; then
+            cp APP_PATCH.py .patch-check/APP_PATCH.py
+            (cd .patch-check && python3 APP_PATCH.py)
+          else
+            echo "Custom EUR/USD chart is already integrated in the base App."
+          fi
           grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx
           grep -q "ChartAnalysisPanel analysis={chartAnalysis}" .patch-check/src/App.tsx
           grep -q "refreshSignal={chartRefreshSignal}" .patch-check/src/App.tsx

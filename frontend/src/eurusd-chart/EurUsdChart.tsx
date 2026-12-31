@@ -242,6 +242,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {chip('Zoom in', null, () => zoom(0.7))}
       {chip('Zoom out', null, () => zoom(1.4))}
       {chip('Latest', null, () => setView(clampView(n + HORIZON[tf] + 2, view.bars)))}
+      {chip('All history', null, () => setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2)), n === 0)}
       {chip('Level', tool === 'hline', () => pick('hline'))}
       {chip('Trend line', tool === 'trend', () => pick('trend'))}
       {chip('Box', tool === 'box', () => pick('box'))}

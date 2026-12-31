@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from math import sqrt
 import os
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -194,12 +195,19 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
     lower_threshold = float(np.quantile(vol_samples, 1/3)) if vol_samples else current_vol
     upper_threshold = float(np.quantile(vol_samples, 2/3)) if vol_samples else current_vol
     volatility_bucket = "low" if current_vol <= lower_threshold else "high" if current_vol >= upper_threshold else "medium"
-    hour = times[-1].hour
+    # Session labels use local exchange-centre clocks, so London/New York
+    # daylight-saving transitions are handled instead of fixed UTC offsets.
+    london = times[-1].astimezone(ZoneInfo("Europe/London"))
+    new_york = times[-1].astimezone(ZoneInfo("America/New_York"))
+    tokyo = times[-1].astimezone(ZoneInfo("Asia/Tokyo"))
+    london_open = 8 <= london.hour < 17
+    new_york_open = 8 <= new_york.hour < 17
+    tokyo_open = 9 <= tokyo.hour < 18
     session = (
-        "Asia" if hour < 7 else
-        "London" if hour < 12 else
-        "London-New_York_overlap" if hour < 16 else
-        "New_York" if hour < 21 else
+        "London-New_York_overlap" if london_open and new_york_open else
+        "London" if london_open else
+        "New_York" if new_york_open else
+        "Asia" if tokyo_open else
         "Rollover_off_hours"
     )
     return {
@@ -214,7 +222,7 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
         "volatility_thresholds_pips": {"low_upper": lower_threshold, "medium_upper": upper_threshold},
         "volatility_bucket": volatility_bucket,
         "session_bucket": session,
-        "session_bucket_timezone": "UTC_fixed_windows",
+        "session_bucket_timezone": "Europe/London+America/New_York+Asia/Tokyo_DST_aware",
         "calendar": _news_context(times[-1]),
         "algorithm": "hour_of_day_profiled_non_overlapping_conformal_no_drift_v2",
         "range_type": "no_drift",

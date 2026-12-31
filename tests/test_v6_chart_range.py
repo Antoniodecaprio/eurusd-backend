@@ -1,0 +1,179 @@
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from v6.chart_range import (
+    _independent,
+    _monthly_review,
+    calculate_likely_range,
+    future_times,
+    journal_and_score,
+)
+
+
+def sample_candles(count=480):
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    rows = []
+    previous = 1.0700
+    for index in range(count):
+        time = start + timedelta(hours=index)
+        close = 1.0700 + index * 0.000001 + 0.00012 * __import__("math").sin(index / 7.0)
+        rows.append({
+            "time": time.isoformat(),
+            "open": previous,
+            "high": max(previous, close) + 0.00006,
+            "low": min(previous, close) - 0.00006,
+            "close": close,
+            "is_complete": True,
+        })
+        previous = close
+    return rows
+
+
+class FakeRangeStore:
+    def __init__(self, records=None):
+        self.records = list(records or [])
+        self.insert_calls = 0
+        self.score_calls = []
+
+    def get(self, key):
+        return next((row for row in self.records if all(row.get(k) == v for k, v in key.items())), None)
+
+    def insert_if_absent(self, record):
+        self.insert_calls += 1
+        existing = self.get({
+            "provider": record["provider"], "route": record["route"],
+            "history_mode": record["history_mode"], "timeframe": record["timeframe"],
+            "origin_candle_open_utc": record["origin_candle_open_utc"],
+        })
+        if existing:
+            return existing
+        saved = {"id": f"range-{self.insert_calls}", **record}
+        self.records.append(saved)
+        return saved
+
+    def pending(self, key, latest_time):
+        return [
+            row for row in self.records
+            if all(row.get(k) == v for k, v in key.items())
+            and row.get("outcome") is None
+            and row.get("target_candle_open_utc", "") <= latest_time
+        ]
+
+    def score(self, record_id, outcome):
+        self.score_calls.append((record_id, outcome))
+        for row in self.records:
+            if row.get("id") == record_id and row.get("outcome") is None:
+                row["outcome"] = outcome
+
+    def history(self, key, limit=5000):
+        return [row for row in self.records if all(row.get(k) == v for k, v in key.items())][:limit]
+
+
+class ChartRangeTests(unittest.TestCase):
+    def test_range_calculation_requires_closed_history_and_returns_nested_quantiles(self):
+        too_short = calculate_likely_range(sample_candles(120), "H1")
+        self.assertEqual(too_short["status"], "insufficient_history")
+
+        result = calculate_likely_range(sample_candles(), "H1")
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["horizon_bars"], 24)
+        self.assertEqual(len(result["points"]), 24)
+        for point in result["points"]:
+            self.assertLessEqual(point["lower90"], point["lower50"])
+            self.assertLessEqual(point["lower50"], point["median"])
+            self.assertLessEqual(point["median"], point["upper50"])
+            self.assertLessEqual(point["upper50"], point["upper90"])
+        self.assertFalse(result["uses_future_candles"])
+        self.assertFalse(result["trading_enabled"])
+
+    def test_future_times_skip_weekend_closure(self):
+        friday = datetime(2026, 12, 4, 21, tzinfo=timezone.utc).isoformat()
+        future = future_times(friday, "H1", 3)
+        self.assertEqual(future[0], "2026-12-04T22:00:00+00:00")
+        self.assertEqual(future[1], "2026-12-04T23:00:00+00:00")
+        self.assertEqual(future[2], "2026-12-07T00:00:00+00:00")
+
+    def test_range_journal_is_immutable_and_scores_only_exact_target_close(self):
+        candles = sample_candles()
+        provider_key = {
+            "provider": "currency_derived",
+            "route": "GBP",
+            "history_mode": "biquote",
+            "timeframe": "H1",
+        }
+        previous_origin = candles[-2]["time"]
+        target = candles[-1]["time"]
+        prior = {
+            "id": "range-prior",
+            **provider_key,
+            "origin_candle_open_utc": previous_origin,
+            "issued_at": previous_origin,
+            "target_candle_open_utc": target,
+            "origin_price": candles[-2]["close"],
+            "median": candles[-2]["close"],
+            "lower50": candles[-2]["close"] - 0.0002,
+            "upper50": candles[-2]["close"] + 0.0002,
+            "lower90": candles[-2]["close"] - 0.0005,
+            "upper90": candles[-2]["close"] + 0.0005,
+            "outcome": None,
+        }
+        store = FakeRangeStore([prior])
+        first = journal_and_score(candles, **provider_key, store=store)
+        self.assertEqual(first["status"], "available")
+        self.assertTrue(first["record_immutable"])
+        self.assertEqual(first["scored_now"], 1)
+        self.assertEqual(len(store.score_calls), 1)
+        scored = store.score_calls[0][1]
+        self.assertEqual(scored["target_candle_open_utc"], target)
+        self.assertEqual(scored["actual_price"], candles[-1]["close"])
+        self.assertIn("covered_50", scored)
+        self.assertIn("covered_90", scored)
+
+        second = journal_and_score(candles, **provider_key, store=store)
+        self.assertEqual(second["range_record_id"], first["range_record_id"])
+        self.assertEqual(store.insert_calls, 1)
+        self.assertEqual(len(store.score_calls), 1)
+
+    def test_overlapping_forecasts_are_reported_separately_from_independent(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        records = []
+        for index, offset in enumerate((0, 6, 24, 30)):
+            origin = start + timedelta(hours=offset)
+            target = origin + timedelta(hours=24)
+            records.append({
+                "origin_candle_open_utc": origin.isoformat(),
+                "target_candle_open_utc": target.isoformat(),
+                "outcome": {"status": "scored", "covered_50": True, "covered_90": True,
+                            "forecast_miss_pips": 2.0, "no_change_miss_pips": 3.0},
+            })
+        selected = _independent(records)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(len(records) - len(selected), 2)
+
+    def test_monthly_review_is_provisional_until_thirty_independent_outcomes(self):
+        now = datetime.now(timezone.utc)
+        records = []
+        for index in range(5):
+            origin = now - timedelta(days=index + 1)
+            records.append({
+                "issued_at": origin.isoformat(),
+                "origin_candle_open_utc": origin.isoformat(),
+                "target_candle_open_utc": (origin + timedelta(hours=24)).isoformat(),
+                "volatility_bucket": "low",
+                "session_bucket": "London",
+                "news_day_status": "unknown",
+                "outcome": {"status": "scored", "covered_50": True, "covered_90": True,
+                            "forecast_miss_pips": 1.0, "no_change_miss_pips": 2.0},
+            })
+        review = _monthly_review(records)
+        self.assertEqual(review["status"], "provisional")
+        self.assertFalse(review["automatic_changes_applied"])
+        self.assertTrue(all(segment["proposal"] is None or isinstance(segment["proposal"], str) for segment in review["segments"]))
+        names = {item["segment"] for item in review["segments"]}
+        self.assertIn("volatility:low", names)
+        self.assertIn("session:London", names)
+        self.assertIn("news:unknown", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

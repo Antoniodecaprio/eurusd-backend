@@ -200,3 +200,22 @@ test('component BID history refuses BiQuote live polling before requesting a quo
     globalThis.fetch = priorFetch;
   }
 });
+
+
+test('live quote does not invent historical BID ASK opens for a candle without side history', () => {
+  const initial = [{
+    time: '2026-12-30T08:00:00Z',
+    open: 1.08, high: 1.08, low: 1.08, close: 1.08,
+    complete: true,
+  }];
+  const tick = {
+    time: '2026-12-30T08:15:00Z', mid: 1.0805, bid: 1.0804, ask: 1.0806,
+    providerFamily: 'biquote', route: 'GBP',
+    priceBasis: 'biquote_component_cross_mid_with_bid_ask_ohlc',
+  };
+  const updated = applyTick(initial, tick, 'H1');
+  assert.equal(updated[0].bid, undefined);
+  assert.equal(updated[0].ask, undefined);
+  assert.equal(updated[0].spreadOHLC, undefined);
+  assert.equal(updated[0].spread, 0.0002);
+});

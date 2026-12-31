@@ -99,16 +99,30 @@ jobs:
         run: |
           set -euo pipefail
           base="${ARENA_BASE_URL%/}"
-          body="$(mktemp)"
-          code="$(curl --silent --show-error --max-time 180 -X POST \
-            -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
-            -H "Accept: application/json" \
-            -o "$body" -w '%{http_code}' "$base/v6/chart-range/run" || true)"
-          if [ "$code" != "200" ]; then
+          completed=0
+          for attempt in 1 2; do
+            body="$(mktemp)"
+            code="$(curl --silent --show-error --max-time 180 -X POST \
+              -H "X-Arena-Cron-Secret: $ARENA_SECRET" \
+              -H "Accept: application/json" \
+              -o "$body" -w '%{http_code}' "$base/v6/chart-range/run" || true)"
+            if [ "$code" = "200" ]; then
+              status="$(jq -r '.status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+              echo "Scheduled H1 no-drift range journal: $status"
+              completed=1
+              rm -f "$body"
+              break
+            fi
             rm -f "$body"
+            if { [ "$code" = "409" ] || [ "$code" = "503" ]; } && [ "$attempt" -lt 2 ]; then
+              echo "::warning::Chart-range journal deferred by the resource guard (HTTP $code); retrying once after 45 seconds."
+              sleep 45
+              continue
+            fi
             echo "::error::Scheduled chart-range journal returned HTTP $code."
             exit 1
+          done
+          if [ "$completed" -ne 1 ]; then
+            echo "::error::Scheduled chart-range journal exhausted its bounded retry."
+            exit 1
           fi
-          status="$(jq -r '.status // "unknown"' "$body" 2>/dev/null || echo unknown)"
-          rm -f "$body"
-          echo "Scheduled H1 no-drift range journal: $status"

@@ -6,7 +6,7 @@ import { draw, formatTime, type Anchor, type Drawing, type Geometry, type PriceL
 import './eurusd-chart.css';
 
 const TIMEFRAMES: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
-const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', bidask: 'Synthetic BID/ASK', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Ticks', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
+const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', bidask: 'Synthetic BID/ASK', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Quote updates', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
 const DEFAULT_ON: Toggles = { forecast: true, bidask: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: true, atr: false, ticks: false, adx: true, stochastic: true, cci: true };
 type Tool = Drawing['kind'] | null;
 
@@ -23,7 +23,7 @@ function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: b
       <span>Low <b>{bar.low.toFixed(5)}</b></span>
       <span>Close <b className={bar.close >= bar.open ? 'ec-up' : 'ec-down'}>{bar.close.toFixed(5)}</b></span>
       <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
-      {bar.ticks != null && <span>Ticks <b>{bar.ticks}</b></span>}
+      {bar.ticks != null && <span>Quote updates <b>{bar.ticks}</b></span>}
       {bar.bid && bar.ask ? <>
         <span className="ec-when">Synthetic BID O/H/L/C</span><span>{bar.bid.open.toFixed(5)} / {bar.bid.high.toFixed(5)} / {bar.bid.low.toFixed(5)} / {bar.bid.close.toFixed(5)}</span>
         <span className="ec-when">Synthetic ASK O/H/L/C</span><span>{bar.ask.open.toFixed(5)} / {bar.ask.high.toFixed(5)} / {bar.ask.low.toFixed(5)} / {bar.ask.close.toFixed(5)}</span>
@@ -295,7 +295,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         <option value="component_history">Dukascopy component BID OHLC (historical only)</option>
       </select>}
       {TIMEFRAMES.map((t) => chip(t, tf === t, () => setSettings((s) => ({ ...s, tf: t }))))}
-      {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || !liveCompatible)}
+      {chip('Live quotes', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || !liveCompatible)}
       {chip('Reload', null, () => setReload((v) => v + 1))}
     </div>
     {metadata && <div className="ec-source-meta" aria-live="polite">
@@ -305,7 +305,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
         <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
         <span>History: {(metadata.quality?.history_completeness || 'not reported').replace(/_/g, ' ')}</span>
+        {metadata.quality?.model_eligible_candle_count !== undefined
+          ? <span>Forecast-eligible: <b>{Number(metadata.quality.model_eligible_candle_count).toLocaleString()}</b></span>
+          : <span>Forecast eligibility: not certified by this provider path</span>}
       </div>
+      {metadata.history_mode === 'component_history' && <p className="ec-warn">Historical component BID envelope: chart/reference only. It has no synchronized synthetic ASK history, is not compatible with live BiQuote updates, and currently contributes zero forecast-model observations.</p>}
       {metadata.source_semantics?.price && <p>{metadata.source_semantics.price}</p>}
       {metadata.source_semantics?.high_low_semantics && <p>{metadata.source_semantics.high_low_semantics}</p>}
       {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}

@@ -1,5 +1,5 @@
 import type { Candle, Tick, Timeframe } from './types';
-import { SECONDS } from './adapter';
+const SECONDS: Record<Timeframe, number> = { M15: 900, H1: 3600, H4: 14400, D1: 86400 };
 
 export const PIP = 0.0001;
 export const HORIZON: Record<Timeframe, number> = { M15: 32, H1: 24, H4: 18, D1: 10 };

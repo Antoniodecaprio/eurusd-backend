@@ -922,8 +922,10 @@ def arena_run(
     def finish_attempt(status: str, **kwargs) -> None:
         nonlocal attempt_terminal
         try:
-            attempt_store.finish(str(attempt["id"]), status, **kwargs)
-            attempt_terminal = True
+            updated = attempt_store.finish(str(attempt["id"]), status, **kwargs)
+            attempt_terminal = bool(updated)
+            if not attempt_terminal:
+                logger.error("Forecast Arena attempt ledger did not confirm terminal status=%s", status)
         except Exception:
             logger.exception("Forecast Arena attempt ledger terminal update failed")
 
@@ -986,7 +988,27 @@ def arena_run(
             logger.exception("V6 intelligence focus computation unavailable")
             intelligence_status["error"] = type(intelligence_exc).__name__
 
-        result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon_bars)
+        from .runtime_guard import HEAVY, HeavyGateRejected
+
+        try:
+            # Reserve one heavy slot for the model fit. The 220 MB estimate
+            # matches the existing scheduler budget and leaves headroom below
+            # the 512 MB Render process limit.
+            with HEAVY.reserve(f"forecast-arena-h1-{horizon_bars}", 220.0):
+                result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon_bars)
+        except HeavyGateRejected as rejection:
+            finish_attempt(
+                "deferred",
+                failure_reason="heavy_gate_rejected",
+                error_type=type(rejection).__name__,
+                error_message=str(rejection)[:500],
+                details={"gate": rejection.payload, "horizon_bars": horizon_bars},
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={"status": "deferred", **rejection.payload},
+                headers={"Retry-After": str(rejection.retry_after)},
+            ) from rejection
         forecast_payload = result.get("forecast") or {}
         cycle_id = forecast_payload.get("cycle_id")
         if not cycle_id:
@@ -994,8 +1016,9 @@ def arena_run(
 
         # Persist AIRE model runs before marking the cycle attempt successful.
         try:
-            recorded_count = lease_store.record_model_runs(cycle_id, _build_aire_model_run_rows(forecast_payload))
-            run_rows_count = len(_build_aire_model_run_rows(forecast_payload))
+            run_rows = _build_aire_model_run_rows(forecast_payload)
+            run_rows_count = len(run_rows)
+            recorded_count = lease_store.record_model_runs(cycle_id, run_rows)
             telemetry_status = "recorded" if recorded_count == run_rows_count else "partial"
             result["aire_telemetry"] = {
                 "status": telemetry_status, "recorded_count": recorded_count,
@@ -1060,6 +1083,11 @@ def arena_run(
                 lease_store.release_lease("arena-forecast-cycle", lease_owner)
             except Exception:
                 logger.exception("AIRE forecast-cycle lease release failed")
+        try:
+            from .runtime_guard import release_process_memory
+            logger.info("Forecast Arena post-cycle memory cleanup: %s", release_process_memory())
+        except Exception:
+            logger.exception("Forecast Arena memory cleanup failed")
 
 
 @router.post("/v6/arena/settle")

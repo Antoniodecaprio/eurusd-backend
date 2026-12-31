@@ -25,3 +25,43 @@ export interface ChartDataAdapter {
   getForecast?(source: string, tf: Timeframe, signal: AbortSignal): Promise<Forecast | null>;
   getEvents?(signal: AbortSignal): Promise<ChartEvent[]>;
 }
+
+/** Source lineage and coverage reported by the V6 chart endpoint. */
+export interface ChartSourceMetadata {
+  provider?: string;
+  provider_family?: string;
+  provider_selection?: string;
+  route?: string | null;
+  route_formula?: string | null;
+  timeframe?: Timeframe;
+  candle_count?: number;
+  completed_candle_count?: number;
+  latest_candle_time?: string | null;
+  oldest_candle_time?: string | null;
+  retrieved_at_utc?: string;
+  source_fetched_at_utc?: string | null;
+  source_cache_status?: string | null;
+  source_cache_age_seconds?: number | null;
+  price_basis?: string | null;
+  source_independence_status?: string | null;
+  source_semantics?: {
+    price?: string;
+    high_low_semantics?: string;
+    price_basis?: string;
+    volume?: string;
+    source_independence?: string;
+    forecast_eligibility?: string;
+    [key: string]: unknown;
+  };
+  quality?: {
+    requested_candle_count?: number;
+    completed_candle_count?: number;
+    history_completeness?: string;
+    history_depth_source?: string;
+    lookback_days?: number;
+    [key: string]: unknown;
+  };
+}
+
+/** Metadata is attached to the fetched array once, then retained in component state. */
+export type CandleSeries = Candle[] & { metadata?: ChartSourceMetadata };

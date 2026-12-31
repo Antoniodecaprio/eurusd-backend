@@ -108,3 +108,31 @@ def test_jpy_component_ratio_uses_conservative_high_low_bounds(monkeypatch):
     assert abs(frame.iloc[0]["High"] - (161.0 / 149.0)) < 1e-12
     assert abs(frame.iloc[0]["Low"] - (159.0 / 151.0)) < 1e-12
     provider.reset_history_cache_for_tests()
+
+
+def test_chf_component_ratio_uses_conservative_high_low_bounds(monkeypatch):
+    duka = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "dukascopy_python", duka)
+    stamps = pd.date_range("2026-12-20", periods=2, freq="h", tz="UTC")
+    eurchf = pd.DataFrame({
+        "Open": [0.95, 0.96], "High": [0.96, 0.97],
+        "Low": [0.94, 0.95], "Close": [0.955, 0.965],
+    }, index=stamps)
+    usdchf = pd.DataFrame({
+        "Open": [0.88, 0.89], "High": [0.89, 0.90],
+        "Low": [0.87, 0.88], "Close": [0.885, 0.895],
+    }, index=stamps)
+
+    monkeypatch.setattr(
+        provider, "_fetch_native_bid_candles",
+        lambda _duka, instrument, timeframe, **kwargs:
+            eurchf.copy() if instrument == "EUR/CHF" else usdchf.copy(),
+    )
+    provider.reset_history_cache_for_tests()
+    frame = provider.fetch_currency_derived_candles("CHF", "H1", limit=5000)
+    assert abs(frame.iloc[0]["Open"] - (0.95 / 0.88)) < 1e-12
+    assert abs(frame.iloc[0]["High"] - (0.96 / 0.87)) < 1e-12
+    assert abs(frame.iloc[0]["Low"] - (0.94 / 0.89)) < 1e-12
+    assert frame.attrs["provider_family"] == "currency_derived_dukascopy"
+    assert frame.attrs["forecast_eligible"] is False
+    provider.reset_history_cache_for_tests()

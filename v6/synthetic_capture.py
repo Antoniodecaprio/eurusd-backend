@@ -433,6 +433,9 @@ class SyntheticCaptureService:
                 )
                 route_quotes[route] = {
                     "status": "available",
+                    "provider_family": "biquote",
+                    "route": route,
+                    "price_basis": "biquote_component_cross_mid_with_bid_ask_ohlc",
                     "bid": float(reconstructed.bid),
                     "ask": float(reconstructed.ask),
                     "mid": float(reconstructed.mid),

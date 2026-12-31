@@ -1,0 +1,410 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import type { Candle, CandleSeries, ChartDataAdapter, ChartEvent, ChartSourceMetadata, Forecast, Timeframe } from './types';
+import { applyTick, HORIZON, likelyRange, MIN_HISTORY, PIP, scorecard, studies, swingLevels } from './math';
+import { buildChartStudies, hasSeries } from './extendedStudies';
+import { draw, formatTime, type Anchor, type Drawing, type Geometry, type PriceLevel, type Toggles, type View } from './render';
+import './eurusd-chart.css';
+
+const TIMEFRAMES: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
+const NAMES: Record<keyof Toggles, string> = { forecast: 'Likely range', bidask: 'Synthetic BID/ASK', ema20: 'EMA 20', ema50: 'EMA 50', ema200: 'EMA 200', bollinger: 'Bollinger', keltner: 'Keltner', donchian: 'Donchian', sar: 'Parabolic SAR', sma: 'SMA 20/50', wma: 'WMA 20', ichimoku: 'Ichimoku', vwap: 'Rolling VWAP 24', levels: 'Support / resistance', sessions: 'Sessions', rsi: 'RSI 14', macd: 'MACD histogram', atr: 'ATR 14', ticks: 'Quote updates', adx: 'ADX 14', stochastic: 'Stochastic', cci: 'CCI 20' };
+const DEFAULT_ON: Toggles = { forecast: true, bidask: true, ema20: true, ema50: true, ema200: false, bollinger: false, keltner: false, donchian: false, sar: false, sma: false, wma: false, ichimoku: false, vwap: false, levels: true, sessions: true, rsi: true, macd: true, atr: false, ticks: false, adx: true, stochastic: true, cci: true };
+type Tool = Drawing['kind'] | null;
+
+const load = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };
+const store = (key: string, value: unknown) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage blocked */ } };
+
+function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: boolean; error: string; when: (time: string) => string }) {
+  if (!bar) return <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>;
+  return (
+    <>
+      <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
+      <span>Open <b>{bar.open.toFixed(5)}</b></span>
+      <span>High <b>{bar.high.toFixed(5)}</b></span>
+      <span>Low <b>{bar.low.toFixed(5)}</b></span>
+      <span>Close <b className={bar.close >= bar.open ? 'ec-up' : 'ec-down'}>{bar.close.toFixed(5)}</b></span>
+      <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
+      {bar.ticks != null && <span>Quote updates <b>{bar.ticks}</b></span>}
+      {bar.bid && bar.ask ? <>
+        <span className="ec-when">Synthetic BID O/H/L/C</span><span>{bar.bid.open.toFixed(5)} / {bar.bid.high.toFixed(5)} / {bar.bid.low.toFixed(5)} / {bar.bid.close.toFixed(5)}</span>
+        <span className="ec-when">Synthetic ASK O/H/L/C</span><span>{bar.ask.open.toFixed(5)} / {bar.ask.high.toFixed(5)} / {bar.ask.low.toFixed(5)} / {bar.ask.close.toFixed(5)}</span>
+      </> : null}
+      {bar.spreadOHLC && <><span className="ec-when">Spread O/H/L/C (pips)</span><span>{(bar.spreadOHLC.open / PIP).toFixed(1)} / {(bar.spreadOHLC.high / PIP).toFixed(1)} / {(bar.spreadOHLC.low / PIP).toFixed(1)} / {(bar.spreadOHLC.close / PIP).toFixed(1)}</span></>}
+      {bar.spread != null && <span>Spread close <b>{(bar.spread / PIP).toFixed(1)}</b></span>}
+    </>
+  );
+}
+
+export interface EurUsdChartProps {
+  adapter: ChartDataAdapter;   // create it once, outside your component
+  brand?: string;
+  timeZone?: string;
+  timeZoneLabel?: string;
+  storageKey?: string;
+  refreshSignal?: number;
+  onAnalysis?: (metadata: ChartSourceMetadata | null) => void;
+  onLoading?: (loading: boolean) => void;
+}
+
+export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0, onAnalysis, onLoading }: EurUsdChartProps) {
+  const [settings, setSettings] = useState(() => {
+    const saved = load<{ source?: string; route?: string; historyMode?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
+    return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), historyMode: saved.historyMode === 'component_history' ? 'component_history' : 'biquote', tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
+  });
+  const { source, route, historyMode, tf, on } = settings;
+  const [data, setData] = useState<{ key: string; candles: Candle[]; metadata?: ChartSourceMetadata }>({ key: '', candles: [] });
+  const [error, setError] = useState('');
+  const [reload, setReload] = useState(0);
+  const [server, setServer] = useState<Forecast | null>(null);
+  const [events, setEvents] = useState<ChartEvent[]>([]);
+  const [live, setLive] = useState(false);
+  const [liveStatus, setLiveStatus] = useState('');
+  const [quote, setQuote] = useState<{ bid?: number; ask?: number } | null>(null);
+  const [replay, setReplay] = useState<number | null>(null);  // candle index, null = now
+  const [view, setView] = useState<View>({ end: 0, bars: 100 });
+  const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
+  const [tool, setTool] = useState<Tool>(null);
+  const [pending, setPending] = useState<Anchor | null>(null);
+  const [drawings, setDrawings] = useState<Drawing[]>(() => load(`${storageKey}:drawings`, []));
+  const [big, setBig] = useState(false);
+  const [size, setSize] = useState(0);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const geometry = useRef<Geometry | null>(null);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const gesture = useRef({ x: 0, end: 0, bars: 100, dist: 0, moved: false });
+  const requestSequence = useRef(0);
+
+  const key = `${source}:${route}:${historyMode}:${tf}`;
+  const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
+  const metadata = data.key === key ? data.metadata : undefined;
+  const hasTickCounts = candles.some((bar) => Number.isFinite(bar.ticks));
+  const hasBidAsk = candles.some((bar) => bar.bid != null && bar.ask != null);
+  const loading = data.key !== key && !error;
+  const n = candles.length;
+  const origin = replay === null ? n - 1 : Math.min(replay, n - 1);
+  const completed = n && candles[n - 1].complete === false ? n - 2 : n - 1;
+  const study = useMemo(() => buildChartStudies(candles, metadata?.indicator_series ?? []), [candles, metadata?.indicator_series]);
+  const hasVwap = hasSeries(study.vwap24);
+  const hasSar = hasSeries(study.sar);
+  const hasAdx = hasSeries(study.adx14);
+  const hasStochastic = hasSeries(study.stochasticK14);
+  const hasCci = hasSeries(study.cci20);
+  // forecasts and scores change only when a candle closes, not on every tick
+  const closedKey = `${key}:${completed}:${completed >= 0 ? candles[completed].time : ''}`;
+  const rangeOrigin = replay === null ? completed : origin;
+  const closed = useMemo(() => candles.slice(0, completed + 1), [closedKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const range = useMemo(() => {
+    if (!on.forecast || rangeOrigin < 0) return [];
+    return likelyRange(replay === null ? closed : candles, tf, rangeOrigin);
+  }, [closedKey, rangeOrigin, on.forecast]); // eslint-disable-line react-hooks/exhaustive-deps
+  const scoreCandles = useMemo(() => replay === null ? closed : candles.slice(0, origin + 1), [closed, candles, replay, origin]);
+  const score = useMemo(() => (scoreCandles.length > MIN_HISTORY ? scorecard(scoreCandles, tf, studies(scoreCandles).ema20) : null), [scoreCandles, tf]);
+  const levels = useMemo(() => (origin >= 0 ? swingLevels(candles, origin) : { support: null, resistance: null }), [closedKey, origin]); // eslint-disable-line react-hooks/exhaustive-deps
+  const structureLevels = useMemo<PriceLevel[]>(() => {
+    const structure = metadata?.structure;
+    if (!structure) return [];
+    const raw = structure.support_resistance_levels?.length
+      ? structure.support_resistance_levels
+      : [
+          ...(structure.nearest_supports ?? []).map((item) => ({ ...item, position: 'support' })),
+          ...(structure.nearest_resistances ?? []).map((item) => ({ ...item, position: 'resistance' })),
+        ];
+    const levels: PriceLevel[] = raw.slice(0, 6).flatMap((item) => {
+      const price = Number(item.price);
+      if (!Number.isFinite(price)) return [];
+      const kind = item.position === 'support' ? 'support' : item.position === 'resistance' ? 'resistance' : 'structure';
+      return [{ price, title: kind === 'structure' ? 'Structure' : kind === 'support' ? 'Support' : 'Resistance', kind }];
+    });
+    const pivots = structure.previous_bar_pivots ?? {};
+    for (const key of ['pivot', 'r1', 's1']) {
+      const price = Number(pivots[key]);
+      if (pivots[key] !== undefined && Number.isFinite(price)) levels.push({ price, title: 'Pivot ' + key.toUpperCase(), kind: 'pivot' });
+    }
+    const fibonacci = structure.fibonacci as { retracements?: Array<{ ratio?: number; price?: number }> } | null | undefined;
+    for (const row of fibonacci?.retracements ?? []) {
+      if (![0.382, 0.5, 0.618].includes(Number(row.ratio))) continue;
+      const price = Number(row.price);
+      if (Number.isFinite(price)) levels.push({ price, title: 'Fib ' + Number(row.ratio).toFixed(3), kind: 'fibonacci' });
+    }
+    return levels;
+  }, [metadata]);
+
+  useEffect(() => store(`${storageKey}:settings`, settings), [settings, storageKey]);
+  useEffect(() => store(`${storageKey}:drawings`, drawings), [drawings, storageKey]);
+
+  // candles
+  useEffect(() => {
+    const requestId = ++requestSequence.current;
+    const abort = new AbortController();
+    onLoading?.(true);
+    const timeout = window.setTimeout(() => abort.abort(new Error('The data service took too long to reply')), 90000);
+    setError(''); setReplay(null); setQuote(null); setPending(null); onAnalysis?.(null);
+    setData((d) => (d.key === key ? { key: '', candles: [] } : d));
+    adapter.getCandles(source, tf, abort.signal, route, historyMode)
+      .then((rows) => { const sourceMetadata = (rows as CandleSeries).metadata; setData({ key, candles: rows, metadata: sourceMetadata }); onAnalysis?.(sourceMetadata ?? null); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
+      .catch((e: unknown) => { const reason = abort.signal.reason; if (abort.signal.aborted && (!reason || (reason instanceof Error && reason.name === 'AbortError'))) return; onAnalysis?.(null); if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (requestSequence.current === requestId) onLoading?.(false);
+      });
+    return () => {
+      window.clearTimeout(timeout);
+      abort.abort();
+      if (requestSequence.current === requestId) onLoading?.(false);
+    };
+  }, [adapter, source, route, historyMode, tf, key, reload, refreshSignal, onAnalysis, onLoading]);
+
+  // optional server forecast and events
+  useEffect(() => {
+    const abort = new AbortController(); setServer(null);
+    adapter.getForecast?.(source, tf, abort.signal).then((f) => !abort.signal.aborted && setServer(f)).catch(() => {});
+    adapter.getEvents?.(abort.signal).then((e) => !abort.signal.aborted && setEvents(e)).catch(() => {});
+    return () => abort.abort();
+  }, [adapter, source, tf, reload, refreshSignal]);
+
+  // Only the BiQuote-built bid/ask candle mode accepts matching BiQuote live quotes.
+  const liveCompatible = source === 'currency_derived'
+    && historyMode === 'biquote'
+    && metadata?.provider_family === 'currency_derived_biquote'
+    && metadata?.route === route
+    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
+  useEffect(() => {
+    if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
+      if (live && !liveCompatible) setLiveStatus('Live updates are disabled for the selected historical component-BID series');
+      else if (!live) setLiveStatus('');
+      return;
+    }
+    return adapter.subscribeTicks(source, (t) => {
+      // A final client-side guard prevents cross-route or cross-price-basis ticks
+      // from ever mutating the selected historical OHLC series.
+      if (t.providerFamily !== 'biquote' || t.route !== route || t.priceBasis !== metadata.price_basis) {
+        setLiveStatus('Ignored an incompatible live quote; candle history was not changed');
+        return;
+      }
+      if (t.bid == null || t.ask == null) return;
+      setQuote({ bid: t.bid, ask: t.ask });
+      setData((d) => {
+        if (d.key !== key) return d;
+        const next = applyTick(d.candles, t, tf);
+        if (next.length > d.candles.length) setView((v) => (v.end >= d.candles.length - 1 ? { ...v, end: v.end + 1 } : v));
+        return next === d.candles ? d : { ...d, candles: next };
+      });
+    }, setLiveStatus, route, metadata);
+  }, [adapter, live, source, route, historyMode, tf, key, data.key, liveCompatible, metadata]);
+
+  // drawing
+  const paint = useCallback(() => {
+    if (!canvas.current) return;
+    geometry.current = draw(canvas.current, { candles, tf, timeZone, studies: study, on, view, origin: Math.max(0, origin), range,
+      server: replay === null ? server : null, events, drawings, pending, cross, levels, structureLevels, quote: replay === null ? quote : null });
+  }, [candles, tf, timeZone, study, on, view, origin, range, server, events, drawings, pending, cross, levels, structureLevels, quote, replay]);
+  useLayoutEffect(paint, [paint, size, big]);
+  useEffect(() => {
+    const el = canvas.current!; const watch = new ResizeObserver(() => setSize((v) => v + 1)); watch.observe(el);
+    const scheme = window.matchMedia('(prefers-color-scheme: dark)'); const redraw = () => setSize((v) => v + 1);
+    scheme.addEventListener('change', redraw);
+    return () => { watch.disconnect(); scheme.removeEventListener('change', redraw); };
+  }, []);
+
+  const clampView = useCallback((end: number, bars: number): View => {
+    const b = Math.max(1, Math.min(bars, Math.max(40, n + 40)));
+    return { bars: b, end: Math.max(Math.min(b * 0.5, n), Math.min(end, n + Math.max(HORIZON[tf], b * 0.7))) };
+  }, [n, tf]);
+  const zoom = useCallback((factor: number, x?: number) => setView((v) => {
+    const w = geometry.current?.plotW ?? 1, share = x === undefined ? 1 : Math.min(1, x / w);
+    const bars = Math.max(1, Math.min(v.bars * factor, n + 40));
+    return clampView(v.end + (bars - v.bars) * (1 - share), bars);
+  }), [clampView, n]);
+
+  // wheel needs a non-passive listener so the page does not scroll while zooming
+  useEffect(() => {
+    const el = canvas.current!;
+    const wheel = (e: WheelEvent) => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.0012), e.clientX - el.getBoundingClientRect().left); };
+    el.addEventListener('wheel', wheel, { passive: false });
+    return () => el.removeEventListener('wheel', wheel);
+  }, [zoom]);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') { setBig(false); setTool(null); setPending(null); } };
+    window.addEventListener('keydown', esc); return () => window.removeEventListener('keydown', esc);
+  }, []);
+
+  const local = (e: ReactPointerEvent) => { const r = canvas.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const spreadOf = () => { const [a, b] = [...pointers.current.values()]; return b ? Math.hypot(a.x - b.x, a.y - b.y) : 0; };
+  const down = (e: ReactPointerEvent) => {
+    canvas.current!.setPointerCapture(e.pointerId); pointers.current.set(e.pointerId, local(e));
+    gesture.current = { x: local(e).x, end: view.end, bars: view.bars, dist: spreadOf(), moved: pointers.current.size > 1 };
+    setCross(local(e));
+  };
+  const move = (e: ReactPointerEvent) => {
+    const p = local(e);
+    if (!pointers.current.has(e.pointerId)) { setCross(p); return; }
+    pointers.current.set(e.pointerId, p);
+    const g = gesture.current;
+    if (pointers.current.size > 1) { const d = spreadOf(); if (g.dist && d) setView(clampView(g.end, g.bars * (g.dist / d))); return; }
+    if (Math.abs(p.x - g.x) > 6) g.moved = true;
+    if (g.moved && geometry.current) setView(clampView(g.end - (p.x - g.x) / geometry.current.step, view.bars));
+    setCross(p);
+  };
+  const up = (e: ReactPointerEvent) => {
+    const p = local(e), g = geometry.current, tapped = !gesture.current.moved;
+    pointers.current.delete(e.pointerId);
+    if (!tapped || !tool || !g || p.y > g.priceH || p.x > g.plotW) return;
+    const anchor = { t: g.timeAt(g.indexAt(p.x)), p: g.priceAt(p.y) };
+    if (tool === 'hline') { setDrawings((d) => [...d, { kind: 'hline', a: anchor }]); setTool(null); }
+    else if (!pending) setPending(anchor);
+    else { setDrawings((d) => [...d, { kind: tool, a: pending, b: anchor }]); setPending(null); setTool(null); }
+  };
+
+  const goReplay = (i: number) => {
+    const next = i >= n - 1 ? null : Math.max(MIN_HISTORY - 1, i);
+    setReplay(next); setLive(false);
+    if (next !== null) setView((v) => ({ ...v, end: next + HORIZON[tf] + 4 }));
+  };
+  const toggle = (name: keyof Toggles) => setSettings((s) => ({ ...s, on: { ...s.on, [name]: !s.on[name] } }));
+  const pick = (t: Tool) => { setTool(tool === t ? null : t); setPending(null); };
+
+  // readout follows the crosshair
+  const hovered = cross && geometry.current ? Math.round(geometry.current.indexAt(cross.x)) : origin;
+  const i = Math.max(0, Math.min(n - 1, hovered));
+  const bar = candles[i];
+  const dayAgo = useMemo(() => { if (origin < 0) return 0; const t = Date.parse(candles[origin].time) - 86400000; for (let k = origin; k >= 0; k--) if (Date.parse(candles[k].time) <= t) return candles[k].close; return candles[0].open; }, [candles, origin]);
+  const end = range[range.length - 1];
+  const outcome = replay !== null && end && replay + range.length < n ? candles[replay + range.length].close : null;
+  const when = (t: string) => formatTime(Date.parse(t), timeZone, tf === 'D1' ? 'day' : 'full') + (tf === 'D1' ? '' : ` ${timeZoneLabel}`);
+  const hint = tool === 'hline' ? 'Tap a price to place a level.' : tool ? (pending ? 'Tap the second point.' : 'Tap the first point.')
+    : replay !== null ? 'Replay: grey candles happened after the forecast.' : 'Drag to move, pinch or scroll to zoom, tap for values.';
+  const chip = (label: string, pressed: boolean | null, click: () => void, disabled = false) =>
+    <button type="button" key={label} className="ec-btn" aria-pressed={pressed ?? undefined} onClick={click} disabled={disabled}>{label}</button>;
+
+  return <div className={'ec' + (big ? ' ec-big' : '')}>
+    <header className="ec-head">
+      <strong className="ec-brand">{brand}</strong>
+      {origin >= 0 && <><span className="ec-price">{candles[origin].close.toFixed(5)}</span>
+        <span className={candles[origin].close >= dayAgo ? 'ec-up' : 'ec-down'}>{((candles[origin].close - dayAgo) / PIP).toFixed(1)} pips / 24h</span></>}
+      {quote?.bid && quote.ask && replay === null ? <span className="ec-muted">Bid {quote.bid.toFixed(5)} · Ask {quote.ask.toFixed(5)} · Spread {((quote.ask - quote.bid) / PIP).toFixed(1)}</span> : null}
+      {live && <span className="ec-status">{liveStatus || 'Connecting'}</span>}
+    </header>
+
+    <div className="ec-bar" aria-label="Source and timeframe">
+      <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, source: e.target.value })); }}>
+        {adapter.sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+      </select>
+      {source === 'currency_derived' && adapter.routes?.length ? <select className="ec-btn" aria-label="Currency-derived cross route" value={route} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, route: e.target.value })); }}>
+        {adapter.routes.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+      </select> : null}
+      {source === 'currency_derived' && <select className="ec-btn" aria-label="Currency-derived history construction" value={historyMode} onChange={(e) => { setLive(false); setQuote(null); setSettings((s) => ({ ...s, historyMode: e.target.value })); }}>
+        <option value="biquote">BiQuote synchronized BID/ASK quotes (live-compatible)</option>
+        <option value="component_history">Dukascopy component BID OHLC (historical only)</option>
+      </select>}
+      {TIMEFRAMES.map((t) => chip(t, tf === t, () => setSettings((s) => ({ ...s, tf: t }))))}
+      {chip('Live quotes', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || !liveCompatible)}
+      {chip('Reload', null, () => setReload((v) => v + 1))}
+    </div>
+    {metadata && <div className="ec-source-meta" aria-live="polite">
+      <div className="ec-source-meta-line">
+        <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}{metadata.history_mode ? ` · ${metadata.history_mode.replace(/_/g, ' ')}` : ''}</span>
+        <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
+        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
+        <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
+        <span>History: {(metadata.quality?.history_completeness || 'not reported').replace(/_/g, ' ')}</span>
+        {metadata.quality?.model_eligible_candle_count !== undefined
+          ? <span>Forecast-eligible: <b>{Number(metadata.quality.model_eligible_candle_count).toLocaleString()}</b></span>
+          : <span>Forecast eligibility: not certified by this provider path</span>}
+      </div>
+      {metadata.history_mode === 'component_history' && <p className="ec-warn">Historical component BID envelope: chart/reference only. It has no synchronized synthetic ASK history, is not compatible with live BiQuote updates, and currently contributes zero forecast-model observations.</p>}
+      {metadata.source_semantics?.price && <p>{metadata.source_semantics.price}</p>}
+      {metadata.source_semantics?.high_low_semantics && <p>{metadata.source_semantics.high_low_semantics}</p>}
+      {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}
+      {metadata.source_semantics?.volume && <p>{metadata.source_semantics.volume}</p>}
+      {metadata.source_semantics?.source_independence && <p>{metadata.source_semantics.source_independence}</p>}
+      {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
+    </div>}
+    <div className="ec-bar" aria-label="Visible date window">
+      <span className="ec-status">VISIBLE WINDOW</span>
+      {(['1D', '1W', '1M', '3M', 'ALL'] as const).map((windowName) => chip(windowName, null, () => {
+        if (windowName === 'ALL') setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2));
+        else {
+          const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
+          const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
+          setView(clampView(n, days * barsPerDay));
+        }
+      }, n === 0))}
+    </div>
+    <div className="ec-bar" aria-label="Visible date window">
+      <span className="ec-status">VISIBLE WINDOW</span>
+      {(['1D', '1W', '1M', '3M', 'ALL'] as const).map((windowName) => chip(windowName, null, () => {
+        if (windowName === 'ALL') setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2));
+        else {
+          const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
+          const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
+          setView(clampView(n + 2, days * barsPerDay + 2));
+        }
+      }, n === 0))}
+    </div>
+    <div className="ec-bar" aria-label="Tools">
+      {chip('Zoom in', null, () => zoom(0.7))}
+      {chip('Zoom out', null, () => zoom(1.4))}
+      {chip('Latest', null, () => setView(clampView(n + HORIZON[tf] + 2, view.bars)))}
+      {chip('All history', null, () => setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2)), n === 0)}
+      {chip('Level', tool === 'hline', () => pick('hline'))}
+      {chip('Trend line', tool === 'trend', () => pick('trend'))}
+      {chip('Box', tool === 'box', () => pick('box'))}
+      {chip('Measure', tool === 'measure', () => pick('measure'))}
+      {chip('Undo', null, () => setDrawings((d) => d.slice(0, -1)), !drawings.length)}
+      {chip('Clear', null, () => setDrawings([]), !drawings.length)}
+      {chip(big ? 'Close big chart' : 'Big chart', big, () => setBig(!big))}
+    </div>
+    <div className="ec-bar" aria-label="Indicators">{(Object.keys(NAMES) as (keyof Toggles)[]).map((k) => { const available = k === 'ticks' ? hasTickCounts : k === 'bidask' ? hasBidAsk : k === 'vwap' ? hasVwap : k === 'sar' ? hasSar : k === 'adx' ? hasAdx : k === 'stochastic' ? hasStochastic : k === 'cci' ? hasCci : true; const label = !available ? NAMES[k] + (k === 'vwap' ? ' (no volume)' : ' (not supplied)') : NAMES[k]; return chip(label, on[k], () => toggle(k), !available); })}</div>
+
+    <div className="ec-main">
+      <section className="ec-card">
+        <div className="ec-read">
+          <CandleReadout bar={bar} loading={loading} error={error} when={when}/>
+        </div>
+        <div className="ec-stage">
+          <canvas ref={canvas} className="ec-canvas" tabIndex={0} role="img" aria-label={`${brand} ${tf} candlestick chart`}
+            onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={(e) => pointers.current.delete(e.pointerId)}
+            onPointerLeave={(e) => { if (e.pointerType === 'mouse') setCross(null); }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') setView(clampView(view.end - 5, view.bars));
+              else if (e.key === 'ArrowRight') setView(clampView(view.end + 5, view.bars));
+              else if (e.key === '+') zoom(0.8);
+              else if (e.key === '-') zoom(1.25);
+              else return;
+              e.preventDefault();
+            }}/>
+          {error && <div className="ec-error" role="alert"><p>{error}</p>{chip('Try again', null, () => setReload((v) => v + 1))}</div>}
+        </div>
+        <div className="ec-replay">
+          {chip('◀ Step', null, () => goReplay(origin - HORIZON[tf]), n <= MIN_HISTORY)}
+          <input type="range" aria-label="Replay position" min={Math.min(MIN_HISTORY - 1, Math.max(0, n - 1))} max={Math.max(0, n - 1)} value={Math.max(0, origin)} disabled={n <= MIN_HISTORY} onChange={(e) => goReplay(Number(e.target.value))}/>
+          {chip('Step ▶', null, () => goReplay(origin + HORIZON[tf]), replay === null)}
+          {chip('Now', null, () => { setReplay(null); setView(clampView(n + HORIZON[tf] + 2, view.bars)); }, replay === null)}
+        </div>
+        <div className="ec-hint">{hint}</div>
+      </section>
+
+      <aside className="ec-side">
+        <div className="ec-card ec-pad"><h3>Where price is likely to be</h3>
+          {end ? <><p>By <b>{when(end.time)}</b></p>
+            <div className="ec-row"><span>Half the time, between</span><span>{end.lower50.toFixed(5)} – {end.upper50.toFixed(5)}</span></div>
+            <div className="ec-row"><span>9 times in 10, between</span><span>{end.lower90.toFixed(5)} – {end.upper90.toFixed(5)}</span></div>
+            <div className="ec-row"><span>Best single guess</span><span>No change</span></div>
+            {outcome !== null && <p className={outcome >= end.lower90 && outcome <= end.upper90 ? 'ec-up' : 'ec-down'}>Price went to {outcome.toFixed(5)}: {outcome >= end.lower90 && outcome <= end.upper90 ? 'inside' : 'outside'} the 9-in-10 range.</p>}
+          </> : <p className="ec-muted">{on.forecast ? `Requires at least ${MIN_HISTORY} completed bars plus 20 earlier horizon-matched outcomes for the empirical range.` : 'Turn on Likely range.'}</p>}
+          {server && replay === null && server.points.slice(-1).map((p) => <div className="ec-row" key="server"><span>{server.label}, by {when(p.time)}</span><span>{p.lower90.toFixed(5)} – {p.upper90.toFixed(5)}</span></div>)}
+        </div>
+        <div className="ec-card ec-pad"><h3>Does this range keep its promise?</h3>
+          {score ? <><p className="ec-muted">{score.n} past forecasts, each using only earlier candles.</p>
+            {/* allow two standard errors of luck around the promised 90% */}
+            <p className={score.n >= 30 && score.cover90 >= 0.9 - 2 * Math.sqrt(0.09 / score.n) ? 'ec-up' : 'ec-warn'}><b>{score.n < 30 ? 'Too few tests to judge yet.' : score.cover90 >= 0.9 - 2 * Math.sqrt(0.09 / score.n) ? 'No clear sign it is too narrow.' : 'Too narrow lately. Do not rely on it.'}</b></p>
+            <div className="ec-row"><span>Half-the-time range held</span><span>{Math.round(score.cover50 * 100)}%</span></div>
+            <div className="ec-row"><span>9-in-10 range held</span><span>{Math.round(score.cover90 * 100)}%</span></div>
+            <div className="ec-row"><span>Typical miss, no change</span><span>{score.noChange.toFixed(1)} pips</span></div>
+            <div className="ec-row"><span>Typical miss, trend model</span><span>{score.trend.toFixed(1)} pips</span></div>
+          </> : <p className="ec-muted">Not enough history yet.</p>}
+        </div>
+        {events.length > 0 && <div className="ec-card ec-pad"><h3>Calendar</h3>{events.map((e) => <div className="ec-row" key={e.time + e.title}><span>{e.title}</span><span>{when(e.time)}</span></div>)}</div>}
+      </aside>
+    </div>
+  </div>;
+}

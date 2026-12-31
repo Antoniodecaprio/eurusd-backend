@@ -1,0 +1,57 @@
+# V6 Arena and chart-range database migration
+
+This change is prepared but has **not** been executed against Supabase.
+
+## Required order — do not reorder
+
+1. **Back up the production/staging Supabase project.** Create a named database backup or snapshot and confirm it is available before proceeding. Record the backup timestamp and project reference in the deployment change record.
+2. **Run the SQL migration.** Apply `supabase/migrations/20261231221500_v6_arena_range_outcomes_and_attempt_ledger.sql` once in the intended V6 Supabase project. The migration is additive and re-runnable; it does not delete or rewrite existing Arena forecast payloads.
+3. **Verify the columns and constraints.** Confirm:
+   - `arena_forecasts.horizon_bars` and `arena_forecasts.origin_candle_open_utc`;
+   - `arena_cycle_attempts` and its unique `request_id`;
+   - `chart_range_forecasts` and its unique source/route/history/timeframe/origin key;
+   - `chart_range_outcomes.forecast_id` primary key and foreign key to `chart_range_forecasts.id`;
+   - RLS is enabled on all three new tables, and only `service_role` has the required backend privileges;
+   - `service_role` has SELECT/INSERT but no UPDATE/DELETE/TRUNCATE on `chart_range_outcomes`.
+4. **Only after verification, merge the backend PR.** Do not deploy or merge before the schema verification is recorded. The Arena attempt-ledger client deliberately falls back to a non-durable in-process attempt until the new table is available, so the established Arena forecast journal remains operational while this migration is pending.
+
+## Read-only verification SQL
+
+Run this after the migration (it is not part of the migration execution):
+
+```sql
+select table_name, column_name, data_type, is_nullable
+from information_schema.columns
+where table_schema = 'public'
+  and table_name in (
+    'arena_forecasts',
+    'arena_cycle_attempts',
+    'chart_range_forecasts',
+    'chart_range_outcomes'
+  )
+order by table_name, ordinal_position;
+
+select c.relname as table_name, c.relrowsecurity as rls_enabled
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'public'
+  and c.relname in (
+    'arena_cycle_attempts',
+    'chart_range_forecasts',
+    'chart_range_outcomes'
+  )
+order by c.relname;
+
+select indexname, indexdef
+from pg_indexes
+where schemaname = 'public'
+  and tablename in (
+    'arena_forecasts',
+    'arena_cycle_attempts',
+    'chart_range_forecasts',
+    'chart_range_outcomes'
+  )
+order by tablename, indexname;
+```
+
+The current task explicitly prohibits running this SQL or the migration against Supabase.

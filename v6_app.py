@@ -267,6 +267,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
         except Exception:
             logger.exception("Could not persist pre-lease Forecast Arena scheduler attempt")
 
+    run_once_started = False
     try:
         from v6.arena_job import run_once
 
@@ -278,6 +279,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
         )
         with HEAVY.reserve("forecast-arena-six-hour-cycle", 220.0):
             try:
+                run_once_started = True
                 result = run_once()
             finally:
                 memory_cleanup = release_process_memory()
@@ -292,7 +294,7 @@ def _run_due_forecast_arena_cycle() -> float | None:
             )
             return 300.0
 
-        if job_status == "settled_only_no_new_cycle_due":
+        if job_status in {"settled_only_no_new_cycle_due", "already_recorded", "duplicate_attempt_ignored"}:
             from v6.aire.store import AIREStore
 
             health = AIREStore().model_health()
@@ -375,7 +377,11 @@ def _run_due_forecast_arena_cycle() -> float | None:
         return max(300.0, retry_seconds)
     except Exception as exc:
         reason = f"forecast_arena_scheduler_error:{type(exc).__name__}"
-        record_scheduler_attempt("failed", reason, type(exc).__name__)
+        # run_once owns and records failures after its attempt row is created.
+        # The controller records only failures that occur before run_once starts
+        # (for example, a Render heavy-memory gate rejection).
+        if not run_once_started:
+            record_scheduler_attempt("failed", reason, type(exc).__name__)
         _set_forecast_arena_scheduler_state(
             status="degraded",
             reason=reason,

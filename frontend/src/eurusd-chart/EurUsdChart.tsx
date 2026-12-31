@@ -22,10 +22,10 @@ export interface EurUsdChartProps {
 
 export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart' }: EurUsdChartProps) {
   const [settings, setSettings] = useState(() => {
-    const saved = load<{ source?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
-    return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
+    const saved = load<{ source?: string; route?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
+    return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
   });
-  const { source, tf, on } = settings;
+  const { source, route, tf, on } = settings;
   const [data, setData] = useState<{ key: string; candles: Candle[] }>({ key: '', candles: [] });
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
@@ -47,7 +47,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef({ x: 0, end: 0, bars: 100, dist: 0, moved: false });
 
-  const key = `${source}:${tf}`;
+  const key = `${source}:${route}:${tf}`;
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
   const loading = data.key !== key && !error;
   const n = candles.length;
@@ -74,12 +74,12 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     const timeout = window.setTimeout(() => abort.abort(new Error('The data service took too long to reply')), 90000);
     setError(''); setReplay(null); setQuote(null); setPending(null);
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
-    adapter.getCandles(source, tf, abort.signal)
+    adapter.getCandles(source, tf, abort.signal, route)
       .then((rows) => { setData({ key, candles: rows }); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
       .catch((e: unknown) => { const reason = abort.signal.reason; if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
       .finally(() => window.clearTimeout(timeout));
     return () => { window.clearTimeout(timeout); abort.abort(); };
-  }, [adapter, source, tf, key, reload]);
+  }, [adapter, source, route, tf, key, reload]);
 
   // optional server forecast and events
   useEffect(() => {
@@ -100,8 +100,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         if (next.length > d.candles.length) setView((v) => (v.end >= d.candles.length - 1 ? { ...v, end: v.end + 1 } : v));
         return next === d.candles ? d : { key, candles: next };
       });
-    }, setLiveStatus);
-  }, [adapter, live, source, tf, key, data.key]);
+    }, setLiveStatus, route);
+  }, [adapter, live, source, route, tf, key, data.key]);
 
   // drawing
   const paint = useCallback(() => {
@@ -200,8 +200,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, source: e.target.value })); }}>
         {adapter.sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
       </select>
+      {source === 'currency_derived' && adapter.routes?.length ? <select className="ec-btn" aria-label="Currency-derived cross route" value={route} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, route: e.target.value })); }}>
+        {adapter.routes.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+      </select> : null}
       {TIMEFRAMES.map((t) => chip(t, tf === t, () => setSettings((s) => ({ ...s, tf: t }))))}
-      {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks)}
+      {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || source !== 'currency_derived')}
       {chip('Reload', null, () => setReload((v) => v + 1))}
     </div>
     <div className="ec-bar" aria-label="Tools">

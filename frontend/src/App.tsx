@@ -451,6 +451,10 @@ function App() {
       </aside>
 
       <main className="main-content">
+        {activeTab === 'Charts' && <section className="workspace-view charts-first">
+          <EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis} onLoading={handleChartLoading}/>
+          <ChartAnalysisPanel analysis={chartAnalysis}/>
+        </section>}
         <div className="page-heading">
           <div><div className="breadcrumb">EUR/USD <span>/</span> V6 <span>/</span> {activeTab.toUpperCase()}</div><h1>{activeTab === 'Overview' ? 'Market overview' : activeTab}</h1><p>{currentLabel}</p></div>
           <div className="page-meta"><span><Clock3 size={14}/>{lastUpdated ? localTime(lastUpdated) : 'Not refreshed yet'}</span><button className="button secondary refresh-label" onClick={refreshActive} disabled={loadingTab === activeTab}><RefreshCw size={14}/>Refresh data</button></div>
@@ -565,8 +569,6 @@ function App() {
             <JsonDetails title="Full forecast diagnostics and model-selection evidence" value={{ fit_diagnostics: forecast.fit_diagnostics, decision_diagnostics: forecast.decision_diagnostics, factor_forecast_status: forecast.factor_forecast_status, data: forecast.data, simulation: forecast.simulation }}/>
           </>}
         </section>}
-
-        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis} onLoading={handleChartLoading}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}
 
         {activeTab === 'Intelligence' && <section className="workspace-view">
           <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>

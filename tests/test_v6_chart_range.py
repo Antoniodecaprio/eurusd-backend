@@ -34,6 +34,7 @@ def sample_candles(count=700):
             "is_complete": True,
         })
         previous = close
+        time += timedelta(hours=1)
     return rows
 
 

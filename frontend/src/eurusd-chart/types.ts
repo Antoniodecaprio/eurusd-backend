@@ -9,7 +9,7 @@ export interface Candle {
   complete?: boolean;      // false while the candle is still forming
 }
 export interface Tick { time: string; mid: number; bid?: number; ask?: number }
-export interface ForecastPoint { time: string; median: number; lower90: number; upper90: number }
+export interface ForecastPoint { time: string; median: number; lower50?: number; upper50?: number; lower90: number; upper90: number }
 export interface Forecast { label: string; points: ForecastPoint[] }
 export interface ChartEvent { time: string; title: string }
 export interface Source { id: string; label: string; note?: string }

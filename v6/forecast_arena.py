@@ -1691,6 +1691,9 @@ def _sanitize_non_finite_json(value: Any, path: str = "record") -> tuple[Any, li
     """Convert numpy values and non-finite floats to strict JSON-safe values."""
     if isinstance(value, np.ndarray):
         return _sanitize_non_finite_json(value.tolist(), path)
+    if isinstance(value, np.floating):
+        numeric = float(value)
+        return (numeric, []) if np.isfinite(numeric) else (None, [path])
     if isinstance(value, np.generic):
         return _sanitize_non_finite_json(value.item(), path)
     if isinstance(value, dict):

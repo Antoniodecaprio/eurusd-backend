@@ -257,7 +257,7 @@ def synthetic_fx_chart_analysis(
     timeframe: str = Query("H1"),
     limit: int = Query(5000, ge=1, le=5000),
     provider: str = "currency_derived",
-    history_mode: str = Query("biquote"),
+    history_mode: str = "biquote",
     x_v6_synthetic_key: str | None = Header(None),
 ):
     """Return chart candles from exactly one user-selected V6 source."""

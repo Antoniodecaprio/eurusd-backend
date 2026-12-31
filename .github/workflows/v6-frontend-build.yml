@@ -45,6 +45,7 @@ jobs:
           grep -q "EurUsdChart adapter={chartAdapter}" .patch-check/src/App.tsx
           grep -q "ChartAnalysisPanel analysis={chartAnalysis}" .patch-check/src/App.tsx
           grep -q "refreshSignal={chartRefreshSignal}" .patch-check/src/App.tsx
+          grep -q "onLoading={handleChartLoading}" .patch-check/src/App.tsx
           grep -q "ForecastPathChart" .patch-check/src/App.tsx
           ! grep -q "lightweight-charts" .patch-check/src/App.tsx
           rm -rf .patch-check

@@ -207,7 +207,7 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
     };
     const values = valuesByKey[key];
     const fixedPercent = key === 'rsi' || key === 'adx' || key === 'stochastic';
-    let lo = fixedPercent ? 0 : Infinity, hi = fixedPercent ? 100 : -Infinity;
+    let lo = (fixedPercent || key === 'ticks') ? 0 : Infinity, hi = fixedPercent ? 100 : key === 'ticks' ? 0 : -Infinity;
     for (let i = from; i <= Math.min(to, s.origin); i++) if (Number.isFinite(values[i])) { lo = Math.min(lo, values[i]); hi = Math.max(hi, values[i]); }
     if (key === 'cci' || key === 'macd') { const extent = Math.max(Math.abs(lo), Math.abs(hi), key === 'cci' ? 100 : 0.1) * 1.08; lo = -extent; hi = extent; }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo) { lo = 0; hi = 1; }

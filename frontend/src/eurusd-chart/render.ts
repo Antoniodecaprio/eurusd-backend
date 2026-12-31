@@ -228,7 +228,6 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
       [-100, 0, 100].forEach((v) => line(0, y(v), plotW, y(v), color('muted'), 0.8, v === 0 ? [] : [4, 4]));
       path(values, color('ema200'), y);
     } else if (key === 'atr') path(values, color('ema20'), y);
-    else if (key === 'rsi') path(values, color('ema200'), y);
     else for (let i = from; i <= Math.min(to, s.origin); i++) {
       if (!Number.isFinite(values[i])) continue;
       g.fillStyle = key === 'ticks' ? color('ema50') : color(values[i] >= 0 ? 'up' : 'down');

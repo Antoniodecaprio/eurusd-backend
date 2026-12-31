@@ -62,8 +62,7 @@ export interface ChartRangePoint {
 export interface ChartRangeWorstMiss {
   issued_at?: string;
   target_candle_open_utc?: string;
-  forecast_miss_pips?: number | null;
-  no_change_miss_pips?: number | null;
+  interval_score_90_pips?: number | null;
   outside_90?: boolean;
 }
 
@@ -74,9 +73,8 @@ export interface ChartRangeTrackRecord {
   overlapping_forecasts?: number;
   coverage_50?: number | null;
   coverage_90?: number | null;
-  average_forecast_miss_pips?: number | null;
-  average_no_change_miss_pips?: number | null;
-  average_miss_vs_no_change_pips?: number | null;
+  mean_interval_score_50_pips?: number | null;
+  mean_interval_score_90_pips?: number | null;
   worst_misses?: ChartRangeWorstMiss[];
   minimum_independent_outcomes?: number;
 }
@@ -99,6 +97,8 @@ export interface ChartRangeMonthlyReview {
 
 export interface ChartRangeForecast {
   status?: string;
+  range_type?: 'no_drift' | string;
+  centre_method?: string;
   origin_candle_open_utc?: string;
   target_candle_open_utc?: string;
   horizon_bars?: number;

@@ -214,6 +214,59 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
             metrics["n"],
         )
 
+    def test_24_and_72_bar_metrics_and_calibration_never_pool_evidence(self):
+        combined = []
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for horizon in (24, 72):
+            spacing = timedelta(hours=horizon)
+            for index in range(24):
+                origin = start + timedelta(days=100 * (horizon // 24) + index * horizon)
+                target = origin + spacing
+                combined.append({
+                    "issued_at": (origin + timedelta(minutes=1)).isoformat(),
+                    "payload": {"target_horizon_bars": horizon},
+                    "outcome": {
+                        "status": "scored",
+                        "origin_candle_open_utc": origin.isoformat(),
+                        "target_candle_open_utc": target.isoformat(),
+                        "models": {
+                            "MODEL": {
+                                "status": "scored",
+                                "actual_price": 1.101,
+                                "median": 1.100,
+                                "probability_up": 0.7,
+                                "actual_up": 1,
+                                "covered_50": True,
+                                "covered_90": True,
+                            },
+                        },
+                    },
+                })
+
+        metrics_24 = _metrics(combined, "MODEL", horizon_bars=24)
+        metrics_72 = _metrics(combined, "MODEL", horizon_bars=72)
+        self.assertEqual(metrics_24["raw_matured_n"], 24)
+        self.assertEqual(metrics_24["n"], 24)
+        self.assertEqual(metrics_24["horizon_bars"], 24)
+        self.assertEqual(metrics_72["raw_matured_n"], 24)
+        self.assertEqual(metrics_72["n"], 24)
+        self.assertEqual(metrics_72["horizon_bars"], 72)
+
+        forecast_24 = {"status": "available", "probability_up": 0.7}
+        calibrated_24 = _calibrate_model_probability(
+            forecast_24, combined, "MODEL",
+            as_of=start + timedelta(days=200),
+            horizon_bars=24,
+        )
+        forecast_72 = {"status": "available", "probability_up": 0.7}
+        calibrated_72 = _calibrate_model_probability(
+            forecast_72, combined, "MODEL",
+            as_of=start + timedelta(days=200),
+            horizon_bars=72,
+        )
+        self.assertEqual(calibrated_24["effective_observations"], 24)
+        self.assertEqual(calibrated_72["effective_observations"], 24)
+
     def test_supabase_is_mandatory_and_no_local_fallback_exists(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}, clear=False):
             with self.assertRaisesRegex(RuntimeError, "arena_supabase_configuration_required"):

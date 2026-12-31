@@ -11,7 +11,7 @@ from v6.chart_range import (
 )
 
 
-def sample_candles(count=480):
+def sample_candles(count=700):
     start = datetime(2026, 12, 1, tzinfo=timezone.utc)
     rows = []
     previous = 1.0700
@@ -35,9 +35,13 @@ class FakeRangeStore:
         self.records = list(records or [])
         self.insert_calls = 0
         self.score_calls = []
+        self.outcomes = {}
 
     def get(self, key):
-        return next((row for row in self.records if all(row.get(k) == v for k, v in key.items())), None)
+        row = next((row for row in self.records if all(row.get(k) == v for k, v in key.items())), None)
+        if row is None:
+            return None
+        return {**row, "outcome": self.outcomes.get(row.get("id"))}
 
     def insert_if_absent(self, record):
         self.insert_calls += 1
@@ -56,18 +60,19 @@ class FakeRangeStore:
         return [
             row for row in self.records
             if all(row.get(k) == v for k, v in key.items())
-            and row.get("outcome") is None
-            and row.get("target_candle_open_utc", "") <= latest_time
+            and row.get("id") not in self.outcomes
+            and row.get("origin_candle_open_utc", "") <= latest_time
         ]
 
     def score(self, record_id, outcome):
         self.score_calls.append((record_id, outcome))
-        for row in self.records:
-            if row.get("id") == record_id and row.get("outcome") is None:
-                row["outcome"] = outcome
+        self.outcomes[record_id] = outcome
 
     def history(self, key, limit=5000):
-        return [row for row in self.records if all(row.get(k) == v for k, v in key.items())][:limit]
+        return [
+            {**row, "outcome": self.outcomes.get(row.get("id"))}
+            for row in self.records if all(row.get(k) == v for k, v in key.items())
+        ][:limit]
 
 
 class ChartRangeTests(unittest.TestCase):
@@ -87,6 +92,8 @@ class ChartRangeTests(unittest.TestCase):
             self.assertLessEqual(point["upper50"], point["upper90"])
         self.assertFalse(result["uses_future_candles"])
         self.assertFalse(result["trading_enabled"])
+        self.assertEqual(result["range_type"], "no_drift")
+        self.assertEqual(result["centre_method"], "current_completed_candle_close")
 
     def test_future_times_skip_weekend_closure(self):
         friday = datetime(2026, 12, 4, 21, tzinfo=timezone.utc).isoformat()
@@ -103,7 +110,7 @@ class ChartRangeTests(unittest.TestCase):
             "history_mode": "biquote",
             "timeframe": "H1",
         }
-        previous_origin = candles[-2]["time"]
+        previous_origin = candles[-25]["time"]
         target = candles[-1]["time"]
         prior = {
             "id": "range-prior",
@@ -111,13 +118,13 @@ class ChartRangeTests(unittest.TestCase):
             "origin_candle_open_utc": previous_origin,
             "issued_at": previous_origin,
             "target_candle_open_utc": target,
-            "origin_price": candles[-2]["close"],
-            "median": candles[-2]["close"],
-            "lower50": candles[-2]["close"] - 0.0002,
-            "upper50": candles[-2]["close"] + 0.0002,
-            "lower90": candles[-2]["close"] - 0.0005,
-            "upper90": candles[-2]["close"] + 0.0005,
-            "outcome": None,
+            "origin_price": candles[-25]["close"],
+            "median": candles[-25]["close"],
+            "lower50": candles[-25]["close"] - 0.0002,
+            "upper50": candles[-25]["close"] + 0.0002,
+            "lower90": candles[-25]["close"] - 0.0005,
+            "upper90": candles[-25]["close"] + 0.0005,
+            "horizon_bars": 24,
         }
         store = FakeRangeStore([prior])
         with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
@@ -131,6 +138,10 @@ class ChartRangeTests(unittest.TestCase):
         self.assertEqual(scored["actual_price"], candles[-1]["close"])
         self.assertIn("covered_50", scored)
         self.assertIn("covered_90", scored)
+        self.assertIn("interval_score_50_pips", scored)
+        self.assertIn("interval_score_90_pips", scored)
+        self.assertNotIn("no_change_miss_pips", scored)
+        self.assertNotIn("outcome", store.records[0])
 
         with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
             second = journal_and_score(candles, **provider_key, store=store)
@@ -148,7 +159,7 @@ class ChartRangeTests(unittest.TestCase):
                 "origin_candle_open_utc": origin.isoformat(),
                 "target_candle_open_utc": target.isoformat(),
                 "outcome": {"status": "scored", "covered_50": True, "covered_90": True,
-                            "forecast_miss_pips": 2.0, "no_change_miss_pips": 3.0},
+                            "interval_score_50_pips": 3.0, "interval_score_90_pips": 8.0},
             })
         selected = _independent(records)
         self.assertEqual(len(selected), 2)
@@ -167,7 +178,7 @@ class ChartRangeTests(unittest.TestCase):
                 "session_bucket": "London",
                 "news_day_status": "unknown",
                 "outcome": {"status": "scored", "covered_50": True, "covered_90": True,
-                            "forecast_miss_pips": 1.0, "no_change_miss_pips": 2.0},
+                            "interval_score_50_pips": 2.0, "interval_score_90_pips": 5.0},
             })
         review = _monthly_review(records)
         self.assertEqual(review["status"], "provisional")

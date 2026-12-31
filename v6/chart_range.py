@@ -289,18 +289,29 @@ class ChartRangeStore:
         response.raise_for_status()
         return response.json() if response.content else None
 
+    @staticmethod
+    def _with_outcome(forecast: dict[str, Any]) -> dict[str, Any]:
+        saved = forecast.get("chart_range_outcomes") or {}
+        if isinstance(saved, list):
+            saved = saved[0] if saved else {}
+        if not isinstance(saved, dict):
+            saved = {}
+        return {
+            **forecast,
+            "outcome": saved.get("outcome"),
+            "scored_at": saved.get("scored_at"),
+            "interval_score_50_pips": saved.get("interval_score_50_pips"),
+            "interval_score_90_pips": saved.get("interval_score_90_pips"),
+        }
+
     def get(self, key: dict[str, str]) -> dict[str, Any] | None:
-        params = {"select": "*", **{name: f"eq.{value}" for name, value in key.items()}, "limit": "1"}
+        params = {
+            "select": "*,chart_range_outcomes(*)",
+            **{name: f"eq.{value}" for name, value in key.items()},
+            "limit": "1",
+        }
         rows = self._request("GET", "chart_range_forecasts", params=params)
-        if not rows:
-            return None
-        forecast = rows[0]
-        outcomes = self._request(
-            "GET", "chart_range_outcomes",
-            params={"select": "*", "forecast_id": f"eq.{forecast['id']}", "limit": "1"},
-        ) or []
-        saved = outcomes[0] if outcomes else {}
-        return {**forecast, "outcome": saved.get("outcome"), "scored_at": saved.get("scored_at")}
+        return self._with_outcome(rows[0]) if rows else None
 
     def insert_if_absent(self, record: dict[str, Any]) -> dict[str, Any]:
         import requests
@@ -372,32 +383,13 @@ class ChartRangeStore:
 
     def history(self, key: dict[str, str], limit: int = 1000) -> list[dict[str, Any]]:
         params = {
-            "select": "*", **{name: f"eq.{value}" for name, value in key.items()},
+            "select": "*,chart_range_outcomes(*)",
+            **{name: f"eq.{value}" for name, value in key.items()},
             "order": "origin_candle_open_utc.desc",
             "limit": str(min(1000, max(1, limit))),
         }
         forecasts = self._request("GET", "chart_range_forecasts", params=params) or []
-        if not forecasts:
-            return []
-        ids = [str(row["id"]) for row in forecasts if row.get("id")]
-        outcomes: dict[str, dict[str, Any]] = {}
-        if ids:
-            rows = self._request(
-                "GET", "chart_range_outcomes",
-                params={
-                    "select": "*",
-                    "forecast_id": "in.(" + ",".join(ids) + ")",
-                    "limit": str(len(ids)),
-                },
-            ) or []
-            outcomes = {str(row["forecast_id"]): row for row in rows}
-        return [{
-            **forecast,
-            "outcome": (outcomes.get(str(forecast.get("id"))) or {}).get("outcome"),
-            "scored_at": (outcomes.get(str(forecast.get("id"))) or {}).get("scored_at"),
-            "interval_score_50_pips": (outcomes.get(str(forecast.get("id"))) or {}).get("interval_score_50_pips"),
-            "interval_score_90_pips": (outcomes.get(str(forecast.get("id"))) or {}).get("interval_score_90_pips"),
-        } for forecast in forecasts]
+        return [self._with_outcome(row) for row in forecasts]
 
 
 def _independent(records: list[dict[str, Any]]) -> list[dict[str, Any]]:

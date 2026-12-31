@@ -26,6 +26,20 @@ export interface ChartDataAdapter {
   getEvents?(signal: AbortSignal): Promise<ChartEvent[]>;
 }
 
+
+export interface ChartIndicatorPoint {
+  time: string;
+  [key: string]: string | number | null | undefined;
+}
+export interface ChartStructureLevel {
+  price?: number;
+  type?: string;
+  position?: string;
+  kind?: string;
+  touch_count?: number;
+  [key: string]: unknown;
+}
+
 /** Source lineage and coverage reported by the V6 chart endpoint. */
 export interface ChartSourceMetadata {
   provider?: string;
@@ -53,6 +67,29 @@ export interface ChartSourceMetadata {
     forecast_eligibility?: string;
     [key: string]: unknown;
   };
+  indicator_schema_version?: string;
+  indicator_series?: ChartIndicatorPoint[];
+  indicators_latest?: Record<string, unknown>;
+  directional_bias?: string;
+  momentum?: Record<string, unknown>;
+  trend?: Record<string, unknown>;
+  trend_strength?: Record<string, unknown>;
+  volatility?: Record<string, unknown>;
+  atr_levels?: Record<string, unknown> | null;
+  structure?: {
+    support_resistance_levels?: ChartStructureLevel[];
+    nearest_supports?: ChartStructureLevel[];
+    nearest_resistances?: ChartStructureLevel[];
+    previous_bar_pivots?: Record<string, unknown>;
+    confirmed_swings?: Array<Record<string, unknown>>;
+    fibonacci?: Record<string, unknown> | null;
+    market_structure?: string;
+    confirmation_policy?: string;
+    [key: string]: unknown;
+  };
+  volume_semantics?: string;
+  data_quality?: Record<string, unknown>;
+  data?: Record<string, unknown>;
   quality?: {
     requested_candle_count?: number;
     completed_candle_count?: number;

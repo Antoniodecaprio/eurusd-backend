@@ -28,7 +28,7 @@ function Health({ name, value }: { name: string; value: string }) {
   return <div className="health-line"><span>{name}</span><b>{value}</b></div>;
 }
 
-export default function ChartAnalysisPanel({ analysis }: { analysis: ChartSourceMetadata | undefined }) {
+export default function ChartAnalysisPanel({ analysis }: { analysis: ChartSourceMetadata | null | undefined }) {
   if (!analysis) return null;
   const trend = analysis.trend ?? {};
   const momentum = analysis.momentum ?? {};

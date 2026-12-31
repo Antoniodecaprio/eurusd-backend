@@ -88,7 +88,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     if (!on.forecast || rangeOrigin < 0) return [];
     return likelyRange(replay === null ? closed : candles, tf, rangeOrigin);
   }, [closedKey, rangeOrigin, on.forecast]); // eslint-disable-line react-hooks/exhaustive-deps
-  const score = useMemo(() => (closed.length > MIN_HISTORY ? scorecard(closed, tf, studies(closed).ema20) : null), [closed, tf]);
+  const scoreCandles = useMemo(() => replay === null ? closed : candles.slice(0, origin + 1), [closed, candles, replay, origin]);
+  const score = useMemo(() => (scoreCandles.length > MIN_HISTORY ? scorecard(scoreCandles, tf, studies(scoreCandles).ema20) : null), [scoreCandles, tf]);
   const levels = useMemo(() => (origin >= 0 ? swingLevels(candles, origin) : { support: null, resistance: null }), [closedKey, origin]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => store(`${storageKey}:settings`, settings), [settings, storageKey]);

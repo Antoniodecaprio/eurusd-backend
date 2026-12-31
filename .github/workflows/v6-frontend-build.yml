@@ -162,6 +162,11 @@ jobs:
                 sleep 35
                 continue
               fi
+              if [ "$http_code" = "502" ]; then
+                echo "$provider returned a transient 502 during backend rollout/provider handoff; waiting 15 seconds before retry $attempt/3."
+                sleep 15
+                continue
+              fi
               break
             done
             if [ "$http_code" != "200" ]; then

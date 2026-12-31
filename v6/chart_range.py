@@ -33,8 +33,15 @@ def _iso(value: datetime) -> str:
 
 
 def _market_open(value: datetime) -> bool:
-    weekday, hour = value.weekday(), value.hour
-    return not (weekday == 5 or (weekday == 4 and hour >= 22) or (weekday == 6 and hour < 22))
+    # Spot FX closes Friday 17:00 and reopens Sunday 17:00 New York time.
+    # ZoneInfo keeps the boundary correct through US daylight-saving changes.
+    local = value.astimezone(ZoneInfo("America/New_York"))
+    weekday, hour = local.weekday(), local.hour
+    return not (
+        weekday == 5
+        or (weekday == 4 and hour >= 17)
+        or (weekday == 6 and hour < 17)
+    )
 
 
 def future_times(last: str, timeframe: str, count: int) -> list[str]:

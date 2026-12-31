@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Run from the frontend/ folder: python3 APP_PATCH.py
+Edits src/App.tsx so the Charts and Forecast screens use the new components.
+Stops without writing anything if App.tsx no longer looks as expected."""
+import re, sys
+path = 'src/App.tsx'
+s = open(path, encoding='utf-8').read()
+
+def cut(start, end, new):
+    global s
+    a = s.find(start)
+    b = s.find(end, a + len(start)) if a >= 0 else -1
+    if a < 0 or b < 0:
+        sys.exit(f'Not changed: could not find the block starting "{start[:50]}"')
+    s = s[:a] + new + s[b:]
+
+# 1. new Charts screen
+cut("{activeTab === 'Charts' && <section", "{activeTab === 'Intelligence' && <section",
+    "{activeTab === 'Charts' && <section className=\"workspace-view\"><EurUsdChart adapter={chartAdapter} brand=\"EUR/USD V6\"/></section>}\n\n        ")
+# 2. forecast screen chart
+s, n = re.subn(r"<MarketChart forecast=\{forecastRows\} referencePrice=\{Number\(forecast\.reference_price\)\}/>",
+    "<ForecastPathChart points={forecastRows.filter((r) => r.lower_90 != null && r.upper_90 != null).map((r) => ({ time: r.timestamp, median: r.median_price, lower90: r.lower_90!, upper90: r.upper_90! }))}/>", s)
+if n != 1:
+    sys.exit('Not changed: could not find the Forecast chart')
+# 3. imports
+marker = "import ExtendedWorkspace from './ExtendedWorkspace';"
+if marker not in s:
+    sys.exit('Not changed: could not find the imports')
+s = s.replace(marker, marker + "\nimport { EurUsdChart, ForecastPathChart, createV6Adapter } from './eurusd-chart';\n\nconst chartAdapter = createV6Adapter();")
+# 4. remove the old TradingView-library import and its two chart components and their time helper
+s, n = re.subn(r"import \{[^}]*\} from 'lightweight-charts';\n", '', s)
+for name in ('MarketChart', 'StudyChart', 'chartTime'):
+    m = re.search(rf"^(?:export )?function {name}\b.*?^\}}\n", s, flags=re.S | re.M)
+    if not m:
+        sys.exit(f'Not changed: could not find function {name}')
+    s = s[:m.start()] + s[m.end():]
+open(path, 'w', encoding='utf-8').write(s)
+print('src/App.tsx updated. Now run: npm install && npm run build')

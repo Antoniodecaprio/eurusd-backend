@@ -59,7 +59,7 @@ const myAdapter: ChartDataAdapter = {
 - Hover or tap: date, time, open, high, low, close, move, tick count, spread.
 - Drag to pan; wheel or pinch to zoom; arrow keys and + / - on a keyboard; Latest.
 - M15, H1, H4, D1; three V6 provider choices (currency-derived, Twelve Data and Dukascopy); live BiQuote quotes with bid and ask lines for currency-derived routes only.
-- EMA 20/50/200, Bollinger, support and resistance, sessions, RSI, MACD, ATR, ticks per candle.
+- EMA 20/50/200, SMA/WMA, Bollinger, Keltner, Donchian, Parabolic SAR, Ichimoku, support/resistance, sessions, RSI, MACD, ADX, Stochastic, CCI, ATR and source-supplied tick counts. VWAP is enabled only when the provider supplies volume with usable semantics.
 - Drawing: level, trend line, box, measure; Undo, Clear. Drawings are saved in the browser.
 - Replay slider and Step, Big chart, one-column phone layout.
 
@@ -68,7 +68,7 @@ const myAdapter: ChartDataAdapter = {
 - The range is not one of your server models. It needs at least 150 closed candles, and 30 past tests before it gives a verdict.
 - A currency source shows "no candles yet" until the backend's quote capture has saved some.
 - Live ticks are a 2-second check of `/v6/synthetic-fx/live`, not a push stream.
-- The saved server forecast gives the end of its horizon only (orange marker; zoom out to see it).
+- The chart's likely-range overlay is a separate historical empirical diagnostic, not a server forecast. The saved V6 server forecast is shown separately; the Forecast workspace retains both 50% and 90% simulation bands.
 - Weekends are skipped for future times; holidays are not.
 - The calendar card appears only if your adapter supplies events; the V6 adapter supplies none.
 
@@ -92,3 +92,12 @@ The archive was authored against an older `v6-cloudflare-frontend` snapshot. The
 - No backend Python files are changed by this chart integration.
 
 **Security:** the Worker secret stays server-side and `.dev.vars` is ignored by Git. The Worker proxy does make the allowed chart data readable to anyone who can access the site URL. Cloudflare Access has not been configured by this change; enable it before exposing licensed/derived chart data publicly.
+
+
+## Extended V6 indicator integration
+
+The current V6 chart endpoint supplies a canonical, time-aligned indicator series produced by the same backend technical-context implementation used by the rest of V6. The canvas uses that canonical series for completed candles. Basic OHLC fallbacks are used only for a live forming candle or an older response schema.
+
+The restored chart studies include EMA, SMA, WMA, Bollinger, Keltner, Donchian, Parabolic SAR, unshifted Ichimoku spans, RSI, MACD line/signal/histogram, ADX with +DI/-DI, Stochastic K/D, CCI and ATR. Rolling VWAP remains unavailable unless the selected provider actually supplies a usable volume field; no synthetic tick count or spot-FX volume is invented.
+
+The historical range scorecard is chronological. Each past residual is standardised using the volatility profile known at that residual's own origin. It uses no later price observations or future candle timestamps to calculate that historical scaling. The scorecard is descriptive and is not a calibrated trading edge.

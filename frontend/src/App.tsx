@@ -153,6 +153,7 @@ function App() {
   }, []);
   const [forecastTf, setForecastTf] = useState('H1');
   const [forecastHorizon, setForecastHorizon] = useState('72');
+  const [researchHorizon, setResearchHorizon] = useState<'24' | '72'>('72');
   const [chartTf, setChartTf] = useState('H1');
   const [chartProvider, setChartProvider] = useState('currency_derived');
   const [chartRoute, setChartRoute] = useState('GBP');
@@ -181,7 +182,7 @@ function App() {
   const [modelRunErrors, setModelRunErrors] = useState<Record<string, string>>({});
   const [modelRunLoading, setModelRunLoading] = useState('');
 
-  async function loadTab(tab: Tab, force = false) {
+  async function loadTab(tab: Tab, force = false, researchHorizonOverride?: '24' | '72') {
     if (!force && data[tab]) return;
     setLoadingTab(tab);
     setErrors((previous) => ({ ...previous, [tab]: '' }));
@@ -219,11 +220,12 @@ function App() {
         result = { currency: currency.data, aire: aire.data, memory: memory.data, focus: focus.data, errors: { currency: currency.error, aire: aire.error, memory: memory.error, focus: focus.error } };
         if (![currency, aire, memory, focus].some((item) => item.data)) throw new Error([currency, aire, memory, focus].map((item) => item.error).filter(Boolean).join(' · ') || 'Intelligence data unavailable');
       } else if (tab === 'Research') {
+        const horizon = researchHorizonOverride ?? researchHorizon;
         const [history, leaderboard] = await Promise.all([
-          safeRequest('/v6/arena/history?days=56&limit=250'),
-          safeRequest('/v6/arena/leaderboard?days=56&limit=1000'),
+          safeRequest('/v6/arena/history?days=56&limit=250&horizon_bars=' + horizon),
+          safeRequest('/v6/arena/leaderboard?days=56&limit=1000&horizon_bars=' + horizon),
         ]);
-        result = { history: history.data, leaderboard: leaderboard.data, errors: { history: history.error, leaderboard: leaderboard.error } };
+        result = { history: history.data, leaderboard: leaderboard.data, errors: { history: history.error, leaderboard: leaderboard.error }, horizon_bars: Number(horizon) };
         if (!history.data && !leaderboard.data) throw new Error([history.error, leaderboard.error].filter(Boolean).join(' · ') || 'Research records unavailable');
       } else if (tab === 'Macro') {
         const [macro, market] = await Promise.all([safeRequest('/v6/macro-context?days=7'), safeRequest('/v6/market-snapshot-lite?timeframes=H1')]);
@@ -672,9 +674,17 @@ function App() {
         </section>}
 
         {activeTab === 'Research' && <section className="workspace-view">
-          <div className="intro-strip"><div className="intro-icon amber"><FlaskConical size={19}/></div><div><strong>Forecast Arena</strong><p>Model rankings are based on matured forecast outcomes. Overlapping forecasts must not be counted as independent evidence.</p></div><StatusTag value={research?.leaderboard?.champion_status || 'not loaded'}/></div>
+          <div className="intro-strip"><div className="intro-icon amber"><FlaskConical size={19}/></div><div><strong>Forecast Arena</strong><p>Model rankings are separated by forecast horizon. Overlapping outcomes are not counted as independent evidence.</p></div><StatusTag value={research?.leaderboard?.champion_status || 'not loaded'}/></div>
+          <div className="control-bar arena-horizon-control">
+            <div className="control-group"><label htmlFor="arena-horizon">H1 FORECAST HORIZON</label><select id="arena-horizon" value={researchHorizon} onChange={(event) => {
+              const horizon = event.target.value as '24' | '72';
+              setResearchHorizon(horizon);
+              void loadTab('Research', true, horizon);
+            }}><option value="24">24 completed H1 bars</option><option value="72">72 completed H1 bars</option></select></div>
+            <span className="tiny-note">Each horizon has its own forecast records, calibration history and model weights.</span>
+          </div>
           {!research && !loadingTab && <Empty title="Research records not loaded" body="Load the Forecast Arena history and leaderboard to compare scored model forecasts."/>}
-          {research && <><SectionHeading title="Model leaderboard" note={'Window: ' + (research.leaderboard?.window_days ?? '—') + ' days · Records: ' + (research.leaderboard?.records_in_window ?? research.history?.count ?? '—')}/>
+          {research && <><SectionHeading title={`Model leaderboard · ${researchHorizon}-bar H1`} note={'Window: ' + (research.leaderboard?.window_days ?? '—') + ' days · Records: ' + (research.leaderboard?.records_in_window ?? research.history?.count ?? '—')}/>
             {ranking.length > 0 ? <div className="ranking-list">{ranking.map((row: any, index: number) => <article className="ranking-row" key={row.model || index}>
               <div className="rank-number">{row.rank || index + 1}</div><div className="rank-name"><strong>{labelize(row.model)}</strong><small>{row.status || 'Scored candidate'} · n={metricCount(row)}</small></div>
               <div className="rank-score"><span>Brier score</span><b>{numberText(row.brier_score, 4)}</b></div><div className="rank-score"><span>MAE pips</span><b>{numberText(row.mae_pips, 1)}</b></div><StatusTag value={row.status || 'reported'}/>
@@ -726,10 +736,10 @@ function App() {
             </>}
             <SectionHeading title="Recent forecast vintages" note="Immutable issued records and matured scoring state"/>
             {(research.history?.records || []).length > 0 ? <div className="history-list">{research.history.records.slice(0, 12).map((record: any, index: number) => <div className="history-row" key={record.id || record.cycle_id || index}>
-              <div><strong>{localTime(record.issued_at || record.created_at)}</strong><small>{record.cycle_id || record.id || 'Forecast vintage'}</small></div><StatusTag value={record.outcome_status || record.status || (record.matured ? 'matured' : 'pending')}/><span>{record.payload?.selected_model || record.forecast?.selected_model || 'Arena forecast'}</span>
+              <div><strong>{localTime(record.issued_at || record.created_at)}</strong><small>{record.cycle_id || record.id || 'Forecast vintage'} · {record.horizon_bars || record.payload?.target_horizon_bars || 72} H1 bars</small></div><StatusTag value={record.outcome_status || record.status || (record.matured ? 'matured' : 'pending')}/><span>{record.payload?.selected_model || record.forecast?.selected_model || 'Arena forecast'}</span>
             </div>)}</div> : <Empty title="No Arena vintages returned" body={research.errors?.history || 'There are no records in this query window, or persistence is unavailable.'}/>}
           </>}
-          <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The Arena avoids treating overlapping 72-bar outcomes as independent evidence. A lower score alone does not establish statistical significance or future profitability.</span></div>
+          <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The 24- and 72-bar horizons use separate records and weights; independent outcomes are selected within each exact target horizon. A lower score alone does not establish statistical significance or future profitability.</span></div>
         </section>}
 
         {(['Macro', 'Synthetic', 'Models', 'Operations'] as Tab[]).includes(activeTab) && <ExtendedWorkspace tab={activeTab as 'Macro' | 'Synthetic' | 'Models' | 'Operations'} data={data[activeTab] || {}} runs={modelRuns} runErrors={modelRunErrors} loadingKey={modelRunLoading} onRun={runModelCheck}/>}

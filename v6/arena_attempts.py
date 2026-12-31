@@ -25,8 +25,11 @@ class ArenaAttemptStore:
     def __init__(self):
         self.url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
         self.key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-        if not self.url or not self.key:
-            raise RuntimeError("arena_attempt_supabase_configuration_required")
+        # The additive attempt-ledger migration is deliberately deployed
+        # separately. Until it exists, the established Arena forecast store
+        # must remain operational and use an explicitly non-durable attempt.
+        self.enabled = bool(self.url and self.key)
+        self._ephemeral: dict[str, dict[str, Any]] = {}
 
     def _request(self, method: str, **kwargs):
         import requests
@@ -52,7 +55,26 @@ class ArenaAttemptStore:
             raw = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         return f"{raw}:h{int(horizon_bars)}"
 
+    @staticmethod
+    def _is_missing_schema(exc: Exception) -> bool:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        detail = ""
+        try:
+            detail = str(response.text or "").lower()
+        except Exception:
+            detail = str(exc).lower()
+        return status in {404, 406} or (
+            status in {400, 409, 422} and (
+                "arena_cycle_attempts" in detail
+                or "schema cache" in detail
+                or "does not exist" in detail
+            )
+        )
+
     def mark_stale(self, stale_after_minutes: int = 30) -> int:
+        if not self.enabled:
+            return 0
         cutoff = _iso(_now() - timedelta(minutes=max(15, stale_after_minutes)))
         rows = self._request(
             "GET",
@@ -84,10 +106,27 @@ class ArenaAttemptStore:
         self, *, request_id: str, runner: str, horizon_bars: int,
         timeframe: str = "H1", lease_key: str,
     ) -> tuple[dict[str, Any], bool]:
-        self.mark_stale()
-        existing = self._request(
-            "GET", params={"select": "*", "request_id": f"eq.{request_id}", "limit": "1"}
-        ) or []
+        if not self.enabled:
+            attempt = {
+                "id": str(uuid4()), "request_id": request_id, "runner": runner,
+                "status": "running", "horizon_bars": int(horizon_bars),
+                "durable": False, "failure_reason": "arena_attempt_migration_not_applied",
+            }
+            self._ephemeral[attempt["id"]] = attempt
+            return attempt, True
+        try:
+            self.mark_stale()
+            existing = self._request(
+                "GET", params={"select": "*", "request_id": f"eq.{request_id}", "limit": "1"}
+            ) or []
+        except Exception as exc:
+            if self._is_missing_schema(exc):
+                self.enabled = False
+                return self.start(
+                    request_id=request_id, runner=runner, horizon_bars=horizon_bars,
+                    timeframe=timeframe, lease_key=lease_key,
+                )
+            raise
         if existing:
             return existing[0], False
         record = {
@@ -101,20 +140,29 @@ class ArenaAttemptStore:
             "started_at": _iso(_now()),
             "details": {"attempt_recorded_before_lease_acquisition": True},
         }
-        inserted = self._request(
-            "POST",
+        try:
+            inserted = self._request(
+                "POST",
             params={"on_conflict": "request_id"},
             headers={
                 "Content-Type": "application/json",
                 "Prefer": "resolution=ignore-duplicates,return=representation",
             },
-            json=record,
-        ) or []
-        if inserted:
-            return inserted[0], True
-        existing = self._request(
-            "GET", params={"select": "*", "request_id": f"eq.{request_id}", "limit": "1"}
-        ) or []
+                json=record,
+            ) or []
+            if inserted:
+                return inserted[0], True
+            existing = self._request(
+                "GET", params={"select": "*", "request_id": f"eq.{request_id}", "limit": "1"}
+            ) or []
+        except Exception as exc:
+            if self._is_missing_schema(exc):
+                self.enabled = False
+                return self.start(
+                    request_id=request_id, runner=runner, horizon_bars=horizon_bars,
+                    timeframe=timeframe, lease_key=lease_key,
+                )
+            raise
         if not existing:
             raise RuntimeError("arena_attempt_insert_not_confirmed")
         return existing[0], False
@@ -127,6 +175,12 @@ class ArenaAttemptStore:
     ) -> dict[str, Any] | None:
         if status not in {"succeeded", "failed", "skipped_existing_lease", "deferred"}:
             raise ValueError("invalid_arena_attempt_terminal_status")
+        if not self.enabled:
+            attempt = self._ephemeral.get(attempt_id)
+            if attempt is None:
+                return None
+            attempt.update({"status": status, "completed_at": _iso(_now()), **(details or {})})
+            return {**attempt, "durable": False}
         body: dict[str, Any] = {"status": status, "completed_at": _iso(_now())}
         if cycle_id:
             body["cycle_id"] = cycle_id

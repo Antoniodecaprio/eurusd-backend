@@ -288,6 +288,17 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         }
       }, n === 0))}
     </div>
+    <div className="ec-bar" aria-label="Visible date window">
+      <span className="ec-status">VISIBLE WINDOW</span>
+      {(['1D', '1W', '1M', '3M', 'ALL'] as const).map((windowName) => chip(windowName, null, () => {
+        if (windowName === 'ALL') setView(clampView(n + HORIZON[tf] + 2, n + HORIZON[tf] + 2));
+        else {
+          const days = { '1D': 1, '1W': 5, '1M': 22, '3M': 66 }[windowName];
+          const barsPerDay = { M15: 96, H1: 24, H4: 6, D1: 1 }[tf];
+          setView(clampView(n + 2, days * barsPerDay + 2));
+        }
+      }, n === 0))}
+    </div>
     <div className="ec-bar" aria-label="Tools">
       {chip('Zoom in', null, () => zoom(0.7))}
       {chip('Zoom out', null, () => zoom(1.4))}

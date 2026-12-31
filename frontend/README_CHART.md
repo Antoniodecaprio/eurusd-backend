@@ -74,3 +74,21 @@ const myAdapter: ChartDataAdapter = {
 
 ## Licence and attribution
 The chart code is custom and needs no attribution. It uses React (MIT). The rest of your app keeps `lucide-react` (ISC). Build tools: Vite (MIT), TypeScript (Apache-2.0), Wrangler (MIT or Apache-2.0). Rights to show market data depend on your data provider's terms, not on this code.
+
+
+---
+
+## Integration notes for the current V6 frontend
+
+The archive was authored against an older `v6-cloudflare-frontend` snapshot. The active V6 frontend has moved to `v6-development`, so this integration keeps the current app and its Worker deployment layout instead of rolling back to the older branch.
+
+- The live chart component is the supplied `src/eurusd-chart/` canvas implementation.
+- The source selector has three providers: `currency_derived`, `twelve_data`, and `dukascopy`. The currency-derived source has a separate GBP/JPY/CHF route selector.
+- The adapter uses the current `/v6/synthetic-fx/chart-analysis` API with a 5,000-candle request and checks that the backend confirms the selected provider. It never silently substitutes a different provider.
+- Live tick polling is enabled only for the currency-derived BiQuote route. Twelve Data and Dukascopy remain historical-candle sources in this chart.
+- The current Wrangler entrypoint remains `worker.ts`; the supplied `worker/index.ts` is retained at its archive path but is not the deployed entrypoint. The existing `wrangler.jsonc` keeps its current V6 configuration and routes the chart, live-quote and saved-forecast requests through the active Worker.
+- The V6 saved forecast is labelled as a separate server-model feed; it is not represented as having been fitted from the selected chart candles.
+- The App patch was validated in CI against a clean copy of the current base `App.tsx`. The actual App integration is already applied in this feature branch.
+- No backend Python files are changed by this chart integration.
+
+**Security:** the Worker secret stays server-side and `.dev.vars` is ignored by Git. The Worker proxy does make the allowed chart data readable to anyone who can access the site URL. Cloudflare Access has not been configured by this change; enable it before exposing licensed/derived chart data publicly.

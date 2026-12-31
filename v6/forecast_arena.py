@@ -1302,7 +1302,7 @@ def _calibrate_model_probability(
     candidate_records = []
     for record in records:
         payload = record.get("payload") or {}
-        if int(payload.get("target_horizon_bars", H1_HORIZON_BARS)) != int(horizon_bars):
+        if _record_horizon(record) != int(horizon_bars):
             continue
         outcome = record.get("outcome") or {}
         item = (outcome.get("models") or {}).get(name) or {}
@@ -1658,7 +1658,7 @@ def run_forecast_cycle(
     # ensemble weights. Legacy records without a horizon remain 72-bar records.
     prior_records = [
         record for record in prior_records
-        if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == horizon_bars
+        if _record_horizon(record) == horizon_bars
     ]
 
     # Apply model-specific probability calibration from each model's own
@@ -2231,7 +2231,7 @@ def arena_history(days: int = 28, limit: int = 500, horizon_bars: int | None = N
     if horizon_bars in SUPPORTED_H1_HORIZONS:
         records = [
             record for record in records
-            if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+            if _record_horizon(record) == int(horizon_bars)
         ]
     return {"days": days, "count": len(records), "storage_mode": store.storage_mode,
             "horizon_bars": horizon_bars, "records": records}
@@ -2244,7 +2244,7 @@ def arena_leaderboard(days: int = 28, limit: int = 1000, horizon_bars: int = H1_
     records = store.history(_now() - timedelta(days=days), limit)
     records = [
         record for record in records
-        if int((record.get("payload") or {}).get("target_horizon_bars", H1_HORIZON_BARS)) == int(horizon_bars)
+        if _record_horizon(record) == int(horizon_bars)
     ]
     keys = set()
     for record in records:

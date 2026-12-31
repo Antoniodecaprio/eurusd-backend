@@ -24,6 +24,10 @@ function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: b
       <span>Close <b className={bar.close >= bar.open ? 'ec-up' : 'ec-down'}>{bar.close.toFixed(5)}</b></span>
       <span>Move <b>{((bar.close - bar.open) / PIP).toFixed(1)}</b></span>
       {bar.ticks != null && <span>Ticks <b>{bar.ticks}</b></span>}
+      {bar.bid && bar.ask ? <>
+        <span className="ec-when">Synthetic BID O/H/L/C</span><span>{bar.bid.open.toFixed(5)} / {bar.bid.high.toFixed(5)} / {bar.bid.low.toFixed(5)} / {bar.bid.close.toFixed(5)}</span>
+        <span className="ec-when">Synthetic ASK O/H/L/C</span><span>{bar.ask.open.toFixed(5)} / {bar.ask.high.toFixed(5)} / {bar.ask.low.toFixed(5)} / {bar.ask.close.toFixed(5)}</span>
+      </> : null}
       {bar.spread != null && <span>Spread <b>{(bar.spread / PIP).toFixed(1)}</b></span>}
     </>
   );
@@ -42,10 +46,10 @@ export interface EurUsdChartProps {
 
 export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Africa/Kampala', timeZoneLabel = 'EAT', storageKey = 'eurusd-chart', refreshSignal = 0, onAnalysis, onLoading }: EurUsdChartProps) {
   const [settings, setSettings] = useState(() => {
-    const saved = load<{ source?: string; route?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
-    return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
+    const saved = load<{ source?: string; route?: string; historyMode?: string; tf?: Timeframe; on?: Partial<Toggles> }>(`${storageKey}:settings`, {});
+    return { source: adapter.sources.some((s) => s.id === saved.source) ? saved.source! : adapter.sources[0].id, route: adapter.routes?.some((r) => r.id === saved.route) ? saved.route! : (adapter.routes?.[0]?.id ?? 'GBP'), historyMode: saved.historyMode === 'component_history' ? 'component_history' : 'biquote', tf: saved.tf ?? 'H1', on: { ...DEFAULT_ON, ...saved.on } };
   });
-  const { source, route, tf, on } = settings;
+  const { source, route, historyMode, tf, on } = settings;
   const [data, setData] = useState<{ key: string; candles: Candle[]; metadata?: ChartSourceMetadata }>({ key: '', candles: [] });
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
@@ -68,7 +72,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const gesture = useRef({ x: 0, end: 0, bars: 100, dist: 0, moved: false });
   const requestSequence = useRef(0);
 
-  const key = `${source}:${route}:${tf}`;
+  const key = `${source}:${route}:${historyMode}:${tf}`;
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
   const metadata = data.key === key ? data.metadata : undefined;
   const hasTickCounts = candles.some((bar) => Number.isFinite(bar.ticks));
@@ -133,7 +137,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     const timeout = window.setTimeout(() => abort.abort(new Error('The data service took too long to reply')), 90000);
     setError(''); setReplay(null); setQuote(null); setPending(null); onAnalysis?.(null);
     setData((d) => (d.key === key ? { key: '', candles: [] } : d));
-    adapter.getCandles(source, tf, abort.signal, route)
+    adapter.getCandles(source, tf, abort.signal, route, historyMode)
       .then((rows) => { const sourceMetadata = (rows as CandleSeries).metadata; setData({ key, candles: rows, metadata: sourceMetadata }); onAnalysis?.(sourceMetadata ?? null); setView({ end: rows.length + HORIZON[tf] + 2, bars: (window.innerWidth < 600 ? 45 : 110) + HORIZON[tf] }); })
       .catch((e: unknown) => { const reason = abort.signal.reason; if (abort.signal.aborted && (!reason || (reason instanceof Error && reason.name === 'AbortError'))) return; onAnalysis?.(null); if (reason instanceof Error && reason.name !== 'AbortError') setError(reason.message); else if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Could not load candles'); })
       .finally(() => {
@@ -145,7 +149,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       abort.abort();
       if (requestSequence.current === requestId) onLoading?.(false);
     };
-  }, [adapter, source, route, tf, key, reload, refreshSignal, onAnalysis, onLoading]);
+  }, [adapter, source, route, historyMode, tf, key, reload, refreshSignal, onAnalysis, onLoading]);
 
   // optional server forecast and events
   useEffect(() => {
@@ -155,10 +159,25 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     return () => abort.abort();
   }, [adapter, source, tf, reload, refreshSignal]);
 
-  // live ticks
+  // Only the BiQuote-built bid/ask candle mode accepts matching BiQuote live quotes.
+  const liveCompatible = source === 'currency_derived'
+    && historyMode === 'biquote'
+    && metadata?.provider_family === 'currency_derived_biquote'
+    && metadata.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
   useEffect(() => {
-    if (!live || !adapter.subscribeTicks || data.key !== key) { setLiveStatus(''); return; }
+    if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
+      if (live && !liveCompatible) setLiveStatus('Live updates are disabled for the selected historical component-BID series');
+      else if (!live) setLiveStatus('');
+      return;
+    }
     return adapter.subscribeTicks(source, (t) => {
+      // A final client-side guard prevents cross-route or cross-price-basis ticks
+      // from ever mutating the selected historical OHLC series.
+      if (t.providerFamily !== 'biquote' || t.route !== route || t.priceBasis !== metadata.price_basis) {
+        setLiveStatus('Ignored an incompatible live quote; candle history was not changed');
+        return;
+      }
+      if (t.bid == null || t.ask == null) return;
       setQuote({ bid: t.bid, ask: t.ask });
       setData((d) => {
         if (d.key !== key) return d;
@@ -166,8 +185,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         if (next.length > d.candles.length) setView((v) => (v.end >= d.candles.length - 1 ? { ...v, end: v.end + 1 } : v));
         return next === d.candles ? d : { ...d, candles: next };
       });
-    }, setLiveStatus, route);
-  }, [adapter, live, source, route, tf, key, data.key]);
+    }, setLiveStatus, route, metadata);
+  }, [adapter, live, source, route, historyMode, tf, key, data.key, liveCompatible, metadata]);
 
   // drawing
   const paint = useCallback(() => {
@@ -269,13 +288,17 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {source === 'currency_derived' && adapter.routes?.length ? <select className="ec-btn" aria-label="Currency-derived cross route" value={route} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, route: e.target.value })); }}>
         {adapter.routes.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
       </select> : null}
+      {source === 'currency_derived' && <select className="ec-btn" aria-label="Currency-derived history construction" value={historyMode} onChange={(e) => { setLive(false); setQuote(null); setSettings((s) => ({ ...s, historyMode: e.target.value })); }}>
+        <option value="biquote">BiQuote synchronized BID/ASK quotes (live-compatible)</option>
+        <option value="component_history">Dukascopy component BID OHLC (historical only)</option>
+      </select>}
       {TIMEFRAMES.map((t) => chip(t, tf === t, () => setSettings((s) => ({ ...s, tf: t }))))}
-      {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || source !== 'currency_derived')}
+      {chip('Live ticks', live, () => { setReplay(null); setLive(!live); }, !adapter.subscribeTicks || !liveCompatible)}
       {chip('Reload', null, () => setReload((v) => v + 1))}
     </div>
     {metadata && <div className="ec-source-meta" aria-live="polite">
       <div className="ec-source-meta-line">
-        <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}</span>
+        <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}{metadata.history_mode ? ` · ${metadata.history_mode.replace(/_/g, ' ')}` : ''}</span>
         <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
         <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
         <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>

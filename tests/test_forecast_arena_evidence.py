@@ -130,6 +130,16 @@ class ForecastArenaEvidenceTests(unittest.TestCase):
         frame = pd.DataFrame({"close":prices},index=index)
         self.assertIsNone(_resolve_bar_horizon_target(frame,index[0].isoformat(),72))
 
+    def test_exact_h1_target_accepts_a_flat_price_window(self):
+        import pandas as pd
+        index = pd.date_range("2026-01-01T00:00:00Z", periods=30, freq="h")
+        frame = pd.DataFrame({"close": np.full(len(index), 1.10)}, index=index)
+        target = _resolve_bar_horizon_target(frame, index[0].isoformat(), 24)
+        self.assertIsNotNone(target)
+        self.assertEqual(target["actual_price"], 1.10)
+        self.assertEqual(target["realized_variance"], 0.0)
+        self.assertEqual(target["realized_variance_return_count"], 24)
+
     def test_vintage_non_overlap_uses_exact_target_endpoints(self):
         records = [
             {"issued_at":"2026-01-02T21:00:00+00:00","outcome":{"status":"scored","origin_candle_open_utc":"2026-01-02T20:00:00+00:00","target_candle_open_utc":"2026-01-07T20:00:00+00:00"}},

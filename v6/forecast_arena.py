@@ -1251,13 +1251,22 @@ def _calibrate_model_probability(
             rows.append((issued, probability, actual))
 
     rows.sort(key=lambda row: row[0])
-    # Each calibration run receives records filtered to its exact horizon.
-    independent = []
-    last_issued = None
-    for row in rows:
-        if last_issued is None or row[0] - last_issued >= timedelta(hours=int(horizon_bars)):
-            independent.append(row)
-            last_issued = row[0]
+    # Use persisted exact origin/target candle endpoints, not wall-clock
+    # spacing. FX weekend closures make calendar-hour de-overlap inaccurate.
+    candidate_records = []
+    for record in records:
+        payload = record.get("payload") or {}
+        if int(payload.get("target_horizon_bars", H1_HORIZON_BARS)) != int(horizon_bars):
+            continue
+        outcome = record.get("outcome") or {}
+        item = (outcome.get("models") or {}).get(name) or {}
+        if outcome.get("status") == "scored" and item.get("status") == "scored":
+            candidate_records.append(record)
+    independent_issues = {
+        pd_timestamp(record["issued_at"])
+        for record in _non_overlapping_forecast_records(candidate_records)
+    }
+    independent = [row for row in rows if row[0] in independent_issues]
 
     raw = float(np.clip(raw_probability, 0.001, 0.999))
     minimum_n = max(20, int(minimum_effective_observations))

@@ -12,6 +12,7 @@ from v6.chart_range import (
     _interval_score,
     _summary,
     ChartRangeStore,
+    _market_open,
 )
 
 
@@ -19,8 +20,10 @@ def sample_candles(count=700):
     start = datetime(2026, 12, 1, tzinfo=timezone.utc)
     rows = []
     previous = 1.0700
+    time = start
     for index in range(count):
-        time = start + timedelta(hours=index)
+        while not _market_open(time):
+            time += timedelta(hours=1)
         close = 1.0700 + index * 0.000001 + 0.00012 * __import__("math").sin(index / 7.0)
         rows.append({
             "time": time.isoformat(),
@@ -214,8 +217,9 @@ class ChartRangeTests(unittest.TestCase):
             "horizon_bars": 24,
         }
         store = FakeRangeStore([prior])
+        fresh_now = datetime.fromisoformat(candles[-1]["time"]) + timedelta(hours=1, minutes=10)
         with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
-            first = journal_and_score(candles, **provider_key, store=store)
+            first = journal_and_score(candles, **provider_key, store=store, now_utc=fresh_now)
         self.assertEqual(first["status"], "available")
         self.assertTrue(first["record_immutable"])
         self.assertEqual(first["scored_now"], 1)
@@ -231,10 +235,122 @@ class ChartRangeTests(unittest.TestCase):
         self.assertNotIn("outcome", store.records[0])
 
         with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
-            second = journal_and_score(candles, **provider_key, store=store)
+            second = journal_and_score(candles, **provider_key, store=store, now_utc=fresh_now)
         self.assertEqual(second["range_record_id"], first["range_record_id"])
         self.assertEqual(store.insert_calls, 1)
         self.assertEqual(len(store.score_calls), 1)
+
+    def test_stale_source_settles_matured_ranges_but_does_not_issue(self):
+        candles = sample_candles()
+        provider_key = {
+            "provider": "currency_derived",
+            "route": "GBP",
+            "history_mode": "biquote",
+            "timeframe": "H1",
+        }
+        origin = candles[-26]["time"]
+        expected_target = future_times(origin, "H1", 24)[-1]
+        self.assertEqual(expected_target, candles[-2]["time"])
+        prior = {
+            "id": "stale-prior",
+            **provider_key,
+            "origin_candle_open_utc": origin,
+            "issued_at": origin,
+            "target_candle_open_utc": expected_target,
+            "horizon_bars": 24,
+            "origin_price": candles[-26]["close"],
+            "median": candles[-26]["close"],
+            "lower50": candles[-26]["close"] - 0.0002,
+            "upper50": candles[-26]["close"] + 0.0002,
+            "lower90": candles[-26]["close"] - 0.0005,
+            "upper90": candles[-26]["close"] + 0.0005,
+        }
+        store = FakeRangeStore([prior])
+        latest_close = datetime.fromisoformat(candles[-1]["time"]) + timedelta(hours=1)
+        now = latest_close + timedelta(hours=2, seconds=1)
+        result = journal_and_score(candles, **provider_key, store=store, now_utc=now)
+
+        self.assertEqual(result["status"], "warming")
+        self.assertEqual(result["reason"], "stale_source_candles")
+        self.assertEqual(result["scored_now"], 1)
+        self.assertEqual(result["skipped_for_gaps"], 0)
+        self.assertEqual(len(store.score_calls), 1)
+        self.assertEqual(store.insert_calls, 0)
+
+    def test_weekend_stale_source_returns_warming_without_raising(self):
+        candles = sample_candles(80)
+        candles[-1]["time"] = "2026-12-04T20:00:00+00:00"  # Friday 15:00 New York.
+        provider_key = {
+            "provider": "twelve_data",
+            "route": "DIRECT",
+            "history_mode": "native",
+            "timeframe": "H1",
+        }
+        store = FakeRangeStore()
+        result = journal_and_score(
+            candles,
+            **provider_key,
+            store=store,
+            now_utc=datetime.fromisoformat("2026-12-05T01:01:00+00:00"),
+        )
+        self.assertEqual(result["status"], "warming")
+        self.assertEqual(result["reason"], "stale_source_candles")
+        self.assertEqual(result["skipped_for_gaps"], 0)
+        self.assertEqual(store.insert_calls, 0)
+
+    def test_gap_inside_matured_window_is_not_scored_against_shifted_candle(self):
+        candles = sample_candles()
+        provider_key = {
+            "provider": "currency_derived",
+            "route": "GBP",
+            "history_mode": "biquote",
+            "timeframe": "H1",
+        }
+        origin = candles[-26]["time"]
+        expected_times = future_times(origin, "H1", 24)
+        expected_target = expected_times[-1]
+        missing_time = expected_times[10]
+        candles = [row for row in candles if row["time"] != missing_time]
+        self.assertIn(expected_target, [row["time"] for row in candles])
+        latest_time = candles[-1]["time"]
+
+        prior = {
+            "id": "gap-prior",
+            **provider_key,
+            "origin_candle_open_utc": origin,
+            "issued_at": origin,
+            "target_candle_open_utc": expected_target,
+            "horizon_bars": 24,
+            "origin_price": 1.10,
+            "median": 1.10,
+            "lower50": 1.0998,
+            "upper50": 1.1002,
+            "lower90": 1.0995,
+            "upper90": 1.1005,
+        }
+        # Existing current-origin row prevents a new issuance in this regression test.
+        latest_saved = {
+            "id": "latest-already-saved",
+            **provider_key,
+            "origin_candle_open_utc": latest_time,
+            "issued_at": latest_time,
+            "target_candle_open_utc": future_times(latest_time, "H1", 24)[-1],
+            "horizon_bars": 24,
+            "range_points": [],
+        }
+        store = FakeRangeStore([prior, latest_saved])
+        result = journal_and_score(
+            candles,
+            **provider_key,
+            store=store,
+            now_utc=datetime.fromisoformat(latest_time) + timedelta(hours=1, minutes=5),
+        )
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["scored_now"], 0)
+        self.assertEqual(result["skipped_for_gaps"], 1)
+        self.assertEqual(store.score_calls, [])
+        self.assertEqual(store.insert_calls, 0)
 
     def test_overlapping_forecasts_are_reported_separately_from_independent(self):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)

@@ -108,13 +108,38 @@ def _direct_candle_records(frame: pd.DataFrame) -> list[dict]:
         else:
             ts = ts.tz_convert("UTC")
         try:
-            records.append({
+            record = {
                 "time": ts.isoformat().replace("+00:00", "Z"),
                 "open": float(row["open"]),
                 "high": float(row["high"]),
                 "low": float(row["low"]),
                 "close": float(row["close"]),
-            })
+            }
+            # Synthetic BiQuote route candles carry parallel cross bid/ask
+            # OHLC and spread OHLC. Preserve them all the way to the chart;
+            # never infer missing ask values from BID or midpoint candles.
+            for field in (
+                "bid_open", "bid_high", "bid_low", "bid_close",
+                "ask_open", "ask_high", "ask_low", "ask_close",
+                "spread_open", "spread_high", "spread_low", "spread_close",
+            ):
+                try:
+                    value = float(row[field])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if isfinite(value) and value >= 0:
+                    record[field] = value
+            for field in (
+                "observation_count", "unique_event_seconds",
+                "same_second_update_count", "max_inter_observation_gap_seconds",
+                "model_eligible", "forecast_feature_eligible", "quality_status",
+                "quality_reasons", "source_signatures", "source_independence_status",
+                "availability_timestamps_verified", "first_quote_event_at",
+                "last_quote_event_at", "available_at", "price_semantics",
+            ):
+                if field in row:
+                    record[field] = row[field]
+            records.append(record)
         except (KeyError, TypeError, ValueError):
             continue
     return records

@@ -1,5 +1,5 @@
 import type { Candle, ChartIndicatorPoint } from './types';
-import { PIP, studies as basicStudies, type Studies } from './math';
+import { PIP, studies as basicStudies, type Studies } from './math.ts';
 
 export interface ExtendedStudies extends Studies {
   sma20: number[];

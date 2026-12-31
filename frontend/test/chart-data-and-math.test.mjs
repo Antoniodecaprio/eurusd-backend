@@ -92,6 +92,7 @@ test('currency-derived adapter preserves synthetic BID ASK and spread OHLC witho
   assert.deepEqual(rows[0].bid, { open: 1.0799, high: 1.0809, low: 1.0789, close: 1.0804 });
   assert.deepEqual(rows[0].ask, { open: 1.0801, high: 1.0811, low: 1.0791, close: 1.0806 });
   assert.equal(rows[0].spread, 0.0002);
+  assert.deepEqual(rows[0].spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
   assert.equal(rows[1].bid, undefined);
   assert.equal(rows[1].ask, undefined);
 });
@@ -102,7 +103,8 @@ test('compatible live BiQuote quote updates midpoint, BID, ASK and spread OHLC t
     open: 1.08, high: 1.08, low: 1.08, close: 1.08,
     bid: { open: 1.0799, high: 1.0799, low: 1.0799, close: 1.0799 },
     ask: { open: 1.0801, high: 1.0801, low: 1.0801, close: 1.0801 },
-    spread: 0.0002, complete: true,
+    spread: 0.0002,
+    spreadOHLC: { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 }, complete: true,
   }];
   const tick = {
     time: '2026-12-30T08:15:00Z', mid: 1.0805, bid: 1.0804, ask: 1.0806,
@@ -114,6 +116,7 @@ test('compatible live BiQuote quote updates midpoint, BID, ASK and spread OHLC t
   assert.equal(updated.at(-1).bid.close, 1.0804);
   assert.equal(updated.at(-1).ask.close, 1.0806);
   assert.equal(updated.at(-1).spread, 0.0002);
+  assert.deepEqual(updated.at(-1).spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
   assert.equal(updated.at(-1).complete, false);
 });
 
@@ -135,4 +138,5 @@ test('new compatible live quote bucket starts with paired BID ASK OHLC', () => {
   assert.equal(updated[0].complete, true);
   assert.deepEqual(updated[1].bid, { open: 1.0804, high: 1.0804, low: 1.0804, close: 1.0804 });
   assert.deepEqual(updated[1].ask, { open: 1.0806, high: 1.0806, low: 1.0806, close: 1.0806 });
+  assert.deepEqual(updated[1].spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
 });

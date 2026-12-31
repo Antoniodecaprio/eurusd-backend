@@ -657,12 +657,11 @@ def synthetic_fx_chart_analysis(
     # database key keeps providers, synthetic routes, and history constructions
     # isolated even when their timestamps happen to match.
     try:
-        from .chart_range import journal_and_score
+        from .chart_range import saved_range_summary
 
         range_route = selected_route or "DIRECT"
         range_mode = history_mode if selected_provider == "currency_derived" else "native"
-        result["chart_range_forecast"] = journal_and_score(
-            completed_candles,
+        result["chart_range_forecast"] = saved_range_summary(
             provider=selected_provider,
             route=range_route,
             history_mode=range_mode,

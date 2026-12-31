@@ -69,16 +69,16 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const candles = useMemo(() => (data.key === key ? data.candles : []), [data, key]);  // never show another selection's data
   const metadata = data.key === key ? data.metadata : undefined;
   const hasTickCounts = candles.some((bar) => Number.isFinite(bar.ticks));
-  const hasVwap = hasSeries(study.vwap24);
-  const hasSar = hasSeries(study.sar);
-  const hasAdx = hasSeries(study.adx14);
-  const hasStochastic = hasSeries(study.stochasticK14);
-  const hasCci = hasSeries(study.cci20);
   const loading = data.key !== key && !error;
   const n = candles.length;
   const origin = replay === null ? n - 1 : Math.min(replay, n - 1);
   const completed = n && candles[n - 1].complete === false ? n - 2 : n - 1;
   const study = useMemo(() => buildChartStudies(candles, metadata?.indicator_series ?? []), [candles, metadata?.indicator_series]);
+  const hasVwap = hasSeries(study.vwap24);
+  const hasSar = hasSeries(study.sar);
+  const hasAdx = hasSeries(study.adx14);
+  const hasStochastic = hasSeries(study.stochasticK14);
+  const hasCci = hasSeries(study.cci20);
   // forecasts and scores change only when a candle closes, not on every tick
   const closedKey = `${key}:${completed}:${completed >= 0 ? candles[completed].time : ''}`;
   const rangeOrigin = replay === null ? completed : origin;

@@ -136,8 +136,10 @@ def run_scheduled_chart_range_cycle() -> dict[str, Any]:
         }
 
     statuses = [item.get("status") for item in results.values()]
+    failed = any(value == "failed" for value in statuses)
+    complete = all(value in {"available", "warming"} for value in statuses)
     return {
-        "status": "complete" if any(value == "available" for value in statuses) else "warming_or_degraded",
+        "status": "failed" if failed else "complete" if complete else "partial",
         "scheduled_only": True,
         "sources": results,
         "component_history_recorded": False,

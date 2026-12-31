@@ -10,6 +10,7 @@ from v6.chart_range import (
     journal_and_score,
     saved_range_summary,
     _interval_score,
+    ChartRangeStore,
 )
 
 
@@ -103,6 +104,30 @@ class ChartRangeTests(unittest.TestCase):
         wider = _interval_score(1.08, 1.12, 1.10, 0.10)
         self.assertGreater(outside, inside)
         self.assertGreater(wider, inside)
+
+    def test_range_outcome_is_appended_without_patching_forecast(self):
+        from unittest.mock import Mock
+        store = object.__new__(ChartRangeStore)
+        store.remote = ("https://example.supabase.co", "placeholder")
+        response = Mock()
+        response.content = b"[]"
+        response.json.return_value = []
+        saved = {
+            "forecast_id": "range-immutable",
+            "outcome": {"status": "scored"},
+        }
+        with patch("requests.post", return_value=response) as post, \
+             patch.object(store, "_request", return_value=[saved]) as get:
+            result = store.score("range-immutable", {
+                "status": "scored",
+                "interval_score_50_pips": 4.0,
+                "interval_score_90_pips": 8.0,
+            })
+        self.assertEqual(result["forecast_id"], "range-immutable")
+        self.assertEqual(post.call_args.args[0], "https://example.supabase.co/rest/v1/chart_range_outcomes")
+        self.assertEqual(post.call_args.kwargs["json"]["interval_score_90_pips"], 8.0)
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[:2], ("GET", "chart_range_outcomes"))
 
     def test_saved_range_summary_is_read_only(self):
         provider_key = {

@@ -13,7 +13,7 @@ This change is prepared but has **not** been executed against Supabase.
    - `chart_range_outcomes.forecast_id` primary key and foreign key to `chart_range_forecasts.id`;
    - RLS is enabled on all three new tables, and only `service_role` has the required backend privileges;
    - `service_role` has SELECT/INSERT but no UPDATE/DELETE/TRUNCATE on both `chart_range_forecasts` and `chart_range_outcomes`.
-4. **Only after verification, merge the backend PR.** Do not deploy or merge before the schema verification is recorded. The Arena attempt-ledger client deliberately falls back to a non-durable in-process attempt until the new table is available, so the established Arena forecast journal remains operational while this migration is pending.
+4. **Only after verification, merge and deploy the backend PR.** Do not deploy the new backend code before the migration is applied and its schema checks pass. The pre-migration fallback applies **only to the new `arena_cycle_attempts` operational attempt ledger**: until that table exists, attempt metadata is held in-process and is explicitly non-durable. It does not make the Arena forecast journal migration-compatible. The Arena forecast writer now relies on the added `horizon_bars` and `origin_candle_open_utc` columns and the corresponding source/horizon/origin uniqueness key in `arena_forecasts`; forecast recording under the new code requires this migration. Keep the currently deployed backend running until steps 1–3 are complete.
 
 ## Read-only verification SQL
 

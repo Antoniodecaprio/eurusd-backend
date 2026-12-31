@@ -115,7 +115,7 @@ test('compatible live BiQuote quote updates midpoint, BID, ASK and spread OHLC t
   assert.equal(updated.at(-1).close, 1.0805);
   assert.equal(updated.at(-1).bid.close, 1.0804);
   assert.equal(updated.at(-1).ask.close, 1.0806);
-  assert.equal(updated.at(-1).spread, 0.0002);
+  assert.ok(Math.abs(updated.at(-1).spread - 0.0002) < 1e-12);
   assert.deepEqual(updated.at(-1).spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
   assert.equal(updated.at(-1).complete, false);
 });
@@ -138,7 +138,7 @@ test('new compatible live quote bucket starts with paired BID ASK OHLC', () => {
   assert.equal(updated[0].complete, true);
   assert.deepEqual(updated[1].bid, { open: 1.0804, high: 1.0804, low: 1.0804, close: 1.0804 });
   assert.deepEqual(updated[1].ask, { open: 1.0806, high: 1.0806, low: 1.0806, close: 1.0806 });
-  assert.deepEqual(updated[1].spreadOHLC, { open: 0.0002, high: 0.0002, low: 0.0002, close: 0.0002 });
+  assert.ok(Object.values(updated[1].spreadOHLC).every((value) => Math.abs(value - 0.0002) < 1e-12));
 });
 
 

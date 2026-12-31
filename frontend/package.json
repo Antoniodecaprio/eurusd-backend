@@ -7,7 +7,8 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && tsc --noEmit --ignoreConfig --target ES2022 --lib ES2022,DOM --module ESNext --moduleResolution Bundler worker.ts && vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "preview:worker": "npm run build && wrangler dev"
+    "preview:worker": "npm run build && wrangler dev",
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
   },
   "dependencies": {
     "lucide-react": "1.97.0",

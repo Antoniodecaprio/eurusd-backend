@@ -1,0 +1,76 @@
+name: V6 Forecast Arena cycle
+
+on:
+  schedule:
+    - cron: "5 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: v6-forecast-arena-cycle
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  settle-and-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate existing Arena endpoint secrets
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+        run: |
+          test -n "$ARENA_BASE_URL" || (echo "::error::Missing V6_ARENA_BASE_URL secret" && exit 1)
+          test -n "$ARENA_SECRET" || (echo "::error::Missing V6_ARENA_CRON_SECRET secret" && exit 1)
+
+      - name: Settle matured records, then issue 24- and 72-bar H1 forecasts
+        env:
+          ARENA_BASE_URL: ${{ secrets.V6_ARENA_BASE_URL }}
+          ARENA_SECRET: ${{ secrets.V6_ARENA_CRON_SECRET }}
+          ARENA_REQUEST_ID: "gha-${{ github.run_id }}-${{ github.run_attempt }}"
+        run: |
+          set -euo pipefail
+          base="${ARENA_BASE_URL%/}"
+          headers=(-H "X-Arena-Cron-Secret: $ARENA_SECRET" -H "Accept: application/json")
+
+          echo "Settling forecasts whose exact H1 target candles have closed."
+          settle_body="$(mktemp)"
+          settle_code="$(curl --silent --show-error --max-time 120 -X POST "${headers[@]}" -o "$settle_body" -w '%{http_code}' "$base/v6/arena/settle" || true)"
+          cat "$settle_body"
+          if [ "$settle_code" != "200" ]; then
+            echo "::error::Arena settlement returned HTTP $settle_code."
+            rm -f "$settle_body"
+            exit 1
+          fi
+          rm -f "$settle_body"
+
+          failed=0
+          for horizon in 24 72; do
+            body="$(mktemp)"
+            echo "Requesting an immutable H1 forecast vintage for horizon=$horizon."
+            code="$(curl --silent --show-error --max-time 900 --retry 2 --retry-delay 10 \
+              -X POST "${headers[@]}" \
+              -H "X-Arena-Request-ID: $ARENA_REQUEST_ID" \
+              -o "$body" -w '%{http_code}' \
+              "$base/v6/arena/run?horizon_bars=$horizon" || true)"
+            cat "$body"
+
+            if [ "$code" = "200" ]; then
+              status="$(jq -r '.status // .job_status // "unknown"' "$body" 2>/dev/null || echo unknown)"
+              echo "Arena horizon $horizon completed with status: $status"
+            elif [ "$code" = "409" ] || [ "$code" = "503" ]; then
+              echo "::warning::Arena horizon $horizon was deferred by an active lease or the memory gate (HTTP $code). The attempt and reason are persisted for review."
+              failed=1
+            else
+              echo "::error::Arena horizon $horizon failed with HTTP $code."
+              failed=1
+            fi
+            rm -f "$body"
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::One or more Arena horizons were deferred or failed; inspect arena_cycle_attempts for the durable attempt reasons."
+            exit 1
+          fi

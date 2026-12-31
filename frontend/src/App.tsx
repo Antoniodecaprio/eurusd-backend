@@ -141,10 +141,16 @@ function App() {
   const [data, setData] = useState<Partial<Record<Tab, Json>>>({});
   const [chartRefreshSignal, setChartRefreshSignal] = useState(0);
   const [chartAnalysis, setChartAnalysis] = useState<ChartSourceMetadata | null>(null);
-  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => setChartAnalysis(value), []);
   const [errors, setErrors] = useState<Partial<Record<Tab, string>>>({});
   const [loadingTab, setLoadingTab] = useState<Tab | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Partial<Record<Tab, Date>>>({});
+  const handleChartAnalysis = useCallback((value: ChartSourceMetadata | null) => {
+    setChartAnalysis(value);
+    if (value) setUpdatedAt((previous) => ({ ...previous, Charts: new Date() }));
+  }, []);
+  const handleChartLoading = useCallback((loading: boolean) => {
+    setLoadingTab(loading ? 'Charts' : null);
+  }, []);
   const [forecastTf, setForecastTf] = useState('H1');
   const [forecastHorizon, setForecastHorizon] = useState('72');
   const [chartTf, setChartTf] = useState('H1');
@@ -560,7 +566,7 @@ function App() {
           </>}
         </section>}
 
-        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}
+        {activeTab === 'Charts' && <section className="workspace-view"><EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis} onLoading={handleChartLoading}/><ChartAnalysisPanel analysis={chartAnalysis}/></section>}
 
         {activeTab === 'Intelligence' && <section className="workspace-view">
           <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>

@@ -67,6 +67,9 @@ export function draw(canvas: HTMLCanvasElement, s: Scene): Geometry | null {
   let min = Infinity, max = -Infinity;
   const see = (v: number) => { if (v < min) min = v; if (v > max) max = v; };
   for (let i = from; i <= to; i++) { see(s.candles[i].low); see(s.candles[i].high); }
+  // Keep backend-confirmed structure, previous-bar pivots and Fibonacci levels
+  // inside the actual price scale so the restored overlays are not clipped.
+  s.structureLevels.forEach((level) => { if (Number.isFinite(level.price)) see(level.price); });
   s.range.forEach((p, k) => { const i = s.origin + k + 1; if (i >= first && i <= s.view.end) { see(p.lower90); see(p.upper90); } });
   s.server?.points.forEach((p) => { const i = indexOf(Date.parse(p.time)); if (i >= first && i <= s.view.end) { see(p.lower90); see(p.upper90); } });
   if (!Number.isFinite(min)) { min = s.candles[n - 1].low; max = s.candles[n - 1].high; }

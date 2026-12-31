@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { likelyRange } from '../src/eurusd-chart/math.ts';
+import { applyTick, likelyRange } from '../src/eurusd-chart/math.ts';
+import { cleanCandles } from '../src/eurusd-chart/adapter.ts';
 import { buildChartStudies, hasSeries } from '../src/eurusd-chart/extendedStudies.ts';
 
 function makeCandles(count) {
@@ -71,4 +72,67 @@ test('no provider volume means no rolling VWAP series', () => {
   const result = buildChartStudies(candles, rows);
   assert.equal(hasSeries(result.vwap24), false);
   assert.ok(result.vwap24.every((value) => Number.isNaN(value)));
+});
+
+
+test('currency-derived adapter preserves synthetic BID ASK and spread OHLC without inventing sides', () => {
+  const rows = cleanCandles([{
+    time: '2026-12-30T08:00:00Z',
+    open: 1.08, high: 1.081, low: 1.079, close: 1.0805,
+    bid_open: 1.0799, bid_high: 1.0809, bid_low: 1.0789, bid_close: 1.0804,
+    ask_open: 1.0801, ask_high: 1.0811, ask_low: 1.0791, ask_close: 1.0806,
+    spread_open: 0.0002, spread_high: 0.0002, spread_low: 0.0002, spread_close: 0.0002,
+    observation_count: 30, is_complete: true,
+  }, {
+    time: '2026-12-30T09:00:00Z',
+    open: 1.08, high: 1.081, low: 1.079, close: 1.0805,
+    is_complete: true,
+  }]);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0].bid, { open: 1.0799, high: 1.0809, low: 1.0789, close: 1.0804 });
+  assert.deepEqual(rows[0].ask, { open: 1.0801, high: 1.0811, low: 1.0791, close: 1.0806 });
+  assert.equal(rows[0].spread, 0.0002);
+  assert.equal(rows[1].bid, undefined);
+  assert.equal(rows[1].ask, undefined);
+});
+
+test('compatible live BiQuote quote updates midpoint, BID, ASK and spread OHLC together', () => {
+  const initial = [{
+    time: '2026-12-30T08:00:00Z',
+    open: 1.08, high: 1.08, low: 1.08, close: 1.08,
+    bid: { open: 1.0799, high: 1.0799, low: 1.0799, close: 1.0799 },
+    ask: { open: 1.0801, high: 1.0801, low: 1.0801, close: 1.0801 },
+    spread: 0.0002, complete: true,
+  }];
+  const tick = {
+    time: '2026-12-30T08:15:00Z', mid: 1.0805, bid: 1.0804, ask: 1.0806,
+    providerFamily: 'biquote', route: 'GBP',
+    priceBasis: 'biquote_component_cross_mid_with_bid_ask_ohlc',
+  };
+  const updated = applyTick(initial, tick, 'H1');
+  assert.equal(updated.at(-1).close, 1.0805);
+  assert.equal(updated.at(-1).bid.close, 1.0804);
+  assert.equal(updated.at(-1).ask.close, 1.0806);
+  assert.equal(updated.at(-1).spread, 0.0002);
+  assert.equal(updated.at(-1).complete, false);
+});
+
+test('new compatible live quote bucket starts with paired BID ASK OHLC', () => {
+  const initial = [{
+    time: '2026-12-30T08:00:00Z',
+    open: 1.08, high: 1.08, low: 1.08, close: 1.08,
+    bid: { open: 1.0799, high: 1.0799, low: 1.0799, close: 1.0799 },
+    ask: { open: 1.0801, high: 1.0801, low: 1.0801, close: 1.0801 },
+    complete: true,
+  }];
+  const tick = {
+    time: '2026-12-30T09:00:00Z', mid: 1.0805, bid: 1.0804, ask: 1.0806,
+    providerFamily: 'biquote', route: 'GBP',
+    priceBasis: 'biquote_component_cross_mid_with_bid_ask_ohlc',
+  };
+  const updated = applyTick(initial, tick, 'H1');
+  assert.equal(updated.length, 2);
+  assert.equal(updated[0].complete, true);
+  assert.deepEqual(updated[1].bid, { open: 1.0804, high: 1.0804, low: 1.0804, close: 1.0804 });
+  assert.deepEqual(updated[1].ask, { open: 1.0806, high: 1.0806, low: 1.0806, close: 1.0806 });
 });

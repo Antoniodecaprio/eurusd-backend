@@ -376,16 +376,16 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       <aside className="ec-side">
         <div className="ec-card ec-pad"><h3>Where price is likely to be</h3>
           {end ? <>
-            <p>Backend-frozen {savedRange?.horizon_bars ?? range.length}-bar range, targeting <b>{when(end.time)}</b>.</p>
+            <p><b>No-drift range.</b> The centre is the last completed candle close; the bands describe historical uncertainty around an unchanged-price centre. Target: <b>{when(end.time)}</b>.</p>
             <div className="ec-row"><span>50% range</span><span>{end.lower50.toFixed(5)} – {end.upper50.toFixed(5)}</span></div>
             <div className="ec-row"><span>90% range</span><span>{end.lower90.toFixed(5)} – {end.upper90.toFixed(5)}</span></div>
-            <div className="ec-row"><span>Median / no-change benchmark</span><span>{end.median.toFixed(5)}</span></div>
+            <div className="ec-row"><span>No-drift centre</span><span>{end.median.toFixed(5)}</span></div>
             <p className="ec-muted">Saved at candle close {savedRange?.origin_candle_open_utc ? when(savedRange.origin_candle_open_utc) : ''}. Refreshes never rewrite this forecast.</p>
           </> : <p className="ec-muted">
             {!on.forecast ? 'Turn on Likely range.' :
               replay !== null ? 'The live saved range is hidden during historical replay.' :
               savedRange?.status === 'collecting_calibration' ? 'Collecting enough prior, source-specific calibration outcomes. No range is shown until it is supported.' :
-              savedRange?.status === 'insufficient_history' ? 'At least 150 completed candles are required.' :
+              savedRange?.status === 'insufficient_history' ? 'At least 630 eligible completed H1 candles are required for 20 non-overlapping calibration windows.' :
               savedRange?.status === 'journal_unavailable' ? 'The backend range journal is temporarily unavailable; no browser-generated substitute is used.' :
               savedRange?.status === 'invalid_history' ? 'This source history failed range validation.' :
               'The backend has not saved a likely-range forecast for this closed candle yet.'}
@@ -410,15 +410,14 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
           <div><span>Overlapping forecasts</span><b>{savedRange.track_record.overlapping_forecasts ?? 0}</b></div>
           <div><span>50% range held</span><b>{savedRange.track_record.coverage_50 == null ? '—' : `${(savedRange.track_record.coverage_50 * 100).toFixed(1)}%`}</b></div>
           <div><span>90% range held</span><b>{savedRange.track_record.coverage_90 == null ? '—' : `${(savedRange.track_record.coverage_90 * 100).toFixed(1)}%`}</b></div>
-          <div><span>Average forecast miss</span><b>{savedRange.track_record.average_forecast_miss_pips == null ? '—' : `${savedRange.track_record.average_forecast_miss_pips.toFixed(1)} pips`}</b></div>
-          <div><span>Average no-change miss</span><b>{savedRange.track_record.average_no_change_miss_pips == null ? '—' : `${savedRange.track_record.average_no_change_miss_pips.toFixed(1)} pips`}</b></div>
-          <div><span>Forecast miss vs no change</span><b>{savedRange.track_record.average_miss_vs_no_change_pips == null ? '—' : `${savedRange.track_record.average_miss_vs_no_change_pips > 0 ? '+' : ''}${savedRange.track_record.average_miss_vs_no_change_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Mean 50% interval score</span><b>{savedRange.track_record.mean_interval_score_50_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_50_pips.toFixed(1)} pips`}</b></div>
+          <div><span>Mean 90% interval score</span><b>{savedRange.track_record.mean_interval_score_90_pips == null ? '—' : `${savedRange.track_record.mean_interval_score_90_pips.toFixed(1)} pips`}</b></div>
         </div>
         {(savedRange.track_record.worst_misses?.length ?? 0) > 0 && <>
           <h4>Worst misses</h4>
           {savedRange.track_record.worst_misses!.map((miss, index) => <div className="ec-row" key={miss.issued_at ?? index}>
             <span>{miss.target_candle_open_utc ? when(miss.target_candle_open_utc) : miss.issued_at ? when(miss.issued_at) : 'Date unavailable'}</span>
-            <span>{miss.forecast_miss_pips == null ? '—' : `${miss.forecast_miss_pips.toFixed(1)} pips`}{miss.outside_90 ? ' · outside 90%' : ''}</span>
+            <span>{miss.interval_score_90_pips == null ? '—' : `90% score ${miss.interval_score_90_pips.toFixed(1)} pips`}{miss.outside_90 ? ' · outside 90%' : ''}</span>
           </div>)}
         </>}
       </> : <p className="ec-muted">No saved range outcomes have been scored for this exact source, route, history mode and timeframe yet.</p>}

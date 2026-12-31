@@ -111,6 +111,25 @@ class ArenaAttemptStoreTests(unittest.TestCase):
         self.assertEqual(updated["status"], "failed")
         self.assertEqual(request.call_args.kwargs["params"]["status"], "eq.running")
 
+    def test_missing_attempt_table_falls_back_without_blocking_arena(self):
+        from requests import HTTPError
+        response = type("MissingTableResponse", (), {
+            "status_code": 404,
+            "text": "Could not find the arena_cycle_attempts table in the schema cache",
+        })()
+        error = HTTPError(response=response)
+        with patch("requests.request", side_effect=error):
+            attempt, created = self.store.start(
+                request_id="pre-migration-table:h72",
+                runner="github_actions",
+                horizon_bars=72,
+                lease_key="arena-forecast-cycle",
+            )
+        self.assertTrue(created)
+        self.assertFalse(attempt["durable"])
+        terminal = self.store.finish(attempt["id"], "failed", failure_reason="model_failed")
+        self.assertEqual(terminal["failure_reason"], "model_failed")
+
     def test_missing_attempt_migration_keeps_existing_arena_path_available(self):
         with patch.dict(os.environ, {"SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": ""}):
             store = ArenaAttemptStore()

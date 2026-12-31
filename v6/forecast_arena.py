@@ -160,6 +160,29 @@ class ArenaStore:
     def storage_mode(self) -> str:
         return "supabase"
 
+    def get_by_origin(
+        self, timeframe: str, horizon_bars: int, origin_candle_open_utc: str,
+        source: str,
+    ) -> dict[str, Any] | None:
+        import requests
+        url, key = self.remote
+        response = requests.get(
+            f"{url}/rest/v1/arena_forecasts",
+            params={
+                "select": "*",
+                "timeframe": f"eq.{timeframe}",
+                "horizon_bars": f"eq.{int(horizon_bars)}",
+                "origin_candle_open_utc": f"eq.{origin_candle_open_utc}",
+                "source": f"eq.{source}",
+                "limit": "1",
+            },
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=20,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        return rows[0] if rows else None
+
     def insert(self, record: dict[str, Any]) -> None:
         import requests
         url, key = self.remote
@@ -1578,6 +1601,17 @@ def run_forecast_cycle(
     from .mathematical_benchmarks import _validate_h1_timestamps
     timestamp_quality = _validate_h1_timestamps(pd.DatetimeIndex(frame.index))
     origin_timestamp = pd.Timestamp(frame.index[-1]).tz_convert("UTC").isoformat()
+    store = ArenaStore()
+    source_id = str(metadata.get("source") or "unknown")
+    existing = store.get_by_origin(tf, horizon_bars, origin_timestamp, source_id)
+    if existing:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": existing.get("payload") or {},
+            "record_id": existing.get("id"),
+            "note": "An immutable forecast already exists for this horizon and closed candle; the stored vintage was reused.",
+        }
     ewma_diagnostics = _independent_ewma_horizon_variance(prices, horizon_bars)
     spot = float(prices[-1])
     calculation_started = _now()
@@ -1804,9 +1838,19 @@ def run_forecast_cycle(
         "target_at": payload["target_at"], "timeframe": tf,
         "horizon_bars": horizon_bars,
         "origin_candle_open_utc": origin_timestamp,
-        "spot": spot, "source": metadata.get("source") or "unknown", "payload": payload,
+        "spot": spot, "source": source_id, "payload": payload,
     }
-    store = ArenaStore()
+    # Check again after model fitting to close the race between concurrent
+    # runners that started before either committed its immutable vintage.
+    existing = store.get_by_origin(tf, horizon_bars, origin_timestamp, source_id)
+    if existing:
+        return {
+            "status": "already_recorded",
+            "storage_mode": store.storage_mode,
+            "forecast": existing.get("payload") or {},
+            "record_id": existing.get("id"),
+            "note": "A concurrent runner committed this origin first; its immutable forecast was reused.",
+        }
     store.insert(record)
 
     return {

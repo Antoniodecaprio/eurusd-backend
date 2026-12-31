@@ -170,15 +170,21 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
         }
     except Exception as exc:
         try:
-            attempt_store.finish(
+            terminal = attempt_store.finish(
                 str(attempt["id"]), "failed",
                 error_type=type(exc).__name__,
                 error_message=str(exc)[:500],
                 failure_reason="render_process_arena_cycle_failed",
                 details={"horizon_bars": horizon},
             )
-        except Exception:
-            pass
+            if not terminal:
+                raise RuntimeError("arena_attempt_failure_update_not_confirmed")
+        except Exception as journal_exc:
+            # Preserve the original failure as the cause while making the
+            # missing terminal acknowledgement visible to the scheduler.
+            raise RuntimeError(
+                "arena_attempt_failure_update_not_confirmed"
+            ) from journal_exc
         raise
     finally:
         if lease_acquired and lease_store is not None:

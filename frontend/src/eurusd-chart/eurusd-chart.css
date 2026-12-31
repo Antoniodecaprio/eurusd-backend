@@ -34,3 +34,10 @@
 @media (max-width:1100px){.ec-main{grid-template-columns:1fr}}
 @media (max-width:600px){.ec{padding:6px}.ec-stage{height:480px}.ec-price{font-size:22px}}
 @media (max-height:500px){.ec-stage,.ec-big .ec-stage{height:max(300px,85dvh)}}
+
+/* Source provenance and exact history coverage returned by the selected V6 provider. */
+.ec-source-meta{background:var(--ec-card);border:1px solid var(--ec-line);border-radius:7px;padding:9px 11px;margin:4px 0 8px;color:var(--ec-muted);font-size:12px;line-height:1.45}
+.ec-source-meta-line{display:flex;flex-wrap:wrap;gap:4px 14px}
+.ec-source-meta-line b{color:var(--ec-ink)}
+.ec-source-meta p{margin:5px 0 0}
+.ec-read-values{display:contents}

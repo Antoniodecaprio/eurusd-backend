@@ -1,5 +1,5 @@
 import type { Candle, ChartIndicatorPoint } from './types';
-import { PIP, studies as basicStudies, type Studies } from './math';
+import { PIP, studies as basicStudies } from './math';
 
 export interface ExtendedStudies extends Studies {
   sma20: number[];
@@ -89,9 +89,6 @@ export function buildChartStudies(candles: Candle[], serverRows: ChartIndicatorP
   const fast = ema(closes, 12), slow = ema(closes, 26);
   const macdLineFallback = fast.map((x, i) => x - slow[i]);
   const macdSignalFallback = ema(macdLineFallback, 9);
-  const trueRange = candles.map((bar, i) => i
-    ? Math.max(bar.high - bar.low, Math.abs(bar.high - closes[i - 1]), Math.abs(bar.low - closes[i - 1]))
-    : bar.high - bar.low);
   const trPips = base.atr;
   const mid20 = ema(closes, 20);
   const atrPrice = trPips.map((v) => v * PIP);
@@ -110,7 +107,7 @@ export function buildChartStudies(candles: Candle[], serverRows: ChartIndicatorP
     ema200: server('ema200', base.ema200),
     rsi: server('rsi14', base.rsi),
     atr: server('atr14', base.atr.map((v) => v / PIP)),
-    macd: server('macd_histogram', base.macd.map((v) => v)),
+    macd: server('macd_histogram', base.macd).map((v) => Number.isFinite(v) ? v / PIP : Number.NaN),
     macdLine: server('macd', macdLineFallback),
     macdSignal: server('macd_signal', macdSignalFallback),
     bbUp: server('bollinger_upper', base.bbUp),

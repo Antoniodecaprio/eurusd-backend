@@ -1122,7 +1122,21 @@ def chart_range_run(x_arena_cron_secret: Optional[str] = Header(None)):
     _require_arena_job_secret(x_arena_cron_secret)
     try:
         from .chart_range_job import run_scheduled_chart_range_cycle
-        result = run_scheduled_chart_range_cycle()
+        from .runtime_guard import HEAVY, HeavyGateRejected
+        try:
+            # The small reservation prevents the two-source archive read from
+            # competing with a 220 MB Arena model fit on the 512 MB Render plan.
+            with HEAVY.reserve("scheduled-chart-range-journal", 35.0):
+                result = run_scheduled_chart_range_cycle()
+        except HeavyGateRejected as rejection:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "chart_range_deferred_by_resource_guard",
+                    "gate": rejection.payload,
+                },
+                headers={"Retry-After": str(max(60, rejection.retry_after))},
+            ) from rejection
         statuses = [
             (item or {}).get("status")
             for item in (result.get("sources") or {}).values()

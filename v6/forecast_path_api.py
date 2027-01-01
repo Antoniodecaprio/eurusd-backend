@@ -444,8 +444,19 @@ def timestamped_forecast_path(
                 )},
                 source=metadata.get("source"),
             )
-        market_session_status = str(quality.get("market_session_status") or "unknown")
-        market_session_open = market_session_status == "open"
+        reported_session_status = str(quality.get("market_session_status") or "")
+        # Older quality payloads may omit this field. A ready, non-stale result
+        # already implies an open session under the original DataQuality contract.
+        market_session_open = (
+            reported_session_status == "open"
+            or (
+                not reported_session_status
+                and quality_gate_reason == "fresh_market_session"
+            )
+        )
+        market_session_status = reported_session_status or (
+            "open" if market_session_open else "unknown"
+        )
         market_status = {
             "session_status": market_session_status,
             "is_open": market_session_open,

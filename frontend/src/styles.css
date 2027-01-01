@@ -294,3 +294,6 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,su
 .live-chart{flex-basis:100%}.sparkline{display:block;width:100%;height:56px}.sparkline polyline{fill:none;stroke:#76dfc0;stroke-width:1.5;vector-effect:non-scaling-stroke}
 .checked-line{display:block;color:#7d93a4;font-size:11px}.checked-line.failed{color:#e9c77d}
 .forecast-median{margin:12px 0;font:700 24px 'DM Mono',monospace;color:#e5edf2}.forecast-median small{display:block;font-size:11px;font-weight:400;color:#7d93a4}
+
+/* Visited tabs stay mounted; only the active one is shown. */
+.workspace-view[hidden],.main-content>div[hidden]{display:none}

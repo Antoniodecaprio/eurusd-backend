@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from time import perf_counter
 from typing import Any, Optional
 
@@ -61,31 +61,22 @@ def completed_bar_close_time(last_bar_open: Any, timeframe: str) -> pd.Timestamp
 
 
 def _next_fx_bar_close(previous_close: pd.Timestamp, timeframe: str) -> pd.Timestamp:
-    """Advance one EUR/USD bar close while skipping the weekly FX market closure."""
+    """Advance one EUR/USD bar close, skipping weekends and known FX holidays."""
     tf = timeframe.upper()
     delta = pd.Timedelta(minutes=BAR_MINUTES[tf])
     candidate = previous_close + delta
-    if tf == "D1":
-        while candidate.weekday() >= 5:
-            candidate += delta
-        return candidate
 
-    new_york = candidate.tz_convert(ZoneInfo("America/New_York"))
-    local_clock = new_york.time().replace(tzinfo=None)
-    closed = (
-        (new_york.weekday() == 4 and local_clock > time(17, 0))
-        or new_york.weekday() == 5
-        or (new_york.weekday() == 6 and local_clock <= time(17, 0))
-    )
-    if closed:
-        days_to_sunday = (6 - new_york.weekday()) % 7
-        sunday_date = new_york.date() + timedelta(days=days_to_sunday)
-        reopen = pd.Timestamp(
-            datetime.combine(sunday_date, time(17, 0)),
-            tz=ZoneInfo("America/New_York"),
-        )
-        candidate = reopen.tz_convert("UTC") + delta
-    return candidate
+    # Reuse the market-data session calendar, including full-day holidays and
+    # the New Year/Christmas early closes. The candidate timestamp is a bar
+    # close, so test its opening timestamp against the session calendar.
+    from .data_quality import _candle_in_fx_session
+
+    for _ in range(8 * 24 * 60):
+        bar_open = candidate - delta
+        if _candle_in_fx_session(bar_open, tf):
+            return candidate
+        candidate += delta
+    raise ForecastModelError("unable_to_find_next_open_fx_bar")
 
 
 def future_bar_close_times(last_bar_open: Any, timeframe: str, steps: int) -> list[pd.Timestamp]:

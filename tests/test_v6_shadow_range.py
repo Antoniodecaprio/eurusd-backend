@@ -92,6 +92,18 @@ class ShadowRangeTests(unittest.TestCase):
             run_shadow_range.run_source("twelve_data", self.rows, now=last + timedelta(days=3))
             self.assertEqual(posted, [])
 
+    def test_missing_trading_hour_invalidates_affected_training_and_calibration_targets(self):
+        gapped = self.rows[:701] + self.rows[702:]
+        valid = sr._valid_label_mask(gapped, 10)
+        # This origin's next ten rows cross the missing expected H1 candle.
+        self.assertFalse(valid[692])
+        # After the gap, a complete ten-bar trading-hour window is valid.
+        self.assertTrue(valid[705])
+        _, returns, _ = sr._features(gapped)
+        labels = sr._labels(returns, 10, valid)
+        self.assertTrue(np.isnan(labels[692]))
+        self.assertTrue(np.isfinite(labels[705]))
+
     def test_invalid_horizon_is_rejected(self):
         with self.assertRaises(ValueError):
             sr.model_predictions(self.rows, 12)

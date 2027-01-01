@@ -142,11 +142,35 @@ def _bands(prediction: float, z_errors: list[float]) -> tuple[float | None, ...]
     )
 
 
-def _baseline_log_variance(features: np.ndarray, index: int, horizon: int) -> float:
-    # Current range engine's close-to-close EWMA variance component, accumulated
-    # over H bars. This is the variance proxy implied by its no-drift scale.
-    cc_ewma = float(np.exp(features[index, 4]))
-    return float(log(max(cc_ewma * horizon, EPS)))
+def _baseline_log_variance(candles, index, horizon, prepared):
+    """Use the current chart range's exact hour-profiled no-drift scale."""
+    from .chart_range import _profile, _spread
+    times, prices, returns, hours, hourly_sum, hourly_count, total_sum, total_count = prepared
+    profile = _profile(hours, hourly_sum, hourly_count, total_sum, total_count, "H1", index)
+    scale = _spread(returns, hours, times, index, horizon, profile, "H1")
+    return float(log(max((scale / float(prices[index])) ** 2, EPS)))
+
+
+def _prepare_range_baseline(candles):
+    from .chart_range import _stamp
+    times = [_stamp(row.get("time") or row.get("timestamp")) for row in candles]
+    prices = np.asarray([float(row["close"]) for row in candles], dtype=float)
+    returns = np.zeros(len(candles), dtype=float)
+    returns[1:] = np.diff(prices)
+    squared = returns * returns
+    hours = np.asarray([t.hour for t in times], dtype=np.int16)
+    n = len(candles)
+    total_sum = np.zeros(n + 1, dtype=float)
+    total_count = np.zeros(n + 1, dtype=np.int32)
+    total_sum[1:] = np.cumsum(squared * np.r_[0.0, np.ones(n - 1)])
+    total_count[1:] = np.cumsum(np.r_[0, np.ones(n - 1, dtype=np.int32)])
+    hourly_sum = np.zeros((24, n + 1), dtype=float)
+    hourly_count = np.zeros((24, n + 1), dtype=np.int32)
+    for hour in range(24):
+        mask = (hours == hour) & (np.arange(n) > 0)
+        hourly_sum[hour, 1:] = np.cumsum(squared * mask)
+        hourly_count[hour, 1:] = np.cumsum(mask.astype(np.int32))
+    return times, prices, returns, hours, hourly_sum, hourly_count, total_sum, total_count
 
 
 def walk_forward_shadow(
@@ -174,6 +198,7 @@ def walk_forward_shadow(
     y = _labels(log_returns, horizon)
     n = len(rows)
     first_origin = min_train + horizon
+    baseline_prepared = _prepare_range_baseline(rows)
     predictions: dict[int, float] = {}
     baseline_predictions: dict[int, float] = {}
     matured_model_errors: list[float] = []
@@ -205,7 +230,7 @@ def walk_forward_shadow(
             prediction = _ridge_predict(x[train_idx], y[train_idx], x[origin], ridge_alpha)
         except (np.linalg.LinAlgError, ValueError, FloatingPointError):
             continue
-        baseline = _baseline_log_variance(x, origin, horizon)
+        baseline = _baseline_log_variance(rows, origin, horizon, baseline_prepared)
         if not (np.isfinite(prediction) and np.isfinite(baseline)):
             continue
         predictions[origin] = prediction

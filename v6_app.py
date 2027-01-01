@@ -33,7 +33,7 @@ from v6.intelligence.api import router as intelligence_router
 from v6.aire.api import router as aire_readonly_router
 from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
-from v6 import scheduler_state
+from v6 import currency_refresh_job, scheduler_state
 from v6.ops_api import router as ops_router
 from v6.synthetic_api import (
     router as synthetic_fx_router,
@@ -635,7 +635,10 @@ def _currency_forecast_scheduler(_sleep=time.sleep, _max_loops: int | None = Non
                 "currency-forecast-refresh-scheduler",
                 DEFAULT_CURRENCY_REFRESH_MEMORY_ESTIMATE_MB,
             ):
-                result = refresh_currency_derived_forecast(secret, "H1", 72)
+                if currency_refresh_job.isolation_enabled():
+                    result = currency_refresh_job.run_isolated("H1", 72)
+                else:
+                    result = refresh_currency_derived_forecast(secret, "H1", 72)
             if isinstance(result, dict):
                 diagnostics = result.get("diagnostics") or {}
                 timings = result.get("refresh_stage_timings_ms") or {}

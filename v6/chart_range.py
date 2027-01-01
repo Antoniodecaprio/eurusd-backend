@@ -112,14 +112,18 @@ def _quantile(values: list[float], probability: float) -> float:
     return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
 
 
-def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dict[str, Any]:
+def calculate_likely_range(
+    candles: list[dict[str, Any]], timeframe: str, *,
+    horizon_bars: int | None = None, terminal_only: bool = False,
+) -> dict[str, Any]:
     """Port of the former chart-side split-conformal, hour-profiled range."""
     tf = timeframe.upper()
     if tf not in HORIZONS:
         return {"status": "unsupported_timeframe", "points": []}
     rows = [row for row in candles if row.get("is_complete", row.get("complete", True)) is True]
     rows = sorted(rows, key=lambda row: str(row.get("time", "")))
-    minimum_history = MIN_HISTORY + MIN_INDEPENDENT_CALIBRATION * HORIZONS[tf]
+    horizon = int(horizon_bars or HORIZONS[tf])
+    minimum_history = MIN_HISTORY + MIN_INDEPENDENT_CALIBRATION * horizon
     if len(rows) < minimum_history:
         return {
             "status": "insufficient_history", "points": [],
@@ -160,7 +164,7 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
         residuals: list[float] = []
         # Calibration windows are spaced by the full forecast horizon.
         # This avoids treating overlapping outcomes as independent evidence.
-        step = max(1, HORIZONS[tf])
+        step = max(1, horizon_bars or HORIZONS[tf])
         for origin in range(index - horizon, 40, -step):
             historical_profile = profile_at(origin)
             scale = _spread(returns, hours, times, origin, horizon, historical_profile, tf)
@@ -179,8 +183,13 @@ def calculate_likely_range(candles: list[dict[str, Any]], timeframe: str) -> dic
             "upper90": centre + _quantile(residuals, 0.95) * scale,
         }
 
-    horizon = HORIZONS[tf]
     current_profile = profile_at(n - 1)
+    if terminal_only:
+        # Research comparisons need only the end band, without calendar lookups.
+        bounds = range_at(n - 1, horizon, current_profile)
+        if bounds is None:
+            return {"status": "collecting_calibration", "points": []}
+        return {"status": "available", "terminal": bounds}
     points: list[dict[str, Any]] = []
     future = future_times(_iso(times[-1]), tf, horizon)
     for step in range(1, horizon + 1):

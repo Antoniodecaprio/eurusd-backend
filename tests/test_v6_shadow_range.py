@@ -1,82 +1,100 @@
 import math
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import numpy as np
 
-from v6.shadow_range import _features, _labels, walk_forward_shadow
+from scripts import run_shadow_range
+from v6 import shadow_range as sr
+from v6.chart_range import _market_open, calculate_likely_range
 
 
-def candles(count=760):
-    start = datetime(2026, 1, 5, tzinfo=timezone.utc)
-    output = []
-    previous = 1.085
-    for i in range(count):
-        stamp = start + timedelta(hours=i)
-        change = 0.00010 * math.sin(i / 6.0) + 0.00004 * math.cos(i / 17.0)
-        close = previous + change
-        high = max(previous, close) + 0.00005 + 0.00001 * (i % 3)
-        low = min(previous, close) - 0.00005 - 0.00001 * (i % 4)
-        output.append({
-            "time": stamp.isoformat(),
-            "open": previous,
-            "high": high,
-            "low": low,
-            "close": close,
-            "is_complete": True,
-        })
-        previous = close
+def candles(count=900):
+    stamp = datetime(2026, 1, 5, tzinfo=timezone.utc)
+    rng = np.random.default_rng(7)
+    previous, output = 1.085, []
+    while len(output) < count:
+        if _market_open(stamp):
+            close = previous + float(rng.normal(0, 0.0004))
+            output.append({
+                "time": stamp.isoformat(), "high": max(previous, close) + 0.0001,
+                "low": min(previous, close) - 0.0001, "close": close, "is_complete": True,
+            })
+            previous = close
+        stamp += timedelta(hours=1)
     return output
 
 
 class ShadowRangeTests(unittest.TestCase):
-    def test_features_are_causal_and_have_requested_inputs(self):
-        rows = candles(320)
-        x1, _, _ = _features(rows)
-        changed = [dict(row) for row in rows]
-        for row in changed[180:]:
-            row["high"] *= 1.01
-            row["low"] *= 0.99
-            row["close"] *= 1.005
-        x2, _, _ = _features(changed)
-        self.assertEqual(x1.shape[1], 9)
-        np.testing.assert_allclose(x1[:180], x2[:180])
-        self.assertTrue(np.isfinite(x1).all())
+    @classmethod
+    def setUpClass(cls):
+        cls.rows = candles()
+        cls.predictions = sr.model_predictions(cls.rows, 10)
+
+    def test_features_and_predictions_use_no_future_candles(self):
+        changed = [dict(r) for r in self.rows]
+        for row in changed[600:]:
+            for key in ("high", "low", "close"):
+                row[key] *= 1.01
+        x1, _, _ = sr._features(self.rows)
+        x2, _, _ = sr._features(changed)
+        np.testing.assert_allclose(x1[:600], x2[:600])
+        np.testing.assert_allclose(self.predictions[:600], sr.model_predictions(changed, 10)[:600])
+        self.assertEqual(
+            sr.model_band(self.rows, self.predictions, 10, 599),
+            sr.model_band(changed, sr.model_predictions(changed, 10), 10, 599),
+        )
 
     def test_target_is_next_h_log_realised_variance(self):
-        rows = candles(80)
-        _, returns, _ = _features(rows)
-        y = _labels(returns, 10)
-        expected = math.log(float(np.sum(returns[1:11] ** 2)))
-        self.assertAlmostEqual(float(y[0]), expected)
+        _, returns, _ = sr._features(self.rows[:80])
+        y = sr._labels(returns, 10)
+        self.assertAlmostEqual(float(y[0]), math.log(float(np.sum(returns[1:11] ** 2))))
         self.assertTrue(np.isnan(y[-10]))
 
-    def test_walk_forward_has_h_bar_embargo_and_compares_current_range(self):
-        rows = candles()
-        for horizon in (10, 24):
-            result = walk_forward_shadow(rows, horizon, min_train=180, train_window=400)
-            self.assertIn(result["status"], {"available", "calibrating"})
-            self.assertEqual(result["training_embargo_bars"], horizon)
-            self.assertTrue(result["shadow_only"])
-            self.assertFalse(result["changes_user_visible_output"])
-            self.assertEqual(result["evaluation"]["comparison"]["same_origins"], True)
-            self.assertGreater(len(result["vintages"]), 100)
-            latest = result["vintages"][-1]
-            self.assertEqual(latest["horizon_bars"], horizon)
-            self.assertEqual(latest["origin_index"], len(rows) - 1)
-            self.assertIn("baseline_predicted_log_variance", latest)
+    def test_comparison_uses_the_chart_method_on_the_same_origins(self):
+        result = sr.backtest(self.rows, self.predictions, 10, every=25)
+        self.assertGreater(result["origins"], 5)
+        self.assertIn("interval_score_90_pips", result["model"])
+        self.assertIn("interval_score_90_pips", result["current"])
+        with patch("v6.chart_range._news_context", side_effect=AssertionError("no calendar")):
+            band = sr.current_band(self.rows, 24, len(self.rows) - 1)
+        with patch("v6.chart_range._news_context", return_value={"status": "unknown"}):
+            full = calculate_likely_range(self.rows[-sr.CURRENT_RANGE_WINDOW:], "H1")
+        self.assertEqual(band["upper90"], full["terminal"]["upper90"])
 
-    def test_calibration_bands_are_absent_until_past_oos_errors_exist(self):
-        result = walk_forward_shadow(candles(480), 10, min_train=180, train_window=300)
-        first = result["vintages"][0]
-        self.assertIsNone(first["lower50_log_variance"])
-        calibrated = [r for r in result["vintages"] if r["lower50_log_variance"] is not None]
-        self.assertTrue(calibrated)
-        self.assertGreaterEqual(calibrated[0]["calibration_count"], 30)
+    def test_stored_bands_are_scored_unchanged_and_gaps_stay_unscored(self):
+        origin = 700
+        record = {
+            "origin_candle_open_utc": self.rows[origin]["time"], "horizon_bars": 10,
+            "bands": {"model": {"lower50": 1.0, "upper50": 1.2, "lower90": 0.9, "upper90": 1.3}},
+        }
+        outcome = sr.settle(record, self.rows)
+        self.assertEqual(outcome["actual_price"], self.rows[origin + 10]["close"])
+        self.assertTrue(outcome["model"]["covered_90"])
+        self.assertIsNone(sr.settle(record, self.rows[:origin + 5] + self.rows[origin + 6:]))
+
+    def test_only_one_live_forecast_is_stored_and_none_from_a_stale_feed(self):
+        posted = []
+
+        def request(method, table, **kwargs):
+            if method == "POST":
+                posted.append((table, kwargs["json"]))
+            return []
+
+        last = datetime.fromisoformat(self.rows[-1]["time"])
+        with patch.object(run_shadow_range, "_request", side_effect=request), \
+             patch.object(run_shadow_range, "backtest", return_value={}):
+            run_shadow_range.run_source("twelve_data", self.rows, now=last + timedelta(hours=1.5))
+            self.assertEqual([t for t, _ in posted], ["shadow_range_forecasts"] * 2)
+            self.assertTrue(all(r["origin_candle_open_utc"] == self.rows[-1]["time"] for _, r in posted))
+            posted.clear()
+            run_shadow_range.run_source("twelve_data", self.rows, now=last + timedelta(days=3))
+            self.assertEqual(posted, [])
 
     def test_invalid_horizon_is_rejected(self):
         with self.assertRaises(ValueError):
-            walk_forward_shadow(candles(300), 12)
+            sr.model_predictions(self.rows, 12)
 
 
 if __name__ == "__main__":

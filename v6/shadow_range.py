@@ -2,12 +2,13 @@
 
 The model forecasts log realised variance over the next H completed H1 returns.
 Every feature is available at its origin. Training labels are admitted only when
-origin + H <= forecast origin (an explicit H-bar embargo). No chart/API surface
-imports this module; it is research and evaluation only.
+origin + H <= forecast origin (an explicit H-bar embargo). The volatility
+forecast is turned into a price band and compared, in pips and on the same
+origins, with the range the chart shows today. No chart/API surface imports
+this module; it is research and evaluation only.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from math import log, pi
 from typing import Any
@@ -20,22 +21,11 @@ EWMA_LAMBDA = 0.94
 RIDGE_ALPHA = 10.0
 DEFAULT_TRAIN_WINDOW = 1200
 MIN_TRAIN = 240
-MIN_CALIBRATION = 30
-MAX_CALIBRATION = 250
+MIN_CALIBRATION = 200
+MAX_CALIBRATION = 1000
+CURRENT_RANGE_WINDOW = 1000  # the production chart-range job uses this many candles
+ALGORITHM = "shadow_ridge_parkinson_price_band_v2"
 EPS = 1e-12
-
-
-@dataclass(frozen=True)
-class ShadowForecast:
-    origin_index: int
-    horizon: int
-    predicted_log_variance: float
-    lower50_log_variance: float | None
-    upper50_log_variance: float | None
-    lower90_log_variance: float | None
-    upper90_log_variance: float | None
-    calibration_count: int
-    model_status: str
 
 
 def _timestamps(rows: list[dict[str, Any]]) -> list[datetime]:
@@ -121,208 +111,143 @@ def _ridge_predict(x: np.ndarray, y: np.ndarray, query: np.ndarray, alpha: float
     return float(beta[0] + q @ beta[1:])
 
 
-def _scale(errors: list[float]) -> float:
-    if len(errors) < 5:
-        return 0.25
-    value = float(np.std(np.asarray(errors[-MAX_CALIBRATION:], dtype=float), ddof=1))
-    return max(value, 0.05)
+def completed_rows(candles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = [dict(r) for r in candles if r.get("is_complete", r.get("complete", True)) is True]
+    return sorted(rows, key=lambda r: _timestamps([r])[0])
 
 
-def _bands(prediction: float, z_errors: list[float], raw_errors: list[float]) -> tuple[float | None, ...]:
-    if len(z_errors) < MIN_CALIBRATION:
-        return (None, None, None, None)
-    values = np.asarray(z_errors[-MAX_CALIBRATION:], dtype=float)
-    scale = _scale(raw_errors)
-    q05, q25, q75, q95 = np.quantile(values, [0.05, 0.25, 0.75, 0.95])
-    return (
-        float(prediction + q25 * scale),
-        float(prediction + q75 * scale),
-        float(prediction + q05 * scale),
-        float(prediction + q95 * scale),
-    )
-
-
-def _baseline_log_variance(candles, index, horizon, prepared):
-    """Use the current chart range's exact hour-profiled no-drift scale."""
-    from .chart_range import _profile, _spread
-    times, prices, returns, hours, hourly_sum, hourly_count, total_sum, total_count = prepared
-    profile = _profile(hours, hourly_sum, hourly_count, total_sum, total_count, "H1", index)
-    scale = _spread(returns, hours, times, index, horizon, profile, "H1")
-    return float(log(max((scale / float(prices[index])) ** 2, EPS)))
-
-
-def _prepare_range_baseline(candles):
-    from .chart_range import _stamp
-    times = [_stamp(row.get("time") or row.get("timestamp")) for row in candles]
-    prices = np.asarray([float(row["close"]) for row in candles], dtype=float)
-    returns = np.zeros(len(candles), dtype=float)
-    returns[1:] = np.diff(prices)
-    squared = returns * returns
-    hours = np.asarray([t.hour for t in times], dtype=np.int16)
-    n = len(candles)
-    total_sum = np.zeros(n + 1, dtype=float)
-    total_count = np.zeros(n + 1, dtype=np.int32)
-    total_sum[1:] = np.cumsum(squared * np.r_[0.0, np.ones(n - 1)])
-    total_count[1:] = np.cumsum(np.r_[0, np.ones(n - 1, dtype=np.int32)])
-    hourly_sum = np.zeros((24, n + 1), dtype=float)
-    hourly_count = np.zeros((24, n + 1), dtype=np.int32)
-    for hour in range(24):
-        mask = (hours == hour) & (np.arange(n) > 0)
-        hourly_sum[hour, 1:] = np.cumsum(squared * mask)
-        hourly_count[hour, 1:] = np.cumsum(mask.astype(np.int32))
-    return times, prices, returns, hours, hourly_sum, hourly_count, total_sum, total_count
-
-
-def walk_forward_shadow(
-    candles: list[dict[str, Any]],
-    horizon: int,
-    *,
-    train_window: int = DEFAULT_TRAIN_WINDOW,
-    min_train: int = MIN_TRAIN,
+def model_predictions(
+    rows: list[dict[str, Any]], horizon: int, *,
+    train_window: int = DEFAULT_TRAIN_WINDOW, min_train: int = MIN_TRAIN,
     ridge_alpha: float = RIDGE_ALPHA,
-) -> dict[str, Any]:
-    """Create leakage-safe OOS vintages and a current shadow forecast.
-
-    At origin i, only training origins j with j + H <= i are used. Past OOS
-    standardised errors enter calibration only after their H-bar outcome matures.
-    """
+) -> np.ndarray:
+    """Out-of-sample log-variance prediction per origin (NaN where untrained)."""
     if horizon not in HORIZONS:
         raise ValueError(f"unsupported H1 horizon: {horizon}")
-    rows = sorted(
-        [dict(r) for r in candles if r.get("is_complete", r.get("complete", True)) is True],
-        key=lambda r: str(r.get("time") or r.get("timestamp") or ""),
-    )
-    if len(rows) < min_train + horizon + MIN_CALIBRATION + 2:
-        return {"status": "insufficient_history", "horizon_bars": horizon, "rows": len(rows)}
+    n = len(rows)
+    out = np.full(n, np.nan)
+    if n <= min_train + horizon:
+        return out
     x, log_returns, _ = _features(rows)
     y = _labels(log_returns, horizon)
-    n = len(rows)
-    first_origin = min_train + horizon
-    baseline_prepared = _prepare_range_baseline(rows)
-    predictions: dict[int, float] = {}
-    baseline_predictions: dict[int, float] = {}
-    matured_model_errors: list[float] = []
-    matured_baseline_errors: list[float] = []
-    model_z: list[float] = []
-    baseline_z: list[float] = []
-    vintages: list[dict[str, Any]] = []
-
-    for origin in range(first_origin, n):
-        # The origin whose label has just matured becomes available now.
-        matured = origin - horizon
-        if matured in predictions and np.isfinite(y[matured]):
-            residual = float(y[matured] - predictions[matured])
-            prior_scale = _scale(matured_model_errors)
-            matured_model_errors.append(residual)
-            model_z.append(residual / prior_scale)
-            base_residual = float(y[matured] - baseline_predictions[matured])
-            base_scale = _scale(matured_baseline_errors)
-            matured_baseline_errors.append(base_residual)
-            baseline_z.append(base_residual / base_scale)
-
+    for origin in range(min_train + horizon, n):
         train_end = origin - horizon + 1
-        train_start = max(0, train_end - train_window)
-        train_idx = np.arange(train_start, train_end, dtype=int)
-        train_idx = train_idx[np.isfinite(y[train_idx])]
-        if len(train_idx) < min_train:
-            continue
-        try:
-            prediction = _ridge_predict(x[train_idx], y[train_idx], x[origin], ridge_alpha)
-        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
-            continue
-        baseline = _baseline_log_variance(rows, origin, horizon, baseline_prepared)
-        if not (np.isfinite(prediction) and np.isfinite(baseline)):
-            continue
-        predictions[origin] = prediction
-        baseline_predictions[origin] = baseline
+        index = np.arange(max(0, train_end - train_window), train_end)
+        index = index[np.isfinite(y[index])]
+        if len(index) >= min_train:
+            out[origin] = _ridge_predict(x[index], y[index], x[origin], ridge_alpha)
+    return out
 
-        bands = _bands(prediction, model_z, matured_model_errors)
-        baseline_bands = _bands(baseline, baseline_z, matured_baseline_errors)
-        matured_actual = y[origin] if origin + horizon < n else np.nan
-        record = {
-            "origin_index": origin,
-            "origin_candle_open_utc": rows[origin].get("time") or rows[origin].get("timestamp"),
-            "horizon_bars": horizon,
-            "predicted_log_variance": prediction,
-            "lower50_log_variance": bands[0],
-            "upper50_log_variance": bands[1],
-            "lower90_log_variance": bands[2],
-            "upper90_log_variance": bands[3],
-            "calibration_count": len(model_z),
-            "baseline_predicted_log_variance": baseline,
-            "baseline_lower50_log_variance": baseline_bands[0],
-            "baseline_upper50_log_variance": baseline_bands[1],
-            "baseline_lower90_log_variance": baseline_bands[2],
-            "baseline_upper90_log_variance": baseline_bands[3],
-            "baseline_calibration_count": len(baseline_z),
-            "actual_log_variance": float(matured_actual) if np.isfinite(matured_actual) else None,
-            "outcome_matured": bool(np.isfinite(matured_actual)),
-        }
-        if record["outcome_matured"] and bands[0] is not None:
-            record.update(_score_band(record, "model"))
-            record.update(_score_band(record, "baseline"))
-        vintages.append(record)
 
-    if not vintages:
-        return {"status": "insufficient_training", "horizon_bars": horizon, "rows": n}
-    latest = vintages[-1]
+def model_band(
+    rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, origin: int,
+    *, min_calibration: int = MIN_CALIBRATION,
+) -> dict[str, float] | None:
+    """Price band at an origin, calibrated only on outcomes matured by then."""
+    if not np.isfinite(predictions[origin]):
+        return None
+    close = np.asarray([float(r["close"]) for r in rows[:origin + 1]], dtype=float)
+    ends = np.arange(horizon, origin + 1)
+    sigma = np.sqrt(np.exp(predictions[ends - horizon]))
+    z = np.abs(np.log(close[ends] / close[ends - horizon])) / sigma
+    z = z[np.isfinite(z)][-MAX_CALIBRATION:]
+    if len(z) < min_calibration:
+        return None
+    spread = float(np.sqrt(np.exp(predictions[origin])))
+    q50, q90 = np.quantile(z, [0.50, 0.90])
+    price = float(close[origin])
     return {
-        "status": "available" if latest["calibration_count"] >= MIN_CALIBRATION else "calibrating",
-        "timeframe": "H1",
-        "horizon_bars": horizon,
-        "origin_candle_open_utc": latest["origin_candle_open_utc"],
-        "predicted_log_variance": latest["predicted_log_variance"],
-        "variance_forecast": float(np.exp(latest["predicted_log_variance"])),
-        "lower50_variance": float(np.exp(latest["lower50_log_variance"])) if latest["lower50_log_variance"] is not None else None,
-        "upper50_variance": float(np.exp(latest["upper50_log_variance"])) if latest["upper50_log_variance"] is not None else None,
-        "lower90_variance": float(np.exp(latest["lower90_log_variance"])) if latest["lower90_log_variance"] is not None else None,
-        "upper90_variance": float(np.exp(latest["upper90_log_variance"])) if latest["upper90_log_variance"] is not None else None,
-        "calibration_count": latest["calibration_count"],
-        "train_window": train_window,
-        "ridge_alpha": ridge_alpha,
-        "training_embargo_bars": horizon,
-        "feature_names": [
-            "parkinson_latest", "parkinson_ewma", "parkinson_mean_24",
-            "parkinson_mean_120", "close_to_close_ewma",
-            "hour_sin", "hour_cos", "weekday_sin", "weekday_cos",
-        ],
-        "vintages": vintages,
-        "evaluation": _evaluation_summary(vintages),
-        "shadow_only": True,
-        "changes_user_visible_output": False,
+        "lower50": price * float(np.exp(-q50 * spread)),
+        "upper50": price * float(np.exp(q50 * spread)),
+        "lower90": price * float(np.exp(-q90 * spread)),
+        "upper90": price * float(np.exp(q90 * spread)),
     }
 
 
-def _score_band(record: dict[str, Any], prefix: str) -> dict[str, Any]:
-    actual = record.get("actual_log_variance")
-    if actual is None:
-        return {}
-    output: dict[str, Any] = {}
-    for level, alpha in (("50", 0.50), ("90", 0.10)):
-        lower = record.get(f"{prefix}_lower{level}_log_variance")
-        upper = record.get(f"{prefix}_upper{level}_log_variance")
-        if lower is None or upper is None:
+def current_band(rows: list[dict[str, Any]], horizon: int, origin: int) -> dict[str, float] | None:
+    """The chart's own range method, unchanged, at the same origin."""
+    from .chart_range import calculate_likely_range
+
+    window = rows[max(0, origin + 1 - CURRENT_RANGE_WINDOW):origin + 1]
+    result = calculate_likely_range(window, "H1", horizon_bars=horizon, terminal_only=True)
+    if result.get("status") != "available":
+        return None
+    return {k: result["terminal"][k] for k in ("lower50", "upper50", "lower90", "upper90")}
+
+
+def score_band(band: dict[str, float], actual: float) -> dict[str, Any]:
+    from .chart_range import _interval_score
+
+    return {
+        "interval_score_50_pips": _interval_score(band["lower50"], band["upper50"], actual, 0.50),
+        "interval_score_90_pips": _interval_score(band["lower90"], band["upper90"], actual, 0.10),
+        "covered_50": bool(band["lower50"] <= actual <= band["upper50"]),
+        "covered_90": bool(band["lower90"] <= actual <= band["upper90"]),
+    }
+
+
+def backtest(
+    rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, *,
+    every: int = 5, min_calibration: int = MIN_CALIBRATION,
+) -> dict[str, Any]:
+    """Historical comparison on identical origins. Reported only, never stored."""
+    scored: dict[str, list[dict[str, Any]]] = {"model": [], "current": []}
+    for origin in range(0, len(rows) - horizon, every):
+        model = model_band(rows, predictions, horizon, origin, min_calibration=min_calibration)
+        if model is None:
             continue
-        score = (upper - lower) + (2.0 / alpha) * max(lower - actual, 0.0) + (2.0 / alpha) * max(actual - upper, 0.0)
-        output[f"{prefix}_interval_score_{level}"] = float(score)
-        output[f"{prefix}_covered_{level}"] = bool(lower <= actual <= upper)
-    return output
-
-
-def _evaluation_summary(vintages: list[dict[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for prefix in ("model", "baseline"):
-        scored = [r for r in vintages if f"{prefix}_interval_score_90" in r]
-        result[prefix] = {
-            "n": len(scored),
-            "mean_interval_score_50": float(np.mean([r[f"{prefix}_interval_score_50"] for r in scored])) if scored else None,
-            "mean_interval_score_90": float(np.mean([r[f"{prefix}_interval_score_90"] for r in scored])) if scored else None,
-            "coverage_50": float(np.mean([r[f"{prefix}_covered_50"] for r in scored])) if scored else None,
-            "coverage_90": float(np.mean([r[f"{prefix}_covered_90"] for r in scored])) if scored else None,
-        }
-    result["comparison"] = {
-        "metric_target": "log_realised_variance",
-        "same_origins": True,
-        "note": "Baseline is the existing chart range engine's exact hour-profiled no-drift spread converted to log variance, calibrated on its own past OOS errors.",
+        current = current_band(rows, horizon, origin)
+        if current is None:
+            continue
+        actual = float(rows[origin + horizon]["close"])
+        scored["model"].append(score_band(model, actual))
+        scored["current"].append(score_band(current, actual))
+    count = len(scored["model"])
+    summary: dict[str, Any] = {
+        "origins": count, "approx_independent": count * min(every, horizon) // horizon,
     }
-    return result
+    for name, values in scored.items():
+        summary[name] = {
+            key: float(np.mean([v[key] for v in values])) for key in values[0]
+        } if values else None
+    return summary
+
+
+def live_forecast(
+    rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int,
+) -> dict[str, Any] | None:
+    """One forecast for the latest completed candle, with both bands."""
+    from .chart_range import future_times
+
+    origin = len(rows) - 1
+    model = model_band(rows, predictions, horizon, origin)
+    current = current_band(rows, horizon, origin) if model else None
+    if model is None or current is None:
+        return None
+    opened = rows[origin]["time"]
+    return {
+        "horizon_bars": horizon,
+        "origin_candle_open_utc": opened,
+        "target_candle_open_utc": future_times(opened, "H1", horizon)[-1],
+        "origin_price": float(rows[origin]["close"]),
+        "algorithm": ALGORITHM,
+        "bands": {"model": model, "current": current},
+    }
+
+
+def settle(record: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Score the bands exactly as stored; None while immature or if candles are missing."""
+    from .chart_range import _iso, _stamp, future_times
+
+    closes = {_iso(_stamp(r["time"])): float(r["close"]) for r in rows}
+    expected = future_times(
+        _iso(_stamp(record["origin_candle_open_utc"])), "H1", int(record["horizon_bars"]),
+    )
+    if any(stamp not in closes for stamp in expected):
+        return None
+    actual = closes[expected[-1]]
+    return {
+        "target_candle_open_utc": expected[-1],
+        "actual_price": actual,
+        **{name: score_band(band, actual) for name, band in record["bands"].items()},
+    }

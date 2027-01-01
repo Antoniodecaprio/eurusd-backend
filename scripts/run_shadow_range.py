@@ -1,156 +1,108 @@
-"""Scheduled research runner for the H1 shadow range model."""
+"""Scheduled research runner for the H1 shadow range model.
+
+Stores one forecast per new completed candle, before its outcome exists, and
+later scores exactly what was stored. The historical comparison is only printed.
+"""
 from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import pandas as pd
 import requests
 
-from v6.shadow_range import HORIZONS, walk_forward_shadow
+from v6.chart_range import _iso, _stamp
+from v6.chart_range_job import _biquote_gbp_rows, _twelve_data_h1_rows
+from v6.shadow_range import (
+    HORIZONS, backtest, completed_rows, live_forecast, model_predictions, settle,
+)
 
-
-def _records(frame: pd.DataFrame) -> list[dict[str, Any]]:
-    if frame is None or frame.empty:
-        raise RuntimeError("source_returned_no_candles")
-    data = frame.copy()
-    data.columns = [str(c).strip().lower() for c in data.columns]
-    if "time" not in data.columns:
-        if isinstance(data.index, pd.DatetimeIndex):
-            data["time"] = data.index
-        else:
-            raise RuntimeError("source_missing_candle_time")
-    required = {"time", "high", "low", "close"}
-    if not required.issubset(data.columns):
-        raise RuntimeError("source_missing_ohlc_columns")
-    data["time"] = pd.to_datetime(data["time"], utc=True, errors="coerce")
-    for col in ("high", "low", "close"):
-        data[col] = pd.to_numeric(data[col], errors="coerce")
-    data = data.dropna(subset=["time", "high", "low", "close"])
-    data = data.sort_values("time").drop_duplicates("time", keep="last")
-    return [
-        {"time": row.time.isoformat(), "high": float(row.high),
-         "low": float(row.low), "close": float(row.close), "is_complete": True}
-        for row in data.itertuples(index=False)
-    ]
+MAX_SOURCE_AGE = timedelta(hours=2)
 
 
 def load_twelve_data() -> list[dict[str, Any]]:
-    from v6.twelvedata import fetch_candles
-    return _records(fetch_candles("H1"))
+    # Excludes the forming candle and refuses any non-Twelve Data fallback.
+    rows, metadata = _twelve_data_h1_rows(5000)
+    if not rows:
+        raise RuntimeError(f"twelve_data_{metadata.get('status')}")
+    return rows
 
 
 def load_gbp_derived() -> list[dict[str, Any]]:
-    from v6.synthetic_archive import load_synthetic_candles
-    rows = load_synthetic_candles(
-        "GBP", "H1", limit=5000, model_eligible_only=True, series_kind="biquote"
-    )
-    return _records(pd.DataFrame(rows))
+    return _biquote_gbp_rows(5000)
 
 
-def _supabase() -> tuple[str, str]:
+def _request(method: str, table: str, **kwargs):
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     if not url or not key:
         raise RuntimeError("SUPABASE_URL_and_service_role_key_required")
-    return url, key
+    headers = {"apikey": key, "Authorization": f"Bearer {key}", **kwargs.pop("headers", {})}
+    response = requests.request(
+        method, f"{url}/rest/v1/{table}", headers=headers, timeout=45, **kwargs,
+    )
+    response.raise_for_status()
+    return response.json() if response.content else []
 
 
-def _post_rows(table: str, rows: list[dict[str, Any]], conflict: str) -> int:
+def _insert_once(table: str, row: dict[str, Any], conflict: str) -> None:
+    _request(
+        "POST", table, params={"on_conflict": conflict}, json=row,
+        headers={"Content-Type": "application/json",
+                 "Prefer": "resolution=ignore-duplicates,return=minimal"},
+    )
+
+
+def run_source(source: str, candles: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    rows = completed_rows(candles)
     if not rows:
-        return 0
-    url, key = _supabase()
-    headers = {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Prefer": "resolution=ignore-duplicates,return=minimal",
-    }
-    for start in range(0, len(rows), 100):
-        response = requests.post(
-            f"{url}/rest/v1/{table}",
-            params={"on_conflict": conflict},
-            headers=headers,
-            json=rows[start:start + 100],
-            timeout=45,
-        )
-        response.raise_for_status()
-    return len(rows)
-
-
-def run_source(source: str, candles: list[dict[str, Any]]) -> dict[str, Any]:
-    issued_at = datetime.now(timezone.utc).isoformat()
-    summaries = {}
+        return {"source": source, "status": "no_completed_candles"}
+    fresh = now - (_stamp(rows[-1]["time"]) + timedelta(hours=1)) <= MAX_SOURCE_AGE
+    report: dict[str, Any] = {"source": source, "candles": len(rows), "fresh": fresh, "horizons": {}}
     for horizon in HORIZONS:
-        result = walk_forward_shadow(candles, horizon)
-        summaries[str(horizon)] = {
-            "status": result.get("status"),
-            "calibration_count": result.get("calibration_count"),
-            "evaluation": result.get("evaluation"),
-        }
-        if result.get("status") == "insufficient_history" or not result.get("vintages"):
-            continue
-        forecast_rows, outcome_rows = [], []
-        for vintage in result["vintages"]:
-            origin = str(vintage["origin_candle_open_utc"])
-            if (vintage.get("calibration_count", 0) < 30 or vintage.get("baseline_calibration_count", 0) < 30):
+        predictions = model_predictions(rows, horizon)
+        pending = _request("GET", "shadow_range_forecasts", params={
+            "select": "*,shadow_range_outcomes(forecast_id)",
+            "source": f"eq.{source}", "horizon_bars": f"eq.{horizon}",
+            "order": "origin_candle_open_utc.desc", "limit": "1000",
+        })
+        settled = 0
+        for record in pending:
+            if record.get("shadow_range_outcomes"):
                 continue
-            forecast_rows.append({
-                "source": source,
-                "timeframe": "H1",
-                "horizon_bars": horizon,
-                "origin_candle_open_utc": origin,
-                "computed_at": issued_at,
-                "algorithm": "shadow_ridge_parkinson_logrv_v1",
-                "forecast": vintage,
-            })
-            if vintage.get("outcome_matured") and "model_interval_score_90" in vintage and "baseline_interval_score_90" in vintage:
-                outcome_rows.append({
-                    "source": source,
-                    "timeframe": "H1",
-                    "horizon_bars": horizon,
-                    "origin_candle_open_utc": origin,
-                    "scored_at": issued_at,
-                    "actual_log_variance": vintage["actual_log_variance"],
-                    "model_interval_score_50": vintage.get("model_interval_score_50"),
-                    "model_interval_score_90": vintage.get("model_interval_score_90"),
-                    "model_covered_50": vintage.get("model_covered_50"),
-                    "model_covered_90": vintage.get("model_covered_90"),
-                    "baseline_interval_score_50": vintage.get("baseline_interval_score_50"),
-                    "baseline_interval_score_90": vintage.get("baseline_interval_score_90"),
-                    "baseline_covered_50": vintage.get("baseline_covered_50"),
-                    "baseline_covered_90": vintage.get("baseline_covered_90"),
-                })
-        _post_rows(
-            "shadow_range_forecasts", forecast_rows,
-            "source,timeframe,horizon_bars,origin_candle_open_utc",
-        )
-        _post_rows(
-            "shadow_range_outcomes", outcome_rows,
-            "source,timeframe,horizon_bars,origin_candle_open_utc",
-        )
-    return {"source": source, "candles": len(candles), "horizons": summaries}
+            outcome = settle(record, rows)
+            if outcome:
+                _insert_once("shadow_range_outcomes", {
+                    "forecast_id": record["id"], "scored_at": _iso(now), "outcome": outcome,
+                }, "forecast_id")
+                settled += 1
+        forecast = live_forecast(rows, predictions, horizon) if fresh else None
+        if forecast:
+            _insert_once(
+                "shadow_range_forecasts",
+                {**forecast, "source": source, "issued_at": _iso(now)},
+                "source,horizon_bars,origin_candle_open_utc",
+            )
+        report["horizons"][str(horizon)] = {
+            "issued_or_existing": bool(forecast), "settled": settled,
+            "historical_comparison": backtest(rows, predictions, horizon),
+        }
+    return report
 
 
 def main() -> None:
-    results = []
-    failures = []
-    for source, loader in (
-        ("gbp_derived", load_gbp_derived),
-        ("twelve_data", load_twelve_data),
-    ):
+    results, failures = [], []
+    for source, loader in (("gbp_derived", load_gbp_derived), ("twelve_data", load_twelve_data)):
         try:
             results.append(run_source(source, loader()))
         except Exception as exc:
-            failures.append({"source": source, "error": f"{type(exc).__name__}:{str(exc)[:180]}"})
+            # Type only: provider and database messages can embed request details.
+            failures.append({"source": source, "error": type(exc).__name__})
     print(json.dumps({
         "status": "partial" if failures and results else "failed" if failures else "complete",
-        "results": results,
-        "failures": failures,
-        "shadow_only": True,
-        "user_visible_output_changed": False,
+        "results": results, "failures": failures, "shadow_only": True,
     }, allow_nan=False))
     if failures:
         raise SystemExit(1)

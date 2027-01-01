@@ -8,7 +8,7 @@ create table if not exists public.shadow_range_forecasts (
   timeframe text not null default 'H1',
   horizon_bars integer not null,
   origin_candle_open_utc timestamptz not null,
-  issued_at timestamptz not null,
+  computed_at timestamptz not null,
   algorithm text not null,
   forecast jsonb not null,
   created_at timestamptz not null default now(),
@@ -23,7 +23,7 @@ create table if not exists public.shadow_range_forecasts (
 );
 
 create index if not exists shadow_range_forecasts_issued_idx
-  on public.shadow_range_forecasts (source,horizon_bars,issued_at desc);
+  on public.shadow_range_forecasts (source,horizon_bars,computed_at desc);
 
 create table if not exists public.shadow_range_outcomes (
   source text not null,

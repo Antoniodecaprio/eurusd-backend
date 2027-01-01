@@ -323,6 +323,6 @@ def _evaluation_summary(vintages: list[dict[str, Any]]) -> dict[str, Any]:
     result["comparison"] = {
         "metric_target": "log_realised_variance",
         "same_origins": True,
-        "note": "Baseline is the existing no-drift range engine's close-to-close EWMA variance component, calibrated on its own past OOS errors.",
+        "note": "Baseline is the existing chart range engine's exact hour-profiled no-drift spread converted to log variance, calibrated on its own past OOS errors.",
     }
     return result

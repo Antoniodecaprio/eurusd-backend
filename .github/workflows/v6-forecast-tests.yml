@@ -25,3 +25,6 @@ jobs:
         run: python -m unittest discover -s tests -p "test_v6_forecast_path_api.py" -v
       - name: Test probabilistic forecast and OU selection
         run: python -m unittest discover -s tests -p "test_v6_probabilistic_forecast.py" -v
+
+      - name: Test H1 shadow range ridge model
+        run: python -m unittest discover -s tests -p "test_v6_shadow_range.py" -v

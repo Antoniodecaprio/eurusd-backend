@@ -322,6 +322,85 @@ def _validate_factor_path(result: Any, expected_steps: int) -> None:
                 or not math.isfinite(float(price)) or float(price) <= 0):
             raise ForecastModelError("combined_factor_path_contains_invalid_price")
 
+
+
+CLOSED_FX_SESSION_STATUSES = frozenset({"closed_weekend", "closed_holiday"})
+# A known FX closure can leave H1 candles untouched for a long weekend or a
+# Friday full-day holiday. We allow a bounded research forecast from that last
+# completed candle, but never turn a stale open-session feed into a forecast.
+MAX_CLOSED_SESSION_FORECAST_AGE_SECONDS = 96.0 * 60.0 * 60.0
+
+
+def _forecast_quality_gate(
+    quality: dict[str, Any],
+    completed_candle_count: int,
+    *,
+    minimum_candles: int = 300,
+) -> tuple[bool, str]:
+    """Allow forecasts on clean recent history when FX is officially closed.
+
+    The normal ready/stale gate remains unchanged for an open session. The
+    closed-session exception requires explicit weekend/holiday status, only
+    expected closure-related reasons, sufficient history, no integrity or
+    persisted-fallback flags, and a bounded last-candle age.
+    """
+    if quality.get("ready") is True and quality.get("stale") is not True:
+        return True, "fresh_market_session"
+
+    session_status = str(quality.get("market_session_status") or "")
+    if session_status not in CLOSED_FX_SESSION_STATUSES:
+        return False, "market_data_quality_gate_failed"
+
+    reasons = {
+        str(reason) for reason in (quality.get("reasons") or [])
+        if reason is not None
+    }
+    expected_closure_reasons = {
+        "candles_outside_fx_session_removed",
+        "latest_completed_candle_is_stale",
+        "fx_market_closed",
+    }
+    if (
+        "fx_market_closed" not in reasons
+        or not reasons.issubset(expected_closure_reasons)
+    ):
+        return False, "market_data_quality_gate_failed"
+
+    if (
+        quality.get("source_cache_fallback") is True
+        or quality.get("history_window_complete") is False
+    ):
+        return False, "market_data_quality_gate_failed"
+
+    try:
+        duplicate_count = int(quality.get("duplicate_count") or 0)
+        invalid_count = int(quality.get("invalid_count") or 0)
+        reported_count = int(quality.get("candle_count") or 0)
+        age_seconds = float(quality.get("age_seconds"))
+    except (TypeError, ValueError, OverflowError):
+        return False, "market_data_quality_gate_failed"
+
+    if (
+        duplicate_count != 0
+        or invalid_count != 0
+        or reported_count < minimum_candles
+        or completed_candle_count < minimum_candles
+        or not quality.get("last_candle_close_utc")
+        or not math.isfinite(age_seconds)
+        or age_seconds < 0.0
+        or age_seconds > MAX_CLOSED_SESSION_FORECAST_AGE_SECONDS
+    ):
+        return False, "market_data_quality_gate_failed"
+
+    if (
+        quality.get("stale") is True
+        and "latest_completed_candle_is_stale" not in reasons
+    ):
+        return False, "market_data_quality_gate_failed"
+
+    return True, "closed_session_research_only"
+
+
 @router.get("/v6/forecast-path")
 def timestamped_forecast_path(
     timeframe: str = Query("H1", description="M15, H1, H4 or D1"),
@@ -350,16 +429,43 @@ def timestamped_forecast_path(
         quality = metadata.get("quality") or {}
         if not frame.index.is_unique or not frame.index.is_monotonic_increasing:
             raise _GateFailure("market_timestamps_must_be_unique_and_chronological")
-        if quality.get("ready") is False or quality.get("stale") is True:
+        quality_gate_allowed, quality_gate_reason = _forecast_quality_gate(
+            quality, len(frame), minimum_candles=300,
+        )
+        if not quality_gate_allowed:
             raise _GateFailure(
                 "market_data_quality_gate_failed",
                 data_quality={key: quality.get(key) for key in (
                     "ready", "stale", "age_seconds", "last_candle_close_utc",
-                    "reasons", "session_boundary", "candle_count",
+                    "reasons", "session_boundary", "market_session_status",
+                    "candle_count", "duplicate_count", "invalid_count",
+                    "source_cache_fallback", "history_window_complete",
                     "missing_interval_interpretation",
                 )},
                 source=metadata.get("source"),
             )
+        market_session_status = str(quality.get("market_session_status") or "unknown")
+        market_session_open = market_session_status == "open"
+        market_status = {
+            "session_status": market_session_status,
+            "is_open": market_session_open,
+            "data_stale": bool(quality.get("stale")),
+            "last_completed_candle": quality.get("last_candle_close_utc"),
+            "forecast_basis": (
+                "latest_completed_candle_during_expected_fx_closure"
+                if quality_gate_reason == "closed_session_research_only"
+                else "latest_completed_candle"
+            ),
+            "research_forecast_only": not market_session_open,
+            "trading_enabled": market_session_open,
+            "message": (
+                "FX market is closed. This research forecast uses the last completed candle; "
+                "the candle is stale because normal FX trading is paused. Trade signals remain disabled "
+                "until the market reopens and fresh data passes the quality gate."
+                if not market_session_open else
+                "FX market is open. Forecast inputs passed the normal freshness and quality gate."
+            ),
+        }
         prices = frame["close"].to_numpy(dtype=float)
         prices = prices[np.isfinite(prices) & (prices > 0)]
         if len(prices) < 120:
@@ -481,60 +587,71 @@ def timestamped_forecast_path(
             stage = "trade_plan"
             stage_started = perf_counter()
             trade_data = None
-            try:
-                if technical is None:
-                    raise ForecastModelError("technical_context_unavailable")
-                atr_pips = float(technical["volatility"]["atr_14_pips"])
-                if not math.isfinite(atr_pips) or atr_pips <= 0:
-                    raise ForecastModelError("atr_not_estimable")
-                stop_pips, target_pips, entry_buffer_pips = _trade_barrier_distances(
-                    atr_pips, round_trip_cost_pips,
-                )
-                entry_zone = [
-                    float(reference - entry_buffer_pips / 10000.0),
-                    float(reference + entry_buffer_pips / 10000.0),
-                ]
-                high_paths, low_paths = simulate_ohlc_excursions(
-                    paths, frame, reference_price=reference, seed=seed,
-                )
-                plans = {}
-                for direction in ("BUY", "SELL"):
-                    plans[direction] = derive_trade_plan(
-                        paths, timestamps=future_times, reference_price=reference,
-                        direction=direction, entry_price=reference,
-                        stop_pips=stop_pips, target_pips=target_pips,
-                        round_trip_cost_pips=round_trip_cost_pips,
-                        minimum_tp_before_sl_probability=DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
-                        minimum_net_reward_risk=1.25,
-                        high_paths=high_paths, low_paths=low_paths,
-                    )
-                for step, row in enumerate(summary["path"]):
-                    row.update({
-                        "median_high_price": float(np.median(high_paths[:, step])),
-                        "median_low_price": float(np.median(low_paths[:, step])),
-                        "high_price_90": float(np.quantile(high_paths[:, step], 0.90)),
-                        "low_price_10": float(np.quantile(low_paths[:, step], 0.10)),
-                    })
-                trade_data = {
-                    "plans": plans, "entry_zone": entry_zone,
-                    "entry_buffer_pips": entry_buffer_pips,
-                    "stop_pips": stop_pips, "target_pips": target_pips,
-                }
-                section_status["trade_plan"] = {"status": "available"}
-            except Exception as exc:
+            if not market_session_open:
+                # Do not derive entry/stop/target proposals from a stale closed-session quote.
                 section_status["trade_plan"] = {
-                    "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                    "status": "blocked", "reason": "fx_market_closed",
                 }
-                logger.warning("forecast-path trade plan unavailable: %s", _section_error(exc))
+            else:
+                try:
+                    if technical is None:
+                        raise ForecastModelError("technical_context_unavailable")
+                    atr_pips = float(technical["volatility"]["atr_14_pips"])
+                    if not math.isfinite(atr_pips) or atr_pips <= 0:
+                        raise ForecastModelError("atr_not_estimable")
+                    stop_pips, target_pips, entry_buffer_pips = _trade_barrier_distances(
+                        atr_pips, round_trip_cost_pips,
+                    )
+                    entry_zone = [
+                        float(reference - entry_buffer_pips / 10000.0),
+                        float(reference + entry_buffer_pips / 10000.0),
+                    ]
+                    high_paths, low_paths = simulate_ohlc_excursions(
+                        paths, frame, reference_price=reference, seed=seed,
+                    )
+                    plans = {}
+                    for direction in ("BUY", "SELL"):
+                        plans[direction] = derive_trade_plan(
+                            paths, timestamps=future_times, reference_price=reference,
+                            direction=direction, entry_price=reference,
+                            stop_pips=stop_pips, target_pips=target_pips,
+                            round_trip_cost_pips=round_trip_cost_pips,
+                            minimum_tp_before_sl_probability=DEFAULT_MINIMUM_TP_BEFORE_SL_PROBABILITY,
+                            minimum_net_reward_risk=1.25,
+                            high_paths=high_paths, low_paths=low_paths,
+                        )
+                    for step, row in enumerate(summary["path"]):
+                        row.update({
+                            "median_high_price": float(np.median(high_paths[:, step])),
+                            "median_low_price": float(np.median(low_paths[:, step])),
+                            "high_price_90": float(np.quantile(high_paths[:, step], 0.90)),
+                            "low_price_10": float(np.quantile(low_paths[:, step], 0.10)),
+                        })
+                    trade_data = {
+                        "plans": plans, "entry_zone": entry_zone,
+                        "entry_buffer_pips": entry_buffer_pips,
+                        "stop_pips": stop_pips, "target_pips": target_pips,
+                    }
+                    section_status["trade_plan"] = {"status": "available"}
+                except Exception as exc:
+                    section_status["trade_plan"] = {
+                        "status": "unavailable", "reason": _section_error(exc), "error_type": type(exc).__name__,
+                    }
+                    logger.warning("forecast-path trade plan unavailable: %s", _section_error(exc))
             _profile_stage("trade_plan_and_ohlc_complete", stage_started, close_path_bytes=int(paths.nbytes), high_path_bytes=int(high_paths.nbytes) if trade_data else 0, low_path_bytes=int(low_paths.nbytes) if trade_data else 0)
             timings["trade_plan"] = round((perf_counter() - stage_started) * 1000.0, 1)
 
             terminal = summary["path"][-1]
             plans = trade_data["plans"] if trade_data else {}
-            signal, selected_candidate, signal_reason = _select_trade_signal(
-                float(terminal["probability_up"]), recent_up, plans,
-            )
-            signal_gate_status = "trade_signal_enabled_experimental"
+            if market_session_open:
+                signal, selected_candidate, signal_reason = _select_trade_signal(
+                    float(terminal["probability_up"]), recent_up, plans,
+                )
+                signal_gate_status = "trade_signal_enabled_experimental"
+            else:
+                signal, selected_candidate = "HOLD", None
+                signal_reason = "fx_market_closed"
+                signal_gate_status = "market_closed_blocked"
             candidate_diagnostics = {}
             for direction, candidate in plans.items():
                 rule = candidate["decision_rule"]
@@ -563,6 +680,8 @@ def timestamped_forecast_path(
                 "persistence_sell_gate_passed": None if recent_up is None else bool(recent_up <= 0.48),
                 "candidate_diagnostics": candidate_diagnostics,
                 "selected_direction": signal if signal in {"BUY", "SELL"} else None,
+                "market_session_open": market_session_open,
+                "market_session_gate_passed": market_session_open,
                 "calibration_gate_passed": False,
                 "calibration_gate_required_for_trade_signal": False,
                 "signal_gate_status": signal_gate_status,
@@ -570,7 +689,16 @@ def timestamped_forecast_path(
                 "execution_enabled": False,
                 "execution_mode": "manual_only",
             }
-            if trade_data:
+            if not market_session_open:
+                trade_plan = {
+                    "signal": "HOLD", "status": "blocked_market_closed",
+                    "availability": "blocked", "reason": "fx_market_closed",
+                    "signal_gate_status": "market_closed_blocked",
+                    "signal_block_reason": "fx_market_closed",
+                    "selected": None, "candidates": {},
+                    "execution_enabled": False, "execution_mode": "disabled",
+                }
+            elif trade_data:
                 trade_plan = {
                     "signal": signal,
                     "status": "trade_signal" if signal in {"BUY", "SELL"} else (
@@ -641,7 +769,14 @@ def timestamped_forecast_path(
                     "note": "Research estimate; not walk-forward validated; macro weight is zero by design.",
                 }
 
-            unavailable = [key for key, value in section_status.items() if value["status"] != "available"]
+            unavailable = [
+                key for key, value in section_status.items()
+                if value["status"] == "unavailable"
+            ]
+            blocked_sections = [
+                key for key, value in section_status.items()
+                if value["status"] == "blocked"
+            ]
             counter = {"n": 0}
             timings["total"] = round((perf_counter() - request_started) * 1000.0, 1)
             response = {
@@ -669,8 +804,10 @@ def timestamped_forecast_path(
                 "technical_context": technical,
                 "decision_diagnostics": decision_diagnostics,
                 "trade_plan": trade_plan,
+                "market_status": market_status,
                 "section_status": section_status,
                 "unavailable_sections": unavailable,
+                "blocked_sections": blocked_sections,
                 "completeness": "partial" if unavailable else "complete",
                 "degraded": bool(unavailable), "stage_timings_ms": timings,
                 "runtime_diagnostics": {
@@ -703,10 +840,13 @@ def timestamped_forecast_path(
                     "last_completed_candle": quality.get("last_candle_close_utc"),
                     "limitations": metadata.get("limitations", []), "cache": metadata.get("cache"),
                 },
-                "trading_enabled": True,
-                "signal_mode": "experimental_account_agnostic_manual_decision",
+                "trading_enabled": market_session_open,
+                "signal_mode": (
+                    "experimental_account_agnostic_manual_decision"
+                    if market_session_open else "disabled_market_closed"
+                ),
                 "execution_enabled": False,
-                "execution_mode": "manual_only",
+                "execution_mode": "manual_only" if market_session_open else "disabled",
             }
             response = _json_safe(response, counter)
             response["data_integrity"] = {

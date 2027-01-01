@@ -215,7 +215,7 @@ def score_band(band: dict[str, float], actual: float) -> dict[str, Any]:
 
 def backtest(
     rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, *,
-    every: int = 5, min_calibration: int = MIN_CALIBRATION,
+    every: int = 50, min_calibration: int = MIN_CALIBRATION,
 ) -> dict[str, Any]:
     """Historical comparison on identical origins. Reported only, never stored."""
     scored: dict[str, list[dict[str, Any]]] = {"model": [], "current": []}

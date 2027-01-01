@@ -58,9 +58,17 @@ def run_source(source: str, candles: list[dict[str, Any]], now: datetime | None 
     now = now or datetime.now(timezone.utc)
     rows = completed_rows(candles)
     if not rows:
-        return {"source": source, "status": "no_completed_candles"}
+        return {
+            "source": source,
+            "status": "unavailable",
+            "reason": "no_forecast_eligible_completed_candles",
+        }
     fresh = now - (_stamp(rows[-1]["time"]) + timedelta(hours=1)) <= MAX_SOURCE_AGE
-    report: dict[str, Any] = {"source": source, "candles": len(rows), "fresh": fresh, "horizons": {}}
+    report: dict[str, Any] = {
+        "source": source, "status": "stale_source" if not fresh else "warming",
+        "candles": len(rows), "fresh": fresh, "horizons": {},
+    }
+    issued = []
     for horizon in HORIZONS:
         predictions = model_predictions(rows, horizon)
         pending = _request("GET", "shadow_range_forecasts", params={
@@ -85,10 +93,14 @@ def run_source(source: str, candles: list[dict[str, Any]], now: datetime | None 
                 {**forecast, "source": source, "issued_at": _iso(now)},
                 "source,horizon_bars,origin_candle_open_utc",
             )
+        issued.append(bool(forecast))
         report["horizons"][str(horizon)] = {
             "issued_or_existing": bool(forecast), "settled": settled,
-            "historical_comparison": backtest(rows, predictions, horizon),
+            # Use non-overlapping H-origin spacing for honest coverage summaries.
+            "historical_comparison": backtest(rows, predictions, horizon, every=horizon),
         }
+    if fresh and all(issued):
+        report["status"] = "complete"
     return report
 
 
@@ -100,8 +112,15 @@ def main() -> None:
         except Exception as exc:
             # Type only: provider and database messages can embed request details.
             failures.append({"source": source, "error": type(exc).__name__})
+    source_statuses = [item.get("status") for item in results]
+    incomplete = any(status != "complete" for status in source_statuses)
+    overall = (
+        "failed" if failures and not results
+        else "partial" if failures or incomplete
+        else "complete"
+    )
     print(json.dumps({
-        "status": "partial" if failures and results else "failed" if failures else "complete",
+        "status": overall,
         "results": results, "failures": failures, "shadow_only": True,
     }, allow_nan=False))
     if failures:

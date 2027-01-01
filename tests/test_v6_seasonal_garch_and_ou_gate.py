@@ -86,10 +86,17 @@ class SeasonalGarchTests(unittest.TestCase):
 
 
 class ForecastPathSwitchTests(unittest.TestCase):
-    def run_endpoint(self, env, timeframe="H1", include_simulation_sample=False):
-        metadata = {"source": "test", "quality": {"ready": True, "stale": False}}
+    def run_endpoint(
+        self, env, timeframe="H1", include_simulation_sample=False,
+        quality=None, frame=None,
+    ):
+        metadata = {
+            "source": "test",
+            "quality": quality or {"ready": True, "stale": False},
+        }
+        history = frame if frame is not None else candles()
         with patch.dict(os.environ, env), patch(
-            "v6.forecast_path_api.fetch_timeframe", return_value=(candles(), metadata)
+            "v6.forecast_path_api.fetch_timeframe", return_value=(history, metadata)
         ), patch(
             "v6.forecast_path_api.fit_adaptive",
             return_value={"model": "random_walk", "innovation_variance": 1e-7, "drift_per_bar": 0.0},
@@ -125,6 +132,43 @@ class ForecastPathSwitchTests(unittest.TestCase):
         self.assertEqual(len(sample),7)
         self.assertEqual(len(sample[0]["path"]),12)
         self.assertTrue(response["simulation_path_sample_metadata"]["included"])
+
+
+    def test_closed_fx_session_returns_research_path_but_blocks_trade_plan(self):
+        quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 86888.402934,
+            "last_candle_close_utc": "2026-12-31T22:00:00+00:00",
+            "reasons": [
+                "candles_outside_fx_session_removed",
+                "latest_completed_candle_is_stale",
+                "fx_market_closed",
+            ],
+            "market_session_status": "closed_holiday",
+            "candle_count": 3000,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+            "source_cache_fallback": False,
+            "history_window_complete": True,
+        }
+        frame = candles()
+        frame.index = pd.date_range(
+            end="2026-12-31T21:00:00Z", periods=len(frame), freq="h"
+        )
+
+        response = self.run_endpoint({"V6_VOL_MODEL": ""}, quality=quality, frame=frame)
+
+        self.assertEqual(response["status"], "success")
+        self.assertEqual(len(response["forecast_path"]), 12)
+        self.assertEqual(response["market_status"]["session_status"], "closed_holiday")
+        self.assertTrue(response["market_status"]["research_forecast_only"])
+        self.assertFalse(response["trading_enabled"])
+        self.assertFalse(response["market_status"]["trading_enabled"])
+        self.assertEqual(response["trade_plan"]["signal"], "HOLD")
+        self.assertEqual(response["trade_plan"]["status"], "blocked_market_closed")
+        self.assertEqual(response["decision_diagnostics"]["signal_block_reason"], "fx_market_closed")
+        self.assertIn("trade_plan", response["blocked_sections"])
 
     def test_scenario_disagreement_is_reported_as_unvalidated_range(self):
         response=self.run_endpoint({"V6_VOL_MODEL":""})

@@ -102,7 +102,7 @@ def run_source(source: str, candles: list[dict[str, Any]]) -> dict[str, Any]:
                 "algorithm": "shadow_ridge_parkinson_logrv_v1",
                 "forecast": vintage,
             })
-            if vintage.get("outcome_matured"):
+            if vintage.get("outcome_matured") and "model_interval_score_90" in vintage and "baseline_interval_score_90" in vintage:
                 outcome_rows.append({
                     "source": source,
                     "timeframe": "H1",

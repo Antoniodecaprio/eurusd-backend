@@ -128,7 +128,7 @@ def _scale(errors: list[float]) -> float:
     return max(value, 0.05)
 
 
-def _bands(prediction: float, z_errors: list[float]) -> tuple[float | None, ...]:
+def _bands(prediction: float, z_errors: list[float], raw_errors: list[float]) -> tuple[float | None, ...]:
     if len(z_errors) < MIN_CALIBRATION:
         return (None, None, None, None)
     values = np.asarray(z_errors[-MAX_CALIBRATION:], dtype=float)

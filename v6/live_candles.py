@@ -108,7 +108,7 @@ class SourceCandleBook:
     ) -> dict[str, Any]:
         """Apply one price observation to all configured forming timeframes.
 
-        Older event timestamps are rejected per timeframe. Distinct prices at
+        Globally older event timestamps are rejected. Distinct prices at
         the same timestamp are retained in arrival order because some feeds
         have second-level timestamps and no sequence number.
         """

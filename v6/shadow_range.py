@@ -132,7 +132,7 @@ def _bands(prediction: float, z_errors: list[float], raw_errors: list[float]) ->
     if len(z_errors) < MIN_CALIBRATION:
         return (None, None, None, None)
     values = np.asarray(z_errors[-MAX_CALIBRATION:], dtype=float)
-    scale = _scale([float(v) for v in values])
+    scale = _scale(raw_errors)
     q05, q25, q75, q95 = np.quantile(values, [0.05, 0.25, 0.75, 0.95])
     return (
         float(prediction + q25 * scale),
@@ -236,8 +236,8 @@ def walk_forward_shadow(
         predictions[origin] = prediction
         baseline_predictions[origin] = baseline
 
-        bands = _bands(prediction, model_z)
-        baseline_bands = _bands(baseline, baseline_z)
+        bands = _bands(prediction, model_z, matured_model_errors)
+        baseline_bands = _bands(baseline, baseline_z, matured_baseline_errors)
         matured_actual = y[origin] if origin + horizon < n else np.nan
         record = {
             "origin_index": origin,

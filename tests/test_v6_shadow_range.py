@@ -100,9 +100,13 @@ class ShadowRangeTests(unittest.TestCase):
         # After the gap, a complete ten-bar trading-hour window is valid.
         self.assertTrue(valid[705])
         _, returns, _ = sr._features(gapped)
+        # The first close after the missing candle is not treated as a one-hour return.
+        self.assertTrue(np.isnan(returns[701]))
         labels = sr._labels(returns, 10, valid)
         self.assertTrue(np.isnan(labels[692]))
         self.assertTrue(np.isfinite(labels[705]))
+        # Missing close-to-close returns are skipped, not injected as zero shocks.
+        self.assertTrue(np.isfinite(sr._features(gapped)[0][:, 4]).all())
 
     def test_invalid_horizon_is_rejected(self):
         with self.assertRaises(ValueError):

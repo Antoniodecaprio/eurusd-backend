@@ -1,0 +1,55 @@
+name: H1 Shadow Range Ridge Research
+
+on:
+  pull_request:
+    paths:
+      - "v6/shadow_range.py"
+      - "scripts/run_shadow_range.py"
+      - "tests/test_v6_shadow_range.py"
+      - ".github/workflows/shadow-h1-range.yml"
+      - "supabase/migrations/*shadow_h1_range_ridge.sql"
+  schedule:
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h1-shadow-range-research
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install focused research dependencies
+        run: python -m pip install --disable-pip-version-check numpy pandas requests
+      - name: Run shadow range tests
+        run: python -m pytest -q tests/test_v6_shadow_range.py
+
+  scheduled-refit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install focused research dependencies
+        run: python -m pip install --disable-pip-version-check numpy pandas requests
+      - name: Refit rolling H1 models and append shadow vintages
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
+        run: python scripts/run_shadow_range.py

@@ -131,8 +131,15 @@ class SourceCandleBook:
                 self._duplicates += 1
                 return {"accepted": False, "duplicate": True, "reason": "duplicate_observation"}
 
-            # Reject a late event if it predates the current bucket. Do not
-            # rewrite a candle that has already rolled out of forming state.
+            # Reject globally out-of-order events before changing any timeframe.
+            # This prevents a delayed older tick from becoming the close of a
+            # still-forming higher-timeframe candle. Equal timestamps remain valid.
+            latest_seen = max(self._last_event.values(), default=None)
+            if latest_seen is not None and stamp < latest_seen:
+                self._rejected += 1
+                return {"accepted": False, "reason": "out_of_order_event"}
+
+            # Reject an event if it predates a currently forming bucket.
             applicable = []
             for timeframe, seconds in self.timeframes.items():
                 bucket = _bucket_start(stamp, seconds)

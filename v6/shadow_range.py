@@ -53,16 +53,27 @@ def _features(candles: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray, np
     if any(times[i] >= times[i + 1] for i in range(n - 1)):
         raise ValueError("candles must have unique ascending timestamps")
 
-    log_returns = np.zeros(n, dtype=float)
-    log_returns[1:] = np.diff(np.log(close))
+    from .chart_range import _iso, future_times
+
+    log_returns = np.full(n, np.nan, dtype=float)
+    log_returns[0] = 0.0
+    for i in range(1, n):
+        expected = future_times(_iso(times[i - 1]), "H1", 1)[0]
+        if _iso(times[i]) == expected:
+            log_returns[i] = float(np.log(close[i] / close[i - 1]))
     cc_sq = log_returns * log_returns
     parkinson = np.maximum(np.log(high / low) ** 2 / PARKINSON_DENOMINATOR, EPS)
 
     def ewma(values: np.ndarray) -> np.ndarray:
         result = np.empty(n, dtype=float)
-        result[0] = max(float(values[0]), EPS)
+        result[0] = max(float(values[0]) if np.isfinite(values[0]) else EPS, EPS)
         for i in range(1, n):
-            result[i] = EWMA_LAMBDA * result[i - 1] + (1.0 - EWMA_LAMBDA) * values[i]
+            # A missing trading-hour return is not a zero return observation.
+            # Carry the previous state forward until a valid one-bar return arrives.
+            if np.isfinite(values[i]):
+                result[i] = EWMA_LAMBDA * result[i - 1] + (1.0 - EWMA_LAMBDA) * values[i]
+            else:
+                result[i] = result[i - 1]
         return np.maximum(result, EPS)
 
     p_ewma = ewma(parkinson)
@@ -89,11 +100,31 @@ def _features(candles: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray, np
     return matrix, log_returns, parkinson
 
 
-def _labels(log_returns: np.ndarray, horizon: int) -> np.ndarray:
+def _valid_label_mask(rows: list[dict[str, Any]], horizon: int) -> np.ndarray:
+    """A target is valid only when all H expected FX trading-hour candles exist."""
+    from .chart_range import _iso, future_times
+
+    times = _timestamps(rows)
+    valid = np.zeros(len(rows), dtype=bool)
+    for origin in range(len(rows) - horizon):
+        expected = future_times(_iso(times[origin]), "H1", horizon)
+        actual = [_iso(value) for value in times[origin + 1:origin + horizon + 1]]
+        valid[origin] = actual == expected
+    return valid
+
+
+def _labels(
+    log_returns: np.ndarray, horizon: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     n = len(log_returns)
     target = np.full(n, np.nan, dtype=float)
     for origin in range(n - horizon):
+        if valid_mask is not None and not valid_mask[origin]:
+            continue
         realised = float(np.sum(log_returns[origin + 1:origin + horizon + 1] ** 2))
+        if not np.isfinite(realised):
+            continue
         target[origin] = log(max(realised, EPS))
     return target
 
@@ -129,39 +160,60 @@ def model_predictions(
     if n <= min_train + horizon:
         return out
     x, log_returns, _ = _features(rows)
-    y = _labels(log_returns, horizon)
+    valid_mask = _valid_label_mask(rows, horizon)
+    y = _labels(log_returns, horizon, valid_mask)
     for origin in range(min_train + horizon, n):
         train_end = origin - horizon + 1
         index = np.arange(max(0, train_end - train_window), train_end)
         index = index[np.isfinite(y[index])]
         if len(index) >= min_train:
-            out[origin] = _ridge_predict(x[index], y[index], x[origin], ridge_alpha)
+            prediction = _ridge_predict(x[index], y[index], x[origin], ridge_alpha)
+            if np.isfinite(prediction):
+                out[origin] = prediction
     return out
 
 
 def model_band(
     rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, origin: int,
     *, min_calibration: int = MIN_CALIBRATION,
+    valid_labels: np.ndarray | None = None,
 ) -> dict[str, float] | None:
-    """Price band at an origin, calibrated only on outcomes matured by then."""
-    if not np.isfinite(predictions[origin]):
+    """Price band at an origin, calibrated only on matured, gap-free OOS outcomes."""
+    if not np.isfinite(predictions[origin]) or predictions[origin] < log(EPS):
         return None
+    if valid_labels is None:
+        valid_labels = _valid_label_mask(rows, horizon)
     close = np.asarray([float(r["close"]) for r in rows[:origin + 1]], dtype=float)
-    ends = np.arange(horizon, origin + 1)
-    sigma = np.sqrt(np.exp(predictions[ends - horizon]))
-    z = np.abs(np.log(close[ends] / close[ends - horizon])) / sigma
-    z = z[np.isfinite(z)][-MAX_CALIBRATION:]
+    starts = np.arange(0, origin - horizon + 1)
+    usable = valid_labels[starts] & np.isfinite(predictions[starts])
+    starts = starts[usable][-MAX_CALIBRATION:]
+    ends = starts + horizon
+    if len(starts) < min_calibration:
+        return None
+    log_variance = predictions[starts]
+    usable_variance = np.isfinite(log_variance) & (log_variance >= log(EPS))
+    starts, ends, log_variance = starts[usable_variance], ends[usable_variance], log_variance[usable_variance]
+    if len(starts) < min_calibration:
+        return None
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        sigma = np.sqrt(np.exp(log_variance))
+        z = np.abs(np.log(close[ends] / close[starts])) / sigma
+        z = z[np.isfinite(z)]
     if len(z) < min_calibration:
         return None
-    spread = float(np.sqrt(np.exp(predictions[origin])))
-    q50, q90 = np.quantile(z, [0.50, 0.90])
-    price = float(close[origin])
-    return {
-        "lower50": price * float(np.exp(-q50 * spread)),
-        "upper50": price * float(np.exp(q50 * spread)),
-        "lower90": price * float(np.exp(-q90 * spread)),
-        "upper90": price * float(np.exp(q90 * spread)),
-    }
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        spread = float(np.sqrt(np.exp(predictions[origin])))
+        q50, q90 = np.quantile(z, [0.50, 0.90])
+        price = float(close[origin])
+        values = {
+            "lower50": price * float(np.exp(-q50 * spread)),
+            "upper50": price * float(np.exp(q50 * spread)),
+            "lower90": price * float(np.exp(-q90 * spread)),
+            "upper90": price * float(np.exp(q90 * spread)),
+        }
+    if not np.isfinite(spread) or spread <= 0 or not all(np.isfinite(v) and v > 0 for v in values.values()):
+        return None
+    return values
 
 
 def current_band(rows: list[dict[str, Any]], horizon: int, origin: int) -> dict[str, float] | None:
@@ -188,12 +240,18 @@ def score_band(band: dict[str, float], actual: float) -> dict[str, Any]:
 
 def backtest(
     rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, *,
-    every: int = 5, min_calibration: int = MIN_CALIBRATION,
+    every: int = 50, min_calibration: int = MIN_CALIBRATION,
 ) -> dict[str, Any]:
     """Historical comparison on identical origins. Reported only, never stored."""
     scored: dict[str, list[dict[str, Any]]] = {"model": [], "current": []}
+    valid_labels = _valid_label_mask(rows, horizon)
     for origin in range(0, len(rows) - horizon, every):
-        model = model_band(rows, predictions, horizon, origin, min_calibration=min_calibration)
+        if not valid_labels[origin]:
+            continue
+        model = model_band(
+            rows, predictions, horizon, origin,
+            min_calibration=min_calibration, valid_labels=valid_labels,
+        )
         if model is None:
             continue
         current = current_band(rows, horizon, origin)
@@ -220,7 +278,8 @@ def live_forecast(
     from .chart_range import future_times
 
     origin = len(rows) - 1
-    model = model_band(rows, predictions, horizon, origin)
+    valid_labels = _valid_label_mask(rows, horizon)
+    model = model_band(rows, predictions, horizon, origin, valid_labels=valid_labels)
     current = current_band(rows, horizon, origin) if model else None
     if model is None or current is None:
         return None

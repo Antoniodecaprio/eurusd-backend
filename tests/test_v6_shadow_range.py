@@ -84,13 +84,35 @@ class ShadowRangeTests(unittest.TestCase):
 
         last = datetime.fromisoformat(self.rows[-1]["time"])
         with patch.object(run_shadow_range, "_request", side_effect=request), \
-             patch.object(run_shadow_range, "backtest", return_value={}):
+             patch.object(run_shadow_range, "backtest", return_value={}) as backtest_mock:
             run_shadow_range.run_source("twelve_data", self.rows, now=last + timedelta(hours=1.5))
             self.assertEqual([t for t, _ in posted], ["shadow_range_forecasts"] * 2)
+            self.assertEqual([call.kwargs["every"] for call in backtest_mock.call_args_list], [10, 24])
             self.assertTrue(all(r["origin_candle_open_utc"] == self.rows[-1]["time"] for _, r in posted))
             posted.clear()
             run_shadow_range.run_source("twelve_data", self.rows, now=last + timedelta(days=3))
             self.assertEqual(posted, [])
+
+    def test_missing_trading_hour_invalidates_affected_training_and_calibration_targets(self):
+        gapped = self.rows[:701] + self.rows[702:]
+        valid = sr._valid_label_mask(gapped, 10)
+        # This origin's next ten rows cross the missing expected H1 candle.
+        self.assertFalse(valid[692])
+        # After the gap, a complete ten-bar trading-hour window is valid.
+        self.assertTrue(valid[705])
+        _, returns, _ = sr._features(gapped)
+        # The first close after the missing candle is not treated as a one-hour return.
+        self.assertTrue(np.isnan(returns[701]))
+        labels = sr._labels(returns, 10, valid)
+        self.assertTrue(np.isnan(labels[692]))
+        self.assertTrue(np.isfinite(labels[705]))
+        # Missing close-to-close returns are skipped, not injected as zero shocks.
+        self.assertTrue(np.isfinite(sr._features(gapped)[0][:, 4]).all())
+
+    def test_source_with_no_eligible_candles_is_reported_unavailable(self):
+        result = run_shadow_range.run_source("gbp_derived", [])
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reason"], "no_forecast_eligible_completed_candles")
 
     def test_invalid_horizon_is_rejected(self):
         with self.assertRaises(ValueError):

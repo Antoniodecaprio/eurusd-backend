@@ -47,6 +47,17 @@ class ForecastPathApiTests(unittest.TestCase):
         self.assertEqual(future[0], pd.Timestamp("2026-12-04T22:00:00Z"))
         self.assertEqual(future[1], pd.Timestamp("2026-12-06T23:00:00Z"))
 
+    def test_new_year_early_close_and_full_day_holiday_are_skipped(self):
+        future = future_bar_close_times("2026-12-31T21:00:00Z", "H1", 3)
+        self.assertEqual(
+            future,
+            [
+                pd.Timestamp("2027-01-03T23:00:00Z"),
+                pd.Timestamp("2027-01-04T00:00:00Z"),
+                pd.Timestamp("2027-01-04T01:00:00Z"),
+            ],
+        )
+
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
             "model": "random_walk",

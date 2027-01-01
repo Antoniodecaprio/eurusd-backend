@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import os
 from uuid import uuid4
 
 from .aire.store import AIREStore
 from .forecast_arena import ArenaStore, arena_history, run_forecast_cycle, settle_matured
+from .intelligence.prepare import attach_intelligence
 from .market_cache import fetch_timeframe
 
 ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"
@@ -23,6 +25,7 @@ def run_once(
     *,
     runner: str = "render_process_scheduler",
     request_id: str | None = None,
+    required_source: str | None = None,
 ) -> dict:
     """Settle mature vintages, then issue an immutable 24- or 72-bar cycle."""
     current = now or datetime.now(timezone.utc)
@@ -73,7 +76,14 @@ def run_once(
             }
         lease_acquired = True
 
+        if required_source == "Twelve Data" and not os.getenv("TWELVE_DATA_KEY", "").strip():
+            raise RuntimeError("twelve_data_key_not_configured")
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        # Refuse before settlement too, so one provider never scores another's vintages.
+        if required_source and (
+            metadata.get("source") != required_source or metadata.get("stale_cache_fallback")
+        ):
+            raise RuntimeError("arena_required_candle_source_unavailable")
         settlement = settle_matured(candles)
         recent = arena_history(days=2, limit=40, horizon_bars=horizon)
         latest_record = max(recent["records"], key=lambda row: row["issued_at"], default=None)
@@ -126,6 +136,7 @@ def run_once(
                     "storage_mode": ArenaStore().storage_mode,
                 }
 
+        intelligence_status = attach_intelligence(candles, metadata)
         result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon)
         forecast = result.get("forecast") or {}
         cycle_id = forecast.get("cycle_id")
@@ -154,6 +165,8 @@ def run_once(
             details={
                 "new_cycle_issued": result.get("status") != "already_recorded",
                 "horizon_bars": horizon,
+                "intelligence_snapshot": intelligence_status.get("snapshot"),
+                "intelligence_focus": intelligence_status.get("focus"),
                 "aire_telemetry_status": telemetry_status,
                 "aire_telemetry_recorded_count": recorded_count,
                 "aire_telemetry_expected_count": expected_count,
@@ -216,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             horizon_bars=args.horizon_bars,
             runner=args.runner,
             request_id=args.request_id,
+            required_source="Twelve Data",
         )
         status = str(result.get("job_status") or "unknown")
         if status == "duplicate_attempt_ignored":

@@ -953,43 +953,8 @@ def arena_run(
         lease_acquired = True
 
         candles, metadata = fetch_timeframe("H1", minimum_candles=400, fresh=True)
-        intelligence_status = {"snapshot": "unavailable", "focus": "unavailable"}
-        try:
-            from .intelligence.data_fabric import build_data_snapshot, snapshot_payload
-            from .intelligence.focus import build_focus_decision, focus_payload
-            snapshot = build_data_snapshot(candles, metadata, symbol="EUR/USD", timeframe="H1")
-            focus = build_focus_decision(candles, snapshot.snapshot_id, metadata.get("quality") or {})
-            metadata["intelligence"] = {
-                "snapshot_id": snapshot.snapshot_id,
-                "focus_decision_id": focus.decision_id,
-                "focus_priority": focus.priority,
-                "focus_profile": focus.compute_profile,
-                "focus_areas": [area.get("area") for area in focus.attention_areas],
-                "provider_family": snapshot.provider_family,
-                "source_independence_status": snapshot.independence_status,
-                "provider_comparison": {"status": "deferred_until_forecast_persisted", "snapshot_ids": []},
-            }
-            intelligence_status.update({
-                "snapshot_id": snapshot.snapshot_id, "focus_decision_id": focus.decision_id,
-                "focus_priority": focus.priority, "focus_profile": focus.compute_profile,
-                "focus_score": focus.focus_score,
-            })
-            try:
-                from .intelligence.store import IntelligenceStore
-                memory = IntelligenceStore()
-                snapshot_saved = memory.save_snapshot(snapshot_payload(snapshot))
-                focus_saved = memory.save_focus_decision(focus_payload(focus))
-                intelligence_status["snapshot"] = "persisted" if snapshot_saved else "already_present_or_not_confirmed"
-                intelligence_status["focus"] = "persisted" if focus_saved else "already_present_or_not_confirmed"
-            except Exception as memory_exc:
-                logger.exception("V6 intelligence memory persistence unavailable")
-                intelligence_status.update({
-                    "snapshot": "unavailable", "focus": "unavailable",
-                    "persistence_error": type(memory_exc).__name__,
-                })
-        except Exception as intelligence_exc:
-            logger.exception("V6 intelligence focus computation unavailable")
-            intelligence_status["error"] = type(intelligence_exc).__name__
+        from .intelligence.prepare import attach_intelligence
+        intelligence_status = attach_intelligence(candles, metadata)
 
         from .runtime_guard import HEAVY, HeavyGateRejected
 

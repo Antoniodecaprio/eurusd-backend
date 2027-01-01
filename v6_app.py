@@ -413,6 +413,18 @@ def _forecast_arena_scheduler(_sleep=time.sleep, _max_loops: int | None = None) 
 
 def _start_forecast_arena_scheduler() -> None:
     global _arena_scheduler_started
+    enabled = os.getenv("V6_ARENA_RENDER_SCHEDULER_ENABLED", "false").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        _set_forecast_arena_scheduler_state(
+            status="disabled",
+            reason="In-process Arena scheduling is disabled; GitHub Actions owns the cycle schedule.",
+            next_action="Review GitHub Actions workflow runs for the 24- and 72-bar Arena cycles.",
+            next_run_at=None,
+            control_plane="GitHub Actions",
+            cadence="Scheduled by .github/workflows/v6-forecast-arena-cycle.yml",
+        )
+        logger.info("Forecast Arena in-process scheduler disabled; GitHub Actions is the scheduler.")
+        return
     with _arena_scheduler_lock:
         if _arena_scheduler_started:
             return

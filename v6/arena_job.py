@@ -1,22 +1,32 @@
-"""Six-hour EUR/USD Forecast Arena compatibility scheduler.
+"""Single-cycle EUR/USD Forecast Arena runner for Actions and opt-in Render fallback.
 
-The GitHub schedule is the durable external trigger. This in-process entry
-point remains as a fallback; a shared database lease and durable attempt row
-make overlap and process interruption auditable.
+Each horizon run creates a durable attempt before acquiring the shared lease.
+The attempt ledger, lease, and immutable forecast origin prevent duplicate
+work across Actions reruns and other application processes.
 """
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
+import os
 from uuid import uuid4
 
 from .aire.store import AIREStore
 from .forecast_arena import ArenaStore, arena_history, run_forecast_cycle, settle_matured
+from .intelligence.prepare import attach_intelligence
 from .market_cache import fetch_timeframe
 
 ARENA_JOB_LEASE_KEY = "arena-forecast-cycle"
 
 
-def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
+def run_once(
+    now: datetime | None = None,
+    horizon_bars: int = 72,
+    *,
+    runner: str = "render_process_scheduler",
+    request_id: str | None = None,
+    required_source: str | None = None,
+) -> dict:
     """Settle mature vintages, then issue an immutable 24- or 72-bar cycle."""
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -29,10 +39,10 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
 
     from .arena_attempts import ArenaAttemptStore
     attempt_store = ArenaAttemptStore()
-    request_id = ArenaAttemptStore.request_id(None, "render_process_scheduler", horizon)
+    durable_request_id = ArenaAttemptStore.request_id(request_id, runner, horizon)
     attempt, is_new_attempt = attempt_store.start(
-        request_id=request_id,
-        runner="render_process_scheduler",
+        request_id=durable_request_id,
+        runner=runner,
         horizon_bars=horizon,
         timeframe="H1",
         lease_key=ARENA_JOB_LEASE_KEY,
@@ -66,7 +76,14 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
             }
         lease_acquired = True
 
+        if required_source == "Twelve Data" and not os.getenv("TWELVE_DATA_KEY", "").strip():
+            raise RuntimeError("twelve_data_key_not_configured")
         candles, metadata = fetch_timeframe("H1", minimum_candles=400)
+        # Refuse before settlement too, so one provider never scores another's vintages.
+        if required_source and (
+            metadata.get("source") != required_source or metadata.get("stale_cache_fallback")
+        ):
+            raise RuntimeError("arena_required_candle_source_unavailable")
         settlement = settle_matured(candles)
         recent = arena_history(days=2, limit=40, horizon_bars=horizon)
         latest_record = max(recent["records"], key=lambda row: row["issued_at"], default=None)
@@ -119,6 +136,7 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                     "storage_mode": ArenaStore().storage_mode,
                 }
 
+        intelligence_status = attach_intelligence(candles, metadata)
         result = run_forecast_cycle(candles, metadata, "H1", horizon_bars=horizon)
         forecast = result.get("forecast") or {}
         cycle_id = forecast.get("cycle_id")
@@ -147,6 +165,8 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
             details={
                 "new_cycle_issued": result.get("status") != "already_recorded",
                 "horizon_bars": horizon,
+                "intelligence_snapshot": intelligence_status.get("snapshot"),
+                "intelligence_focus": intelligence_status.get("focus"),
                 "aire_telemetry_status": telemetry_status,
                 "aire_telemetry_recorded_count": recorded_count,
                 "aire_telemetry_expected_count": expected_count,
@@ -174,7 +194,7 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 str(attempt["id"]), "failed",
                 error_type=type(exc).__name__,
                 error_message=str(exc)[:500],
-                failure_reason="render_process_arena_cycle_failed",
+                failure_reason="arena_cycle_failed",
                 details={"horizon_bars": horizon},
             )
             if not terminal:
@@ -196,9 +216,41 @@ def run_once(now: datetime | None = None, horizon_bars: int = 72) -> dict:
                 pass
 
 
-def main() -> None:
-    print(run_once())
+def main(argv: list[str] | None = None) -> int:
+    """Run a bounded Arena cycle with log output restricted to safe metadata."""
+    parser = argparse.ArgumentParser(description="Run one EUR/USD Forecast Arena cycle.")
+    parser.add_argument("--horizon-bars", type=int, choices=(24, 72), default=72)
+    parser.add_argument("--runner", default="github_actions")
+    parser.add_argument("--request-id", default=None)
+    args = parser.parse_args(argv)
+
+    try:
+        result = run_once(
+            horizon_bars=args.horizon_bars,
+            runner=args.runner,
+            request_id=args.request_id,
+            required_source="Twelve Data",
+        )
+        status = str(result.get("job_status") or "unknown")
+        if status == "duplicate_attempt_ignored":
+            if result.get("attempt_status") == "succeeded":
+                print(f"Forecast Arena H1/{args.horizon_bars}: duplicate successful attempt reused.")
+                return 0
+            raise RuntimeError("duplicate_attempt_not_successful")
+        if status == "skipped_existing_lease":
+            raise RuntimeError("arena_cycle_lease_already_held")
+        if status not in {
+            "issued", "already_recorded", "settled_only_no_new_cycle_due",
+        }:
+            raise RuntimeError("arena_cycle_terminal_status_not_successful")
+        print(f"Forecast Arena H1/{args.horizon_bars}: {status}.")
+        return 0
+    except Exception as exc:
+        # Do not print exception text or traceback: provider errors can embed
+        # request details. The attempt ledger stores a bounded failure record.
+        print(f"Forecast Arena H1/{args.horizon_bars}: failed ({type(exc).__name__}).")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

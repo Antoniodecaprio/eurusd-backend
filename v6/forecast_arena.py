@@ -11,6 +11,7 @@ or database failures stop the operation.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from typing import Any
 from uuid import uuid4
@@ -1603,6 +1604,119 @@ def _persist_source_series_snapshots(
         "currency_source_series_snapshot_ids": currency_ids,
     }
 
+
+
+def _eligible_ensemble_inputs(
+    standalone: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Validate component distributions before admitting models to BMA/AFC.
+
+    Missing variances may still be reconstructed from a valid 90% interval.
+    Non-finite medians or explicit variances make the model unavailable rather
+    than allowing it into the ensemble weighting universe.
+    """
+    eligible: dict[str, dict[str, Any]] = {}
+    for model_id, forecast in standalone.items():
+        if not isinstance(forecast, dict) or forecast.get("status") != "available":
+            continue
+
+        reason = None
+        try:
+            median = float(forecast.get("median"))
+        except (TypeError, ValueError, OverflowError):
+            median = float("nan")
+        if not np.isfinite(median):
+            reason = "non_finite_median"
+        elif median <= 0:
+            reason = "invalid_median"
+
+        raw_variance = forecast.get("variance_log_price")
+        if reason is None and raw_variance is not None:
+            try:
+                variance = float(raw_variance)
+            except (TypeError, ValueError, OverflowError):
+                variance = float("nan")
+            if not np.isfinite(variance):
+                reason = "non_finite_variance_log_price"
+            elif variance < 0:
+                reason = "invalid_variance_log_price"
+
+        diagnostics = forecast.get("diagnostics")
+        if not isinstance(diagnostics, dict):
+            diagnostics = {}
+            forecast["diagnostics"] = diagnostics
+
+        if reason is not None:
+            forecast["status"] = "unavailable"
+            forecast["reason"] = reason
+            diagnostics["distribution_validation"] = {
+                "status": "unavailable",
+                "reason": reason,
+            }
+            continue
+
+        if raw_variance is None:
+            interval = forecast.get("interval_90") or {}
+            try:
+                lower = float(interval.get("lower"))
+                upper = float(interval.get("upper"))
+            except (TypeError, ValueError, OverflowError):
+                lower, upper = float("nan"), float("nan")
+            if (
+                np.isfinite(lower) and np.isfinite(upper)
+                and 0.0 < lower < upper
+            ):
+                standard_deviation = (
+                    np.log(upper) - np.log(lower)
+                ) / (2.0 * 1.6448536269514722)
+                reconstructed = float(standard_deviation ** 2)
+                if np.isfinite(reconstructed) and reconstructed >= 0.0:
+                    forecast["variance_log_price"] = reconstructed
+
+        variance = forecast.get("variance_log_price")
+        if variance is None:
+            diagnostics["distribution_validation"] = {
+                "status": "excluded",
+                "reason": "variance_unavailable_and_interval_reconstruction_failed",
+            }
+            continue
+
+        diagnostics["distribution_validation"] = {"status": "valid"}
+        eligible[model_id] = forecast
+
+    return eligible
+
+
+def _sanitize_non_finite_json(value: Any, path: str = "record") -> tuple[Any, list[str]]:
+    """Convert numpy values and non-finite floats to strict JSON-safe values."""
+    if isinstance(value, np.ndarray):
+        return _sanitize_non_finite_json(value.tolist(), path)
+    if isinstance(value, np.floating):
+        numeric = float(value)
+        return (numeric, []) if np.isfinite(numeric) else (None, [path])
+    if isinstance(value, np.generic):
+        return _sanitize_non_finite_json(value.item(), path)
+    if isinstance(value, dict):
+        cleaned: dict[Any, Any] = {}
+        fields: list[str] = []
+        for key, item in value.items():
+            child_path = f"{path}.{key}"
+            cleaned[key], child_fields = _sanitize_non_finite_json(item, child_path)
+            fields.extend(child_fields)
+        return cleaned, fields
+    if isinstance(value, (list, tuple)):
+        cleaned_items = []
+        fields: list[str] = []
+        for index, item in enumerate(value):
+            cleaned, child_fields = _sanitize_non_finite_json(item, f"{path}[{index}]")
+            cleaned_items.append(cleaned)
+            fields.extend(child_fields)
+        return cleaned_items, fields
+    if isinstance(value, float) and not np.isfinite(value):
+        return None, [path]
+    return value, []
+
+
 def run_forecast_cycle(
     candles: Any,
     metadata: dict[str, Any],
@@ -1648,6 +1762,8 @@ def run_forecast_cycle(
         focus_profile=(metadata.get("intelligence") or {}).get("focus_profile", "standard"),
         currency_candles=frame,
     )
+    # Reject invalid distribution parameters before calibration and ensemble weighting.
+    bma_inputs = _eligible_ensemble_inputs(standalone)
 
     # Establish an evidence cutoff after standalone forecasts have returned.
     # The final forecast issue time is set later, after BMA/AFC are also frozen.
@@ -1691,22 +1807,8 @@ def run_forecast_cycle(
     # Add BMA and AFC as separate, independently evaluated supplementary models.
     # BMA begins with equal prior weights; AFC uses a conservative equal-weight
     # blend until matured history supports online weights.
-    usable = {
-        name: value for name, value in standalone.items()
-        if value.get("status") == "available" and value.get("median") is not None
-    }
-    bma_inputs = {}
-    for name, value in usable.items():
-        if value.get("variance_log_price") is not None:
-            bma_inputs[name] = value
-        else:
-            # Reconstruct log variance from the 90% interval where possible.
-            lo, hi = value.get("interval_90", {}).get("lower"), value.get("interval_90", {}).get("upper")
-            if lo and hi and hi > lo:
-                sd = (np.log(hi) - np.log(lo)) / (2 * 1.6448536269514722)
-                value["variance_log_price"] = float(sd ** 2)
-                bma_inputs[name] = value
-
+    # Inputs were validated immediately after model execution; only finite
+    # distributions with usable variances can contribute to BMA/AFC weights.
     supplementary: dict[str, dict[str, Any]] = _build_reference_challengers(
         bma_inputs, incumbent, spot,
         ewma_horizon_variance=ewma_diagnostics["horizon_variance"],
@@ -1875,6 +1977,17 @@ def run_forecast_cycle(
             "record_id": existing.get("id"),
             "note": "A concurrent runner committed this origin first; its immutable forecast was reused.",
         }
+    record, non_finite_fields = _sanitize_non_finite_json(record)
+    record_payload = record["payload"]
+    record_payload["serialization_diagnostics"] = {
+        "status": "sanitized" if non_finite_fields else "clean",
+        "non_finite_fields": non_finite_fields,
+        "non_finite_values_replaced_with_null": len(non_finite_fields),
+        "json_serialization": "strict_allow_nan_false",
+    }
+    # Make the returned object match the exact JSON-safe vintage sent to storage.
+    payload = record_payload
+    json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
     saved = store.insert(record)
     if saved.get("id") != payload["cycle_id"]:
         return {

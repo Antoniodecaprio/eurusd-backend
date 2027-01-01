@@ -62,19 +62,21 @@ def _post_rows(table: str, rows: list[dict[str, Any]], conflict: str) -> int:
     if not rows:
         return 0
     url, key = _supabase()
-    response = requests.post(
-        f"{url}/rest/v1/{table}",
-        params={"on_conflict": conflict},
-        headers={
-            "apikey": key,
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=ignore-duplicates,return=minimal",
-        },
-        json=rows,
-        timeout=45,
-    )
-    response.raise_for_status()
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=ignore-duplicates,return=minimal",
+    }
+    for start in range(0, len(rows), 100):
+        response = requests.post(
+            f"{url}/rest/v1/{table}",
+            params={"on_conflict": conflict},
+            headers=headers,
+            json=rows[start:start + 100],
+            timeout=45,
+        )
+        response.raise_for_status()
     return len(rows)
 
 
@@ -93,12 +95,14 @@ def run_source(source: str, candles: list[dict[str, Any]]) -> dict[str, Any]:
         forecast_rows, outcome_rows = [], []
         for vintage in result["vintages"]:
             origin = str(vintage["origin_candle_open_utc"])
+            if (vintage.get("calibration_count", 0) < 30 or vintage.get("baseline_calibration_count", 0) < 30):
+                continue
             forecast_rows.append({
                 "source": source,
                 "timeframe": "H1",
                 "horizon_bars": horizon,
                 "origin_candle_open_utc": origin,
-                "issued_at": issued_at,
+                "computed_at": issued_at,
                 "algorithm": "shadow_ridge_parkinson_logrv_v1",
                 "forecast": vintage,
             })

@@ -80,3 +80,12 @@ def test_rejects_naive_timestamp_and_non_positive_price():
     assert not naive["accepted"]
     assert not invalid["accepted"]
     assert book.snapshot()["counters"]["rejected"] == 2
+
+
+def test_older_tick_within_same_h1_bucket_cannot_rewind_close():
+    book = SourceCandleBook("twelve_data")
+    book.ingest(price=1.08, event_time="2027-01-04T01:14:59Z")
+    late = book.ingest(price=1.07, event_time="2027-01-04T01:00:01Z")
+    assert late["accepted"] is False
+    assert late["reason"] == "out_of_order_event"
+    assert book.snapshot()["forming"]["H1"]["close"] == 1.08

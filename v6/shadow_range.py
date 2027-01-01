@@ -89,10 +89,28 @@ def _features(candles: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray, np
     return matrix, log_returns, parkinson
 
 
-def _labels(log_returns: np.ndarray, horizon: int) -> np.ndarray:
+def _valid_label_mask(rows: list[dict[str, Any]], horizon: int) -> np.ndarray:
+    """A target is valid only when all H expected FX trading-hour candles exist."""
+    from .chart_range import _iso, future_times
+
+    times = _timestamps(rows)
+    valid = np.zeros(len(rows), dtype=bool)
+    for origin in range(len(rows) - horizon):
+        expected = future_times(_iso(times[origin]), "H1", horizon)
+        actual = [_iso(value) for value in times[origin + 1:origin + horizon + 1]]
+        valid[origin] = actual == expected
+    return valid
+
+
+def _labels(
+    log_returns: np.ndarray, horizon: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     n = len(log_returns)
     target = np.full(n, np.nan, dtype=float)
     for origin in range(n - horizon):
+        if valid_mask is not None and not valid_mask[origin]:
+            continue
         realised = float(np.sum(log_returns[origin + 1:origin + horizon + 1] ** 2))
         target[origin] = log(max(realised, EPS))
     return target
@@ -129,7 +147,8 @@ def model_predictions(
     if n <= min_train + horizon:
         return out
     x, log_returns, _ = _features(rows)
-    y = _labels(log_returns, horizon)
+    valid_mask = _valid_label_mask(rows, horizon)
+    y = _labels(log_returns, horizon, valid_mask)
     for origin in range(min_train + horizon, n):
         train_end = origin - horizon + 1
         index = np.arange(max(0, train_end - train_window), train_end)
@@ -142,15 +161,23 @@ def model_predictions(
 def model_band(
     rows: list[dict[str, Any]], predictions: np.ndarray, horizon: int, origin: int,
     *, min_calibration: int = MIN_CALIBRATION,
+    valid_labels: np.ndarray | None = None,
 ) -> dict[str, float] | None:
-    """Price band at an origin, calibrated only on outcomes matured by then."""
+    """Price band at an origin, calibrated only on matured, gap-free OOS outcomes."""
     if not np.isfinite(predictions[origin]):
         return None
+    if valid_labels is None:
+        valid_labels = _valid_label_mask(rows, horizon)
     close = np.asarray([float(r["close"]) for r in rows[:origin + 1]], dtype=float)
-    ends = np.arange(horizon, origin + 1)
-    sigma = np.sqrt(np.exp(predictions[ends - horizon]))
-    z = np.abs(np.log(close[ends] / close[ends - horizon])) / sigma
-    z = z[np.isfinite(z)][-MAX_CALIBRATION:]
+    starts = np.arange(0, origin - horizon + 1)
+    usable = valid_labels[starts] & np.isfinite(predictions[starts])
+    starts = starts[usable][-MAX_CALIBRATION:]
+    ends = starts + horizon
+    if len(starts) < min_calibration:
+        return None
+    sigma = np.sqrt(np.exp(predictions[starts]))
+    z = np.abs(np.log(close[ends] / close[starts])) / sigma
+    z = z[np.isfinite(z)]
     if len(z) < min_calibration:
         return None
     spread = float(np.sqrt(np.exp(predictions[origin])))
@@ -192,8 +219,14 @@ def backtest(
 ) -> dict[str, Any]:
     """Historical comparison on identical origins. Reported only, never stored."""
     scored: dict[str, list[dict[str, Any]]] = {"model": [], "current": []}
+    valid_labels = _valid_label_mask(rows, horizon)
     for origin in range(0, len(rows) - horizon, every):
-        model = model_band(rows, predictions, horizon, origin, min_calibration=min_calibration)
+        if not valid_labels[origin]:
+            continue
+        model = model_band(
+            rows, predictions, horizon, origin,
+            min_calibration=min_calibration, valid_labels=valid_labels,
+        )
         if model is None:
             continue
         current = current_band(rows, horizon, origin)
@@ -220,7 +253,8 @@ def live_forecast(
     from .chart_range import future_times
 
     origin = len(rows) - 1
-    model = model_band(rows, predictions, horizon, origin)
+    valid_labels = _valid_label_mask(rows, horizon)
+    model = model_band(rows, predictions, horizon, origin, valid_labels=valid_labels)
     current = current_band(rows, horizon, origin) if model else None
     if model is None or current is None:
         return None

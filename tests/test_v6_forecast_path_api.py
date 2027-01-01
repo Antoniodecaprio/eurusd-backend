@@ -8,6 +8,7 @@ from v6.forecast_path_api import (
     future_bar_close_times,
     router,
     simulate_adaptive_paths,
+    _forecast_quality_gate,
 )
 
 
@@ -45,6 +46,17 @@ class ForecastPathApiTests(unittest.TestCase):
         future = future_bar_close_times("2026-12-04T20:00:00Z", "H1", 2)
         self.assertEqual(future[0], pd.Timestamp("2026-12-04T22:00:00Z"))
         self.assertEqual(future[1], pd.Timestamp("2026-12-06T23:00:00Z"))
+
+    def test_new_year_early_close_and_full_day_holiday_are_skipped(self):
+        future = future_bar_close_times("2026-12-31T21:00:00Z", "H1", 3)
+        self.assertEqual(
+            future,
+            [
+                pd.Timestamp("2027-01-03T23:00:00Z"),
+                pd.Timestamp("2027-01-04T00:00:00Z"),
+                pd.Timestamp("2027-01-04T01:00:00Z"),
+            ],
+        )
 
     def test_random_walk_paths_are_positive_and_reproducible(self):
         fit = {
@@ -176,6 +188,108 @@ class ForecastPathApiTests(unittest.TestCase):
             simulations=simulations, seed=seed,
         )
         np.testing.assert_array_equal(actual, expected)
+
+
+    def test_recent_closed_session_candles_allow_a_research_forecast(self):
+        quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 86888.402934,
+            "last_candle_close_utc": "2026-12-31T22:00:00+00:00",
+            "reasons": [
+                "candles_outside_fx_session_removed",
+                "latest_completed_candle_is_stale",
+                "fx_market_closed",
+            ],
+            "market_session_status": "closed_holiday",
+            "candle_count": 3552,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+            "source_cache_fallback": False,
+            "history_window_complete": True,
+        }
+
+        allowed, reason = _forecast_quality_gate(quality, 3552)
+
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "closed_session_research_only")
+
+    def test_open_session_stale_data_remains_blocked(self):
+        quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 86888.4,
+            "last_candle_close_utc": "2026-12-31T22:00:00+00:00",
+            "reasons": ["latest_completed_candle_is_stale"],
+            "market_session_status": "open",
+            "candle_count": 3552,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+        }
+
+        allowed, reason = _forecast_quality_gate(quality, 3552)
+
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "market_data_quality_gate_failed")
+
+    def test_closed_session_does_not_override_a_persisted_stale_fallback(self):
+        quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 3600.0,
+            "last_candle_close_utc": "2026-12-31T22:00:00+00:00",
+            "reasons": ["fx_market_closed", "source_cache_fallback"],
+            "market_session_status": "closed_weekend",
+            "candle_count": 3552,
+            "source_cache_fallback": True,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+        }
+
+        allowed, reason = _forecast_quality_gate(quality, 3552)
+
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "market_data_quality_gate_failed")
+
+    def test_closed_session_forecast_has_a_four_day_staleness_ceiling(self):
+        quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 96 * 60 * 60 + 1,
+            "last_candle_close_utc": "2026-12-27T22:00:00+00:00",
+            "reasons": ["latest_completed_candle_is_stale", "fx_market_closed"],
+            "market_session_status": "closed_weekend",
+            "candle_count": 3552,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+        }
+
+        allowed, reason = _forecast_quality_gate(quality, 3552)
+
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "market_data_quality_gate_failed")
+
+    def test_closed_session_forecast_rejects_insufficient_or_corrupt_history(self):
+        base_quality = {
+            "ready": False,
+            "stale": True,
+            "age_seconds": 7200.0,
+            "last_candle_close_utc": "2026-12-31T22:00:00+00:00",
+            "reasons": ["latest_completed_candle_is_stale", "fx_market_closed"],
+            "market_session_status": "closed_weekend",
+            "candle_count": 3552,
+            "duplicate_count": 0,
+            "invalid_count": 0,
+        }
+        for quality, count in (
+            ({**base_quality, "history_window_complete": False}, 3552),
+            ({**base_quality, "duplicate_count": 1}, 3552),
+            ({**base_quality, "invalid_count": 1}, 3552),
+            (base_quality, 299),
+        ):
+            allowed, reason = _forecast_quality_gate(quality, count)
+            self.assertFalse(allowed)
+            self.assertEqual(reason, "market_data_quality_gate_failed")
 
 
 if __name__ == "__main__":

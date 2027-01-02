@@ -30,7 +30,7 @@ export default {
     if (request.method !== "GET") return json({ detail: "method_not_allowed" }, 405);
     if (!env.V6_API_BASE_URL) return json({ detail: "chart_data_proxy_not_configured" }, 503);
 
-    const requiresSyntheticKey = incoming.pathname === CHART_PATH || incoming.pathname === LIVE_PATH;
+    const requiresSyntheticKey = incoming.pathname === CHART_PATH || incoming.pathname === LIVE_PATH || incoming.pathname === TWELVE_LIVE_PATH;
     if (requiresSyntheticKey && !env.V6_SYNTHETIC_API_KEY) {
       return json({ detail: "synthetic_chart_proxy_secret_not_configured" }, 503);
     }

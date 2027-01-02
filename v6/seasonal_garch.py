@@ -1,7 +1,8 @@
-"""H1 zero-drift paths with UTC seasonality and conditional GARCH volatility.
+"""H1 zero-drift paths with DST-aware intraday seasonality and GARCH volatility.
 
-Uses only completed candles supplied by the caller. This is a research range
-model, not a directional model. UTC buckets do not follow DST session shifts.
+Uses only completed candles supplied by the caller. The intraday seasonal clock
+is New York local time (IANA timezone), with a distinct FX week-open bucket.
+This is a research range model, not a directional model or a broker quote.
 """
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ from scipy.optimize import minimize
 
 WEEK_OPEN = 24
 MIN_RETURNS = 300
+SEASONAL_SHRINKAGE_PRIOR_COUNT = 24
+SEASONAL_TIMEZONE = "America/New_York"
 
 
 def _conditional_variance(e2: np.ndarray, alpha: float, beta: float, initial: float) -> np.ndarray:
@@ -58,7 +61,11 @@ def _hour_buckets(opens: pd.DatetimeIndex) -> np.ndarray:
     weekend = gaps >= pd.Timedelta(hours=36).value
     if np.any(gaps > pd.Timedelta(hours=2).value) & np.any(~weekend & (gaps > pd.Timedelta(hours=2).value)):
         raise ValueError("seasonal_garch_unexpected_missing_candle_gap")
-    return np.where(weekend, WEEK_OPEN, opens.hour[1:]).astype(int)
+    # The bucket is based on the current candle's New York local start time.
+    # tz_convert uses the historical DST offset for each timestamp, so 13:00
+    # New York remains the same session hour in both EST and EDT.
+    local_hours = opens.tz_convert(SEASONAL_TIMEZONE).hour
+    return np.where(weekend, WEEK_OPEN, local_hours[1:]).astype(int)
 
 
 def simulate_seasonal_garch(
@@ -89,10 +96,18 @@ def simulate_seasonal_garch(
     for bucket in range(25):
         selected = returns[buckets == bucket]
         if len(selected) >= 20:
-            seasonal[bucket] = np.sqrt(float(np.mean(selected ** 2)) / overall)
+            raw_factor = np.sqrt(float(np.mean(selected ** 2)) / overall)
+            shrinkage = float(len(selected) / (len(selected) + SEASONAL_SHRINKAGE_PRIOR_COUNT))
+            seasonal[bucket] = np.exp(shrinkage * np.log(max(raw_factor, 1e-8)))
         else:
             fallback.append(bucket)
     seasonal = np.maximum(seasonal, 0.2)
+    # Keep the weighted average seasonal variance at one. This makes the
+    # filtered GARCH process preserve the unconditional training variance.
+    seasonal_normalizer = float(np.sqrt(np.average(seasonal[buckets] ** 2)))
+    if not np.isfinite(seasonal_normalizer) or seasonal_normalizer <= 0:
+        raise ValueError("seasonal_garch_invalid_seasonal_normalizer")
+    seasonal /= seasonal_normalizer
 
     adjusted = returns / seasonal[buckets]
     initial, alpha, beta = _fit(adjusted)
@@ -122,7 +137,7 @@ def simulate_seasonal_garch(
         elif gap > pd.Timedelta(hours=2):
             raise ValueError("seasonal_garch_unexpected_future_gap")
         else:
-            bucket = int(start.hour)
+            bucket = int(start.tz_convert(SEASONAL_TIMEZONE).hour)
         shock = np.sqrt(variance) * rng.choice(standardized, simulations)
         level += seasonal[bucket] * shock
         paths[:, step] = np.exp(level)
@@ -134,5 +149,11 @@ def simulate_seasonal_garch(
         "alpha": alpha, "beta": beta, "standardized_residual_count": int(len(standardized)),
         "seasonal_bucket_counts": counts.tolist(), "seasonal_fallback_buckets": fallback,
         "seasonal_factors": seasonal.tolist(), "week_open_bucket": WEEK_OPEN,
+        "seasonal_time_basis": SEASONAL_TIMEZONE + "_local_hour_dst_aware",
+        "seasonal_shrinkage_prior_count": SEASONAL_SHRINKAGE_PRIOR_COUNT,
+        "seasonal_factors_normalized_mean_square": float(np.average(seasonal[buckets] ** 2)),
+        "session_factor_scope": "single_New_York_local_hour_profile; London_and_Tokyo_effects_not_separately_identified",
+        "event_effects_status": "not_modeled",
+        "event_effects_limitation": "No historical point-in-time macro release calendar and first-release archive is connected to this volatility fit; do not add current calendar events as retrospective features.",
     }
     return (paths, diagnostics) if return_diagnostics else paths

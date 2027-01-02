@@ -33,7 +33,7 @@ YAHOO_INTERVALS = {
 TIMEFRAME_PIPS = 0.0001
 # Keep API responses manageable on mobile while retaining full-series comparison.
 MAX_RETURNED_OBSERVATIONS = 200
-PROVIDER_FETCH_TIMEOUT_SECONDS = 15.0
+PROVIDER_FETCH_TIMEOUT_SECONDS = 10.0
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
 PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0, "H4": 1.5, "D1": 2.0}
@@ -905,12 +905,16 @@ def fetch_provider_evidence(timeframe: str, *,
         name: frame for name, frame in frames.items()
         if name not in {"Twelve Data", "Yahoo Finance"}
     }
+    comparison_started = time.perf_counter()
     result = compare_provider_frames(
         frames["Twelve Data"],
         frames["Yahoo Finance"],
         tf,
         now=now,
         additional_frames=additional,
+    )
+    result["comparison_duration_ms"] = round(
+        (time.perf_counter() - comparison_started) * 1000.0, 1
     )
     for name, timing in timings.items():
         provider = result["providers"][name]

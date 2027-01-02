@@ -56,6 +56,56 @@ class ProviderPersistenceDeadlineTests(unittest.TestCase):
         # the snapshot durable without making the client wait for slow storage.
         self.assertTrue(finished.wait(1.0))
 
+    def test_snapshot_build_time_is_inside_total_persistence_deadline(self):
+        finished = threading.Event()
+        snapshot = SimpleNamespace(snapshot_id="snapshot-deadline-test")
+
+        def slow_build(_result):
+            time.sleep(0.08)
+            return {"Twelve Data": snapshot}
+
+        def slow_save(_payload):
+            time.sleep(0.25)
+            finished.set()
+            return True
+
+        result = {
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "configured_providers": ["Twelve Data"],
+            "providers": {},
+            "_source_snapshots": {"Twelve Data": [{"close": 1.1}]},
+        }
+
+        with (
+            patch(
+                "v6.intelligence.data_fabric.build_provider_data_snapshots",
+                side_effect=slow_build,
+            ),
+            patch(
+                "v6.intelligence.data_fabric.snapshot_payload",
+                return_value={"snapshot_id": snapshot.snapshot_id},
+            ),
+            patch("v6.intelligence.store.IntelligenceStore") as store_class,
+            patch.object(v6_app, "PROVIDER_PERSISTENCE_TIMEOUT_SECONDS", 0.10),
+        ):
+            store_class.return_value.save_snapshot.side_effect = slow_save
+            started = time.perf_counter()
+            v6_app._persist_provider_evidence(result)
+            elapsed_seconds = time.perf_counter() - started
+
+        # The build consumed 80ms of the 100ms total cap; only the remaining
+        # 20ms is available for snapshot writes. A fresh 100ms wait after build
+        # would take ~180ms and fail this assertion.
+        self.assertLess(elapsed_seconds, 0.16)
+        self.assertGreaterEqual(
+            result["intelligence_memory_detail"]["snapshot_build_ms"], 70.0
+        )
+        self.assertEqual(
+            result["intelligence_memory_detail"]["pending_provider_count"], 1
+        )
+        self.assertTrue(finished.wait(1.0))
+
 
 if __name__ == "__main__":
     unittest.main()

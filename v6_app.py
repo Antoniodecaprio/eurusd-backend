@@ -59,8 +59,8 @@ from v6.runtime_guard import (
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
 
-PROVIDER_PERSISTENCE_TIMEOUT_SECONDS = 9.5
-PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS = 1.5
+PROVIDER_PERSISTENCE_TIMEOUT_SECONDS = 5.5
+PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS = 1.0
 
 
 _MEM_PROFILE_ENABLED = os.getenv("V6_MEM_PROFILE", "").strip() == "1"
@@ -1221,10 +1221,14 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
         from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
         from v6.intelligence.store import IntelligenceStore
 
+        snapshot_build_started = time.perf_counter()
         snapshots = build_provider_data_snapshots(result)
+        snapshot_build_ms = (time.perf_counter() - snapshot_build_started) * 1000.0
+        store_init_started = time.perf_counter()
         memory = IntelligenceStore(
             request_timeout=PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS
         )
+        store_initialization_ms = (time.perf_counter() - store_init_started) * 1000.0
     except Exception as exc:
         logger.exception("Provider evidence memory persistence unavailable")
         result["intelligence_memory_status"] = "unavailable"
@@ -1238,7 +1242,12 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
     if not snapshots:
         result["intelligence_memory_status"] = "no_provider_observations"
         result["intelligence_memory_detail"] = {
-            "providers": {}, "expected_providers": expected_provider_count
+            "providers": {},
+            "expected_providers": expected_provider_count,
+            "snapshot_build_ms": round(snapshot_build_ms, 1),
+            "store_initialization_ms": round(store_initialization_ms, 1),
+            "persistence_wait_ms": 0.0,
+            "total_persistence_ms": round((time.perf_counter() - started) * 1000.0, 1),
         }
         return (time.perf_counter() - started) * 1000.0
 
@@ -1265,10 +1274,19 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
         pool.submit(persist_one, name, snapshot): name
         for name, snapshot in snapshots.items()
     }
+    # The deadline starts at function entry, not after snapshot building
+    # and store initialization. Those setup costs consumed 1.8s in the first
+    # live staging run and must not be added on top of the advertised cap.
+    remaining_wait_seconds = max(
+        0.0,
+        PROVIDER_PERSISTENCE_TIMEOUT_SECONDS - (time.perf_counter() - started),
+    )
+    wait_started = time.perf_counter()
     done, pending = wait(
         list(futures),
-        timeout=PROVIDER_PERSISTENCE_TIMEOUT_SECONDS,
+        timeout=remaining_wait_seconds,
     )
+    persistence_wait_ms = (time.perf_counter() - wait_started) * 1000.0
     detail: dict[str, dict[str, Any]] = {}
     snapshot_by_name = snapshots
 
@@ -1338,6 +1356,10 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
         ),
         "request_timeout_seconds": PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS,
         "persistence_deadline_seconds": PROVIDER_PERSISTENCE_TIMEOUT_SECONDS,
+        "snapshot_build_ms": round(snapshot_build_ms, 1),
+        "store_initialization_ms": round(store_initialization_ms, 1),
+        "persistence_wait_ms": round(persistence_wait_ms, 1),
+        "total_persistence_ms": round((time.perf_counter() - started) * 1000.0, 1),
         "pending_provider_count": pending_count,
         "persistence_mode": "bounded_parallel_provider_snapshots",
     }
@@ -1366,6 +1388,7 @@ def provider_evidence(
         result.pop("_source_snapshots", None)
         result["timings_ms"] = {
             "provider_fetch_ms": round(fetch_ms, 1),
+            "comparison_ms": result.get("comparison_duration_ms"),
             "persistence_ms": round(persistence_ms, 1),
             "provider_requests": {
                 name: timing.get("request_duration_ms")
@@ -1374,14 +1397,16 @@ def provider_evidence(
         }
         total_ms = (time.perf_counter() - request_started) * 1000.0
         logger.info(
-            "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f persistence_ms=%.1f "
+            "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f comparison_ms=%.1f persistence_ms=%.1f "
             "retrieval_state=%s comparison_status=%s matched_candles=%s twelve_status=%s twelve_count=%s "
             "twelve_error=%s biquote_status=%s biquote_count=%s biquote_error=%s "
             "dukascopy_status=%s dukascopy_count=%s dukascopy_error=%s "
             "alpha_status=%s alpha_count=%s alpha_error=%s "
             "yahoo_status=%s yahoo_count=%s yahoo_error=%s "
             "provider_request_ms=%s memory_status=%s",
-            requested, total_ms, fetch_ms, persistence_ms, result.get("retrieval_state"),
+            requested, total_ms, fetch_ms,
+            result.get("comparison_duration_ms") or 0.0,
+            persistence_ms, result.get("retrieval_state"),
             result.get("comparison", {}).get("status"),
             result.get("comparison", {}).get("matched_candles"),
             result.get("providers", {}).get("Twelve Data", {}).get("status"),

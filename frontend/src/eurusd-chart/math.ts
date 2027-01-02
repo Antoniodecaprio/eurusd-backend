@@ -48,7 +48,12 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
     };
     return [...candles.slice(0, -1), {
       ...last,
-      close: m, high: Math.max(last.high, m, seen?.high ?? m), low: Math.min(last.low, m, seen?.low ?? m),
+      open: seen ? seen.open : last.open,
+      close: m,
+      high: seen ? Math.max(seen.high, m) : Math.max(last.high, m),
+      low: seen ? Math.min(seen.low, m) : Math.min(last.low, m),
+      partialSince: seen ? seen.partial_since : last.partialSince,
+      continuity: seen ? seen.continuity : last.continuity,
       // Never invent the opening BID/ASK of an already-started historical
       // candle when that side path was not present in the source archive.
       bid: hasHistoricalSidePath ? updateSide(bid, last.bid) : undefined,
@@ -57,11 +62,21 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
       ticks: (last.ticks ?? 0) + 1, spread, complete: false,
     }];
   }
+  const previous = seen?.previous_partial;
+  const interruptedPrevious = previous && Date.parse(previous.time) === Date.parse(last.time)
+    ? previous : undefined;
   return [
     ...candles.slice(0, -1),
-    { ...last, complete: true },
     {
-      time: new Date(bucket).toISOString(), partialSince: seen?.partial_since, open: seen?.open ?? m, high: Math.max(m, seen?.high ?? m), low: Math.min(m, seen?.low ?? m), close: m,
+      ...last,
+      complete: true,
+      partialSince: interruptedPrevious ? interruptedPrevious.partial_since : last.partialSince,
+      continuity: interruptedPrevious ? interruptedPrevious.continuity : last.continuity,
+    },
+    {
+      time: new Date(bucket).toISOString(), partialSince: seen?.partial_since,
+      continuity: seen?.continuity,
+      open: seen?.open ?? m, high: Math.max(m, seen?.high ?? m), low: Math.min(m, seen?.low ?? m), close: m,
       bid: bid !== undefined ? { open: bid, high: bid, low: bid, close: bid } : undefined,
       ask: ask !== undefined ? { open: ask, high: ask, low: ask, close: ask } : undefined,
       spreadOHLC: hasBidAsk ? { open: ask! - bid!, high: ask! - bid!, low: ask! - bid!, close: ask! - bid! } : undefined,

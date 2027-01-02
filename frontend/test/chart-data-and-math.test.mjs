@@ -265,3 +265,108 @@ test('a server forming candle supplies the open, high and low seen before the pa
     candles: { H1: { time: '2027-01-04T10:00:00+00:00', open: 1.0501, high: 1.052, low: 1.0498, close: 1.0505 } } }, 'H1');
   assert.deepEqual([next[1].open, next[1].high, next[1].low, next[1].close], [1.0501, 1.052, 1.0498, 1.0505]);
 });
+
+
+test('server forming candle replaces stale local OHLC after a reconnect gap', () => {
+  const history = [{
+    time: '2027-01-04T10:00:00.000Z',
+    open: 1.0500, high: 1.0520, low: 1.0490, close: 1.0510,
+    complete: false,
+  }];
+  const next = applyTick(history, {
+    time: '2027-01-04T10:04:00Z',
+    mid: 1.0505,
+    candles: {
+      M15: {
+        time: '2027-01-04T10:00:00+00:00',
+        open: 1.0505, high: 1.0505, low: 1.0505, close: 1.0505,
+        partial_since: '2027-01-04T10:04:00+00:00',
+        continuity: 'after_reconnect',
+      },
+    },
+  }, 'M15');
+  assert.deepEqual(
+    [next[0].open, next[0].high, next[0].low, next[0].close, next[0].partialSince],
+    [1.0505, 1.0505, 1.0505, 1.0505, '2027-01-04T10:04:00+00:00'],
+  );
+});
+
+
+test('a reconnect crossing a candle boundary marks the previous bar incomplete', () => {
+  const history = [{
+    time: '2027-01-04T10:00:00.000Z',
+    open: 1.0500, high: 1.0520, low: 1.0490, close: 1.0510,
+    complete: false,
+  }];
+  const next = applyTick(history, {
+    time: '2027-01-04T10:15:01Z',
+    mid: 1.0505,
+    candles: {
+      M15: {
+        time: '2027-01-04T10:15:00+00:00',
+        open: 1.0505, high: 1.0505, low: 1.0505, close: 1.0505,
+        partial_since: '2027-01-04T10:15:01+00:00',
+        continuity: 'after_reconnect',
+        previous_partial: {
+          time: '2027-01-04T10:00:00+00:00',
+          partial_since: '2027-01-04T10:13:00+00:00',
+          continuity: 'interrupted_before_close',
+        },
+      },
+    },
+  }, 'M15');
+  assert.equal(next[0].complete, true);
+  assert.equal(next[0].partialSince, '2027-01-04T10:13:00+00:00');
+  assert.equal(next[0].continuity, 'interrupted_before_close');
+  assert.equal(next[1].partialSince, '2027-01-04T10:15:01+00:00');
+});
+
+
+
+test('fresh Twelve Data quote reaches the chart adapter without a missing dedupe key', async () => {
+  const priorFetch = globalThis.fetch;
+  const priorWindow = globalThis.window;
+  const priorDocument = globalThis.document;
+  const ticks = [];
+  const statuses = [];
+  globalThis.window = { setTimeout: () => 1, clearTimeout: () => {} };
+  globalThis.document = { hidden: false, addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    connection: 'subscribed',
+    fresh: true,
+    price_received_on_connection: true,
+    stream_generation: 7,
+    price: 1.05012,
+    age_seconds: 2,
+    event_time_utc: '2027-01-02T10:00:02Z',
+    market_session_status: 'open',
+    candles: {
+      M15: {
+        time: '2027-01-02T10:00:00Z',
+        open: 1.05010,
+        high: 1.05012,
+        low: 1.05010,
+        close: 1.05012,
+      },
+    },
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  try {
+    const adapter = createV6Adapter('/api');
+    const stop = adapter.subscribeTicks(
+      'twelve_data',
+      (tick) => ticks.push(tick),
+      (status) => statuses.push(status),
+    );
+    await new Promise((resolve) => globalThis.setImmediate(resolve));
+    stop();
+    assert.equal(ticks.length, 1);
+    assert.equal(ticks[0].mid, 1.05012);
+    assert.equal(ticks[0].providerFamily, 'twelve_data');
+    assert.equal(ticks[0].candles.M15.close, 1.05012);
+    assert.ok(statuses.some((status) => /Live Twelve Data price/.test(status)));
+  } finally {
+    globalThis.fetch = priorFetch;
+    if (priorWindow === undefined) delete globalThis.window; else globalThis.window = priorWindow;
+    if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
+  }
+});

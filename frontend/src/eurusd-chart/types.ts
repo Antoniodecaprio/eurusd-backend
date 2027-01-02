@@ -13,6 +13,7 @@ export interface Candle {
   spread?: number;         // ask - bid at close, in price units
   complete?: boolean;      // false while the candle is still forming
   partialSince?: string;   // set when the live stream joined after the candle opened
+  continuity?: string;     // interrupted, reconnect-partial or late-join provenance
 }
 export interface Tick {
   time: string; mid: number; bid?: number; ask?: number;
@@ -20,7 +21,11 @@ export interface Tick {
   route?: string;
   priceBasis?: string;
   /** Server-built forming candle per timeframe, covering prices from before this page opened. */
-  candles?: Partial<Record<Timeframe, { time: string; open: number; high: number; low: number; close: number; partial_since?: string }>>;
+  candles?: Partial<Record<Timeframe, {
+    time: string; open: number; high: number; low: number; close: number;
+    partial_since?: string; continuity?: string;
+    previous_partial?: { time: string; partial_since: string; continuity: string };
+  }>>;
 }
 export interface ForecastPoint { time: string; median: number; lower50?: number; upper50?: number; lower90: number; upper90: number }
 export interface Forecast { label: string; points: ForecastPoint[] }

@@ -257,11 +257,8 @@ def normalise_candles(
             | ((weekdays == 4) & (local_minutes >= 17 * 60))
         )
         early_close = (
-            (np.fromiter(
-                (day.month == 12 and day.day in {24, 31} for day in local_dates),
-                dtype=bool,
-                count=len(local_dates),
-            ))
+            (local_index.month.to_numpy() == 12)
+            & np.isin(local_index.day.to_numpy(), (24, 31))
             & (local_minutes >= 17 * 60)
         )
         session_mask = ~(holiday_mask | weekend_closed | early_close)

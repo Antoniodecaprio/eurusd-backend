@@ -168,9 +168,13 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         if (abort.signal.aborted || old.key !== key || !rows.length) return;
         const sourceMetadata = (rows as CandleSeries).metadata;
         const dropped = Math.max(0, old.candles.findIndex((c) => c.time === rows[0].time));
-        setData({ key, candles: rows, metadata: sourceMetadata });
+        // Keep live-built candles newer than the reloaded history (e.g. weekend prices).
+        const newest = Date.parse(rows[rows.length - 1].time);
+        const ahead = source === 'twelve_data' ? old.candles.filter((c) => Date.parse(c.time) > newest) : [];
+        const next = Object.assign([...rows, ...ahead], { metadata: sourceMetadata });
+        setData({ key, candles: next, metadata: sourceMetadata });
         onAnalysis?.(sourceMetadata ?? null);
-        setView((v) => ({ ...v, end: v.end >= old.candles.length - 1 ? v.end + rows.length - old.candles.length : v.end - dropped }));
+        setView((v) => ({ ...v, end: v.end >= old.candles.length - 1 ? v.end + next.length - old.candles.length : v.end - dropped }));
       }).catch(() => { /* keep the chart already on screen */ });
     }, 5 * 60_000);
     return () => { window.clearInterval(timer); abort.abort(); };
@@ -313,7 +317,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     </header>
 
     <div className="ec-bar" aria-label="Source and timeframe">
-      <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, source: e.target.value })); }}>
+      <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(true); setSettings((s) => ({ ...s, source: e.target.value })); }}>
         {adapter.sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
       </select>
       {source === 'currency_derived' && adapter.routes?.length ? <select className="ec-btn" aria-label="Currency-derived cross route" value={route} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, route: e.target.value })); }}>
@@ -330,8 +334,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     {metadata && <div className="ec-source-meta" aria-live="polite">
       <div className="ec-source-meta-line">
         <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}{metadata.history_mode ? ` · ${metadata.history_mode.replace(/_/g, ' ')}` : ''}</span>
-        <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
-        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
+        <span><b>{(completed + 1).toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
+        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : completed >= 0 ? when(candles[completed].time) : '—'}</span>
         <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
         <span>History: {(metadata.quality?.history_completeness || 'not reported').replace(/_/g, ' ')}</span>
         {metadata.quality?.model_eligible_candle_count !== undefined
@@ -344,7 +348,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}
       {metadata.source_semantics?.volume && <p>{metadata.source_semantics.volume}</p>}
       {metadata.source_semantics?.source_independence && <p>{metadata.source_semantics.source_independence}</p>}
-      {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
+      {Number(metadata.quality?.requested_candle_count ?? 5000) > completed + 1 && <p className="ec-warn">This source returned {(completed + 1).toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
     </div>}
     <div className="ec-bar" aria-label="Visible date window">
       <span className="ec-status">VISIBLE WINDOW</span>

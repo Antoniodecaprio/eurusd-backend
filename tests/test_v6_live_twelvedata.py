@@ -29,7 +29,8 @@ def test_late_and_bad_messages_change_nothing():
     feed = LiveFeed()
     feed.handle(price(1.05, at("2027-01-04T10:00:10")))
     for message in [price(1.09, at("2027-01-04T10:00:05")), price(-1, at("2027-01-04T10:00:20")),
-                    price("nan", at("2027-01-04T10:00:20")), "not json", "[]", "{}"]:
+                    price("nan", at("2027-01-04T10:00:20")), price(1.05, 1e300),
+                    "not json", "[]", "{}"]:
         feed.handle(message)
     assert feed.snapshot(at("2027-01-04T10:00:30"))["price"] == 1.05
 

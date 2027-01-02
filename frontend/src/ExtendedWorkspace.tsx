@@ -391,13 +391,28 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
               ? 'REFRESH IN PROGRESS · PREVIOUS RESPONSE RETAINED'
               : runErrors.providerEvidence
                 ? 'STALE · LAST REFRESH FAILED'
-                : 'LATEST PROVIDER RESPONSE RECEIVED'}</b>
+                : runs.providerEvidence.retrieval_state === 'complete'
+                  ? 'FRESH · COMPLETE PROVIDER RETRIEVAL'
+                  : runs.providerEvidence.retrieval_state === 'partial'
+                    ? 'FRESH · PARTIAL PROVIDER RETRIEVAL'
+                    : runs.providerEvidence.retrieval_state === 'unavailable'
+                      ? 'FRESH RETRIEVAL · NO REQUIRED SOURCE AVAILABLE'
+                      : 'FRESH RESPONSE · RETRIEVAL STATE NOT REPORTED'}</b>
           </div>}
           {runs.providerEvidence && loadingKey === 'providerEvidence' && <div className="inline-warning">
             <AlertTriangle size={14}/> Refresh is still running. The previous successful provider response from {runs.providerEvidence.retrieved_at_utc || 'an unknown time'} remains visible; do not treat it as a live refresh.
           </div>}
           {runs.providerEvidence && runErrors.providerEvidence && <div className="inline-warning">
-            <AlertTriangle size={14}/> STALE PARTIAL DATA — NOT A FRESH RETRIEVAL. Last successful response: {runs.providerEvidence.retrieved_at_utc || 'timestamp unavailable'}. Latest refresh failed: {runErrors.providerEvidence}
+            <AlertTriangle size={14}/> STALE RETAINED DATA — NOT A FRESH RETRIEVAL. Last successful response: {runs.providerEvidence.retrieved_at_utc || 'timestamp unavailable'}. Latest refresh failed: {runErrors.providerEvidence}
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && runs.providerEvidence.retrieval_state === 'partial' && <div className="inline-warning">
+            <AlertTriangle size={14}/> FRESH PARTIAL PROVIDER DATA — the request completed, but one or more required providers were unavailable or timed out. Available provider observations are retained; this is not a complete source set.
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && runs.providerEvidence.retrieval_state === 'unavailable' && <div className="inline-warning">
+            <AlertTriangle size={14}/> FRESH RETRIEVAL, NO USABLE REQUIRED PROVIDER DATA — inspect provider-level failure details below.
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && Object.values(runs.providerEvidence.providers || {}).some((provider: any) => provider?.stale_cache_fallback || ['stale', 'stale_cache'].includes(provider?.freshness_status)) && <div className="inline-warning">
+            <AlertTriangle size={14}/> PROVIDER-LEVEL STALE CACHE INCLUDED — the endpoint responded, but at least one provider observation came from a stale fallback cache. Inspect each provider's freshness metadata before using it.
           </div>}
           {!runs.providerEvidence && runErrors.providerEvidence && <div className="inline-warning">
             <AlertTriangle size={14}/>{runErrors.providerEvidence}

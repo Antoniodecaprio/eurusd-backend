@@ -379,7 +379,46 @@ export default function ExtendedWorkspace({ tab, data, runs, runErrors, loadingK
     </div>
     <Panel title="Live diagnostics on demand" note="Read-only evidence calls; these query upstream market providers">
       <div className="extended-run-grid">
-        <article className="extended-run"><div className="extended-run-icon"><Database size={17}/></div><div className="extended-run-copy"><strong>Provider evidence comparison</strong><p>Compare source-stamped provider observations and timings for H1.</p></div><button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun('providerEvidence', '/v6/provider-evidence?timeframe=H1')}>{loadingKey === 'providerEvidence' ? 'Loading…' : 'Fetch evidence'}</button>{runErrors.providerEvidence && <div className="inline-warning">{runErrors.providerEvidence}</div>}{runs.providerEvidence && <Details title="Provider evidence result" value={runs.providerEvidence}/>}</article>
+        <article className="extended-run">
+          <div className="extended-run-icon"><Database size={17}/></div>
+          <div className="extended-run-copy"><strong>Provider evidence comparison</strong><p>Compare source-stamped provider observations and timings for H1.</p></div>
+          <button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun('providerEvidence', '/v6/provider-evidence?timeframe=H1')}>
+            {loadingKey === 'providerEvidence' ? 'Loading…' : 'Fetch evidence'}
+          </button>
+          {runs.providerEvidence && <div className="health-line">
+            <span>Provider response state</span>
+            <b>{loadingKey === 'providerEvidence'
+              ? 'REFRESH IN PROGRESS · PREVIOUS RESPONSE RETAINED'
+              : runErrors.providerEvidence
+                ? 'STALE · LAST REFRESH FAILED'
+                : runs.providerEvidence.retrieval_state === 'complete'
+                  ? 'FRESH · COMPLETE PROVIDER RETRIEVAL'
+                  : runs.providerEvidence.retrieval_state === 'partial'
+                    ? 'FRESH · PARTIAL PROVIDER RETRIEVAL'
+                    : runs.providerEvidence.retrieval_state === 'unavailable'
+                      ? 'FRESH RETRIEVAL · NO REQUIRED SOURCE AVAILABLE'
+                      : 'FRESH RESPONSE · RETRIEVAL STATE NOT REPORTED'}</b>
+          </div>}
+          {runs.providerEvidence && loadingKey === 'providerEvidence' && <div className="inline-warning">
+            <AlertTriangle size={14}/> Refresh is still running. The previous successful provider response from {runs.providerEvidence.retrieved_at_utc || 'an unknown time'} remains visible; do not treat it as a live refresh.
+          </div>}
+          {runs.providerEvidence && runErrors.providerEvidence && <div className="inline-warning">
+            <AlertTriangle size={14}/> STALE RETAINED DATA — NOT A FRESH RETRIEVAL. Last successful response: {runs.providerEvidence.retrieved_at_utc || 'timestamp unavailable'}. Latest refresh failed: {runErrors.providerEvidence}
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && runs.providerEvidence.retrieval_state === 'partial' && <div className="inline-warning">
+            <AlertTriangle size={14}/> FRESH PARTIAL PROVIDER DATA — the request completed, but one or more required providers were unavailable or timed out. Available provider observations are retained; this is not a complete source set.
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && runs.providerEvidence.retrieval_state === 'unavailable' && <div className="inline-warning">
+            <AlertTriangle size={14}/> FRESH RETRIEVAL, NO USABLE REQUIRED PROVIDER DATA — inspect provider-level failure details below.
+          </div>}
+          {runs.providerEvidence && !loadingKey && !runErrors.providerEvidence && Object.values(runs.providerEvidence.providers || {}).some((provider: any) => provider?.stale_cache_fallback || ['stale', 'stale_cache'].includes(provider?.freshness_status)) && <div className="inline-warning">
+            <AlertTriangle size={14}/> PROVIDER-LEVEL STALE CACHE INCLUDED — the endpoint responded, but at least one provider observation came from a stale fallback cache. Inspect each provider's freshness metadata before using it.
+          </div>}
+          {!runs.providerEvidence && runErrors.providerEvidence && <div className="inline-warning">
+            <AlertTriangle size={14}/>{runErrors.providerEvidence}
+          </div>}
+          {runs.providerEvidence && <Details title="Provider evidence result" value={runs.providerEvidence}/>}
+        </article>
         <article className="extended-run"><div className="extended-run-icon"><Activity size={17}/></div><div className="extended-run-copy"><strong>Full H1 market snapshot</strong><p>Completed OHLC, provider quality and freshness metadata.</p></div><button className="button primary" disabled={loadingKey !== ''} onClick={() => onRun('marketSnapshot', '/v6/market-snapshot?timeframe=H1')}>{loadingKey === 'marketSnapshot' ? 'Loading…' : 'Fetch snapshot'}</button>{runErrors.marketSnapshot && <div className="inline-warning">{runErrors.marketSnapshot}</div>}{runs.marketSnapshot && <Details title="Market snapshot result" value={runs.marketSnapshot}/>}</article>
       </div>
     </Panel>

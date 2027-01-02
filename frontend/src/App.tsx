@@ -6,6 +6,7 @@ import {
   ShieldCheck, Wifi, WifiOff, Cpu, Globe2, Network, Workflow,
 } from 'lucide-react';
 import ExtendedWorkspace from './ExtendedWorkspace';
+import { requestJson } from './providerEvidenceRequest';
 import Overview from './overview/Overview';
 import { API_BASE, Panel, SectionHeading, StatusTag, ageText, labelize, localTime, price } from './ui';
 import { ChartAnalysisPanel, EurUsdChart, ForecastPathChart, createV6Adapter, type ChartSourceMetadata } from './eurusd-chart';
@@ -59,20 +60,9 @@ function tabFromHash(): Tab {
   return NAV.find((item) => item.name.toLowerCase() === candidate)?.name || 'Overview';
 }
 
-async function requestJson(path: string): Promise<Json> {
-  const requestUrl = path.startsWith('/api/') ? path : API_BASE + path;
-  const response = await fetch(requestUrl, { headers: { Accept: 'application/json' } });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const detail = payload?.detail;
-    const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
-    throw new Error(message);
-  }
-  return payload;
-}
 
 async function safeRequest(path: string): Promise<SafeResult> {
-  try { return { data: await requestJson(path), error: null }; }
+  try { return { data: await requestJson(path, API_BASE), error: null }; }
   catch (error) { return { data: null, error: error instanceof Error ? error.message : 'Request failed' }; }
 }
 
@@ -317,13 +307,13 @@ function App() {
     setModelRunLoading(key);
     setModelRunErrors((previous) => ({ ...previous, [key]: '' }));
     try {
-      let result = await requestJson(path);
+      let result = await requestJson(path, API_BASE, key === 'providerEvidence' ? 30_000 : undefined);
       if (key === 'msm') {
         let attempts = 0;
         while (['queued', 'computing'].includes(String(result.status)) && attempts < 24) {
           attempts += 1;
           await new Promise((resolve) => window.setTimeout(resolve, 5000));
-          result = await requestJson(path);
+          result = await requestJson(path, API_BASE);
         }
         if (['queued', 'computing'].includes(String(result.status))) {
           setModelRunErrors((previous) => ({ ...previous, [key]: 'The background job is still ' + result.status + ' after two minutes. The latest queue status is preserved below; run again to refresh it.' }));
@@ -341,7 +331,7 @@ function App() {
     setValidationLoading(true);
     setValidationError('');
     try {
-      const result = await requestJson('/v6/forecast-validation?timeframe=H1&max_origins=60');
+      const result = await requestJson('/v6/forecast-validation?timeframe=H1&max_origins=60', API_BASE);
       setValidation(result);
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Validation request failed');
@@ -354,7 +344,7 @@ function App() {
     setArimaValidationLoading(true);
     setArimaValidationError('');
     try {
-      const result = await requestJson('/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=72&origins=4');
+      const result = await requestJson('/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=72&origins=4', API_BASE);
       setArimaValidation(result);
     } catch (error) {
       setArimaValidationError(error instanceof Error ? error.message : 'ARIMA walk-forward request failed');

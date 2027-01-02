@@ -331,7 +331,7 @@ function App() {
     setValidationLoading(true);
     setValidationError('');
     try {
-      const result = await requestJson('/v6/forecast-validation?timeframe=H1&max_origins=60');
+      const result = await requestJson('/v6/forecast-validation?timeframe=H1&max_origins=60', API_BASE);
       setValidation(result);
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Validation request failed');
@@ -344,7 +344,7 @@ function App() {
     setArimaValidationLoading(true);
     setArimaValidationError('');
     try {
-      const result = await requestJson('/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=72&origins=4');
+      const result = await requestJson('/v6/research/arima-rolling-backtest?timeframe=H1&horizon_bars=72&origins=4', API_BASE);
       setArimaValidation(result);
     } catch (error) {
       setArimaValidationError(error instanceof Error ? error.message : 'ARIMA walk-forward request failed');

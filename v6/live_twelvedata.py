@@ -53,6 +53,17 @@ class LiveFeed:
         self._gap_count = 0
         self._last_gap_at_utc: str | None = None
 
+    def _flag_gap_locked(self, gap_at: float | None = None) -> None:
+        if not self._pending_gap:
+            self._pending_gap = True
+            self._gap_count += 1
+            self._last_gap_at_utc = _iso(gap_at) if gap_at is not None else datetime.now(
+                timezone.utc
+            ).isoformat()
+        for candle in self._candles.values():
+            candle["partial"] = True
+            candle["interrupted"] = True
+
     def handle(self, message: str | bytes) -> bool:
         """Apply a valid provider event; return True only for an accepted price."""
         try:
@@ -85,13 +96,9 @@ class LiveFeed:
             if stamp < self._event_time:
                 return False
 
-            # A long source-event gap can occur without a socket disconnect
-            # (for example during a quiet interval). Never silently bridge it.
+            # Long gaps can occur without a socket close (e.g. a quiet interval).
             if self._event_time > 0 and stamp - self._event_time > FRESH_SECONDS:
-                if not self._pending_gap:
-                    self._gap_count += 1
-                    self._last_gap_at_utc = _iso(stamp)
-                self._pending_gap = True
+                self._flag_gap_locked(stamp)
 
             after_gap = self._pending_gap
             self._price = price
@@ -102,7 +109,23 @@ class LiveFeed:
             for timeframe, seconds in TIMEFRAME_SECONDS.items():
                 start = stamp - stamp % seconds
                 candle = self._candles.get(timeframe)
+                if candle is not None and candle["start"] != start:
+                    # A bucket is only considered complete when the last
+                    # observation was close enough to its boundary. Otherwise
+                    # preserve the fact that its final segment was unobserved.
+                    old_end = candle["start"] + seconds
+                    if stamp - old_end >= 0 and self._event_time - old_end < -FRESH_SECONDS:
+                        candle["partial"] = True
+                        candle["interrupted"] = True
+
                 if after_gap or candle is None or candle["start"] != start:
+                    previous_partial = None
+                    if candle is not None and candle["start"] != start and candle.get("interrupted"):
+                        previous_partial = {
+                            "time": _iso(candle["start"]),
+                            "partial_since": _iso(candle["since"]),
+                            "continuity": "interrupted_before_close",
+                        }
                     late_join = stamp - start > PARTIAL_AFTER_SECONDS
                     self._candles[timeframe] = {
                         "start": start,
@@ -113,6 +136,7 @@ class LiveFeed:
                         "close": price,
                         "partial": after_gap or late_join,
                         "after_gap": after_gap,
+                        "previous_partial": previous_partial,
                     }
                 else:
                     candle["high"] = max(candle["high"], price)
@@ -125,10 +149,7 @@ class LiveFeed:
     def mark_disconnected(self) -> None:
         """Mark an observed stream interruption without fabricating prices."""
         with self._lock:
-            if self._candles and not self._pending_gap:
-                self._pending_gap = True
-                self._gap_count += 1
-                self._last_gap_at_utc = datetime.now(timezone.utc).isoformat()
+            self._flag_gap_locked()
             self._state = "reconnecting"
 
     def mark_connection_opened(self) -> None:
@@ -161,8 +182,14 @@ class LiveFeed:
                 if candle.get("partial"):
                     row["partial_since"] = _iso(candle["since"])
                     row["continuity"] = (
-                        "after_reconnect" if candle.get("after_gap") else "late_join"
+                        "interrupted_before_close"
+                        if candle.get("interrupted")
+                        else "after_reconnect"
+                        if candle.get("after_gap")
+                        else "late_join"
                     )
+                if candle.get("previous_partial"):
+                    row["previous_partial"] = dict(candle["previous_partial"])
                 candles[timeframe] = row
 
             return {
@@ -255,8 +282,6 @@ class LiveFeed:
                     if not message:
                         raise ConnectionError("websocket_closed")
                     if self.handle(message):
-                        # Same-second price updates still count as received
-                        # activity even when the provider timestamp is unchanged.
                         heard = time.monotonic()
                     delay = 2
             except Exception as exc:

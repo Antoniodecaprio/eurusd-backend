@@ -433,6 +433,7 @@ class ProviderComparisonTests(unittest.TestCase):
         self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "timeout")
         self.assertEqual(result["retrieval_state"], "partial")
         self.assertIn("deadline", result["providers"]["Yahoo Finance"]["error"])
+        self.assertGreaterEqual(result["comparison_duration_ms"], 0.0)
         # Let the deliberately slow stand-in finish so the test leaves no
         # long-running worker behind.
         time.sleep(0.20)

@@ -109,4 +109,7 @@ def test_provider_snapshot_fast_path_preserves_legacy_identity_and_payload():
     )
     assert snapshot.snapshot_id == legacy_snapshot.snapshot_id
     assert snapshot.observations == legacy_snapshot.observations
-    assert snapshot_payload(snapshot) == asdict(snapshot)
+    expected_payload = asdict(snapshot)
+    expected_payload["upstream_sources"] = list(snapshot.upstream_sources)
+    expected_payload["observations"] = list(snapshot.observations)
+    assert snapshot_payload(snapshot) == expected_payload

@@ -62,13 +62,14 @@ function tabFromHash(): Tab {
 async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
   const requestUrl = path.startsWith('/api/') ? path : API_BASE + path;
   const startedAt = Date.now();
+  const totalTimeoutMs = timeoutMs ?? 0;
   let attempt = 0;
 
   while (true) {
     const elapsedMs = Date.now() - startedAt;
     const remainingMs = timeoutMs === undefined ? undefined : timeoutMs - elapsedMs;
     if (remainingMs !== undefined && remainingMs <= 0) {
-      throw new Error('Request timed out after ' + Math.ceil(timeoutMs / 1000) + ' seconds');
+      throw new Error('Request timed out after ' + Math.ceil(totalTimeoutMs / 1000) + ' seconds');
     }
 
     const controller = remainingMs === undefined ? undefined : new AbortController();
@@ -106,7 +107,7 @@ async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
       if (immediateTransportFailure) {
         attempt += 1;
         const retryDelayMs = 500;
-        if (Date.now() - startedAt + retryDelayMs >= timeoutMs) {
+        if (Date.now() - startedAt + retryDelayMs >= totalTimeoutMs) {
           throw new Error('Request timed out after ' + Math.ceil(timeoutMs / 1000) + ' seconds');
         }
         await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs));

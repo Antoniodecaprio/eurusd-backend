@@ -62,7 +62,7 @@ function tabFromHash(): Tab {
 
 
 async function safeRequest(path: string): Promise<SafeResult> {
-  try { return { data: await requestJson(path), error: null }; }
+  try { return { data: await requestJson(path, API_BASE), error: null }; }
   catch (error) { return { data: null, error: error instanceof Error ? error.message : 'Request failed' }; }
 }
 

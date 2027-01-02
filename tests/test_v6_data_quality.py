@@ -2,7 +2,7 @@ import unittest
 
 import pandas as pd
 
-from v6.data_quality import normalise_candles, resample_completed
+from v6.data_quality import _candle_in_fx_session, normalise_candles, resample_completed
 
 
 class CandleQualityTests(unittest.TestCase):
@@ -241,6 +241,30 @@ class CandleQualityTests(unittest.TestCase):
         self.assertNotIn(
             "provider_history_window_partially_retrieved",
             quality.reasons,
+        )
+
+
+    def test_vectorized_fx_session_mask_matches_reference_across_dst_and_holidays(self):
+        spans = [
+            pd.date_range("2026-03-06T00:00:00Z", "2026-03-12T00:00:00Z", freq="1h"),
+            pd.date_range("2026-10-30T00:00:00Z", "2026-11-05T00:00:00Z", freq="1h"),
+            pd.date_range("2026-12-23T00:00:00Z", "2027-01-03T00:00:00Z", freq="1h"),
+        ]
+        starts = pd.DatetimeIndex(sorted(set().union(*(set(span) for span in spans))))
+        frame = self.make_frame(starts)
+        now = pd.Timestamp("2027-01-05T12:00:00Z")
+        cleaned, quality = normalise_candles(
+            frame, "H1", "unit-test", now=now, minimum_candles=1
+        )
+        expected = [
+            stamp for stamp in starts
+            if _candle_in_fx_session(stamp, "H1")
+            and stamp + pd.Timedelta(hours=1) <= now
+        ]
+        self.assertEqual(list(cleaned.index), expected)
+        self.assertEqual(
+            quality.session_closed_candle_count,
+            len(starts) - len(expected),
         )
 
 

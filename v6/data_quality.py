@@ -227,13 +227,43 @@ def normalise_candles(
     invalid_count = int((~valid).sum())
     data = data.loc[valid].copy()
 
-    # Reject provider bars dated during known FX market closures. This blocks
-    # synthetic Saturday prices from being presented as live EUR/USD candles.
-    session_mask = pd.Series(
-        [_candle_in_fx_session(ts, tf) for ts in data.index],
-        index=data.index,
-        dtype=bool,
-    )
+    # Reject provider bars dated during known FX market closures. Use
+    # vectorized timezone/calendar masks rather than converting every candle
+    # through Python datetime/ZoneInfo. The rules deliberately mirror
+    # _candle_in_fx_session: New York 17:00 Friday close, Sunday 17:00 reopen,
+    # full-day holidays, and the 17:00 Christmas/New Year early closes.
+    if tf == "D1":
+        utc_dates = np.asarray(data.index.date, dtype=object)
+        utc_weekdays = data.index.dayofweek.to_numpy()
+        holiday_dates = {
+            day for day in set(utc_dates) if _is_full_fx_holiday(day)
+        }
+        holiday_mask = pd.Index(utc_dates).isin(holiday_dates)
+        session_mask = (utc_weekdays < 5) & ~holiday_mask
+    else:
+        local_index = data.index.tz_convert(_NEW_YORK)
+        local_dates = np.asarray(local_index.date, dtype=object)
+        weekdays = local_index.dayofweek.to_numpy()
+        local_minutes = (
+            local_index.hour.to_numpy() * 60 + local_index.minute.to_numpy()
+        )
+        holiday_dates = {
+            day for day in set(local_dates) if _is_full_fx_holiday(day)
+        }
+        holiday_mask = pd.Index(local_dates).isin(holiday_dates)
+        weekend_closed = (
+            (weekdays == 5)
+            | ((weekdays == 6) & (local_minutes < 17 * 60))
+            | ((weekdays == 4) & (local_minutes >= 17 * 60))
+        )
+        early_close = (
+            (local_index.month.to_numpy() == 12)
+            & np.isin(local_index.day.to_numpy(), (24, 31))
+            & (local_minutes >= 17 * 60)
+        )
+        session_mask = ~(holiday_mask | weekend_closed | early_close)
+
+    session_mask = pd.Series(session_mask, index=data.index, dtype=bool)
     session_closed_count = int((~session_mask).sum())
     data = data.loc[session_mask].copy()
     if session_closed_count:
@@ -261,9 +291,11 @@ def normalise_candles(
             reasons.append("duplicate_timestamps_removed")
         if invalid_count:
             reasons.append("invalid_ohlc_rows_removed")
-        diffs = data.index.to_series().diff().dropna()
+        interval_ns = int(delta.value)
+        elapsed_ns = np.diff(data.index.asi8)
+        gaps = elapsed_ns > interval_ns
         missing_count = int(
-            sum(max(0, int(round(diff / delta)) - 1) for diff in diffs if diff > delta)
+            np.maximum(0, np.rint(elapsed_ns[gaps] / interval_ns).astype(np.int64) - 1).sum()
         )
 
     if session_status != "open":

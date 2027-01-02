@@ -61,29 +61,61 @@ function tabFromHash(): Tab {
 
 async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
   const requestUrl = path.startsWith('/api/') ? path : API_BASE + path;
-  const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
-  const timeoutId = controller
-    ? window.setTimeout(() => controller.abort(), timeoutMs)
-    : undefined;
-  try {
-    const response = await fetch(requestUrl, {
-      headers: { Accept: 'application/json' },
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const detail = payload?.detail;
-      const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
-      throw new Error(message);
+  const startedAt = Date.now();
+  let attempt = 0;
+
+  while (true) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = timeoutMs === undefined ? undefined : timeoutMs - elapsedMs;
+    if (remainingMs !== undefined && remainingMs <= 0) {
+      throw new Error('Request timed out after ' + Math.ceil(timeoutMs / 1000) + ' seconds');
     }
-    return payload;
-  } catch (error) {
-    if (controller?.signal.aborted) {
-      throw new Error('Request timed out after ' + Math.ceil((timeoutMs || 0) / 1000) + ' seconds');
+
+    const controller = remainingMs === undefined ? undefined : new AbortController();
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), remainingMs)
+      : undefined;
+
+    try {
+      const response = await fetch(requestUrl, {
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = payload?.detail;
+        const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
+        throw new Error(message);
+      }
+      return payload;
+    } catch (error) {
+      if (controller?.signal.aborted) {
+        throw new Error('Request timed out after ' + Math.ceil((timeoutMs || 0) / 1000) + ' seconds');
+      }
+
+      // Retry once only when the browser reports an immediate transport
+      // failure. HTTP responses, backend timeouts and slow network failures
+      // are terminal. The 500ms pause remains inside the original total cap.
+      const immediateTransportFailure = (
+        timeoutMs !== undefined &&
+        path.includes('/v6/provider-evidence') &&
+        error instanceof TypeError &&
+        Date.now() - startedAt <= 2_000 &&
+        attempt === 0
+      );
+      if (immediateTransportFailure) {
+        attempt += 1;
+        const retryDelayMs = 500;
+        if (Date.now() - startedAt + retryDelayMs >= timeoutMs) {
+          throw new Error('Request timed out after ' + Math.ceil(timeoutMs / 1000) + ' seconds');
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs));
+        continue;
+      }
+      throw error;
+    } finally {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
     }
-    throw error;
-  } finally {
-    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
   }
 }
 

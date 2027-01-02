@@ -1,12 +1,12 @@
-"""Live EUR/USD prices from Twelve Data's WebSocket, shaped into forming candles.
+"""Live EUR/USD price stream and display-only forming candles.
 
-One shared connection, opened only while somebody is looking and closed when
-idle. Display only: nothing here is written to history or read by a forecast.
-Forming candles hold the prices seen since the connection opened; the chart
-replaces them with the provider's own candles on its next reload.
+One shared server-side connection is opened while at least one client is
+watching. Forming candles are memory-only, source-isolated and never forecast
+inputs. Reconnects and long event gaps start a new, explicitly partial segment.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import math
@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
-from fastapi import APIRouter
+from fastapi import APIRouter, Header, HTTPException
 
 from .data_quality import _fx_session_status
 
@@ -30,7 +30,6 @@ IDLE_SECONDS = 180
 HEARTBEAT_SECONDS = 10
 FRESH_SECONDS = 60
 SILENT_SECONDS = 120
-# A candle whose first price came later than this after its start is partial.
 PARTIAL_AFTER_SECONDS = 60
 router = APIRouter()
 
@@ -46,70 +45,150 @@ class LiveFeed:
         self._last_request = 0.0
         self._price: float | None = None
         self._event_time = 0.0
-        self._candles: dict[str, dict[str, float]] = {}
+        self._candles: dict[str, dict[str, Any]] = {}
         self._state = "idle"
+        self._stream_generation = 0
+        self._last_price_generation = 0
+        self._pending_gap = False
+        self._gap_count = 0
+        self._last_gap_at_utc: str | None = None
 
-    def handle(self, message: str) -> None:
-        """Apply one provider message. Malformed or out-of-order prices are ignored."""
+    def handle(self, message: str | bytes) -> bool:
+        """Apply a valid provider event; return True only for an accepted price."""
         try:
             body = json.loads(message)
+            if not isinstance(body, dict):
+                return False
             if body.get("event") == "subscribe-status":
-                ok = body.get("status") == "ok" and not body.get("fails")
+                success = body.get("success")
+                success_has_symbol = (
+                    not isinstance(success, list)
+                    or any(
+                        isinstance(item, dict) and item.get("symbol") == SYMBOL
+                        for item in success
+                    )
+                )
+                ok = body.get("status") == "ok" and not body.get("fails") and success_has_symbol
                 with self._lock:
                     self._state = "subscribed" if ok else "subscription_refused"
-                return
+                return False
             if body.get("event") != "price" or body.get("symbol") != SYMBOL:
-                return
+                return False
             price, stamp = float(body["price"]), float(body["timestamp"])
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return
+        except (ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError):
+            return False
+
         if not (math.isfinite(price) and price > 0 and math.isfinite(stamp) and stamp > 0):
-            return
+            return False
+
         with self._lock:
             if stamp < self._event_time:
-                return
-            self._price, self._event_time, self._state = price, stamp, "subscribed"
+                return False
+
+            # A long source-event gap can occur without a socket disconnect
+            # (for example during a quiet interval). Never silently bridge it.
+            if self._event_time > 0 and stamp - self._event_time > FRESH_SECONDS:
+                if not self._pending_gap:
+                    self._gap_count += 1
+                    self._last_gap_at_utc = _iso(stamp)
+                self._pending_gap = True
+
+            after_gap = self._pending_gap
+            self._price = price
+            self._event_time = stamp
+            self._last_price_generation = self._stream_generation
+            self._state = "subscribed"
+
             for timeframe, seconds in TIMEFRAME_SECONDS.items():
                 start = stamp - stamp % seconds
                 candle = self._candles.get(timeframe)
-                if candle is None or candle["start"] != start:
+                if after_gap or candle is None or candle["start"] != start:
+                    late_join = stamp - start > PARTIAL_AFTER_SECONDS
                     self._candles[timeframe] = {
-                        "start": start, "since": stamp, "open": price, "high": price, "low": price, "close": price,
+                        "start": start,
+                        "since": stamp,
+                        "open": price,
+                        "high": price,
+                        "low": price,
+                        "close": price,
+                        "partial": after_gap or late_join,
+                        "after_gap": after_gap,
                     }
                 else:
                     candle["high"] = max(candle["high"], price)
                     candle["low"] = min(candle["low"], price)
                     candle["close"] = price
 
+            self._pending_gap = False
+            return True
+
+    def mark_disconnected(self) -> None:
+        """Mark an observed stream interruption without fabricating prices."""
+        with self._lock:
+            if self._candles and not self._pending_gap:
+                self._pending_gap = True
+                self._gap_count += 1
+                self._last_gap_at_utc = datetime.now(timezone.utc).isoformat()
+            self._state = "reconnecting"
+
+    def mark_connection_opened(self) -> None:
+        """Start a new stream generation; an old quote is not live on this socket."""
+        with self._lock:
+            self._stream_generation += 1
+            self._state = "subscribing"
+
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         session = _fx_session_status(pd.Timestamp(now, unit="s", tz="UTC"))
         with self._lock:
             age = None if self._price is None else max(0.0, now - self._event_time)
+            price_on_current_connection = (
+                self._stream_generation > 0
+                and self._last_price_generation == self._stream_generation
+            )
+            fresh = (
+                age is not None
+                and age <= FRESH_SECONDS
+                and price_on_current_connection
+                and self._state == "subscribed"
+            )
+            candles: dict[str, dict[str, Any]] = {}
+            for timeframe, candle in self._candles.items():
+                row = {
+                    "time": _iso(candle["start"]),
+                    **{key: candle[key] for key in ("open", "high", "low", "close")},
+                }
+                if candle.get("partial"):
+                    row["partial_since"] = _iso(candle["since"])
+                    row["continuity"] = (
+                        "after_reconnect" if candle.get("after_gap") else "late_join"
+                    )
+                candles[timeframe] = row
+
             return {
-                "provider": "Twelve Data", "provider_family": "twelve_data", "symbol": SYMBOL,
+                "provider": "Twelve Data",
+                "provider_family": "twelve_data",
+                "symbol": SYMBOL,
                 "connection": self._state,
+                "stream_generation": self._stream_generation,
+                "stream_gap_count": self._gap_count,
+                "last_stream_gap_at_utc": self._last_gap_at_utc,
+                "price_received_on_connection": price_on_current_connection,
                 "market_session_status": session,
                 "price": self._price,
                 "event_time_utc": None if self._price is None else _iso(self._event_time),
                 "age_seconds": age,
-                "fresh": age is not None and age <= FRESH_SECONDS,
-                "candles": {
-                    timeframe: {
-                        "time": _iso(c["start"]),
-                        **{k: c[k] for k in ("open", "high", "low", "close")},
-                        **({"partial_since": _iso(c["since"])}
-                           if c["since"] - c["start"] > PARTIAL_AFTER_SECONDS else {}),
-                    }
-                    for timeframe, c in self._candles.items()
-                },
+                "fresh": fresh,
+                "candles": candles,
                 "display_only": True,
             }
 
     def touch(self) -> None:
-        """Record interest and start the connection thread if it is not running."""
+        """Record an active viewer and start the shared connection if needed."""
         with self._lock:
             self._last_request = time.monotonic()
+            if self._state == "dependency_missing":
+                return
             if self._thread is not None and self._thread.is_alive():
                 return
             key = os.getenv("TWELVE_DATA_KEY", "").strip()
@@ -117,7 +196,12 @@ class LiveFeed:
                 self._state = "not_configured"
                 return
             self._state = "connecting"
-            self._thread = threading.Thread(target=self._run, args=(key,), daemon=True, name="twelvedata-live")
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(key,),
+                daemon=True,
+                name="twelvedata-live",
+            )
             self._thread.start()
 
     def _wanted(self) -> bool:
@@ -125,23 +209,42 @@ class LiveFeed:
             return time.monotonic() - self._last_request < IDLE_SECONDS
 
     def _silent(self, seconds: float) -> bool:
-        """True when an open market has sent no new price for too long."""
-        return seconds > SILENT_SECONDS and _fx_session_status(pd.Timestamp.now(tz="UTC")) == "open"
+        """Detect a silent feed during the normal FX session."""
+        return (
+            seconds > SILENT_SECONDS
+            and _fx_session_status(pd.Timestamp.now(tz="UTC")) == "open"
+        )
 
     def _run(self, key: str) -> None:
-        import websocket
+        try:
+            import websocket
+        except ImportError:
+            with self._lock:
+                self._state = "dependency_missing"
+            logger.error("Twelve Data live feed unavailable: websocket-client dependency is missing")
+            return
 
         delay = 2
         while self._wanted():
             socket = None
             try:
-                # The key goes in a header so it never appears in a logged URL.
-                socket = websocket.create_connection(URL, header=[f"X-TD-APIKEY: {key}"], timeout=2)
-                socket.send(json.dumps({"action": "subscribe", "params": {"symbols": SYMBOL}}))
+                # websocket-client supports the documented X-TD-APIKEY header.
+                # Keep credentials out of URLs and application logs.
+                socket = websocket.create_connection(
+                    URL,
+                    header=[f"X-TD-APIKEY: {key}"],
+                    timeout=2,
+                )
+                self.mark_connection_opened()
+                socket.send(json.dumps({
+                    "action": "subscribe",
+                    "params": {"symbols": SYMBOL},
+                }))
                 beat = heard = time.monotonic()
+
                 while self._wanted():
                     if self._silent(time.monotonic() - heard):
-                        raise ConnectionError("silent")
+                        raise ConnectionError("price_stream_silent")
                     if time.monotonic() - beat >= HEARTBEAT_SECONDS:
                         socket.send(json.dumps({"action": "heartbeat"}))
                         beat = time.monotonic()
@@ -150,30 +253,52 @@ class LiveFeed:
                     except websocket.WebSocketTimeoutException:
                         continue
                     if not message:
-                        raise ConnectionError("closed")
-                    before = self._event_time
-                    self.handle(message)
-                    if self._event_time != before:
+                        raise ConnectionError("websocket_closed")
+                    if self.handle(message):
+                        # Same-second price updates still count as received
+                        # activity even when the provider timestamp is unchanged.
                         heard = time.monotonic()
                     delay = 2
             except Exception as exc:
-                logger.warning("Twelve Data live connection failed: %s", type(exc).__name__)
-                with self._lock:
-                    self._state = "reconnecting"
+                logger.warning(
+                    "Twelve Data live connection failed: %s",
+                    type(exc).__name__,
+                )
+                self.mark_disconnected()
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
             finally:
                 if socket is not None:
-                    socket.close()
+                    try:
+                        socket.close()
+                    except Exception:
+                        logger.debug("Twelve Data socket close failed")
+
         with self._lock:
             self._state = "idle"
             self._candles = {}
+            self._pending_gap = False
 
 
 FEED = LiveFeed()
 
 
+def _assert_live_access(token: str | None) -> None:
+    """Require the Cloudflare-to-backend shared secret on this live endpoint."""
+    expected = os.getenv("V6_SYNTHETIC_API_KEY", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="live_market_data_access_not_configured",
+        )
+    if not token or not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="live_market_data_access_denied")
+
+
 @router.get("/v6/live/twelvedata")
-def live_twelvedata() -> dict[str, Any]:
+def live_twelvedata(
+    x_v6_synthetic_key: str | None = Header(None),
+) -> dict[str, Any]:
+    _assert_live_access(x_v6_synthetic_key)
     FEED.touch()
     return FEED.snapshot()

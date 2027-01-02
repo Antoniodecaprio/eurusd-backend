@@ -59,8 +59,8 @@ from v6.runtime_guard import (
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
 
-PROVIDER_PERSISTENCE_TIMEOUT_SECONDS = 5.5
-PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS = 1.0
+PROVIDER_PERSISTENCE_TIMEOUT_SECONDS = 7.5
+PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS = 1.5
 
 
 _MEM_PROFILE_ENABLED = os.getenv("V6_MEM_PROFILE", "").strip() == "1"

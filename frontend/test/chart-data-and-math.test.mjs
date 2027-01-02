@@ -290,3 +290,33 @@ test('server forming candle replaces stale local OHLC after a reconnect gap', ()
     [1.0505, 1.0505, 1.0505, 1.0505, '2027-01-04T10:04:00+00:00'],
   );
 });
+
+
+test('a reconnect crossing a candle boundary marks the previous bar incomplete', () => {
+  const history = [{
+    time: '2027-01-04T10:00:00.000Z',
+    open: 1.0500, high: 1.0520, low: 1.0490, close: 1.0510,
+    complete: false,
+  }];
+  const next = applyTick(history, {
+    time: '2027-01-04T10:15:01Z',
+    mid: 1.0505,
+    candles: {
+      M15: {
+        time: '2027-01-04T10:15:00+00:00',
+        open: 1.0505, high: 1.0505, low: 1.0505, close: 1.0505,
+        partial_since: '2027-01-04T10:15:01+00:00',
+        continuity: 'after_reconnect',
+        previous_partial: {
+          time: '2027-01-04T10:00:00+00:00',
+          partial_since: '2027-01-04T10:13:00+00:00',
+          continuity: 'interrupted_before_close',
+        },
+      },
+    },
+  }, 'M15');
+  assert.equal(next[0].complete, true);
+  assert.equal(next[0].partialSince, '2027-01-04T10:13:00+00:00');
+  assert.equal(next[0].continuity, 'interrupted_before_close');
+  assert.equal(next[1].partialSince, '2027-01-04T10:15:01+00:00');
+});

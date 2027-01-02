@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3,
   BrainCircuit, CandlestickChart, CheckCircle2, Clock3, Database, Download,
@@ -11,6 +11,20 @@ import { API_BASE, Panel, SectionHeading, StatusTag, ageText, labelize, localTim
 import { ChartAnalysisPanel, EurUsdChart, ForecastPathChart, createV6Adapter, type ChartSourceMetadata } from './eurusd-chart';
 
 const chartAdapter = createV6Adapter();
+
+// How often the tab you are looking at re-reads its data without blanking the screen.
+// Overview and Charts run their own refresh.
+const MINUTE = 60_000;
+const QUIET_REFRESH_MS = { Forecast: 30 * MINUTE, Intelligence: 2 * MINUTE, Research: 5 * MINUTE, Macro: 5 * MINUTE, Synthetic: MINUTE, Models: 5 * MINUTE, Operations: MINUTE } as const;
+const EXTENDED_TABS = ['Macro', 'Synthetic', 'Models', 'Operations'] as const;
+
+/** Keep what is already on screen for any part of a quiet refresh that failed. */
+function keepLastGood(previous: Json | undefined, next: Json): Json {
+  if (!previous) return next;
+  const merged: Json = { ...next };
+  for (const key of Object.keys(merged)) if (merged[key] === null && previous[key]) merged[key] = previous[key];
+  return merged;
+}
 
 type Tab = 'Overview' | 'Forecast' | 'Charts' | 'Intelligence' | 'Research' | 'Macro' | 'Synthetic' | 'Models' | 'Operations';
 type Json = Record<string, any>;
@@ -114,6 +128,19 @@ function App() {
     setChartAnalysis(value);
     if (value) setUpdatedAt((previous) => ({ ...previous, Charts: new Date() }));
   }, []);
+  const [visited, setVisited] = useState<Set<Tab>>(() => new Set([tabFromHash()]));
+  if (!visited.has(activeTab)) setVisited(new Set(visited).add(activeTab));
+  const scrollPositions = useRef<Partial<Record<Tab, number>>>({});
+  const shownTab = useRef<Tab>(activeTab);
+  useEffect(() => {
+    const remember = () => { scrollPositions.current[shownTab.current] = window.scrollY; };
+    window.addEventListener('scroll', remember, { passive: true });
+    return () => window.removeEventListener('scroll', remember);
+  }, []);
+  useLayoutEffect(() => {
+    shownTab.current = activeTab;
+    window.scrollTo(0, scrollPositions.current[activeTab] ?? 0);
+  }, [activeTab]);
   const [overviewRefreshSignal, setOverviewRefreshSignal] = useState(0);
   const [apiOk, setApiOk] = useState<boolean | null>(null);
   const handleHealth = useCallback((ok: boolean | null, at: number | null) => {
@@ -154,10 +181,12 @@ function App() {
   const [modelRunErrors, setModelRunErrors] = useState<Record<string, string>>({});
   const [modelRunLoading, setModelRunLoading] = useState('');
 
-  async function loadTab(tab: Tab, force = false, researchHorizonOverride?: '24' | '72') {
+  async function loadTab(tab: Tab, force = false, researchHorizonOverride?: '24' | '72', quiet = false) {
     if (!force && data[tab]) return;
-    setLoadingTab(tab);
-    setErrors((previous) => ({ ...previous, [tab]: '' }));
+    if (!quiet) {
+      setLoadingTab(tab);
+      setErrors((previous) => ({ ...previous, [tab]: '' }));
+    }
     try {
       let result: Json = {};
       if (tab === 'Forecast') {
@@ -207,12 +236,13 @@ function App() {
         result = { runtime: runtime.data, architecture: architecture.data, quality: quality.data, errors: { runtime: runtime.error, architecture: architecture.error, quality: quality.error } };
         if (![runtime, architecture, quality].some((item) => item.data)) throw new Error([runtime, architecture, quality].map((item) => item.error).filter(Boolean).join(' · ') || 'Operations diagnostics unavailable');
       }
-      setData((previous) => ({ ...previous, [tab]: result }));
+      setData((previous) => ({ ...previous, [tab]: quiet ? keepLastGood(previous[tab], result) : result }));
+      if (quiet) setErrors((previous) => ({ ...previous, [tab]: '' }));
       setUpdatedAt((previous) => ({ ...previous, [tab]: new Date() }));
     } catch (error) {
       setErrors((previous) => ({ ...previous, [tab]: error instanceof Error ? error.message : 'Request failed' }));
     } finally {
-      setLoadingTab(null);
+      if (!quiet) setLoadingTab((current) => (current === tab ? null : current));
     }
   }
 
@@ -238,6 +268,23 @@ function App() {
     // The custom canvas component owns its source/timeframe loading lifecycle.
     if (activeTab !== 'Charts' && activeTab !== 'Overview' && !data[activeTab]) void loadTab(activeTab);
   }, [activeTab]);
+  const quietRefresh = useRef<() => void>(() => {});
+  const lastQuiet = useRef<Partial<Record<Tab, number>>>({});
+  quietRefresh.current = () => {
+    if (document.hidden || !(activeTab in QUIET_REFRESH_MS) || !data[activeTab] || loadingTab === activeTab) return;
+    const every = QUIET_REFRESH_MS[activeTab as keyof typeof QUIET_REFRESH_MS];
+    const since = Math.max(lastQuiet.current[activeTab] ?? 0, updatedAt[activeTab]?.getTime() ?? 0);
+    if (Date.now() - since < every) return;
+    lastQuiet.current[activeTab] = Date.now();
+    void loadTab(activeTab, true, undefined, true);
+  };
+  useEffect(() => { quietRefresh.current(); }, [activeTab]);
+  useEffect(() => {
+    const run = () => quietRefresh.current();
+    const timer = window.setInterval(run, 15_000);
+    document.addEventListener('visibilitychange', run);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', run); };
+  }, []);
   useEffect(() => {
     const capture = (event: Event) => {
       event.preventDefault();
@@ -413,7 +460,7 @@ function App() {
       </aside>
 
       <main className="main-content">
-        {activeTab === 'Charts' && <section className="workspace-view charts-first">
+        {visited.has('Charts') && <section className="workspace-view charts-first" hidden={activeTab !== 'Charts'}>
           <EurUsdChart adapter={chartAdapter} brand="EUR/USD V6" refreshSignal={chartRefreshSignal} onAnalysis={handleChartAnalysis} onLoading={handleChartLoading}/>
           <ChartAnalysisPanel analysis={chartAnalysis}/>
         </section>}
@@ -425,9 +472,9 @@ function App() {
         {loadingTab === activeTab && <Loading text={activeTab === 'Forecast' ? 'Running the V6 path simulation…' : 'Retrieving V6 service data…'}/>}
         {errors[activeTab] && <Problem message={errors[activeTab] || ''} onRetry={refreshActive}/>}
 
-        {activeTab === 'Overview' && <Overview refreshSignal={overviewRefreshSignal} onHealth={handleHealth} onOpen={openTab}/>}
+        {visited.has('Overview') && <div hidden={activeTab !== 'Overview'}><Overview refreshSignal={overviewRefreshSignal} onHealth={handleHealth} onOpen={openTab}/></div>}
 
-        {activeTab === 'Forecast' && <section className="workspace-view">
+        {visited.has('Forecast') && <section className="workspace-view" hidden={activeTab !== 'Forecast'}>
           <div className="control-bar"><div className="control-group"><label htmlFor="forecast-tf">TIMEFRAME</label><select id="forecast-tf" value={forecastTf} onChange={(event) => setForecastTf(event.target.value)}><option>M15</option><option>H1</option><option>H4</option><option>D1</option></select></div><div className="control-group"><label htmlFor="forecast-horizon">HORIZON</label><select id="forecast-horizon" value={forecastHorizon} onChange={(event) => setForecastHorizon(event.target.value)}><option value="24">24 bars</option><option value="48">48 bars</option><option value="72">72 bars</option><option value="120">120 bars</option></select></div><button className="button primary" onClick={() => void loadTab('Forecast', true)} disabled={loadingTab === 'Forecast'}><Activity size={15}/>Generate forecast</button></div>
           {forecast && ['closed_weekend', 'closed_holiday'].includes(forecast.market_status?.session_status) && <div className="disclaimer market-closed-notice"><Clock3 size={16}/><span>{forecast.market_status?.message || 'FX market is closed. This research forecast uses the last completed candle.'} {forecast.market_status?.last_completed_candle ? 'Last completed candle: ' + localTime(forecast.market_status.last_completed_candle) + '.' : ''}</span></div>}
           {!forecast && !loadingTab && <Empty title="No forecast loaded" body="Generate a timestamped V6 path. It uses the latest completed research-feed close and a conditional simulation, not a live broker quote."/>}
@@ -470,7 +517,7 @@ function App() {
           </>}
         </section>}
 
-        {activeTab === 'Intelligence' && <section className="workspace-view">
+        {visited.has('Intelligence') && <section className="workspace-view" hidden={activeTab !== 'Intelligence'}>
           <div className="intro-strip"><div className="intro-icon purple"><BrainCircuit size={19}/></div><div><strong>Currency intelligence and AIRE</strong><p>Cross-currency features, cached predictive output and model/scheduler telemetry.</p></div><StatusTag value={currency.status || aire?.status || 'awaiting data'}/></div>
           {!intelligence && !loadingTab && <Empty title="Intelligence data not loaded" body="Open or refresh this workspace to retrieve the persisted currency forecast and AIRE diagnostics."/>}
           {intelligence && <><SectionHeading title="Currency-derived forecast" note="Persisted forecast from the scheduled model fit"/>
@@ -571,7 +618,7 @@ function App() {
           <div className="disclaimer"><AlertTriangle size={16}/><span>The currency model reports that its probability is not calibrated. Cross-pair returns are correlated exposures, not independent votes. Macroeconomic series are not automatically treated as point-in-time data.</span></div>
         </section>}
 
-        {activeTab === 'Research' && <section className="workspace-view">
+        {visited.has('Research') && <section className="workspace-view" hidden={activeTab !== 'Research'}>
           <div className="intro-strip"><div className="intro-icon amber"><FlaskConical size={19}/></div><div><strong>Forecast Arena</strong><p>Model rankings are separated by forecast horizon. Overlapping outcomes are not counted as independent evidence.</p></div><StatusTag value={research?.leaderboard?.champion_status || 'not loaded'}/></div>
           <div className="control-bar arena-horizon-control">
             <div className="control-group"><label htmlFor="arena-horizon">H1 FORECAST HORIZON</label><select id="arena-horizon" value={researchHorizon} onChange={(event) => {
@@ -640,7 +687,7 @@ function App() {
           <div className="disclaimer"><ShieldCheck size={16}/><span>Six-hour forecast vintages overlap. The 24- and 72-bar horizons use separate records and weights; independent outcomes are selected within each exact target horizon. A lower score alone does not establish statistical significance or future profitability.</span></div>
         </section>}
 
-        {(['Macro', 'Synthetic', 'Models', 'Operations'] as Tab[]).includes(activeTab) && <ExtendedWorkspace tab={activeTab as 'Macro' | 'Synthetic' | 'Models' | 'Operations'} data={data[activeTab] || {}} runs={modelRuns} runErrors={modelRunErrors} loadingKey={modelRunLoading} onRun={runModelCheck}/>}
+        {EXTENDED_TABS.filter((tab) => visited.has(tab)).map((tab) => <div key={tab} hidden={activeTab !== tab}><ExtendedWorkspace tab={tab} data={data[tab] || {}} runs={modelRuns} runErrors={modelRunErrors} loadingKey={modelRunLoading} onRun={runModelCheck}/></div>)}
 
         <footer className="app-footer"><span>EUR/USD V6 · CLOUDFLARE FRONTEND</span><span>{API_BASE}</span><span>Prices in research-feed terms · Kampala time (EAT)</span></footer>
       </main>

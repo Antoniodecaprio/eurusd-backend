@@ -56,7 +56,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   const [reload, setReload] = useState(0);
   const [server, setServer] = useState<Forecast | null>(null);
   const [events, setEvents] = useState<ChartEvent[]>([]);
-  const [live, setLive] = useState(false);
+  const [live, setLive] = useState(true);
   const [liveStatus, setLiveStatus] = useState('');
   const [quote, setQuote] = useState<{ bid?: number; ask?: number } | null>(null);
   const [replay, setReplay] = useState<number | null>(null);  // candle index, null = now
@@ -155,6 +155,27 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     };
   }, [adapter, source, route, historyMode, tf, key, reload, refreshSignal, onAnalysis, onLoading]);
 
+  // Pick up newly completed candles without blanking the chart or losing the zoom.
+  const current = useRef(data);
+  current.current = data;
+  useEffect(() => {
+    const abort = new AbortController();
+    const timer = window.setInterval(() => {
+      // offsetParent is null while another tab is showing.
+      if (document.hidden || !canvas.current?.offsetParent || current.current.key !== key) return;
+      adapter.getCandles(source, tf, abort.signal, route, historyMode).then((rows) => {
+        const old = current.current;
+        if (abort.signal.aborted || old.key !== key || !rows.length) return;
+        const sourceMetadata = (rows as CandleSeries).metadata;
+        const dropped = Math.max(0, old.candles.findIndex((c) => c.time === rows[0].time));
+        setData({ key, candles: rows, metadata: sourceMetadata });
+        onAnalysis?.(sourceMetadata ?? null);
+        setView((v) => ({ ...v, end: v.end >= old.candles.length - 1 ? v.end + rows.length - old.candles.length : v.end - dropped }));
+      }).catch(() => { /* keep the chart already on screen */ });
+    }, 5 * 60_000);
+    return () => { window.clearInterval(timer); abort.abort(); };
+  }, [adapter, source, route, historyMode, tf, key, onAnalysis]);
+
   // optional server forecast and events
   useEffect(() => {
     const abort = new AbortController(); setServer(null);
@@ -171,7 +192,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
   useEffect(() => {
     if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
-      if (live && !liveCompatible) setLiveStatus('Live updates are disabled for the selected historical component-BID series');
+      if (live && !liveCompatible) setLiveStatus(source === 'currency_derived' ? 'Live updates are disabled for the selected historical component-BID series' : 'No live quote stream for this source yet');
       else if (!live) setLiveStatus('');
       return;
     }

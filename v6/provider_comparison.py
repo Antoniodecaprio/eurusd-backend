@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -32,7 +33,7 @@ YAHOO_INTERVALS = {
 TIMEFRAME_PIPS = 0.0001
 # Keep API responses manageable on mobile while retaining full-series comparison.
 MAX_RETURNED_OBSERVATIONS = 200
-PROVIDER_FETCH_TIMEOUT_SECONDS = 25.0
+PROVIDER_FETCH_TIMEOUT_SECONDS = 15.0
 # Provisional research thresholds, not universal market-quality standards.
 # Keep the observed deviation visible even when it exceeds this tolerance.
 PROVIDER_DEVIATION_TOLERANCE_PIPS = {"M15": 0.5, "H1": 1.0, "H4": 1.5, "D1": 2.0}
@@ -166,10 +167,12 @@ def _pairwise_series_metrics(
     common: list[str],
     tolerance_pips: float,
 ) -> dict[str, Any]:
-    """Summarise full aligned OHLC differences without merging source prices.
+    """Summarise exact aligned OHLC differences without merging provider prices.
 
-    Signed differences use left provider minus right provider. Percentiles use
-    the nearest-rank empirical definition, keeping the result deterministic.
+    Vectorised arrays preserve the original nearest-rank p90 and even-sample
+    median definitions while avoiding repeated Python dictionaries for every
+    candle. This matters when the audit compares several thousand observations
+    across multiple provider pairs on a memory-constrained staging instance.
     """
     if not common:
         return {
@@ -178,53 +181,62 @@ def _pairwise_series_metrics(
             "largest_ohlc_divergences": {},
         }
 
+    timestamps = list(common)
+    n = len(timestamps)
     ohlc_metrics: dict[str, dict[str, float]] = {}
     largest: dict[str, list[dict[str, Any]]] = {}
-    by_field: dict[str, list[dict[str, Any]]] = {}
-    for field in ("open", "high", "low", "close"):
-        samples = []
-        for timestamp in common:
-            signed = (
-                left_rows[timestamp][field] - right_rows[timestamp][field]
-            ) / TIMEFRAME_PIPS
-            samples.append({
-                "candle_open_utc": timestamp,
-                "signed_difference_pips": float(signed),
-                "absolute_difference_pips": float(abs(signed)),
-            })
-        absolute = sorted(item["absolute_difference_pips"] for item in samples)
-        n = len(absolute)
-        median = (
-            absolute[n // 2] if n % 2
-            else (absolute[n // 2 - 1] + absolute[n // 2]) / 2.0
-        )
-        p90 = absolute[max(0, min(n - 1, int((0.90 * n + 0.999999999)) - 1))]
-        ohlc_metrics[field] = {
-            "mean_signed_difference_pips": float(
-                sum(item["signed_difference_pips"] for item in samples) / n
-            ),
-            "mean_absolute_difference_pips": float(sum(absolute) / n),
-            "median_absolute_difference_pips": float(median),
-            "p90_absolute_difference_pips": float(p90),
-            "max_absolute_difference_pips": float(absolute[-1]),
-        }
-        by_field[field] = samples
-        largest[field] = sorted(
-            samples,
-            key=lambda item: item["absolute_difference_pips"],
-            reverse=True,
-        )[:3]
+    close_absolute: np.ndarray | None = None
 
-    close_samples = by_field["close"]
+    for field in ("open", "high", "low", "close"):
+        left_values = np.fromiter(
+            (left_rows[timestamp][field] for timestamp in timestamps),
+            dtype=np.float64,
+            count=n,
+        )
+        right_values = np.fromiter(
+            (right_rows[timestamp][field] for timestamp in timestamps),
+            dtype=np.float64,
+            count=n,
+        )
+        signed = (left_values - right_values) / TIMEFRAME_PIPS
+        absolute = np.abs(signed)
+        ordered_absolute = np.sort(absolute)
+
+        median = float(
+            (ordered_absolute[n // 2 - 1] + ordered_absolute[n // 2]) / 2.0
+            if n % 2 == 0
+            else ordered_absolute[n // 2]
+        )
+        p90_index = max(0, min(n - 1, int(np.ceil(0.90 * n)) - 1))
+        ohlc_metrics[field] = {
+            "mean_signed_difference_pips": float(np.mean(signed)),
+            "mean_absolute_difference_pips": float(np.mean(absolute)),
+            "median_absolute_difference_pips": median,
+            "p90_absolute_difference_pips": float(ordered_absolute[p90_index]),
+            "max_absolute_difference_pips": float(ordered_absolute[-1]),
+        }
+
+        # Stable ordering preserves the previous behavior for tied divergences:
+        # the earliest matching candle remains first.
+        top_indices = np.argsort(-absolute, kind="stable")[:3]
+        largest[field] = [
+            {
+                "candle_open_utc": timestamps[int(index)],
+                "signed_difference_pips": float(signed[index]),
+                "absolute_difference_pips": float(absolute[index]),
+            }
+            for index in top_indices
+        ]
+        if field == "close":
+            close_absolute = absolute
+
+    assert close_absolute is not None
+    above = int(np.count_nonzero(close_absolute > tolerance_pips))
     close_metrics = dict(ohlc_metrics["close"])
-    above = sum(
-        item["absolute_difference_pips"] > tolerance_pips
-        for item in close_samples
-    )
     close_metrics.update({
         "deviation_tolerance_pips": float(tolerance_pips),
-        "above_tolerance_count": int(above),
-        "above_tolerance_pct": float(100.0 * above / len(close_samples)),
+        "above_tolerance_count": above,
+        "above_tolerance_pct": float(100.0 * above / n),
         "difference_convention": "left provider minus right provider",
     })
     return {
@@ -232,7 +244,6 @@ def _pairwise_series_metrics(
         "ohlc_difference_metrics": ohlc_metrics,
         "largest_ohlc_divergences": largest,
     }
-
 
 def compare_provider_frames(twelve_frame: pd.DataFrame | None,
                             yahoo_frame: pd.DataFrame | None,

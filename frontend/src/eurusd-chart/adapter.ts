@@ -164,30 +164,89 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
     // Component BID-OHLC history is a distinct archive and never accepts BiQuote ticks.
     subscribeTicks(source, onTick, onStatus, route = 'GBP', metadata?: ChartSourceMetadata) {
       if (source === 'twelve_data') {
-        let stopped = false, timer = 0, last = '';
+        let stopped = false, timer = 0, requestId = 0;
+        let activeRequest: AbortController | null = null;
         const poll = async () => {
+          if (stopped || document.hidden) return;
+          const id = ++requestId;
+          const controller = new AbortController();
+          activeRequest = controller;
           try {
-            const body = await getJson(`${base}/v6/live/twelvedata`);
-            if (stopped) return;
+            const body = await getJson(base + '/v6/live/twelvedata', controller.signal);
+            if (stopped || document.hidden || id !== requestId) return;
+            const price = Number(body.price);
+            const ageSeconds = Number(body.age_seconds);
+            const ageText = Number.isFinite(ageSeconds)
+              ? (ageSeconds < 60 ? Math.round(ageSeconds) + ' s ago' : Math.round(ageSeconds / 60) + ' min ago')
+              : 'age unknown';
             const closed = String(body.market_session_status ?? '').startsWith('closed');
-            const where = closed ? ' outside normal trading hours; forecasts do not use it' : '';
-            if (Number(body.price) > 0 && body.event_time_utc) {
-              onStatus((body.fresh ? `Live Twelve Data price, ${Math.max(0, Math.round(Number(body.age_seconds)))} s ago` : `Last Twelve Data price ${Math.round(Number(body.age_seconds) / 60)} min ago`) + where);
-              const key = `${body.event_time_utc}|${body.price}`;
+            const where = closed ? ' outside normal spot-FX hours; display/research only' : '';
+            const connection = String(body.connection ?? 'unknown');
+            const currentFreshPrice = connection === 'subscribed'
+              && body.fresh === true
+              && body.price_received_on_connection === true
+              && price > 0
+              && Boolean(body.event_time_utc);
+
+            if (currentFreshPrice) {
+              onStatus('Live Twelve Data price, ' + ageText + where);
+              const key = String(body.stream_generation ?? 0) + '|' + body.event_time_utc + '|' + body.price;
               if (key !== last) {
                 last = key;
-                onTick({ time: body.event_time_utc, mid: Number(body.price), providerFamily: 'twelve_data', candles: body.candles });
+                onTick({
+                  time: body.event_time_utc,
+                  mid: price,
+                  providerFamily: 'twelve_data',
+                  candles: body.candles,
+                });
               }
-            } else onStatus(body.connection === 'subscription_refused' ? 'Twelve Data refused the live subscription'
-              : body.connection === 'not_configured' ? 'Twelve Data key is not set on the server'
-              : 'Waiting for the first Twelve Data price' + where);
+            } else if (connection === 'subscription_refused') {
+              onStatus('Twelve Data refused the EUR/USD subscription' + where);
+            } else if (connection === 'not_configured') {
+              onStatus('Twelve Data key is not configured on the server');
+            } else if (connection === 'dependency_missing') {
+              onStatus('Live feed unavailable: server WebSocket dependency is missing');
+            } else if (connection === 'reconnecting') {
+              onStatus('Reconnecting to Twelve Data; last quote ' + ageText + where);
+            } else if (price > 0 && body.event_time_utc) {
+              onStatus(connection + '; waiting for a fresh quote on this connection; last quote ' + ageText + where);
+            } else {
+              onStatus(connection === 'subscribing'
+                ? 'Twelve Data connected; awaiting subscription and first price'
+                : connection === 'connecting'
+                  ? 'Connecting to Twelve Data'
+                  : 'Waiting for the first Twelve Data price' + where);
+            }
           } catch (error) {
-            if (!stopped) onStatus(error instanceof Error ? error.message : 'Live price unavailable');
+            if (!stopped && !document.hidden && id === requestId && !controller.signal.aborted) {
+              onStatus(error instanceof Error ? error.message : 'Live price unavailable');
+            }
+          } finally {
+            if (activeRequest === controller) activeRequest = null;
+            if (!stopped && !document.hidden && id === requestId) {
+              timer = window.setTimeout(poll, 2000);
+            }
           }
-          if (!stopped) timer = window.setTimeout(poll, document.hidden ? 60000 : 2000);
         };
-        void poll();
-        return () => { stopped = true; window.clearTimeout(timer); };
+        const onVisibilityChange = () => {
+          window.clearTimeout(timer);
+          if (document.hidden) {
+            requestId += 1;
+            activeRequest?.abort();
+            activeRequest = null;
+          } else {
+            void poll();
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        if (!document.hidden) void poll();
+        return () => {
+          stopped = true;
+          requestId += 1;
+          window.clearTimeout(timer);
+          activeRequest?.abort();
+          document.removeEventListener('visibilitychange', onVisibilityChange);
+        };
       }
       if (source !== 'currency_derived') {
         onStatus('Dukascopy history only; no live tick stream');

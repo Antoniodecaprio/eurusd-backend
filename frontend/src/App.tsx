@@ -91,7 +91,7 @@ async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
       return payload;
     } catch (error) {
       if (controller?.signal.aborted) {
-        throw new Error('Request timed out after ' + Math.ceil((timeoutMs || 0) / 1000) + ' seconds');
+        throw new Error('Request timed out after ' + Math.ceil(totalTimeoutMs / 1000) + ' seconds');
       }
 
       // Retry once only when the browser reports an immediate transport
@@ -108,7 +108,7 @@ async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
         attempt += 1;
         const retryDelayMs = 500;
         if (Date.now() - startedAt + retryDelayMs >= totalTimeoutMs) {
-          throw new Error('Request timed out after ' + Math.ceil(timeoutMs / 1000) + ' seconds');
+          throw new Error('Request timed out after ' + Math.ceil(totalTimeoutMs / 1000) + ' seconds');
         }
         await new Promise((resolve) => window.setTimeout(resolve, retryDelayMs));
         continue;

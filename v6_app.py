@@ -3,7 +3,7 @@
 The V6 staging API exposes market-data readiness, timestamped research forecast
 paths and historical walk-forward diagnostics. It does not execute trades.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone, timedelta
 from typing import Any
 import logging
@@ -58,6 +58,10 @@ from v6.runtime_guard import (
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("eurusd_v6")
+
+PROVIDER_PERSISTENCE_TIMEOUT_SECONDS = 9.5
+PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS = 1.5
+
 
 _MEM_PROFILE_ENABLED = os.getenv("V6_MEM_PROFILE", "").strip() == "1"
 _MEM_PROFILED_STAGES: set[str] = set()
@@ -1211,20 +1215,22 @@ def arima_backtest(
 
 
 def _persist_provider_evidence(result: dict[str, Any]) -> float:
-    """Persist provider snapshots concurrently with a strict per-request budget."""
+    """Persist provider snapshots concurrently under a strict total deadline."""
     started = time.perf_counter()
     try:
         from v6.intelligence.data_fabric import build_provider_data_snapshots, snapshot_payload
         from v6.intelligence.store import IntelligenceStore
+
         snapshots = build_provider_data_snapshots(result)
-        # Three PostgREST writes may be needed per provider snapshot. A 3s
-        # timeout per write bounds each provider's persistence to about 9s.
-        memory = IntelligenceStore(request_timeout=3)
+        memory = IntelligenceStore(
+            request_timeout=PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS
+        )
     except Exception as exc:
         logger.exception("Provider evidence memory persistence unavailable")
         result["intelligence_memory_status"] = "unavailable"
         result["intelligence_memory_error"] = type(exc).__name__
         return (time.perf_counter() - started) * 1000.0
+
     result["_intelligence_snapshot_ids"] = []
     expected_provider_count = len(
         result.get("configured_providers") or (result.get("providers") or {})
@@ -1242,35 +1248,98 @@ def _persist_provider_evidence(result: dict[str, Any]) -> float:
             state = "persisted" if saved else "already_present_or_not_confirmed"
             return name, {"snapshot_id": snapshot.snapshot_id, "status": state}
         except Exception as exc:
-            return name, {"snapshot_id": snapshot.snapshot_id,
-                          "status": "failed", "error": type(exc).__name__}
+            return name, {
+                "snapshot_id": snapshot.snapshot_id,
+                "status": "failed",
+                "error": type(exc).__name__,
+            }
 
+    # All observed providers are submitted together. With a short per-request
+    # network timeout, this avoids serial two-provider batches extending the
+    # foreground endpoint by 20–35 seconds on Supabase latency spikes.
+    pool = ThreadPoolExecutor(
+        max_workers=min(6, len(snapshots)),
+        thread_name_prefix="provider-persist",
+    )
+    futures = {
+        pool.submit(persist_one, name, snapshot): name
+        for name, snapshot in snapshots.items()
+    }
+    done, pending = wait(
+        list(futures),
+        timeout=PROVIDER_PERSISTENCE_TIMEOUT_SECONDS,
+    )
     detail: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=min(2, len(snapshots)),
-                            thread_name_prefix="provider-persist") as pool:
-        futures = [pool.submit(persist_one, name, snapshot)
-                   for name, snapshot in snapshots.items()]
-        for future in as_completed(futures):
-            name, outcome = future.result()
-            detail[name] = outcome
-            if outcome["status"] in {"persisted", "already_present_or_not_confirmed"}:
-                result["_intelligence_snapshot_ids"].append(outcome["snapshot_id"])
+    snapshot_by_name = snapshots
 
-    failed = sum(item["status"] == "failed" for item in detail.values())
+    for future in done:
+        name = futures[future]
+        try:
+            _, outcome = future.result()
+        except Exception as exc:
+            outcome = {
+                "snapshot_id": snapshot_by_name[name].snapshot_id,
+                "status": "failed",
+                "error": type(exc).__name__,
+            }
+        detail[name] = outcome
+        if outcome["status"] in {"persisted", "already_present_or_not_confirmed"}:
+            result["_intelligence_snapshot_ids"].append(outcome["snapshot_id"])
+
+    for future in pending:
+        name = futures[future]
+        cancelled = future.cancel()
+        detail[name] = {
+            "snapshot_id": snapshot_by_name[name].snapshot_id,
+            "status": "timeout" if cancelled else "pending",
+            "error": "provider_snapshot_persistence_deadline_exceeded",
+            "deadline_seconds": PROVIDER_PERSISTENCE_TIMEOUT_SECONDS,
+        }
+
+        if not cancelled:
+            def log_late_completion(completed, provider_name=name):
+                try:
+                    _, outcome = completed.result()
+                    logger.info(
+                        "v6_provider_snapshot_persistence_late_complete "
+                        "provider=%s snapshot_id=%s status=%s",
+                        provider_name,
+                        outcome.get("snapshot_id"),
+                        outcome.get("status"),
+                    )
+                except Exception:
+                    logger.exception(
+                        "Late provider snapshot persistence failed provider=%s",
+                        provider_name,
+                    )
+            future.add_done_callback(log_late_completion)
+
+    # Running requests have their own bounded connect/read timeout and are
+    # allowed to finish safely; the API request itself never waits beyond the
+    # total persistence deadline. Snapshot writes are idempotent.
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    failed = sum(item["status"] in {"failed", "timeout"} for item in detail.values())
+    pending_count = sum(item["status"] == "pending" for item in detail.values())
     saved = sum(item["status"] == "persisted" for item in detail.values())
     overall = (
         "unavailable" if failed == len(detail)
-        else "partial" if failed
+        else "partial" if failed or pending_count
         else "persisted" if saved == len(detail)
         else "already_present_or_not_confirmed"
     )
     result["intelligence_memory_status"] = overall
     result["intelligence_memory_detail"] = {
-        "providers": detail, "observed_provider_count": len(detail),
+        "providers": detail,
+        "observed_provider_count": len(detail),
         "expected_providers": expected_provider_count,
-        "partial_observations": len(detail) < expected_provider_count,
-        "request_timeout_seconds": 3,
-        "persistence_mode": "parallel_provider_snapshots",
+        "partial_observations": (
+            len(detail) < expected_provider_count or bool(failed) or bool(pending_count)
+        ),
+        "request_timeout_seconds": PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS,
+        "persistence_deadline_seconds": PROVIDER_PERSISTENCE_TIMEOUT_SECONDS,
+        "pending_provider_count": pending_count,
+        "persistence_mode": "bounded_parallel_provider_snapshots",
     }
     return (time.perf_counter() - started) * 1000.0
 
@@ -1303,7 +1372,7 @@ def provider_evidence(
                 for name, timing in (result.get("provider_fetch_timings") or {}).items()
             },
         }
-        total_ms = (time.perf_counter() - request_started) * 1000.0 if "request_started" in locals() else fetch_ms + persistence_ms
+        total_ms = (time.perf_counter() - request_started) * 1000.0
         logger.info(
             "v6_provider_evidence_complete timeframe=%s total_ms=%.1f fetch_ms=%.1f persistence_ms=%.1f "
             "retrieval_state=%s comparison_status=%s matched_candles=%s twelve_status=%s twelve_count=%s "

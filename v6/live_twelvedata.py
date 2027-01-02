@@ -97,7 +97,8 @@ class LiveFeed:
                 return False
 
             # Long gaps can occur without a socket close (e.g. a quiet interval).
-            if self._event_time > 0 and stamp - self._event_time > FRESH_SECONDS:
+            previous_event_time = self._event_time
+            if previous_event_time > 0 and stamp - previous_event_time > FRESH_SECONDS:
                 self._flag_gap_locked(stamp)
 
             after_gap = self._pending_gap
@@ -114,7 +115,7 @@ class LiveFeed:
                     # observation was close enough to its boundary. Otherwise
                     # preserve the fact that its final segment was unobserved.
                     old_end = candle["start"] + seconds
-                    if stamp - old_end >= 0 and self._event_time - old_end < -FRESH_SECONDS:
+                    if stamp - old_end >= 0 and previous_event_time < old_end - FRESH_SECONDS:
                         candle["partial"] = True
                         candle["interrupted"] = True
 

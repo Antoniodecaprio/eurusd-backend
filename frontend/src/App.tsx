@@ -59,16 +59,32 @@ function tabFromHash(): Tab {
   return NAV.find((item) => item.name.toLowerCase() === candidate)?.name || 'Overview';
 }
 
-async function requestJson(path: string): Promise<Json> {
+async function requestJson(path: string, timeoutMs?: number): Promise<Json> {
   const requestUrl = path.startsWith('/api/') ? path : API_BASE + path;
-  const response = await fetch(requestUrl, { headers: { Accept: 'application/json' } });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const detail = payload?.detail;
-    const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
-    throw new Error(message);
+  const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : undefined;
+  const timeoutId = controller
+    ? window.setTimeout(() => controller.abort(), timeoutMs)
+    : undefined;
+  try {
+    const response = await fetch(requestUrl, {
+      headers: { Accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = payload?.detail;
+      const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : 'HTTP ' + response.status;
+      throw new Error(message);
+    }
+    return payload;
+  } catch (error) {
+    if (controller?.signal.aborted) {
+      throw new Error('Request timed out after ' + Math.ceil((timeoutMs || 0) / 1000) + ' seconds');
+    }
+    throw error;
+  } finally {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
   }
-  return payload;
 }
 
 async function safeRequest(path: string): Promise<SafeResult> {
@@ -317,7 +333,7 @@ function App() {
     setModelRunLoading(key);
     setModelRunErrors((previous) => ({ ...previous, [key]: '' }));
     try {
-      let result = await requestJson(path);
+      let result = await requestJson(path, key === 'providerEvidence' ? 30_000 : undefined);
       if (key === 'msm') {
         let attempts = 0;
         while (['queued', 'computing'].includes(String(result.status)) && attempts < 24) {

@@ -150,3 +150,19 @@ def test_live_endpoint_fails_closed_when_shared_secret_is_missing(monkeypatch):
     with pytest.raises(HTTPException) as missing:
         _assert_live_access("anything")
     assert missing.value.status_code == 503
+
+
+def test_prior_candle_is_marked_partial_when_reconnect_crosses_its_boundary():
+    feed = LiveFeed()
+    feed.mark_connection_opened()
+    feed.handle(price(1.0500, at("2027-01-04T10:13:00")))
+    feed.mark_disconnected()
+    feed.mark_connection_opened()
+    feed.handle(price(1.0505, at("2027-01-04T10:15:01")))
+
+    m15 = feed.snapshot(now=at("2027-01-04T10:15:02"))["candles"]["M15"]
+    assert m15["previous_partial"] == {
+        "time": "2027-01-04T10:00:00+00:00",
+        "partial_since": "2027-01-04T10:13:00+00:00",
+        "continuity": "interrupted_before_close",
+    }

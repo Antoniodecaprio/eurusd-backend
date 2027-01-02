@@ -106,6 +106,71 @@ class ProviderPersistenceDeadlineTests(unittest.TestCase):
         )
         self.assertTrue(finished.wait(1.0))
 
+    def test_snapshot_store_uses_measured_request_timeout_and_budget(self):
+        snapshot = SimpleNamespace(snapshot_id="snapshot-read-timeout-test")
+        result = {
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "configured_providers": ["Twelve Data"],
+            "providers": {},
+            "_source_snapshots": {"Twelve Data": [{"close": 1.1}]},
+        }
+        with (
+            patch(
+                "v6.intelligence.data_fabric.build_provider_data_snapshots",
+                return_value={"Twelve Data": snapshot},
+            ),
+            patch(
+                "v6.intelligence.data_fabric.snapshot_payload",
+                return_value={"snapshot_id": snapshot.snapshot_id},
+            ),
+            patch("v6.intelligence.store.IntelligenceStore") as store_class,
+        ):
+            store_class.return_value.save_snapshot.return_value = True
+            v6_app._persist_provider_evidence(result)
+
+        store_class.assert_called_once_with(request_timeout=1.5)
+        self.assertEqual(v6_app.PROVIDER_PERSISTENCE_REQUEST_TIMEOUT_SECONDS, 1.5)
+        self.assertEqual(v6_app.PROVIDER_PERSISTENCE_TIMEOUT_SECONDS, 7.5)
+        self.assertEqual(result["intelligence_memory_status"], "persisted")
+
+    def test_large_snapshot_write_can_finish_above_old_one_second_cap(self):
+        finished = threading.Event()
+        snapshot = SimpleNamespace(snapshot_id="snapshot-380kb-test")
+
+        def simulated_large_write(_payload):
+            # Supabase's successful historical 380 KB chunk POST was measured
+            # at about 960ms at the gateway, before the additional client
+            # network round trip. The old 1.0s timeout was too marginal.
+            time.sleep(1.15)
+            finished.set()
+            return True
+
+        result = {
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "configured_providers": ["Twelve Data"],
+            "providers": {},
+            "_source_snapshots": {"Twelve Data": [{"close": 1.1}]},
+        }
+        with (
+            patch(
+                "v6.intelligence.data_fabric.build_provider_data_snapshots",
+                return_value={"Twelve Data": snapshot},
+            ),
+            patch(
+                "v6.intelligence.data_fabric.snapshot_payload",
+                return_value={"snapshot_id": snapshot.snapshot_id},
+            ),
+            patch("v6.intelligence.store.IntelligenceStore") as store_class,
+        ):
+            store_class.return_value.save_snapshot.side_effect = simulated_large_write
+            v6_app._persist_provider_evidence(result)
+
+        store_class.assert_called_once_with(request_timeout=1.5)
+        self.assertEqual(result["intelligence_memory_status"], "persisted")
+        self.assertTrue(finished.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

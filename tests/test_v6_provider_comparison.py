@@ -413,6 +413,32 @@ class ProviderComparisonTests(unittest.TestCase):
 
     @patch("v6.provider_comparison._fetch_yahoo")
     @patch("v6.provider_comparison._fetch_twelve")
+    def test_provider_evidence_global_deadline_preserves_completed_sources(self, twelve, yahoo):
+        starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
+        twelve.return_value = self.frame(starts)
+        def slow_yahoo(*args):
+            time.sleep(0.20)
+            return self.frame(starts, [1.1001] * 4)
+        yahoo.side_effect = slow_yahoo
+
+        with patch("v6.provider_comparison.PROVIDER_FETCH_TIMEOUT_SECONDS", 0.05):
+            started = time.perf_counter()
+            result = fetch_provider_evidence(
+                "H1", now=pd.Timestamp("2026-11-27T13:00:00Z")
+            )
+            elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.75)
+        self.assertEqual(result["providers"]["Twelve Data"]["status"], "available")
+        self.assertEqual(result["providers"]["Yahoo Finance"]["status"], "timeout")
+        self.assertEqual(result["retrieval_state"], "partial")
+        self.assertIn("deadline", result["providers"]["Yahoo Finance"]["error"])
+        # Let the deliberately slow stand-in finish so the test leaves no
+        # long-running worker behind.
+        time.sleep(0.20)
+
+    @patch("v6.provider_comparison._fetch_yahoo")
+    @patch("v6.provider_comparison._fetch_twelve")
     def test_yahoo_http_error_preserves_twelve_data_as_partial(self, twelve, yahoo):
         starts = pd.date_range("2026-11-27T08:00:00Z", periods=4, freq="1h")
         twelve.return_value = self.frame(starts)

@@ -86,10 +86,14 @@ class LiveFeed:
             if body.get("event") != "price" or body.get("symbol") != SYMBOL:
                 return False
             price, stamp = float(body["price"]), float(body["timestamp"])
-        except (ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return False
 
         if not (math.isfinite(price) and price > 0 and math.isfinite(stamp) and stamp > 0):
+            return False
+        try:
+            datetime.fromtimestamp(stamp, timezone.utc)
+        except (OverflowError, OSError, ValueError):
             return False
 
         with self._lock:

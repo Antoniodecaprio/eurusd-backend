@@ -1,0 +1,61 @@
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import v6_app
+
+
+class ProviderPersistenceDeadlineTests(unittest.TestCase):
+    def test_slow_snapshot_write_is_marked_pending_without_blocking_request(self):
+        finished = threading.Event()
+        snapshot = SimpleNamespace(snapshot_id="snapshot-test-1")
+
+        def slow_save(_payload):
+            time.sleep(0.15)
+            finished.set()
+            return True
+
+        result = {
+            "symbol": "EUR/USD",
+            "timeframe": "H1",
+            "configured_providers": ["Twelve Data"],
+            "providers": {},
+            "_source_snapshots": {"Twelve Data": [{"close": 1.1}]},
+        }
+
+        with (
+            patch(
+                "v6.intelligence.data_fabric.build_provider_data_snapshots",
+                return_value={"Twelve Data": snapshot},
+            ),
+            patch(
+                "v6.intelligence.data_fabric.snapshot_payload",
+                return_value={"snapshot_id": snapshot.snapshot_id},
+            ),
+            patch("v6.intelligence.store.IntelligenceStore") as store_class,
+            patch.object(v6_app, "PROVIDER_PERSISTENCE_TIMEOUT_SECONDS", 0.02),
+        ):
+            store_class.return_value.save_snapshot.side_effect = slow_save
+            started = time.perf_counter()
+            elapsed_ms = v6_app._persist_provider_evidence(result)
+            elapsed_seconds = time.perf_counter() - started
+
+        self.assertLess(elapsed_seconds, 0.25)
+        self.assertGreaterEqual(elapsed_ms, 0)
+        self.assertEqual(result["intelligence_memory_status"], "partial")
+        self.assertEqual(
+            result["intelligence_memory_detail"]["providers"]["Twelve Data"]["status"],
+            "pending",
+        )
+        self.assertEqual(
+            result["intelligence_memory_detail"]["pending_provider_count"], 1
+        )
+        # The write is allowed to finish after the bounded API wait. This keeps
+        # the snapshot durable without making the client wait for slow storage.
+        self.assertTrue(finished.wait(1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

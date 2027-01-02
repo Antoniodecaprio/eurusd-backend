@@ -48,7 +48,11 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
     };
     return [...candles.slice(0, -1), {
       ...last,
-      close: m, high: Math.max(last.high, m, seen?.high ?? m), low: Math.min(last.low, m, seen?.low ?? m),
+      open: seen ? seen.open : last.open,
+      close: m,
+      high: seen ? Math.max(seen.high, m) : Math.max(last.high, m),
+      low: seen ? Math.min(seen.low, m) : Math.min(last.low, m),
+      partialSince: seen ? seen.partial_since : last.partialSince,
       // Never invent the opening BID/ASK of an already-started historical
       // candle when that side path was not present in the source archive.
       bid: hasHistoricalSidePath ? updateSide(bid, last.bid) : undefined,

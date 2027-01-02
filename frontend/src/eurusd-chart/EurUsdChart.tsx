@@ -185,11 +185,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   }, [adapter, source, tf, reload, refreshSignal]);
 
   // Only the BiQuote-built bid/ask candle mode accepts matching BiQuote live quotes.
-  const liveCompatible = source === 'currency_derived'
+  const liveCompatible = (source === 'twelve_data' && metadata?.provider_family === 'twelve_data') || (source === 'currency_derived'
     && historyMode === 'biquote'
     && metadata?.provider_family === 'currency_derived_biquote'
     && metadata?.route === route
-    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
+    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc');
   useEffect(() => {
     if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
       if (live && !liveCompatible) setLiveStatus(source === 'currency_derived' ? 'Live updates are disabled for the selected historical component-BID series' : 'No live quote stream for this source yet');
@@ -199,12 +199,18 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     return adapter.subscribeTicks(source, (t) => {
       // A final client-side guard prevents cross-route or cross-price-basis ticks
       // from ever mutating the selected historical OHLC series.
-      if (t.providerFamily !== 'biquote' || t.route !== route || t.priceBasis !== metadata.price_basis) {
+      const matches = source === 'twelve_data'
+        ? t.providerFamily === 'twelve_data'
+        : t.providerFamily === 'biquote' && t.route === route && t.priceBasis === metadata?.price_basis;
+      if (!matches) {
         setLiveStatus('Ignored an incompatible live quote; candle history was not changed');
         return;
       }
-      if (t.bid == null || t.ask == null) return;
-      setQuote({ bid: t.bid, ask: t.ask });
+      // Twelve Data streams a single price, not a bid and ask.
+      if (source !== 'twelve_data') {
+        if (t.bid == null || t.ask == null) return;
+        setQuote({ bid: t.bid, ask: t.ask });
+      }
       setData((d) => {
         if (d.key !== key) return d;
         const next = applyTick(d.candles, t, tf);

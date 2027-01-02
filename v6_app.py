@@ -35,6 +35,7 @@ from v6.macro_live import router as macro_live_router
 from v6.arima_jobs import router as arima_jobs_router
 from v6 import currency_refresh_job, scheduler_state
 from v6.ops_api import router as ops_router
+from v6.live_twelvedata import router as live_twelvedata_router
 from v6.synthetic_api import (
     router as synthetic_fx_router,
     _safe_capture_status as _safe_synthetic_capture_status,
@@ -714,6 +715,7 @@ app.include_router(macro_live_router)
 app.include_router(arima_jobs_router)
 app.include_router(ops_router)
 app.include_router(synthetic_fx_router)
+app.include_router(live_twelvedata_router)
 
 # Registered before CORS so CORS remains the outer middleware and its headers
 # are preserved on 503 admission-control responses.

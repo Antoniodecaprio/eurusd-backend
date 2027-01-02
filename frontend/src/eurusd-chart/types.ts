@@ -18,6 +18,8 @@ export interface Tick {
   providerFamily?: string;
   route?: string;
   priceBasis?: string;
+  /** Server-built forming candle per timeframe, covering prices from before this page opened. */
+  candles?: Partial<Record<Timeframe, { time: string; open: number; high: number; low: number; close: number }>>;
 }
 export interface ForecastPoint { time: string; median: number; lower50?: number; upper50?: number; lower90: number; upper90: number }
 export interface Forecast { label: string; points: ForecastPoint[] }

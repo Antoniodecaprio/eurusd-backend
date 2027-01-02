@@ -163,8 +163,34 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
     // Live quote updates may only modify the matching BiQuote quote-built series.
     // Component BID-OHLC history is a distinct archive and never accepts BiQuote ticks.
     subscribeTicks(source, onTick, onStatus, route = 'GBP', metadata?: ChartSourceMetadata) {
+      if (source === 'twelve_data') {
+        let stopped = false, timer = 0, last = '';
+        const poll = async () => {
+          try {
+            const body = await getJson(`${base}/v6/live/twelvedata`);
+            if (stopped) return;
+            const closed = String(body.market_session_status ?? '').startsWith('closed');
+            const where = closed ? ' outside normal trading hours; forecasts do not use it' : '';
+            if (Number(body.price) > 0 && body.event_time_utc) {
+              onStatus((body.fresh ? 'Live Twelve Data price' : `Last Twelve Data price ${Math.round(Number(body.age_seconds) / 60)} min ago`) + where);
+              const key = `${body.event_time_utc}|${body.price}`;
+              if (key !== last) {
+                last = key;
+                onTick({ time: body.event_time_utc, mid: Number(body.price), providerFamily: 'twelve_data', candles: body.candles });
+              }
+            } else onStatus(body.connection === 'subscription_refused' ? 'Twelve Data refused the live subscription'
+              : body.connection === 'not_configured' ? 'Twelve Data key is not set on the server'
+              : 'Waiting for the first Twelve Data price' + where);
+          } catch (error) {
+            if (!stopped) onStatus(error instanceof Error ? error.message : 'Live price unavailable');
+          }
+          if (!stopped) timer = window.setTimeout(poll, document.hidden ? 60000 : 2000);
+        };
+        void poll();
+        return () => { stopped = true; window.clearTimeout(timer); };
+      }
       if (source !== 'currency_derived') {
-        onStatus(source === 'dukascopy' ? 'Dukascopy history only; no live tick stream' : 'No live tick stream for Twelve Data');
+        onStatus('Dukascopy history only; no live tick stream');
         return () => {};
       }
       if (

@@ -258,3 +258,10 @@ test('live BiQuote snapshot for a different route cannot update selected route c
     if (priorDocument === undefined) delete globalThis.document; else globalThis.document = priorDocument;
   }
 });
+
+test('a server forming candle supplies the open, high and low seen before the page opened', () => {
+  const history = [{ time: '2027-01-04T09:00:00.000Z', open: 1.05, high: 1.051, low: 1.049, close: 1.05 }];
+  const next = applyTick(history, { time: '2027-01-04T10:20:00Z', mid: 1.0505,
+    candles: { H1: { time: '2027-01-04T10:00:00+00:00', open: 1.0501, high: 1.052, low: 1.0498, close: 1.0505 } } }, 'H1');
+  assert.deepEqual([next[1].open, next[1].high, next[1].low, next[1].close], [1.0501, 1.052, 1.0498, 1.0505]);
+});

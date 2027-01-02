@@ -61,7 +61,9 @@ def test_candle_started_part_way_is_marked_partial():
     feed.handle(json.dumps({"event": "price", "symbol": "EUR/USD", "price": 1.05, "timestamp": start + 600}))
     assert "partial_since" in feed.snapshot(now=start + 601)["candles"]["H1"]
     feed.handle(json.dumps({"event": "price", "symbol": "EUR/USD", "price": 1.06, "timestamp": start + 3601}))
-    assert "partial_since" not in feed.snapshot(now=start + 3602)["candles"]["H1"]
+    updated = feed.snapshot(now=start + 3602)["candles"]["H1"]
+    assert "partial_since" in updated
+    assert updated["continuity"] == "after_reconnect"
 
 
 def test_same_second_distinct_prices_are_retained_as_one_event_second():

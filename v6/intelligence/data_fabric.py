@@ -88,11 +88,23 @@ def build_data_snapshot(frame: pd.DataFrame, metadata: dict[str, Any], *,
 
 
 def snapshot_payload(snapshot: DataSnapshot) -> dict[str, Any]:
-    payload = asdict(snapshot)
-    payload["upstream_sources"] = list(snapshot.upstream_sources)
-    payload["observations"] = list(snapshot.observations)
-    return payload
-
+    """Build the store payload without dataclasses.asdict's recursive deep copy."""
+    return {
+        "snapshot_id": snapshot.snapshot_id,
+        "symbol": snapshot.symbol,
+        "timeframe": snapshot.timeframe,
+        "provider": snapshot.provider,
+        "provider_family": snapshot.provider_family,
+        "upstream_sources": list(snapshot.upstream_sources),
+        "independence_status": snapshot.independence_status,
+        "retrieved_at": snapshot.retrieved_at,
+        "observation_count": snapshot.observation_count,
+        "first_observation_at": snapshot.first_observation_at,
+        "last_observation_at": snapshot.last_observation_at,
+        "quality": dict(snapshot.quality),
+        "observations": list(snapshot.observations),
+        "schema_version": snapshot.schema_version,
+    }
 
 
 def build_source_series_snapshot(series_id: str, observations: list[dict[str, Any]], *,
@@ -125,25 +137,28 @@ def build_source_series_snapshot(series_id: str, observations: list[dict[str, An
 
 
 def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSnapshot]:
-    """Convert complete provider-comparison observations into immutable snapshots."""
-    result = {}
+    """Convert already-clean provider observation records into immutable snapshots.
+
+    The comparison layer has already validated, sorted and UTC-normalized each
+    candle. Rebuilding a DataFrame and iterating it again only repeats expensive
+    pandas timestamp conversion. Reuse the canonical observation timestamps
+    and values directly while preserving the exact content-addressed identity
+    produced by build_data_snapshot.
+    """
+    result: dict[str, DataSnapshot] = {}
     full = evidence.get("_source_snapshots") or {}
     providers = evidence.get("providers") or {}
-    for provider, rows in full.items():
-        if not rows:
+    symbol = str(evidence.get("symbol", "EUR/USD"))
+    timeframe = str(evidence.get("timeframe", "H1")).upper()
+
+    for provider, source_rows in full.items():
+        if not source_rows:
             continue
-        frame = pd.DataFrame(rows)
-        if "candle_open_utc" not in frame:
-            continue
-        frame["candle_open_utc"] = pd.to_datetime(frame["candle_open_utc"], utc=True)
-        frame = frame.set_index("candle_open_utc")[["open", "high", "low", "close"]]
+
         provider_detail = providers.get(provider) or {}
-        # Snapshot provenance must use that provider's original fetch time,
-        # not the current comparison-request time. A cached frame must retain
-        # its source age when persisted to the intelligence fabric.
         source_fetched_at = (
             provider_detail.get("source_fetched_at_utc")
-            or rows[-1].get("retrieved_at_utc")
+            or source_rows[-1].get("retrieved_at_utc")
             or evidence.get("retrieved_at_utc")
         )
         quality = dict(provider_detail.get("quality") or {})
@@ -152,10 +167,6 @@ def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSna
             "cache_status": provider_detail.get("cache_status"),
             "cache_age_seconds": provider_detail.get("cache_age_seconds"),
             "stale_cache_fallback": bool(provider_detail.get("stale_cache_fallback")),
-            # Persist the source's declared price basis and activity semantics
-            # alongside the observations. In particular, never lose the fact
-            # that BiQuote tickVolume is quote updates, not traded volume, or
-            # that Dukascopy midpoint candles were formed from same-time ticks.
             "provider_data_semantics": dict(provider_detail.get("data_semantics") or {}),
         })
         metadata = {
@@ -163,8 +174,45 @@ def build_provider_data_snapshots(evidence: dict[str, Any]) -> dict[str, DataSna
             "retrieved_at_utc": source_fetched_at,
             "quality": quality,
         }
-        result[provider] = build_data_snapshot(
-            frame, metadata, symbol=str(evidence.get("symbol", "EUR/USD")),
-            timeframe=str(evidence.get("timeframe", "H1")),
+        family, upstream, independence = _provider_lineage(provider, metadata)
+
+        observations = tuple(
+            {
+                "time": str(row["candle_open_utc"]),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+            }
+            for row in source_rows
+        )
+        if not observations:
+            continue
+
+        identity = {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "provider": provider,
+            "provider_family": family,
+            "observations": list(observations),
+        }
+        digest = sha256(json.dumps(
+            identity, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()).hexdigest()
+
+        result[provider] = DataSnapshot(
+            snapshot_id=digest,
+            symbol=symbol,
+            timeframe=timeframe,
+            provider=provider,
+            provider_family=family,
+            upstream_sources=upstream,
+            independence_status=independence,
+            retrieved_at=str(source_fetched_at or datetime.now(timezone.utc).isoformat()),
+            observation_count=len(observations),
+            first_observation_at=observations[0]["time"],
+            last_observation_at=observations[-1]["time"],
+            quality=quality,
+            observations=observations,
         )
     return result

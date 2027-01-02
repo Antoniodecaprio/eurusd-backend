@@ -70,3 +70,12 @@
 - The user-supplied terminal screenshot verifies Twelve Data 200 observations available and Yahoo unavailable with zero observations. This verifies partial-result presentation, not Yahoo timeout cause, successful cross-provider comparison, or live endpoint duration.
 - Render logs did not provide the screenshot request's elapsed time or provider-specific failure exception. New structured endpoint completion log added in `15d50b70` to expose total/fetch/persistence milliseconds and each provider's status/count/error. This is operational observability, not a public debug endpoint.
 - Backend CI run 878 passed for `dedbce69`; latest observability commit CI and Render deploy remain pending. Stale-state code path exists but still needs runtime verification after a failed refresh. T02 stays IN_PROGRESS.
+
+
+## 2027-01-02 — T02 Provider Audit operational measurements (not model-skill evidence)
+- Backend merges PR #68 `caff315e`, #69 `037482a`, #70 `9adf207`, #72 `c82f496d`; code remains provider retrieval, diagnostics and snapshot persistence only. No model weights, forecasts, training or scoring altered.
+- Live H1 response on Render staging: HTTP 200 in 23.071s; 168 matched candles; retrieval_state `partial`. Providers: Twelve Data available; BiQuote available; Yahoo HTTP 429 rate-limited; Dukascopy 10s timeout. Do not treat this as complete provider coverage.
+- Stage timings: provider fetch 15,882ms; comparison 5,808ms; persistence 6,799ms; snapshot build about 102ms. Previous snapshot-build cost about 7.70s; previous comparison about 8.40s, so optimization materially reduced latency.
+- Supabase V6 DB manifests and chunk links verified read-only: Twelve Data 3,548 observations / 8 chunks / 8 links; BiQuote 168 observations / 1 chunk / 1 link. Total 3,716 observations fully linked, zero missing/invalid chunks.
+- Latency acceptance is currently met on one live H1 request (<30s); repeated worst-case reliability is not claimed from one sample. Persistence is verified on this request.
+- PR #71 contains frontend terminal-state changes, but Worker integration check failed. No deployed stale-retained screenshot or UI runtime verification exists. Keep the model task lock on T02 until that acceptance is closed.

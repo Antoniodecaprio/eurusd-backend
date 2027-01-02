@@ -1,5 +1,5 @@
 # V6 QUANT / EURUSD — AI STATE INDEX (MASTER TRUTH)
-Last updated: 2026-12-26
+Last updated: 2027-01-02
 Daily working budget: 100 credits (user-supplied planning estimate; actual platform metering may differ)
 Execution mode: Research-only (`trading_enabled=false`; no MT5 order transmission)
 
@@ -48,3 +48,12 @@ The following is transcribed from the screenshots/baseline supplied in chat. The
 6. T06: Mean-reversion stationarity admissibility.
 7. T07: Forecast reduced output mode.
 8. T08: Behavioral, multispectral and book-digest diagnostic integration.
+
+
+## 2027-01-02 — Current T02 status
+- Edge Engine SETAR PR #20 is merged in its own repository; no Edge Engine code is part of V6.
+- V6 T02 backend merges: #68 `caff315e`, #69 `037482a`, #70 `9adf207`, #72 `c82f496d`.
+- Latest Render staging H1 request: HTTP 200 in 23.071s (<30s); 168 matched candles; partial provider result, not full four-source agreement.
+- Supabase confirms 3,548 Twelve Data observations and 168 BiQuote observations stored and fully linked across 9 chunks; zero missing/invalid chunk links.
+- PR #71 implements the stale-retained UI and strict frontend retry semantics; GitHub frontend test/build/forecast/backend and Wrangler dry-run passed. External Cloudflare Workers Build check fails and the build detail page is inaccessible; no Worker deployment has been confirmed.
+- WIP=1: T02 remains ACTIVE due to pending Worker deployment and stale-retained UI runtime verification. T03 ARIMA convergence remains BLOCKED_BY_LOCK. Research-only / trading disabled / auto-promotion disabled.

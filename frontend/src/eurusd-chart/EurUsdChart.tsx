@@ -13,11 +13,19 @@ type Tool = Drawing['kind'] | null;
 const load = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };
 const store = (key: string, value: unknown) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage blocked */ } };
 
+/** Time left in the current UTC-aligned candle. */
+function untilClose(tf: string) {
+  const size = ({ M15: 900, H1: 3600, H4: 14400, D1: 86400 } as Record<string, number>)[tf];
+  const left = Math.ceil((size - (Date.now() / 1000) % size) / 60);
+  return left >= 60 ? `${Math.floor(left / 60)} h ${left % 60} min` : `${left} min`;
+}
+
 function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: boolean; error: string; when: (time: string) => string }) {
   if (!bar) return <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>;
   return (
     <>
       <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
+      {bar.partialSince && <span className="ec-when ec-warn">Partial candle: open, high and low only cover prices since {when(bar.partialSince)}</span>}
       <span>Open <b>{bar.open.toFixed(5)}</b></span>
       <span>High <b>{bar.high.toFixed(5)}</b></span>
       <span>Low <b>{bar.low.toFixed(5)}</b></span>
@@ -313,7 +321,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {origin >= 0 && <><span className="ec-price">{candles[origin].close.toFixed(5)}</span>
         <span className={candles[origin].close >= dayAgo ? 'ec-up' : 'ec-down'}>{((candles[origin].close - dayAgo) / PIP).toFixed(1)} pips / 24h</span></>}
       {quote?.bid && quote.ask && replay === null ? <span className="ec-muted">Bid {quote.bid.toFixed(5)} · Ask {quote.ask.toFixed(5)} · Spread {((quote.ask - quote.bid) / PIP).toFixed(1)}</span> : null}
-      {live && <span className="ec-status">{liveStatus || 'Connecting'}</span>}
+      {live && <span className="ec-status">{liveStatus || 'Connecting'}{liveStatus.startsWith('Live ') && ` · ${tf} candle closes in ${untilClose(tf)}`}</span>}
     </header>
 
     <div className="ec-bar" aria-label="Source and timeframe">

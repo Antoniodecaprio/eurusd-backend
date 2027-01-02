@@ -61,7 +61,7 @@ export function applyTick(candles: Candle[], tick: Tick, tf: Timeframe): Candle[
     ...candles.slice(0, -1),
     { ...last, complete: true },
     {
-      time: new Date(bucket).toISOString(), open: seen?.open ?? m, high: Math.max(m, seen?.high ?? m), low: Math.min(m, seen?.low ?? m), close: m,
+      time: new Date(bucket).toISOString(), partialSince: seen?.partial_since, open: seen?.open ?? m, high: Math.max(m, seen?.high ?? m), low: Math.min(m, seen?.low ?? m), close: m,
       bid: bid !== undefined ? { open: bid, high: bid, low: bid, close: bid } : undefined,
       ask: ask !== undefined ? { open: ask, high: ask, low: ask, close: ask } : undefined,
       spreadOHLC: hasBidAsk ? { open: ask! - bid!, high: ask! - bid!, low: ask! - bid!, close: ask! - bid! } : undefined,

@@ -172,7 +172,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
             const closed = String(body.market_session_status ?? '').startsWith('closed');
             const where = closed ? ' outside normal trading hours; forecasts do not use it' : '';
             if (Number(body.price) > 0 && body.event_time_utc) {
-              onStatus((body.fresh ? 'Live Twelve Data price' : `Last Twelve Data price ${Math.round(Number(body.age_seconds) / 60)} min ago`) + where);
+              onStatus((body.fresh ? `Live Twelve Data price, ${Math.max(0, Math.round(Number(body.age_seconds)))} s ago` : `Last Twelve Data price ${Math.round(Number(body.age_seconds) / 60)} min ago`) + where);
               const key = `${body.event_time_utc}|${body.price}`;
               if (key !== last) {
                 last = key;

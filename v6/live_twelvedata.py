@@ -29,6 +29,9 @@ TIMEFRAME_SECONDS = {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}
 IDLE_SECONDS = 180
 HEARTBEAT_SECONDS = 10
 FRESH_SECONDS = 60
+SILENT_SECONDS = 120
+# A candle whose first price came later than this after its start is partial.
+PARTIAL_AFTER_SECONDS = 60
 router = APIRouter()
 
 
@@ -71,7 +74,7 @@ class LiveFeed:
                 candle = self._candles.get(timeframe)
                 if candle is None or candle["start"] != start:
                     self._candles[timeframe] = {
-                        "start": start, "open": price, "high": price, "low": price, "close": price,
+                        "start": start, "since": stamp, "open": price, "high": price, "low": price, "close": price,
                     }
                 else:
                     candle["high"] = max(candle["high"], price)
@@ -92,7 +95,12 @@ class LiveFeed:
                 "age_seconds": age,
                 "fresh": age is not None and age <= FRESH_SECONDS,
                 "candles": {
-                    timeframe: {"time": _iso(c["start"]), **{k: c[k] for k in ("open", "high", "low", "close")}}
+                    timeframe: {
+                        "time": _iso(c["start"]),
+                        **{k: c[k] for k in ("open", "high", "low", "close")},
+                        **({"partial_since": _iso(c["since"])}
+                           if c["since"] - c["start"] > PARTIAL_AFTER_SECONDS else {}),
+                    }
                     for timeframe, c in self._candles.items()
                 },
                 "display_only": True,
@@ -116,6 +124,10 @@ class LiveFeed:
         with self._lock:
             return time.monotonic() - self._last_request < IDLE_SECONDS
 
+    def _silent(self, seconds: float) -> bool:
+        """True when an open market has sent no new price for too long."""
+        return seconds > SILENT_SECONDS and _fx_session_status(pd.Timestamp.now(tz="UTC")) == "open"
+
     def _run(self, key: str) -> None:
         import websocket
 
@@ -126,8 +138,10 @@ class LiveFeed:
                 # The key goes in a header so it never appears in a logged URL.
                 socket = websocket.create_connection(URL, header=[f"X-TD-APIKEY: {key}"], timeout=2)
                 socket.send(json.dumps({"action": "subscribe", "params": {"symbols": SYMBOL}}))
-                beat = time.monotonic()
+                beat = heard = time.monotonic()
                 while self._wanted():
+                    if self._silent(time.monotonic() - heard):
+                        raise ConnectionError("silent")
                     if time.monotonic() - beat >= HEARTBEAT_SECONDS:
                         socket.send(json.dumps({"action": "heartbeat"}))
                         beat = time.monotonic()
@@ -137,7 +151,10 @@ class LiveFeed:
                         continue
                     if not message:
                         raise ConnectionError("closed")
+                    before = self._event_time
                     self.handle(message)
+                    if self._event_time != before:
+                        heard = time.monotonic()
                     delay = 2
             except Exception as exc:
                 logger.warning("Twelve Data live connection failed: %s", type(exc).__name__)

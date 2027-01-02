@@ -164,7 +164,7 @@ export function createV6Adapter(base = '/api', forecastHorizon = 72): ChartDataA
     // Component BID-OHLC history is a distinct archive and never accepts BiQuote ticks.
     subscribeTicks(source, onTick, onStatus, route = 'GBP', metadata?: ChartSourceMetadata) {
       if (source === 'twelve_data') {
-        let stopped = false, timer = 0, requestId = 0;
+        let stopped = false, timer = 0, requestId = 0, last = '';
         let activeRequest: AbortController | null = null;
         const poll = async () => {
           if (stopped || document.hidden) return;

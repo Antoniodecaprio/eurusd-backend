@@ -7,7 +7,8 @@ export interface Env {
 const CHART_PATH = "/api/v6/synthetic-fx/chart-analysis";
 const LIVE_PATH = "/api/v6/synthetic-fx/live";
 const FORECAST_PATH = "/api/v6/research/currency-forecast";
-const ALLOWED_PATHS = new Set([CHART_PATH, LIVE_PATH, FORECAST_PATH]);
+const TWELVE_LIVE_PATH = "/api/v6/live/twelvedata";
+const ALLOWED_PATHS = new Set([CHART_PATH, LIVE_PATH, FORECAST_PATH, TWELVE_LIVE_PATH]);
 const ALLOWED_ROUTES = new Set(["GBP", "JPY", "CHF"]);
 const ALLOWED_TIMEFRAMES = new Set(["M15", "H1", "H4", "D1"]);
 
@@ -64,6 +65,8 @@ export default {
       }
       upstream.searchParams.set("timeframe", timeframe);
       upstream.searchParams.set("limit", String(limit));
+    } else if (incoming.pathname === TWELVE_LIVE_PATH) {
+      upstream = new URL("/v6/live/twelvedata", env.V6_API_BASE_URL);
     } else if (incoming.pathname === LIVE_PATH) {
       const route = (incoming.searchParams.get("route") || "GBP").toUpperCase();
       if (!ALLOWED_ROUTES.has(route)) return json({ detail: "route_must_be_GBP_JPY_or_CHF" }, 400);

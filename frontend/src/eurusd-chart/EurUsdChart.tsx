@@ -13,11 +13,19 @@ type Tool = Drawing['kind'] | null;
 const load = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };
 const store = (key: string, value: unknown) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage blocked */ } };
 
+/** Time left in the current UTC-aligned candle. */
+function untilClose(tf: string) {
+  const size = ({ M15: 900, H1: 3600, H4: 14400, D1: 86400 } as Record<string, number>)[tf];
+  const left = Math.ceil((size - (Date.now() / 1000) % size) / 60);
+  return left >= 60 ? `${Math.floor(left / 60)} h ${left % 60} min` : `${left} min`;
+}
+
 function CandleReadout({ bar, loading, error, when }: { bar?: Candle; loading: boolean; error: string; when: (time: string) => string }) {
   if (!bar) return <span>{loading ? 'Loading candles…' : error ? '' : 'This source has no candles yet.'}</span>;
   return (
     <>
       <b className="ec-when">{when(bar.time)}{bar.complete === false ? ' (forming)' : ''}</b>
+      {bar.partialSince && <span className="ec-when ec-warn">Partial candle: open, high and low only cover prices since {when(bar.partialSince)}</span>}
       <span>Open <b>{bar.open.toFixed(5)}</b></span>
       <span>High <b>{bar.high.toFixed(5)}</b></span>
       <span>Low <b>{bar.low.toFixed(5)}</b></span>
@@ -168,9 +176,13 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
         if (abort.signal.aborted || old.key !== key || !rows.length) return;
         const sourceMetadata = (rows as CandleSeries).metadata;
         const dropped = Math.max(0, old.candles.findIndex((c) => c.time === rows[0].time));
-        setData({ key, candles: rows, metadata: sourceMetadata });
+        // Keep live-built candles newer than the reloaded history (e.g. weekend prices).
+        const newest = Date.parse(rows[rows.length - 1].time);
+        const ahead = source === 'twelve_data' ? old.candles.filter((c) => Date.parse(c.time) > newest) : [];
+        const next = Object.assign([...rows, ...ahead], { metadata: sourceMetadata });
+        setData({ key, candles: next, metadata: sourceMetadata });
         onAnalysis?.(sourceMetadata ?? null);
-        setView((v) => ({ ...v, end: v.end >= old.candles.length - 1 ? v.end + rows.length - old.candles.length : v.end - dropped }));
+        setView((v) => ({ ...v, end: v.end >= old.candles.length - 1 ? v.end + next.length - old.candles.length : v.end - dropped }));
       }).catch(() => { /* keep the chart already on screen */ });
     }, 5 * 60_000);
     return () => { window.clearInterval(timer); abort.abort(); };
@@ -185,11 +197,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
   }, [adapter, source, tf, reload, refreshSignal]);
 
   // Only the BiQuote-built bid/ask candle mode accepts matching BiQuote live quotes.
-  const liveCompatible = source === 'currency_derived'
+  const liveCompatible = (source === 'twelve_data' && metadata?.provider_family === 'twelve_data') || (source === 'currency_derived'
     && historyMode === 'biquote'
     && metadata?.provider_family === 'currency_derived_biquote'
     && metadata?.route === route
-    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc';
+    && metadata?.price_basis === 'biquote_component_cross_mid_with_bid_ask_ohlc');
   useEffect(() => {
     if (!live || !adapter.subscribeTicks || data.key !== key || !liveCompatible) {
       if (live && !liveCompatible) setLiveStatus(source === 'currency_derived' ? 'Live updates are disabled for the selected historical component-BID series' : 'No live quote stream for this source yet');
@@ -199,12 +211,18 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     return adapter.subscribeTicks(source, (t) => {
       // A final client-side guard prevents cross-route or cross-price-basis ticks
       // from ever mutating the selected historical OHLC series.
-      if (t.providerFamily !== 'biquote' || t.route !== route || t.priceBasis !== metadata.price_basis) {
+      const matches = source === 'twelve_data'
+        ? t.providerFamily === 'twelve_data'
+        : t.providerFamily === 'biquote' && t.route === route && t.priceBasis === metadata?.price_basis;
+      if (!matches) {
         setLiveStatus('Ignored an incompatible live quote; candle history was not changed');
         return;
       }
-      if (t.bid == null || t.ask == null) return;
-      setQuote({ bid: t.bid, ask: t.ask });
+      // Twelve Data streams a single price, not a bid and ask.
+      if (source !== 'twelve_data') {
+        if (t.bid == null || t.ask == null) return;
+        setQuote({ bid: t.bid, ask: t.ask });
+      }
       setData((d) => {
         if (d.key !== key) return d;
         const next = applyTick(d.candles, t, tf);
@@ -303,11 +321,11 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {origin >= 0 && <><span className="ec-price">{candles[origin].close.toFixed(5)}</span>
         <span className={candles[origin].close >= dayAgo ? 'ec-up' : 'ec-down'}>{((candles[origin].close - dayAgo) / PIP).toFixed(1)} pips / 24h</span></>}
       {quote?.bid && quote.ask && replay === null ? <span className="ec-muted">Bid {quote.bid.toFixed(5)} · Ask {quote.ask.toFixed(5)} · Spread {((quote.ask - quote.bid) / PIP).toFixed(1)}</span> : null}
-      {live && <span className="ec-status">{liveStatus || 'Connecting'}</span>}
+      {live && <span className="ec-status">{liveStatus || 'Connecting'}{liveStatus.startsWith('Live ') && ` · ${tf} candle closes in ${untilClose(tf)}`}</span>}
     </header>
 
     <div className="ec-bar" aria-label="Source and timeframe">
-      <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, source: e.target.value })); }}>
+      <select className="ec-btn" aria-label="Candle source" value={source} onChange={(e) => { setLive(true); setSettings((s) => ({ ...s, source: e.target.value })); }}>
         {adapter.sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
       </select>
       {source === 'currency_derived' && adapter.routes?.length ? <select className="ec-btn" aria-label="Currency-derived cross route" value={route} onChange={(e) => { setLive(false); setSettings((s) => ({ ...s, route: e.target.value })); }}>
@@ -324,8 +342,8 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
     {metadata && <div className="ec-source-meta" aria-live="polite">
       <div className="ec-source-meta-line">
         <span><b>{metadata.provider || metadata.provider_selection || source}</b>{metadata.provider_family ? ` · ${metadata.provider_family.replace(/_/g, ' ')}` : ''}{metadata.history_mode ? ` · ${metadata.history_mode.replace(/_/g, ' ')}` : ''}</span>
-        <span><b>{n.toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
-        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : n ? when(candles[n - 1].time) : '—'}</span>
+        <span><b>{(completed + 1).toLocaleString()}</b> completed bars / {Number(metadata.quality?.requested_candle_count ?? 5000).toLocaleString()} requested</span>
+        <span>Latest: {metadata.latest_candle_time ? when(metadata.latest_candle_time) : completed >= 0 ? when(candles[completed].time) : '—'}</span>
         <span>Cache: {(metadata.source_cache_status || 'not reported').replace(/_/g, ' ')}</span>
         <span>History: {(metadata.quality?.history_completeness || 'not reported').replace(/_/g, ' ')}</span>
         {metadata.quality?.model_eligible_candle_count !== undefined
@@ -338,7 +356,7 @@ export default function EurUsdChart({ adapter, brand = 'EUR/USD', timeZone = 'Af
       {metadata.price_basis && <p>Price basis: {metadata.price_basis.replace(/_/g, ' ')}</p>}
       {metadata.source_semantics?.volume && <p>{metadata.source_semantics.volume}</p>}
       {metadata.source_semantics?.source_independence && <p>{metadata.source_semantics.source_independence}</p>}
-      {Number(metadata.quality?.requested_candle_count ?? 5000) > n && <p className="ec-warn">This source returned {n.toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
+      {Number(metadata.quality?.requested_candle_count ?? 5000) > completed + 1 && <p className="ec-warn">This source returned {(completed + 1).toLocaleString()} completed candles, fewer than the requested history. The chart will not pad or invent missing bars.</p>}
     </div>}
     <div className="ec-bar" aria-label="Visible date window">
       <span className="ec-status">VISIBLE WINDOW</span>

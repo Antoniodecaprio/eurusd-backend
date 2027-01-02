@@ -265,3 +265,28 @@ test('a server forming candle supplies the open, high and low seen before the pa
     candles: { H1: { time: '2027-01-04T10:00:00+00:00', open: 1.0501, high: 1.052, low: 1.0498, close: 1.0505 } } }, 'H1');
   assert.deepEqual([next[1].open, next[1].high, next[1].low, next[1].close], [1.0501, 1.052, 1.0498, 1.0505]);
 });
+
+
+test('server forming candle replaces stale local OHLC after a reconnect gap', () => {
+  const history = [{
+    time: '2027-01-04T10:00:00.000Z',
+    open: 1.0500, high: 1.0520, low: 1.0490, close: 1.0510,
+    complete: false,
+  }];
+  const next = applyTick(history, {
+    time: '2027-01-04T10:04:00Z',
+    mid: 1.0505,
+    candles: {
+      M15: {
+        time: '2027-01-04T10:00:00+00:00',
+        open: 1.0505, high: 1.0505, low: 1.0505, close: 1.0505,
+        partial_since: '2027-01-04T10:04:00+00:00',
+        continuity: 'after_reconnect',
+      },
+    },
+  }, 'M15');
+  assert.deepEqual(
+    [next[0].open, next[0].high, next[0].low, next[0].close, next[0].partialSince],
+    [1.0505, 1.0505, 1.0505, 1.0505, '2027-01-04T10:04:00+00:00'],
+  );
+});

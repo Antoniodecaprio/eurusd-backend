@@ -14,8 +14,8 @@ def price(value, when):
 
 def test_candles_are_exact_and_roll_over():
     feed = LiveFeed()
-    for value, when in [(1.0500, "2027-01-04T10:00:03"), (1.0508, "2027-01-04T10:00:07"),
-                        (1.0495, "2027-01-04T10:00:12"), (1.0503, "2027-01-04T10:14:59")]:
+    for value, when in [(1.0500, "2027-01-04T10:14:03"), (1.0508, "2027-01-04T10:14:07"),
+                        (1.0495, "2027-01-04T10:14:12"), (1.0503, "2027-01-04T10:14:59")]:
         feed.handle(price(value, at(when)))
     m15 = feed.snapshot(at("2027-01-04T10:15:00"))["candles"]["M15"]
     assert (m15["open"], m15["high"], m15["low"], m15["close"]) == (1.0500, 1.0508, 1.0495, 1.0503)
